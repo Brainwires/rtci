@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796721383227,
+  "lastUpdate": 1796733469904,
   "repoUrl": "https://github.com/Brainwires/rtci",
   "entries": {
     "WebRTC-RS Criterion Benchmarks": [
@@ -41555,6 +41555,978 @@ window.BENCHMARK_DATA = {
             "name": "SCTP/reconfig-every-stream-answers/4000-x200",
             "value": 6254378,
             "range": "± 140145",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "joshguyette@yahoo.com",
+            "name": "Josh Guyette",
+            "username": "nightness"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "32c6bfb27c7c8d165b44a9e4a57722f9946e4e51",
+          "message": "Release 0.6.13 (#122)\n\n* interceptor: skip the chain's empty passes while nothing was handed to it\n\nA chain walked every interceptor on each poll_read and poll_write that found\nits queues empty, and the peer connection polls several times per packet\n(each handler drain ends with a poll that finds nothing, and the interceptor\nhandler re-polled the chain for every message it handed on). Every built-in\ninterceptor queues its output only from the calls into it, which it now says\nthrough Interceptor::idle_until_called (a provided method, false by default);\na chain made only of such interceptors remembers a pass that found nothing and\ndoes not walk again until it is handed a packet, a timeout or a stream. A chain\nwith any other interceptor walks as before.\n\nThe pass also keeps its belt between passes instead of allocating one, and the\ninterceptor handler asks the chain only once what it has queued is out.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* cc: keep the sending rate as a running sum; no copy of inbound RTCP\n\nThe congestion controller summed every departure of the last second for each\npacket it sent (its probing asks for the rate on every RTP packet): at 1000\npackets a second, a thousand additions per packet. The sum is now kept as\ndepartures come and go, and is the same value (whole octets, summed exactly).\nAn inbound RTCP packet is no longer cloned to be read.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* circuit breaker: keep the largest frame interval as a sliding maximum\n\nTf, the largest inter-frame interval of the last ten seconds, was found by a\npass over every interval kept at each report block: ten thousand entries for a\n1000-frame-a-second flow. It is now kept with a monotonic queue beside the\nintervals, and is the same value (the intervals expire exactly as before).\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* interceptor: one pass over a packet's attributes per RTP-session wrapper\n\nPerRtpSession read the attributes of each packet five or six times (the\nassignment, the session tag twice, the two marks twice each), each read a\ndynamic type check per custom attribute, and gave every untagged packet a newly\nallocated session tag. It now reads them once in each direction and reuses one\ntag per session.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* pc: no codec copy or URI allocation per received RTP packet\n\nEach received RTP packet cloned its codec parameters twice (MIME type, fmtp\nline, the feedback list) to read a clock rate and a MIME type, and allocated a\nString for every header extension URI it looked up. The media engine now has\ncrate-internal by-reference lookups, which the public ones use too.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* bench-profile: profile rtt and setup, add an idle heap breakdown\n\nperf rejects `-D 0` (it prints its usage and records nothing), which\nprofile.sh passed for the scenarios without a warm-up: the rtt scenario\nof bench-profile 48022296583 produced no profile, and setup could not\nhave either. The option is now given only for a warm-up.\n\nsetup joins the default scenarios (where a connection's start goes), and\na heaptrack run of idle --conns 100 lists the allocation sites of the\npeak heap (what an idle connection holds, by owner); a diagnostic step\nthat does not fail the profile.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* rtp sender: fewer allocations per written RTP packet\n\nwrite_rtp copied the section's negotiated header extensions (each with its URI)\nfor every packet, though the sender's cached parameters do not read them; built\nthe list of comfort-noise and telephone-event payload types for every packet,\nthough only a packet with an unnegotiated payload type reads it; and cloned the\nencoding's rid restrictions to read two numbers. Each is now done only when\nneeded.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* stream-driver: run due deadlines at once, keep the step's timer and waits\n\nA step whose deadline was already due armed sleep_until(now); tokio's\ntimers fire on the next millisecond tick, so every \"at once\" of the\nengine during a connection's start (the check after a candidate is\nadded, handshake steps scheduled for now) waited up to 1 ms. A due\ndeadline now runs without a timer, the waiting inputs first; after 32\nsuch steps in a row with no input the step waits for the timer again,\nso a deadline that never clears cannot spin.\n\nThe step's timer is kept while its deadline holds (never later than\nthe deadline), and the datagram, mDNS, stream-input and command queues\nare polled as streams so their waits outlive a step a datagram or a\ncommand ended: no timer and no wait registrations made and dropped at\nevery step.\n\nThe bounded mDNS receive queue (256 places, about 32 KiB, allocated at\nonce) is made when the first mDNS socket is bound.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* CHANGELOG, performance ledger: the media path's per-packet work\n\nLedger rows interceptor-chain-idle-passes, interceptor-windowed-sums and\nmedia-path-allocations (queued), and the CHANGELOG entries. The\nidle_until_called documentation names the chain-wide property the chain relies\non (a FEC encoder reads what the wire-image tap of the same chain saw leave).\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* Less memory per idle connection: boxed SCTP/DTLS map values, one task copy\n\nSizes from rustc -Zprint-type-sizes: a B-tree node holds room for eleven\nvalues, so the peer connection's one-entry map of SCTP associations\n(4,432 B each) was a 48,864-byte node, and the DTLS endpoint's map of\nassociations (2,104 B each) a 23,512-byte node. The associations are\nnow boxed in the map (SCTP), and the bulk of a DTLS association's state\n(1,336 B) is boxed so the public `get_connections_keys` keeps its type:\nnodes of 192 and 8,904 bytes.\n\nPeerTask::run(mut self) held the task twice (argument and local) and\nspawn's async block a third time: a 41,760-byte future for a\n13,816-byte driver. The driver is boxed in PeerTask and run() is\nspawned directly: a 384-byte future.\n\nAbout 85 KB less per connection (456 KB RSS per connection before).\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* Guard the per-connection size fixes with tests\n\nA PeerTask holds its driver boxed and its loop's future stays small\n(examples/stream-driver/tests/task.rs), and DTLSConn keeps its state\nbehind a pointer (rtci-dtls conn_test.rs), so the map nodes and the\ntask future do not grow back unnoticed.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* docs: name the engine's immediate deadlines the setup fix removes waits from\n\nICE's check after a candidate is added (force_candidate_contact) and the\nDTLS client's first flight (first_flight_due) both leave through a\ntimeout at once; through the driver each waited for tokio's next\nmillisecond tick.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* pc: no allocations of the pipeline's own bookkeeping per wake\n\nEvery poll the driver makes after an input allocated: the transport ids (a Vec, taken\nseveral times per poll_event, poll_write, poll_timeout and handle_timeout, and by each\npoll_stream_command), the selected candidate pair rebuilt from the agent's candidates to\nbe compared with the one announced (two RTCIceCandidates, about fifteen strings), the\nqueues each pipeline pass carried messages on, the DTLS handler's list of remotes per\ntimeout, the list of completed transports once ICE settled (with no ICE-TCP connection to close), and the flows the\nDSCP fallback watches.\n\n- TransportSet::ids holds up to four ids inline (TransportIds).\n- The announced pair keeps the agent's candidates it was made from; while the agent's\n  pair still shows as those (Candidate::shows_as, new in rtci-ice: an allocation-free\n  comparison of what a candidate shows), nothing is rebuilt.\n- The read, write and event passes keep their queues in PipelineContext::scratch.\n- The DTLS timeout's remote list is kept; flows already decided are not gathered.\n\nWhat is handed out, and in what order, is unchanged.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* pc: leave out the pipeline passes that would do nothing\n\nA driver polls the connection after every input until it finds nothing: each poll_write\nthat finds its queue empty ran a write pass over every handler of every transport, each\npoll_event an event sweep, each poll_read a read pass. Most of these found nothing (about\nseven write, five event and four read passes per echoed data channel message at one end).\n\nEach pass now first asks whether any handler has something queued, or would make or\nchange something on its poll: the conditions are exactly what each handler's poll reads\n(the DTLS handshake or close to start, SCTP's deferred flush and parked streams and the\npath under it, a data channel's queued message, the ICE agent's queues and mDNS, an SRTP\ncontext's events and key-usage thresholds, an RTCP session that left, the interceptor\nchain's queues and idle state). When none holds, the pass is left out: it is one that\nwould have handed nothing on and changed nothing, so what is handed out, and in what\norder, is unchanged. A pass with an input always runs.\n\nAdditive API for it: Interceptor::read_quiescent / write_quiescent (provided, false by\ndefault; the chain answers from its idle tracking), Agent::may_have_write / has_event,\nsrtp Context::has_event, DataChannel::has_pending_write.\n\nroute_stream_writes (every poll_stream_command and poll_stream_transmit while the engine\nhas TCP or TURN streams) filters the write queue between two kept buffers instead of a new\nqueue per call.\n\nA test runs a pair through connecting, a channel's messages and its timers and, wherever a\npass is not due, runs it anyway and checks it hands nothing out; every message arrives.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* pc: no lookup of the synchronized receivers per received RTP packet\n\nrecord_sources looked up the jitter buffer target of the receivers synchronized with the\npacket's (a vector of their indices, a copy of the receiver's stream ids) for every\npacket, and used it only when the packet's SSRC was new to its receiver. It is looked up\nthen only, after the sources are recorded (which does not touch the targets nor the\nstreams); synchronized_receivers borrows the stream ids instead of copying them.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* CHANGELOG, performance ledger: pipeline passes when due, allocations per poll\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* interceptor: per-session instances and per-stream state behind pointers\n\nA B-tree node allocates room for eleven values however few the map\nholds. PerRtpSession kept its one instance per session inline, so each\nwrapper of a bundled connection held a node eleven instances wide:\n30,112 bytes for the congestion controller's, 10,752 for the RTCP\nsession's, 9,080 for the pacer's, about 66 KB per connection over the\ndefault chain (sizes from rustc -Zprint-type-sizes; heap profile of the\ncomparison harness's idle run: 13.5 MB over 200 connections at\nrtp_session.rs:186). The instances are now boxed: 192-byte nodes.\n\nThe same for the GCC estimator's delay paths (9,000-byte node), the\nREMB generator's estimates (16,824), the circuit breaker's flows\n(7,008) and the NACK responder's streams (6,216): 112 to 192 bytes.\n\nThe wrapper keeps the broadcast control messages for a session made\nlater as what makes them messages (instant, transport, attributes:\n112 bytes) instead of whole packets (224), and its queues make their\nfirst place alone: they hand on one packet at a time, and a queue\ngrowing from nothing takes four places (about 900 bytes).\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* pc: smaller handler event queues, boxed data channels and TCP connections\n\nEvery handler of a transport keeps a queue of internal events whose\nplaces are as large as the largest event: the DTLS handshake's event\ncarried the two SRTP contexts inline (720 bytes a place). They are\nboxed (424), and a handler's forwarding queue makes its first place\nalone: events pass one at a time, and a queue growing from nothing\ntakes four places (the heap profile: 4.2 MB over 200 connections).\n\nThe data channel registry and rtci-shared's stream table keep their\nvalues in B-tree maps whose nodes hold room for eleven: a connection's\none data channel took a 3,448-byte node, its TCP connections a\n3,536-byte one. Both are boxed (192-byte nodes).\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* stream-driver: small first TCP read buffer, let go of drained event bursts\n\nA TCP connection's reader allocated 64 KiB up front (7.6 MB over 200\nconnections in the idle heap profile). It starts at 4 KiB and doubles\neach time a read fills it, up to 64 KiB.\n\nPeerDriver's event queue kept the places a connection's start grew it\nto (dozens of 408-byte events). Once a burst is handed out, a queue\ngrown beyond four places is let go.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* ice: an agent with mDNS has a datagram to write only when one is queued\n\nThe write pass of the peer connection was due on every poll, so it was never left out:\n`Agent::may_have_write` answered true whenever the agent had an mDNS connection, which it\nhas by default (`MulticastDnsMode::QueryOnly`). The agent's `poll_write` only takes what\nthat connection has queued (`Mdns::poll_write` pops its queue), so the check is now\nexactly that: a datagram queued in the agent or in its mDNS connection\n(`Mdns::has_pending_write`, new in rtci-mdns).\n\nThe test of the passes left out now also asserts that a read pass and an event sweep are\neach left out at least once in steady state, beside the write pass.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* interceptor: queues make their first place alone\n\nThe chain hands each interceptor one packet at a time, and a VecDeque\ngrowing from nothing takes four places: every pass-through queue a\ncontrol message went through kept about 900 bytes of packet places for\nthe life of the connection (the idle heap profile: 896 bytes per write\nqueue and 551 per read queue of each interceptor, about 20 KB a\nconnection beside the per-session wrappers). `enqueue` reserves one\nplace for an empty queue; a queue that holds more grows as before.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* CHANGELOG, performance ledger: less memory per idle connection\n\nThree ledger rows (queued, train/0.6.13 from work/perf3-memory): the\ninterceptors' per-session and per-stream state behind pointers, queues\nthat start with one place, and the events, maps and buffers of the\nconnection and the stream driver. Expected about 150 KB less heap per\nidle connection; resident memory to be measured by bench-compare.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* interceptor: Box, &mut and Chain pass a stream's move to another session on\n\nInterceptor::move_local_stream_out has a provided default (unbind), and none of the three\nforwarding impls overrode it, so an interceptor reached through a Box, a &mut or a Chain got\nan unbind and RTCP-sending interceptors sent a BYE for a stream that only moved (RFC 3550\nsection 6.6 says nothing). Boxing the per-session instances on this branch exposed it:\na_stream_moving_to_another_session_says_no_goodbye failed (agent-test 48041294082).\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* rtp sender: a new clock rate's SSRC keeps the section's header extensions\n\nwrite_rtp decided whether to copy the negotiated header extensions (needed only when the\nsender's parameters are made again) before the move to another clock rate's SSRC, and that\nmove makes them again: the new SSRC's parameters were made with no header extensions, so its\npackets left without a MID and Firefox, routing an SSRC it was not told of by its MID\n(RFC 9143 section 9.2), dropped them (interop: \"a codec of another clock rate mid-stream, an\nSSRC per clock rate\", firefox, PR #122). The decision is made after the move;\neach_clock_rate_is_sent_with_an_ssrc_of_its_own checks every SSRC carries the extensions.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* docs: the conformance list names what the TURN server does not do yet\n\ndocs/conformance.md listed \"A TURN server\" as never claimed and the README's summary of it\nsaid the same, though 0.6.12 ships rtci_turn::server: the row now names the server's gaps (TCP\nrelaying, TLS and DTLS listeners, dual-stack, EVEN-PORT / RESERVATION-TOKEN, USERHASH and\nSHA-256, an audit of its MUSTs), as docs/turn-server.md lists them.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* Release 0.6.13\n\nVersion 0.6.13 in the workspace, rtci-video, examples/stream-driver and the layers peer's lock\nfile; CHANGELOG [Unreleased] becomes [0.6.13] (2026-12-08) with its compare link; the README's\nSemVer note names 0.6.13's additions.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-12-08T06:03:58-06:00",
+          "tree_id": "0b3c322be76058bfa1977a1d437442caadd7a2de",
+          "url": "https://github.com/Brainwires/rtci/commit/32c6bfb27c7c8d165b44a9e4a57722f9946e4e51"
+        },
+        "date": 1796733468564,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "RTP/MarshalTo",
+            "value": 24,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTP/Marshal",
+            "value": 42,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTP/Unmarshal",
+            "value": 164,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/SenderReport MarshalTo",
+            "value": 12,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/SenderReport Marshal",
+            "value": 27,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/SenderReport Unmarshal",
+            "value": 110,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/ReceiverReport MarshalTo",
+            "value": 11,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/ReceiverReport Marshal",
+            "value": 27,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/ReceiverReport Unmarshal",
+            "value": 108,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/PictureLossIndication MarshalTo",
+            "value": 1,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/PictureLossIndication Marshal",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/PictureLossIndication Unmarshal",
+            "value": 77,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/TransportLayerNack MarshalTo",
+            "value": 4,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/TransportLayerNack Marshal",
+            "value": 22,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/TransportLayerNack Unmarshal",
+            "value": 86,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/Goodbye MarshalTo",
+            "value": 14,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/Goodbye Marshal",
+            "value": 30,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/Goodbye Unmarshal",
+            "value": 113,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/SourceDescription MarshalTo",
+            "value": 63,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/SourceDescription Marshal",
+            "value": 85,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/SourceDescription Unmarshal",
+            "value": 198,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/Compound Unmarshal",
+            "value": 207,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/Compound Marshal",
+            "value": 38,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMappedAddress_AddTo",
+            "value": 47,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkAlternateServer_AddTo",
+            "value": 49,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_GetNotFound",
+            "value": 3,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_Get",
+            "value": 14,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkErrorCode_AddTo",
+            "value": 78,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkErrorCodeAttribute_AddTo",
+            "value": 55,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkErrorCodeAttribute_GetFrom",
+            "value": 27,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkFingerprint_AddTo",
+            "value": 41,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkFingerprint_Check",
+            "value": 30,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkBuildOverhead/Build",
+            "value": 221,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkBuildOverhead/Raw",
+            "value": 151,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessageIntegrity_AddTo",
+            "value": 289,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessageIntegrity_Check",
+            "value": 271,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_Write",
+            "value": 41,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessageType_Value",
+            "value": 0,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_WriteTo",
+            "value": 2,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_ReadFrom",
+            "value": 33,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_ReadBytes",
+            "value": 11,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkIsMessage",
+            "value": 0,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_NewTransactionID",
+            "value": 15,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessageFull",
+            "value": 208,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessageFullHardcore",
+            "value": 79,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_WriteHeader",
+            "value": 2,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_CloneTo",
+            "value": 51,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_AddTo",
+            "value": 1,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkDecode",
+            "value": 33,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkUsername_AddTo",
+            "value": 27,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkUsername_GetFrom",
+            "value": 23,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkNonce_AddTo",
+            "value": 37,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkNonce_AddTo_BadLength",
+            "value": 5,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkNonce_GetFrom",
+            "value": 23,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkUnknownAttributes/AddTo",
+            "value": 38,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkUnknownAttributes/GetFrom",
+            "value": 19,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkXOR",
+            "value": 23,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkXORMappedAddress_AddTo",
+            "value": 47,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkXORMappedAddress_GetFrom",
+            "value": 27,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SDP/Marshal",
+            "value": 1612,
+            "range": "± 44",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SDP/Unmarshal",
+            "value": 4581,
+            "range": "± 52",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP",
+            "value": 1232,
+            "range": "± 23",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP",
+            "value": 1247,
+            "range": "± 12",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTCP",
+            "value": 213,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTCP",
+            "value": 240,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP/AEAD-AES-128-GCM/ring",
+            "value": 394,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP/AEAD-AES-128-GCM/ring",
+            "value": 333,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP-again/AEAD-AES-128-GCM/ring",
+            "value": 341,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP-160B/AEAD-AES-128-GCM/ring",
+            "value": 247,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP-160B/AEAD-AES-128-GCM/ring",
+            "value": 197,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP/AEAD-AES-256-GCM/ring",
+            "value": 421,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP/AEAD-AES-256-GCM/ring",
+            "value": 357,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP-160B/AEAD-AES-256-GCM/ring",
+            "value": 252,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP-160B/AEAD-AES-256-GCM/ring",
+            "value": 200,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP/AES-CM-HMAC-SHA1-80/ring",
+            "value": 1252,
+            "range": "± 32",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP/AES-CM-HMAC-SHA1-80/ring",
+            "value": 1238,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP-again/AES-CM-HMAC-SHA1-80/ring",
+            "value": 1229,
+            "range": "± 12",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP-160B/AES-CM-HMAC-SHA1-80/ring",
+            "value": 371,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP-160B/AES-CM-HMAC-SHA1-80/ring",
+            "value": 359,
+            "range": "± 15",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Setup/AES-128-CM-HMAC-SHA1-80/ring",
+            "value": 2719,
+            "range": "± 54",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Setup/AEAD-AES-128-GCM/ring",
+            "value": 1852,
+            "range": "± 26",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkIsChannelData",
+            "value": 2,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkChannelData_Encode",
+            "value": 4,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkChannelData_Decode",
+            "value": 25,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkChannelNumber/AddTo",
+            "value": 35,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkChannelNumber/GetFrom",
+            "value": 16,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkData/AddTo",
+            "value": 31,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkData/AddToRaw",
+            "value": 29,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkLifetime/AddTo",
+            "value": 34,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkLifetime/GetFrom",
+            "value": 17,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Media/Buffer/Interleaved to Deinterleaved",
+            "value": 180623,
+            "range": "± 2089",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Media/Buffer/Deinterleaved to Interleaved",
+            "value": 214290,
+            "range": "± 1271",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Setup/AES-128-GCM/ring",
+            "value": 1079,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Encrypt/AES-128-GCM/ring",
+            "value": 267,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Decrypt/AES-128-GCM/ring",
+            "value": 271,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Setup/AES-256-CBC/ring",
+            "value": 1387,
+            "range": "± 20",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Encrypt/AES-256-CBC/ring",
+            "value": 3352,
+            "range": "± 18",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Decrypt/AES-256-CBC/ring",
+            "value": 3134,
+            "range": "± 47",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Setup/AES-128-CCM/ring",
+            "value": 731,
+            "range": "± 7",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Encrypt/AES-128-CCM/ring",
+            "value": 1439,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Decrypt/AES-128-CCM/ring",
+            "value": 1477,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Setup/AES-128-CCM-8/ring",
+            "value": 729,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Encrypt/AES-128-CCM-8/ring",
+            "value": 1437,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Decrypt/AES-128-CCM-8/ring",
+            "value": 1491,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Setup/CHACHA20-POLY1305/ring",
+            "value": 829,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Encrypt/CHACHA20-POLY1305/ring",
+            "value": 967,
+            "range": "± 21",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Decrypt/CHACHA20-POLY1305/ring",
+            "value": 998,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Record/DTLS-1.3/AES-128-GCM/ring",
+            "value": 1101,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Record/DTLS-1.3/CHACHA20-POLY1305/ring",
+            "value": 2550,
+            "range": "± 24",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Handshake/DTLS-1.2/ring",
+            "value": 422982,
+            "range": "± 6282",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Interceptor/Pacer/write+poll",
+            "value": 99,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Interceptor/NackResponder/buffer",
+            "value": 104,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Interceptor/NackResponder/buffer+answer",
+            "value": 1479,
+            "range": "± 26",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Interceptor/NackResponder/nack-75-full-memory",
+            "value": 606675,
+            "range": "± 22377",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Interceptor/Gcc/feedback-10",
+            "value": 3135,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Interceptor/Ulpfec/encode-10x1200",
+            "value": 1791,
+            "range": "± 12",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-reverse-fragments/unordered-4096",
+            "value": 708706,
+            "range": "± 4135",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-reverse-fragments/unordered-16384",
+            "value": 3059569,
+            "range": "± 18853",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-reverse-fragments/ordered-4096",
+            "value": 754213,
+            "range": "± 4328",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-reverse-fragments/ordered-16384",
+            "value": 3214746,
+            "range": "± 26554",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-run/ordered-4096",
+            "value": 636823,
+            "range": "± 3293",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-run/ordered-16384",
+            "value": 2807200,
+            "range": "± 15919",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-run/unordered-4096",
+            "value": 670361,
+            "range": "± 6833",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-run/unordered-16384",
+            "value": 2948261,
+            "range": "± 38678",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-run/idata-4096",
+            "value": 1747776,
+            "range": "± 45048",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-run/idata-16384",
+            "value": 7891628,
+            "range": "± 109530",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-messages/unordered-4096",
+            "value": 4415348,
+            "range": "± 93242",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-messages/unordered-16384",
+            "value": 20605509,
+            "range": "± 505960",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-messages/idata-4096",
+            "value": 7416330,
+            "range": "± 239933",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-messages/idata-16384",
+            "value": 39138930,
+            "range": "± 833827",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-messages/ordered-4096",
+            "value": 7047573,
+            "range": "± 172635",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-messages/ordered-16384",
+            "value": 38237714,
+            "range": "± 305851",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/orphan-looks/4096",
+            "value": 7055787,
+            "range": "± 333991",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/renege-largest/4096",
+            "value": 7053810,
+            "range": "± 226112",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/orphan-looks/16384",
+            "value": 33606269,
+            "range": "± 242867",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/renege-largest/16384",
+            "value": 37118009,
+            "range": "± 538682",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-pattern/repeat-2000-x1000",
+            "value": 1008914,
+            "range": "± 22587",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-pattern/repeat-8000-x1000",
+            "value": 3968317,
+            "range": "± 73554",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-pattern/top-down-2000-x1000",
+            "value": 1274119,
+            "range": "± 16872",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-pattern/top-down-8000-x1000",
+            "value": 4528884,
+            "range": "± 92175",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/forward-tsn-streams/1000-x1000",
+            "value": 1746716,
+            "range": "± 26055",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/forward-tsn-streams/4000-x1000",
+            "value": 9174046,
+            "range": "± 406762",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-performed-with-held/1024-x256",
+            "value": 375023,
+            "range": "± 7895",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-performed-with-held/4096-x256",
+            "value": 1145243,
+            "range": "± 25146",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-data-past-requests/64x4000-1024",
+            "value": 2121255,
+            "range": "± 34636",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-data-past-requests/64x4000-4096",
+            "value": 5145792,
+            "range": "± 137314",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-gap-blocks/middle-4096",
+            "value": 414851,
+            "range": "± 5427",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-gap-blocks/middle-16384",
+            "value": 2117449,
+            "range": "± 27185",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-gap-blocks/alternate-4096",
+            "value": 3754575,
+            "range": "± 47032",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-gap-blocks/alternate-16384",
+            "value": 17129538,
+            "range": "± 284102",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-duplicate-tsns/1000-x300",
+            "value": 1020,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-duplicate-tsns/4000-x300",
+            "value": 1016,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-overlapping-blocks/1000-x300",
+            "value": 4757,
+            "range": "± 65",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-overlapping-blocks/4000-x300",
+            "value": 4797,
+            "range": "± 71",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-every-stream-kept/4000-x1",
+            "value": 7381585,
+            "range": "± 247948",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-every-stream-kept/4000-x60",
+            "value": 8226140,
+            "range": "± 272957",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-every-stream-answers/8-x200",
+            "value": 325722,
+            "range": "± 1957",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-every-stream-answers/4000-x200",
+            "value": 9087550,
+            "range": "± 659680",
             "unit": "ns/iter"
           }
         ]
