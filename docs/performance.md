@@ -210,6 +210,16 @@ code stay at least 7 points under the separation threshold over the confirmation
 measure a branch before queueing it, dispatch
 `scripts/bench-compare.sh <base sha> <crate>:<bench> ...` through `agent-test.yml`.
 
+**Where the time goes: the profile of the comparison harness.** The `bench-profile` workflow
+(dispatch only; `benchmarks/compare/profile.sh` and `profile_summary.py`, README "Profiling
+rtci") runs the rtci driver of the comparison harness under `perf record` per scenario and
+splits the samples between the stream driver, the engine's crates, tokio, the channels, the
+allocator and the kernel, with flame graphs as an artifact; on the same runner it runs the
+harness's quick figures and `benches/peer_connection.rs` (`RTCI/...`), the same units through
+two peer connections in memory without the driver. Those benchmarks are not in the pull-request
+gate's shards (the root crate's bench build is the whole engine): they are read from this
+workflow.
+
 ## Comparison with other stacks
 
 **Method.** `benchmarks/compare/` (its README holds the full definitions and the configuration of

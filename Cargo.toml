@@ -318,6 +318,10 @@ socket2.workspace = true
 # dependency on rtci-turn leaves out.
 turn = { workspace = true, features = ["server"] }
 
+# benches/peer_connection.rs: the engine's per-packet paths through two peer connections in
+# memory (issue #121), named `RTCI/...` (scripts/check-bench-names.py).
+criterion.workspace = true
+
 # Interop tests against the independent (pre-sans-I/O) webrtc implementation. 0.17.3 is the
 # last release of that line, and the first whose DTLS uses p256 0.14 (crypto-bigint 0.7, past
 # RUSTSEC-2026-0387) and no bincode. webrtc 0.20+ is built on the upstream `rtc` crates, so it
@@ -333,6 +337,10 @@ rustls = { workspace = true, features = ["tls12"] }
 # network namespaces with setns(2).
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = "0.2"
+
+[[bench]]
+name = "peer_connection"
+harness = false
 
 [[example]]
 name = "interop-peer"

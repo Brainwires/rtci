@@ -1,0 +1,132 @@
+name: bench-profile
+
+# Where rtci's time goes in the comparison harness's scenarios (issue #121): the rtci driver
+# (benchmarks/compare/rtci) run under `perf record` for each scenario chosen, with folded
+# stacks, flame graphs and a summary that splits the samples between the stream driver, the
+# engine's crates, tokio, the channels, the allocator and the kernel
+# (benchmarks/compare/profile.sh, profile_summary.py). Then, on the same runner, the engine's
+# own per-packet benchmarks without driver (benches/peer_connection.rs, `RTCI/...`) and the
+# harness's quick figures for rtci, so that driver and engine can be told apart.
+# Started by hand only.
+#
+# The ref it is started on is the tree profiled. Profiled runs are slower than unprofiled
+# ones: their figures are for orientation, the quick figures are the unprofiled ones.
+on:
+  workflow_dispatch:
+    inputs:
+      scenarios:
+        description: Comma-separated (throughput, throughput-1k, rtt, media, forward, idle, setup)
+        required: false
+        default: throughput,rtt,media,forward,idle
+        type: string
+      seconds:
+        description: Recording window per scenario, seconds
+        required: false
+        default: '10'
+        type: string
+      call_graph:
+        description: fp (frame pointers, small) or dwarf (no frame pointers needed, large)
+        required: false
+        default: fp
+        type: choice
+        options: [ fp, dwarf ]
+      microbenchmarks:
+        description: Run the engine's per-packet criterion benchmarks (RTCI/...) on the same runner
+        required: false
+        default: true
+        type: boolean
+      figures:
+        description: Run the harness's quick profile for rtci (unprofiled) on the same runner
+        required: false
+        default: true
+        type: boolean
+
+run-name: "bench-profile on ${{ github.ref_name }}"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  profile:
+    name: Profile rtci
+    # runners-first: perf needs the kernel's perf_event settings changed with sudo and a perf build for the runner's own kernel, and the figures are compared with bench-compare's, which runs here
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: bench-profile
+          workspaces: |
+            benchmarks/compare/rtci -> target
+            . -> target
+      - name: perf and inferno
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" \
+            || sudo apt-get install -y -q linux-tools-common linux-tools-azure linux-tools-generic
+          # The `perf` wrapper wants the tools of the running kernel; any installed perf
+          # records on it.
+          PERF=$(command -v perf)
+          if ! "$PERF" --version >/dev/null 2>&1; then
+            PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools-*/perf 2>/dev/null | head -n 1)
+          fi
+          "$PERF" --version
+          echo "PERF=$PERF" >> "$GITHUB_ENV"
+          sudo sysctl -w kernel.perf_event_paranoid=-1
+          sudo sysctl -w kernel.kptr_restrict=0
+          cargo install inferno --locked --version 0.12.8
+      - name: The machine
+        run: |
+          lscpu
+          uname -a
+          free -m
+      - name: Build the rtci driver (frame pointers, line tables)
+        env:
+          RUSTFLAGS: -C force-frame-pointers=yes
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+        run: benchmarks/compare/run.sh build rtci
+      - name: Profile
+        env:
+          SCENARIOS: ${{ inputs.scenarios }}
+          SECONDS_: ${{ inputs.seconds }}
+          CALL_GRAPH: ${{ inputs.call_graph }}
+        run: |
+          case "$SCENARIOS" in *[!a-z0-9,-]*) echo "::error::scenarios is a comma-separated list"; exit 2;; esac
+          case "$SECONDS_" in ''|*[!0-9]*) echo "::error::seconds is a whole number"; exit 2;; esac
+          benchmarks/compare/profile.sh --scenarios "$SCENARIOS" --seconds "$SECONDS_" \
+            --call-graph "$CALL_GRAPH" --out "$PWD/bench-profile"
+          cat bench-profile/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Quick figures (unprofiled)
+        if: inputs.figures
+        run: |
+          benchmarks/compare/run.sh run --profile quick --stacks rtci --out "$PWD/bench-profile/quick"
+          cat bench-profile/quick/results.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Engine benchmarks without the driver (RTCI/...)
+        if: inputs.microbenchmarks
+        run: |
+          cargo bench -p rtci --bench peer_connection -- --warm-up-time 1 --measurement-time 3 \
+            --output-format bencher | tee bench-profile/peer_connection.txt
+          {
+            echo '## Engine benchmarks (benches/peer_connection.rs)'
+            echo
+            echo '```'
+            grep '^test ' bench-profile/peer_connection.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the profiles
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bench-profile-${{ github.run_id }}
+          path: bench-profile
+          if-no-files-found: warn

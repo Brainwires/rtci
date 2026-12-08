@@ -89,6 +89,14 @@ merged"; the first definition of a label is the one that counts. -->
   relay socket open / close requests and metrics events out, timers and time passed in.
   `stream_frame_len` frames TURN over TCP. Not yet: TLS / DTLS listeners, RFC 6062 TCP relaying
   (442), dual-stack allocations, EVEN-PORT and reservations (420), USERHASH.
+- Profiling the comparison harness (#121): `benchmarks/compare/profile.sh` runs the rtci
+  driver under `perf record` per scenario (folded stacks, flame graphs, perf's self-time report)
+  and `profile_summary.py` splits the samples by component and by driver and engine path; the
+  `bench-profile` workflow (dispatch only) runs it on GitHub with the harness's quick figures
+  and the engine's own benchmarks on the same runner. `benches/peer_connection.rs` (`RTCI/...`):
+  the engine's per-packet paths through two peer connections in memory, without the driver
+  (an RTP packet written and read, data channel messages of 1 KiB and 16 KiB, an idle wake,
+  `poll_timeout`). `scripts/check-bench-names.py` reads the root package's benchmarks too.
 - `rtci_turn::rest::rest_password`: the REST password for a username and shared secret.
 - `examples/turn-server`: the server on tokio, UDP and TCP listeners, a relay port range,
   relay and external addresses, coturn option names on the command line or in a `name=value`
