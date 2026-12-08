@@ -476,7 +476,6 @@ pub use xr::{
 legacy::legacy_stage!(
     KeyFrameRequestInterceptor,
     PassThroughInterceptor,
-    WireImageTap,
     RedAudioInterceptor,
     NtpTimestampInterceptor,
     TstnResponderInterceptor,
