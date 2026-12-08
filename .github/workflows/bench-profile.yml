@@ -157,6 +157,9 @@ jobs:
         continue-on-error: true
         run: |
           sudo apt-get install -y -q heaptrack
+          # heaptrack prints Rust's v0 symbols mangled (`_RNv...`): profile.sh demangles the
+          # report and the folded stacks with rustfilt, so the sites read as rtci functions.
+          cargo install rustfilt --locked --version 0.2.1
           benchmarks/compare/profile.sh --heap --scenarios media --seconds 5 \
             --out "$PWD/bench-profile/media-heap"
           cat bench-profile/media-heap/heap-summary.md >> "$GITHUB_STEP_SUMMARY"
