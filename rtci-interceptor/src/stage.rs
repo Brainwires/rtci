@@ -804,7 +804,8 @@ pub trait Interceptor: Send + Sync {
 
     /// For an interceptor fed from outside the chain (a handle or a channel the application
     /// writes to), with [`Interest::EXTERNAL`]: hand on what arrived. The chain calls it
-    /// whenever it is asked for output and has none, and after a stream is bound or unbound.
+    /// whenever it is asked for output and has none, and every interceptor at the first poll after a
+    /// stream was bound or unbound.
     fn external_input(&mut self, _cx: &mut Context<'_>) {}
 
     /// A local stream this endpoint now sends.

@@ -214,7 +214,9 @@ struct State {
     batch_read: Vec<(usize, Work)>,
     /// The last instant the chain was handed: the time of a call that has none of its own.
     last_now: Option<Instant>,
-    /// A stream was bound or unbound before the chain knew any time.
+    /// A stream was bound or unbound since the interceptors were last asked for what they
+    /// have: the next poll asks every one (`external_input`), as a 0.6 chain's next pass
+    /// polled every interceptor.
     flush_pending: bool,
     /// The run in progress was started on the read leg.
     from_read: bool,
@@ -418,10 +420,6 @@ impl<I: Interceptor> Chain<I> {
     /// The chain is handed something at `now`.
     fn note(&mut self, now: Instant) {
         self.state.last_now = Some(now);
-        if self.state.flush_pending {
-            self.state.flush_pending = false;
-            self.flush(now);
-        }
     }
 
     fn enter(&mut self, leg: Leg, item: Item, now: Instant) {
@@ -488,12 +486,20 @@ impl<I: Interceptor> Chain<I> {
 
     /// Asks the interceptors with external input for it.
     fn external(&mut self, from_read: bool) {
-        if self.routes.external.is_empty() {
-            return;
-        }
         let Some(now) = self.state.last_now else {
             return;
         };
+        if self.state.flush_pending {
+            self.state.flush_pending = false;
+            let stages = self.stages.len();
+            self.batch(now, from_read, 0..stages, |stage, cx| {
+                stage.external_input(cx)
+            });
+            return;
+        }
+        if self.routes.external.is_empty() {
+            return;
+        }
         let external = std::mem::take(&mut self.routes.external);
         self.batch(
             now,
@@ -504,17 +510,12 @@ impl<I: Interceptor> Chain<I> {
         self.routes.external = external;
     }
 
-    /// After a stream was bound or unbound: what binding made an interceptor queue goes on.
+    /// After a stream was bound or unbound: what binding made an interceptor queue is taken
+    /// at the next poll, not now. A 0.6 chain asked for it on its next pass, and an
+    /// interceptor relies on that: a stream unbound and bound again before then (a
+    /// renegotiation re-binding it) says no goodbye.
     fn bound(&mut self) {
-        match self.state.last_now {
-            Some(now) => self.flush(now),
-            None => self.state.flush_pending = true,
-        }
-    }
-
-    fn flush(&mut self, now: Instant) {
-        let stages = self.stages.len();
-        self.batch(now, false, 0..stages, |stage, cx| stage.external_input(cx));
+        self.state.flush_pending = true;
     }
 
     /// An RTP packet arrived from the network.
@@ -606,6 +607,8 @@ impl<I: Interceptor> Chain<I> {
         self.batch(now, false, 0..stages, |stage, cx| {
             stage.handle_timeout(now, cx)
         });
+        // Every interceptor was called and handed on what it had.
+        self.state.flush_pending = false;
         Ok(())
     }
 
@@ -715,6 +718,7 @@ impl<I: Interceptor> Chain<I> {
         self.state.read_outs.is_empty()
             && self.state.out.events.is_empty()
             && self.routes.external.is_empty()
+            && !self.state.flush_pending
     }
 
     /// As `read_quiet`, for the write leg.
@@ -722,6 +726,7 @@ impl<I: Interceptor> Chain<I> {
         self.state.write_outs.is_empty()
             && self.state.write_controls.is_empty()
             && self.routes.external.is_empty()
+            && !self.state.flush_pending
     }
 
     /// The interceptor at `index` (wire-most is 0).

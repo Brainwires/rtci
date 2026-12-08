@@ -974,3 +974,113 @@ fn solo_drives_one_interceptor() {
         Some(Mark(1))
     );
 }
+
+/// Counts the stream calls it gets, and says goodbye (a packet on the write leg) for a stream
+/// unbound and not bound again by the time it is asked for its output, as the RTCP session's
+/// sender reports do.
+#[derive(Default)]
+struct Streams {
+    moved: Arc<AtomicUsize>,
+    unbound: Arc<AtomicUsize>,
+    departing: Vec<u32>,
+    writes: VecDeque<TaggedPacket>,
+    now: Option<Instant>,
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for Streams {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = Error;
+    type Time = Instant;
+    fn handle_read(&mut self, _msg: TaggedPacket) -> Result<(), Error> {
+        Ok(())
+    }
+    fn poll_read(&mut self) -> Option<TaggedPacket> {
+        None
+    }
+    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+        self.now = Some(msg.now);
+        self.writes.push_back(msg);
+        Ok(())
+    }
+    fn poll_write(&mut self) -> Option<TaggedPacket> {
+        if let (Some(_), Some(now)) = (self.departing.pop(), self.now) {
+            self.writes.push_back(packet(now));
+        }
+        self.writes.pop_front()
+    }
+}
+
+impl LegacyInterceptor for Streams {
+    fn bind_local_stream(&mut self, info: &StreamInfo) {
+        self.departing.retain(|ssrc| *ssrc != info.ssrc);
+    }
+    fn unbind_local_stream(&mut self, info: &StreamInfo) {
+        self.unbound.fetch_add(1, Ordering::Relaxed);
+        self.departing.push(info.ssrc);
+    }
+    fn move_local_stream_out(&mut self, _info: &StreamInfo) {
+        self.moved.fetch_add(1, Ordering::Relaxed);
+    }
+    fn bind_remote_stream(&mut self, _: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+}
+
+/// What a stream's binding makes an interceptor queue is taken at the next poll, as the 0.6
+/// chain's next pass took it: a stream unbound and bound again before then says no goodbye,
+/// one only unbound does.
+#[test]
+fn a_stream_bound_again_before_the_next_poll_says_no_goodbye() {
+    let info = StreamInfo {
+        ssrc: 7,
+        ..Default::default()
+    };
+    let mut chain: Chain = Chain::new(vec![Box::new(Legacy::new(Streams::default()))]);
+    chain.bind_local_stream(&info);
+    chain.handle_write(rtp_at(epoch())).unwrap();
+    assert!(chain.poll_write().is_some());
+    chain.unbind_local_stream(&info);
+    chain.bind_local_stream(&info);
+    assert!(chain.poll_write().is_none(), "no goodbye");
+    chain.unbind_local_stream(&info);
+    assert!(chain.poll_write().is_some(), "the goodbye");
+}
+
+/// A stream moving out reaches the interceptor as a move, not as an unbind, through the chain
+/// and `Legacy`, through `Solo`, and through a chain in a chain.
+#[test]
+fn a_move_reaches_the_interceptor_through_every_wrapper() {
+    let info = StreamInfo::default();
+    let check = |moved: &Arc<AtomicUsize>, unbound: &Arc<AtomicUsize>| {
+        assert_eq!(
+            (
+                moved.load(Ordering::Relaxed),
+                unbound.load(Ordering::Relaxed)
+            ),
+            (1, 0)
+        );
+    };
+
+    let stage = Streams::default();
+    let (moved, unbound) = (stage.moved.clone(), stage.unbound.clone());
+    let mut chain: Chain = Chain::new(vec![Box::new(Legacy::new(stage))]);
+    chain.move_local_stream_out(&info);
+    check(&moved, &unbound);
+
+    let stage = Streams::default();
+    let (moved, unbound) = (stage.moved.clone(), stage.unbound.clone());
+    let mut solo = Solo::new(Legacy::new(stage));
+    LegacyInterceptor::move_local_stream_out(&mut solo, &info);
+    check(&moved, &unbound);
+
+    let stage = Streams::default();
+    let (moved, unbound) = (stage.moved.clone(), stage.unbound.clone());
+    let inner: Chain = Chain::new(vec![Box::new(Legacy::new(stage))]);
+    let mut outer: Chain = Chain::new(vec![Box::new(Legacy::new(inner))]);
+    outer.move_local_stream_out(&info);
+    check(&moved, &unbound);
+}
