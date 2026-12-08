@@ -89,6 +89,14 @@ for cells `capacity-compare.yml` does not run):
 
     bash scripts/dev/instrument-ab.sh env 'fl3/paced/gap300/up/q300/rl0,cap/paced/gap300/up/q300/rl0' 1-200 'RTC_INSTR_RED_ON_LOSS=1' 'RTC_INSTR_AUDIO_RED=1'
 
+`loss_cells: true` adds eight loss-dominated cells at the star seeds (#102,
+`docs/congestion-control.md`): `fl2`, `fl5`, `fl10` (random loss on the open path, no queue, so
+no delay signal) and `bl5` (5 % in bursts, the `blN` scenario's Gilbert model), on the default
+chain and the `Chrome` profile. They compare the loss-based halves: the draft's section 6
+controller (`paced`) and libwebrtc's `LossBasedBweV2` (`chrome`, from #102 on), read in `under`,
+`low` and `mean10` against the 2.5 Mbit/s the path carries. They use only the instrument, so a
+base from before `LossBasedBweV2` builds them; the rule is applied to them as to the others.
+
 ## The merge-point rule
 
 For a change to congestion control, pacing, retransmission or RTCP timing (and anything else

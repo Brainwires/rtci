@@ -46,6 +46,31 @@ merged"; the first definition of a label is the one that counts. -->
 
 ## [Unreleased]
 
+### Added
+
+- Congestion control against libwebrtc (#102, `docs/congestion-control.md`):
+  - `LossBasedBweV2` (`rtci-interceptor`): a loss-based bandwidth estimator reimplemented from
+    libwebrtc's `loss_based_bwe_v2.cc` (BSD-3, attributed; libwebrtc's default loss-based half):
+    a maximum-likelihood model of the path's loss-limited bandwidth and inherent loss over
+    observations of 250 ms of send time, candidate bandwidths with one Newton step each, the
+    instant upper bound (100 kbit/s over loss above 5 %), the acknowledged rate as lower bound,
+    the hold and the delayed increase. Sans-I/O and deterministic; every default is libwebrtc's
+    (`LossBasedBweV2Config`). The unit tests replay libwebrtc's `loss_based_bwe_v2_test.cc` with
+    the outcomes it asserts.
+  - `Gcc::with_loss_based_estimator(LossBasedEstimator)` / `with_loss_based_bwe_v2` and
+    `DefaultInterceptorOptions::gcc_loss_based_estimator` (governed row
+    `gcc.loss-based-estimator`): the target is `min(delay-based, LossBasedBweV2)` once it has
+    three observations, as libwebrtc's `SendSideBandwidthEstimation` does; `Gcc::loss_based_state`.
+    Default `Draft` (draft-ietf-rmcat-gcc-02 section 6, unchanged); the `Chrome` profile is
+    `LossBasedBweV2`.
+  - `rtci-interceptor/tests/goog_cc_scenarios.rs`: libwebrtc's GoogCC scenario tests (link
+    capacity steps, 10 % and 20 % random loss, a loss burst) in virtual time, asserting the bounds
+    libwebrtc's tests assert.
+  - The capacity instrument's `blN` scenario (bursty loss, a Gilbert model) and
+    `capacity-compare.yml`'s `loss_cells` input: random loss of 2, 5 and 10 % and bursty loss of
+    5 % on the open path, for the default chain and the `Chrome` profile.
+  Performance: chrome-loss-based-bwe-v2
+
 ## [0.6.11] - 2026-12-07
 
 ### Security

@@ -59,7 +59,12 @@
 //!   that does not come back for a long time, and whether trying for the old rate meanwhile
 //!   costs anything; measurement only), `outage`, `flN` (no change of capacity: N per cent of the
 //!   caller's datagrams lost at random for 20 s; the guard that ordinary loss is repaired and
-//!   asks for no key frames), or `fbgap` (the capacity does not change;
+//!   asks for no key frames; on the open path, loss without any queueing delay, what a
+//!   delay-based estimate cannot see and the loss-based half alone answers), `blN` (the same
+//!   with the loss in bursts: a Gilbert model, N per cent of the datagrams on average in runs of
+//!   [`BURST_MEAN_LENGTH`] on average, the shape of a radio link's fades; read in `under`,
+//!   `low` and `mean10` against the 2.5 Mbit/s the path carries), or `fbgap` (the capacity
+//!   does not change;
 //!   none of the callee's RTCP arrives for 300 ms: what a gap in the feedback alone costs the
 //!   caller's target, read in `low` and `mean10`);
 //! - chain: `paced` (the engine's default interceptors), `nopacer` (the same without the pacer),
@@ -517,6 +522,9 @@ enum Scenario {
     /// guard that ordinary loss is repaired by retransmission and not by key frames
     /// (`fl3/...`: the tripwire on `keyframes`).
     ForwardLoss(u32),
+    /// The capacity does not change: this many per cent of the caller's datagrams are lost on
+    /// average for 20 s, in bursts ([`World::forward_burst_loss`]).
+    BurstLoss(u32),
     /// The capacity does not change: none of the callee's RTCP (the feedback about the
     /// caller's media) arrives for 300 ms.
     FeedbackGap,
@@ -594,9 +602,15 @@ impl Cell {
                 "cap60" => Scenario::LongCap,
                 "outage" => Scenario::Outage,
                 "fbgap" => Scenario::FeedbackGap,
-                other => match other.strip_prefix("fl").and_then(|n| n.parse().ok()) {
-                    Some(per_cent) => Scenario::ForwardLoss(per_cent),
-                    None => bail!("unknown scenario {other} in {name}"),
+                other => match (
+                    other.strip_prefix("fl").and_then(|n| n.parse().ok()),
+                    other.strip_prefix("bl").and_then(|n| n.parse().ok()),
+                ) {
+                    (Some(per_cent), _) => Scenario::ForwardLoss(per_cent),
+                    (_, Some(per_cent)) if (1..100).contains(&per_cent) => {
+                        Scenario::BurstLoss(per_cent)
+                    }
+                    _ => bail!("unknown scenario {other} in {name}"),
                 },
             },
             chain: match chain {
@@ -641,6 +655,7 @@ impl Cell {
                 Scenario::Outage => "outage".to_owned(),
                 Scenario::FeedbackGap => "fbgap".to_owned(),
                 Scenario::ForwardLoss(per_cent) => format!("fl{per_cent}"),
+                Scenario::BurstLoss(per_cent) => format!("bl{per_cent}"),
             },
             match (self.chain, self.tuning) {
                 (Chain::Default, Tuning::Default) => "paced",
@@ -706,6 +721,9 @@ const LONG_CAP_HELD: Duration = Duration::from_secs(60);
 const OPEN_AFTER: Duration = Duration::from_secs(25);
 const OUTAGE: Duration = Duration::from_secs(4);
 const FEEDBACK_GAP: Duration = Duration::from_millis(300);
+/// The mean length of a burst of the `blN` scenario, in datagrams: about 25 ms of the caller's
+/// traffic at 2.5 Mbit/s, a short fade.
+const BURST_MEAN_LENGTH: u32 = 5;
 
 /// One run of `cell`: its figures.
 fn run_cell(cell: Cell, seed: u64, phase_ms: u64) -> Result<Figures> {
@@ -761,6 +779,14 @@ fn run_cell(cell: Cell, seed: u64, phase_ms: u64) -> Result<Figures> {
             let t = world.now + CAP_HELD;
             world.advance(t)?;
             world.forward_loss = 0;
+            let under = target_at(&world.peers[0].targets, world.elapsed());
+            (None, under, world.elapsed())
+        }
+        Scenario::BurstLoss(per_cent) => {
+            world.forward_burst_loss = Some(BurstLoss::new(per_cent, BURST_MEAN_LENGTH));
+            let t = world.now + CAP_HELD;
+            world.advance(t)?;
+            world.forward_burst_loss = None;
             let under = target_at(&world.peers[0].targets, world.elapsed());
             (None, under, world.elapsed())
         }
@@ -1858,6 +1884,10 @@ fn a_cell_has_one_name() -> Result<()> {
     let gap = "fbgap/paced/gap300/up/q300/rl0";
     assert_eq!(gap, Cell::parse(gap)?.name());
     assert_eq!(Scenario::FeedbackGap, Cell::parse(gap)?.scenario);
+    let bursts = "bl5/chrome/gap300/up/q300/rl0";
+    assert_eq!(bursts, Cell::parse(bursts)?.name());
+    assert_eq!(Scenario::BurstLoss(5), Cell::parse(bursts)?.scenario);
+    assert!(Cell::parse("bl0/paced/gap300/up/q300/rl0").is_err());
     let long = "cap60/parolnet/gap300/up/q300/rl0";
     assert_eq!(long, Cell::parse(long)?.name());
     assert_eq!(Scenario::LongCap, Cell::parse(long)?.scenario);
@@ -2219,4 +2249,24 @@ fn the_long_cap_holds_the_capacity_down_for_a_minute() -> Result<()> {
     assert!(figures.get("under") < 300.0, "{figures:?}");
     assert!(figures.get("to1000") > 1.0, "{figures:?}");
     Ok(())
+}
+
+/// The `blN` scenario's Gilbert model loses N per cent of the datagrams on average, in bursts of
+/// [`BURST_MEAN_LENGTH`] on average.
+#[test]
+fn burst_loss_has_the_mean_and_the_burst_length_it_is_named_for() {
+    let mut rng = Rng(42);
+    let mut burst = BurstLoss::new(5, BURST_MEAN_LENGTH);
+    let draws = 1_000_000u32;
+    let (mut lost, mut bursts, mut previous) = (0u32, 0u32, false);
+    for _ in 0..draws {
+        let now = burst.lose(&mut rng);
+        lost += u32::from(now);
+        bursts += u32::from(now && !previous);
+        previous = now;
+    }
+    let share = f64::from(lost) / f64::from(draws);
+    let mean_length = f64::from(lost) / f64::from(bursts);
+    assert!((0.045..0.055).contains(&share), "lost {share}");
+    assert!((4.5..5.5).contains(&mean_length), "bursts of {mean_length}");
 }
