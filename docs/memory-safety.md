@@ -31,7 +31,7 @@ crate without unsafe code does not forbid it, or when the table below is out of 
 <!-- unsafe-inventory:start (scripts/check-unsafe.py --write) -->
 | Crate | `unsafe` in the library | in tests, benches, examples | Library lint |
 |---|---:|---:|---|
-| `rtci` (root) | 0 | 16 | `forbid(unsafe_code)` |
+| `rtci` (root) | 0 | 25 | `forbid(unsafe_code)` |
 | `benchmarks/compare/common` | 0 | 10 | not a library |
 | `rtci-stream-driver` (examples/stream-driver) | 10 | 0 | `deny(unsafe_op_in_unsafe_fn)` |
 | `rtci-crypto` | 16 | 21 | `deny(unsafe_op_in_unsafe_fn)` |
@@ -53,7 +53,7 @@ crate without unsafe code does not forbid it, or when the table below is out of 
 | `rtci-turn` | 0 | 0 | `forbid(unsafe_code)` |
 | `rtci-video` | 62 | 0 | `deny(unsafe_op_in_unsafe_fn)` |
 | `rtci-whip` | 0 | 0 | `forbid(unsafe_code)` |
-| **Total** | **110** | **115** | |
+| **Total** | **110** | **124** | |
 <!-- unsafe-inventory:end -->
 
 ## Miri and the sanitizers
