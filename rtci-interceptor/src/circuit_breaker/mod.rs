@@ -492,6 +492,63 @@ struct FrameSize {
     packets: u64,
 }
 
+/// Inter-frame intervals, oldest first, with the largest of them kept as they come and go
+/// (a sliding maximum): Tf without a pass over ten seconds of frames at each report.
+#[derive(Default)]
+struct FrameIntervals {
+    /// When each interval ended, oldest first.
+    ends: VecDeque<Instant>,
+    /// The number of the oldest interval in `ends` (intervals are numbered as they come).
+    first: u64,
+    /// The intervals that may yet be the largest, by number: each larger than every one after
+    /// it, so the front is the largest of `ends`.
+    candidates: VecDeque<(u64, Duration)>,
+}
+
+impl FrameIntervals {
+    /// An interval of `length` that ended at `end`, the newest.
+    fn push(&mut self, end: Instant, length: Duration) {
+        let number = self.first + self.ends.len() as u64;
+        self.ends.push_back(end);
+        // A candidate no larger than the newest can no longer be the largest: it goes first.
+        while self
+            .candidates
+            .back()
+            .is_some_and(|(_, candidate)| *candidate <= length)
+        {
+            self.candidates.pop_back();
+        }
+        self.candidates.push_back((number, length));
+    }
+
+    /// When the oldest interval ended.
+    fn oldest_end(&self) -> Option<Instant> {
+        self.ends.front().copied()
+    }
+
+    /// Forgets the oldest interval.
+    fn pop_front(&mut self) {
+        if self.ends.pop_front().is_some() {
+            if self
+                .candidates
+                .front()
+                .is_some_and(|(number, _)| *number == self.first)
+            {
+                self.candidates.pop_front();
+            }
+            self.first += 1;
+        }
+    }
+
+    /// The largest interval kept; zero without one.
+    fn largest(&self) -> Duration {
+        self.candidates
+            .front()
+            .map(|(_, length)| *length)
+            .unwrap_or_default()
+    }
+}
+
 struct Flow {
     state: CircuitBreakerState,
     /// Packets and bytes sent since the last report block for this flow.
@@ -500,7 +557,7 @@ struct Flow {
     /// The RTP timestamp of the frame being sent and when its first packet left.
     current_frame: Option<(u32, Instant)>,
     /// Inter-frame intervals of the last ten seconds, with the instant each ended.
-    frame_intervals: VecDeque<(Instant, Duration)>,
+    frame_intervals: FrameIntervals,
     /// Sizes of the last `4 * G` frames, newest last.
     frames: VecDeque<FrameSize>,
     /// When the last report block for this flow arrived.
@@ -605,7 +662,7 @@ impl Flow {
             packets_since_report: 0,
             bytes_since_report: 0,
             current_frame: None,
-            frame_intervals: VecDeque::new(),
+            frame_intervals: FrameIntervals::default(),
             frames: VecDeque::new(),
             last_report_at: None,
             last_departure: None,
@@ -637,11 +694,7 @@ impl Flow {
 
     /// Tf: the largest inter-frame interval of the last ten seconds.
     fn frame_interval(&self) -> Duration {
-        self.frame_intervals
-            .iter()
-            .map(|(_, interval)| *interval)
-            .max()
-            .unwrap_or_default()
+        self.frame_intervals.largest()
     }
 
     /// s: the average size of the packets of the last `4 * G` frames, in bytes.
@@ -685,7 +738,7 @@ impl Flow {
             previous => {
                 if let Some((_, started)) = previous {
                     self.frame_intervals
-                        .push_back((now, now.saturating_duration_since(started)));
+                        .push(now, now.saturating_duration_since(started));
                 }
                 self.current_frame = Some((timestamp, now));
                 self.frames.push_back(FrameSize::default());
@@ -694,8 +747,8 @@ impl Flow {
                 }
             }
         }
-        while let Some((at, _)) = self.frame_intervals.front() {
-            if now.saturating_duration_since(*at) <= FRAME_INTERVAL_WINDOW {
+        while let Some(at) = self.frame_intervals.oldest_end() {
+            if now.saturating_duration_since(at) <= FRAME_INTERVAL_WINDOW {
                 break;
             }
             self.frame_intervals.pop_front();
@@ -1595,6 +1648,49 @@ impl Interceptor for CircuitBreakerInterceptor {
 
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+}
+
+#[cfg(test)]
+mod frame_interval_tests {
+    use super::*;
+
+    #[test]
+    fn the_sliding_maximum_is_the_largest_interval_kept() {
+        let start = Instant::now();
+        let mut kept: VecDeque<(Instant, Duration)> = VecDeque::new();
+        let mut intervals = FrameIntervals::default();
+        assert_eq!(intervals.largest(), Duration::ZERO);
+        let mut length = 5u64;
+        for step in 0..20_000u64 {
+            // Lengths up and down, ends that sometimes step back (`saturating_duration_since`
+            // keeps an earlier end in the window as the list kept it).
+            length = (length * 37 + 11) % 997;
+            let end = start + Duration::from_millis(step * 3) - Duration::from_millis(step % 5);
+            let interval = Duration::from_millis(length);
+            kept.push_back((end, interval));
+            intervals.push(end, interval);
+            let now = end;
+            while let Some((at, _)) = kept.front() {
+                if now.saturating_duration_since(*at) <= FRAME_INTERVAL_WINDOW {
+                    break;
+                }
+                kept.pop_front();
+            }
+            while let Some(at) = intervals.oldest_end() {
+                if now.saturating_duration_since(at) <= FRAME_INTERVAL_WINDOW {
+                    break;
+                }
+                intervals.pop_front();
+            }
+            let rescan = kept
+                .iter()
+                .map(|(_, interval)| *interval)
+                .max()
+                .unwrap_or_default();
+            assert_eq!(intervals.largest(), rescan, "step {step}");
+            assert_eq!(intervals.ends.len(), kept.len());
+        }
+    }
 }
 
 #[cfg(test)]
