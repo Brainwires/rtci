@@ -157,9 +157,10 @@ merged"; the first definition of a label is the one that counts. -->
 ### Fixed
 
 - `rtci-interceptor`: a stream moving to another RTP session (`move_local_stream_out`) reached
-  an interceptor held in a `Box`, behind a `&mut` or inside a `Chain` as a plain unbind, so
-  RTCP-sending interceptors said goodbye (RTCP BYE) for a stream that had not ended. All three
-  now pass the move on.
+  an interceptor held in a `Box`, behind a `&mut`, inside a `Chain` or inside a `PerRtpSession`
+  as a plain unbind, so RTCP-sending interceptors said goodbye (RTCP BYE) for a stream that had
+  not ended. All four now pass the move on (`PerRtpSession` to the instance of the session the
+  stream is bound in, which it then forgets).
 
 ## [0.6.12] - 2026-12-08
 
