@@ -17,7 +17,8 @@ use bytes::Bytes;
 use rtci_interceptor::{
     AttributedPacket, ControlMsg, Interceptor, Leg, LocalKeyFrameRequest, NackResponderBuilder,
     PacerBacklog, PacerBuilder, PacerDiscard, PacerFlush, PacerPause, Packet, PacketFlags,
-    RTCPFeedback, RetransmissionsLeft, StreamInfo, TaggedPacket, TargetBitrateChanged,
+    RTCPFeedback, Registry, RetransmissionsLeft, Slot, StreamInfo, TaggedPacket,
+    TargetBitrateChanged,
 };
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
@@ -679,5 +680,113 @@ fn after_a_flush_the_responder_repairs_only_what_was_written_since() {
         vec![6],
         repaired(&mut responder, later),
         "only the packet written after the flush is repaired"
+    );
+}
+
+/// Writes down, in the order it is handed them, the control messages of the read leg that
+/// reach it: where the NACK responder sits, application-ward of the pacer.
+struct ReadControls {
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    reads: std::collections::VecDeque<TaggedPacket>,
+    writes: std::collections::VecDeque<TaggedPacket>,
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for ReadControls {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = shared::error::Error;
+    type Time = Instant;
+
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        self.reads.push_back(msg);
+        Ok(())
+    }
+    fn poll_read(&mut self) -> Option<TaggedPacket> {
+        self.reads.pop_front()
+    }
+    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        self.writes.push_back(msg);
+        Ok(())
+    }
+    fn poll_write(&mut self) -> Option<TaggedPacket> {
+        self.writes.pop_front()
+    }
+}
+
+impl Interceptor for ReadControls {
+    fn bind_local_stream(&mut self, _: &StreamInfo) {}
+    fn unbind_local_stream(&mut self, _: &StreamInfo) {}
+    fn bind_remote_stream(&mut self, _: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
+    fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
+        if leg == Leg::Read {
+            let what = if let Some(target) = msg.get::<TargetBitrateChanged>() {
+                format!("target {}", target.bits_per_second)
+            } else if msg.contains::<PacerFlush>() {
+                "flush".to_owned()
+            } else if msg.contains::<PacerDiscard>() {
+                "discard".to_owned()
+            } else {
+                "other".to_owned()
+            };
+            self.seen.lock().unwrap().push(what);
+        }
+        Some(msg)
+    }
+}
+
+/// The target that collapses the queue reaches the interceptors application-ward of the pacer
+/// after the flush it caused: the NACK responder forgets what was sent before the flush first,
+/// and only then reads the target, so the room the new target gives cannot release a repair
+/// of a packet the flush gave up. (0.7 phase 2 handed the target on ahead of the flush's
+/// notices: the responder released four such repairs at the fallen rate, ahead of the key
+/// frame, in the capacity instrument's paced cells, which went stale for up to 0.9 s more.)
+#[test]
+fn the_target_that_collapses_the_queue_goes_on_behind_the_flush() {
+    let epoch = Instant::now();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut chain = Registry::new()
+        .with(
+            Slot::Pacer,
+            PacerBuilder::new()
+                .with_target_bitrate(HIGH)
+                .with_backlog(PacerBacklog::Flush)
+                .build(),
+        )
+        .with(
+            Slot::from(usize::from(Slot::Pacer) + 1),
+            ReadControls {
+                seen: seen.clone(),
+                reads: Default::default(),
+                writes: Default::default(),
+            },
+        )
+        .build();
+    chain.bind_local_stream(&stream_info());
+    let queued = backlog_at_the_high_rate(&mut chain, epoch);
+    assert!(queued.len() >= 36, "most of it waits: {queued:?}");
+    while chain.poll_read().is_some() {}
+    while chain.poll_chain_event().is_some() {}
+    seen.lock().unwrap().clear();
+
+    chain.handle_control(Leg::Read, target(epoch + ms(10), LOW));
+    while chain.poll_read().is_some() {}
+    while chain.poll_chain_event().is_some() {}
+
+    let seen = seen.lock().unwrap().clone();
+    let flush = seen.iter().position(|what| what == "flush");
+    let fallen = seen
+        .iter()
+        .position(|what| *what == format!("target {LOW}"));
+    assert!(
+        matches!((flush, fallen), (Some(flush), Some(fallen)) if flush < fallen),
+        "the flush, then the target that caused it: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .take(fallen.unwrap_or(0))
+            .any(|what| what == "discard"),
+        "the discard of the queued video goes ahead of the target too: {seen:?}"
     );
 }

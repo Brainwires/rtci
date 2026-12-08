@@ -2263,7 +2263,8 @@ impl Interceptor for PacerInterceptor {
 
     /// Read leg: the congestion controller's target (zero while the source is paused, with
     /// [`PacerPause`]), a circuit breaker's notice and a probe request (with [`ProbeFill`]
-    /// attached). Write leg: the streams' priorities and the streams that may not send.
+    /// attached); each goes on behind what it made here (a collapse's flush notices). Write
+    /// leg: the streams' priorities and the streams that may not send.
     fn handle_control(
         &mut self,
         leg: crate::Leg,
@@ -2330,7 +2331,16 @@ impl Interceptor for PacerInterceptor {
                         octets: request.octets.saturating_sub(queued_octets),
                     });
                 }
-                Some(msg)
+                // It goes on behind what it made here: a target that collapsed the queue
+                // made the flush's `PacerDiscard` and `PacerFlush`, and the NACK responder
+                // application-ward must forget what was sent before the flush before it reads
+                // the new target. Handed back, the target would reach it first, and the room the
+                // target gives would release the repairs waiting for packets the flush gave up
+                // (a link at the fallen rate then carried them ahead of the key frame the flush
+                // asked for). The chain took what this pacer had ready before handing the
+                // message in, so behind what it has now is behind what it made.
+                self.read_queue.push_control(msg);
+                None
             }
             crate::Leg::Write => {
                 // The streams that may not send from now on: what waits of them goes.
