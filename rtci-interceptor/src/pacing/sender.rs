@@ -1968,7 +1968,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
             })));
         }
 
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         Ok(())
     }
 
@@ -2024,7 +2024,7 @@ impl PacerInterceptor {
         // RTCP is control traffic and mostly time-sensitive — feedback is only useful while it is
         // fresh — so it is not paced.
         if matches!(msg.message.packet, Packet::Rtcp(_)) {
-            self.write_queue.push_back(msg);
+            crate::enqueue(&mut self.write_queue, msg);
             return Ok(not_sending);
         }
 

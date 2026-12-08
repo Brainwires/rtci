@@ -256,7 +256,7 @@ impl<'a>
     }
 
     fn handle_event(&mut self, evt: TaggedRTCEventInternal) -> Result<()> {
-        self.ctx.event_outs.push_back(evt);
+        crate::peer_connection::event::queue_event(&mut self.ctx.event_outs, evt);
         Ok(())
     }
 

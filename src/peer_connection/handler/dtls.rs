@@ -817,8 +817,8 @@ impl<'a>
                 self.ctx.event_outs.push_back(TaggedRTCEventInternal {
                     now: msg.now,
                     event: RTCEventInternal::DTLSHandshakeComplete(
-                        local_srtp_context,
-                        remote_srtp_context,
+                        local_srtp_context.map(Box::new),
+                        remote_srtp_context.map(Box::new),
                     ),
                 });
             }
@@ -943,7 +943,7 @@ impl<'a>
             self.connect_client(now, false)?;
             self.on_new_path(now);
         } else {
-            self.ctx.event_outs.push_back(evt);
+            crate::peer_connection::event::queue_event(&mut self.ctx.event_outs, evt);
         }
         Ok(())
     }

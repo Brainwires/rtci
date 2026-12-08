@@ -234,7 +234,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for JitterBufferInterceptor {
         let Packet::Rtp(rtp) = &msg.message.packet else {
             // RTCP has no sequence number to order by and no playout deadline; it must not be
             // delayed behind media either, since feedback is only useful while it is fresh.
-            self.read_queue.push_back(msg);
+            crate::enqueue(&mut self.read_queue, msg);
             return Ok(());
         };
 
@@ -245,7 +245,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for JitterBufferInterceptor {
         let Some(stream) = self.streams.get_mut(&ssrc) else {
             // Not a stream we were told about: pass it straight through rather than buffering
             // packets nobody will ever come to collect.
-            self.read_queue.push_back(msg);
+            crate::enqueue(&mut self.read_queue, msg);
             return Ok(());
         };
 
@@ -312,7 +312,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for JitterBufferInterceptor {
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 

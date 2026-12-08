@@ -270,7 +270,9 @@ pub struct RembGeneratorInterceptor {
     interval: Duration,
     sender_ssrc: u32,
     streams: BTreeMap<u32, RembStream>,
-    estimates: BTreeMap<EstimateKey, Estimate>,
+    /// Each behind a pointer: a B-tree node holds room for eleven estimates (about 1.5 KB
+    /// each) however few streams there are.
+    estimates: BTreeMap<EstimateKey, Box<Estimate>>,
     /// The first arrival: what arrival times are measured from.
     epoch: Option<Instant>,
     next_update: Option<Instant>,
@@ -318,7 +320,7 @@ impl RembGeneratorInterceptor {
         self.next_update.get_or_insert(now + self.interval);
         self.estimates
             .entry(key)
-            .or_insert_with(|| Estimate::new(clock, now))
+            .or_insert_with(|| Box::new(Estimate::new(clock, now)))
             .record(now, epoch, packet.header.ssrc, raw, packet.marshal_size());
     }
 
@@ -370,7 +372,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RembGeneratorInterceptor {
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         self.record(&msg);
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         Ok(())
     }
 
@@ -379,7 +381,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RembGeneratorInterceptor {
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 
@@ -497,7 +499,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for AbsSendTimeInterceptor {
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         Ok(())
     }
 
@@ -533,7 +535,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for AbsSendTimeInterceptor {
                 .header
                 .set_extension_upgrading(id, bytes::Bytes::copy_from_slice(&stamp));
         }
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 

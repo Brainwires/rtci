@@ -983,9 +983,10 @@ impl<'a>
             // Events propagate rather than being re-stamped: the forwarded event keeps the
             // instant at which its condition was observed, not the instant this hop ran.
             event => {
-                self.ctx
-                    .event_outs
-                    .push_back(TaggedRTCEventInternal { now, event });
+                crate::peer_connection::event::queue_event(
+                    &mut self.ctx.event_outs,
+                    TaggedRTCEventInternal { now, event },
+                );
             }
         }
         Ok(())

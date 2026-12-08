@@ -166,7 +166,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFecReceiveInterceptor {
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         let Packet::Rtp(rtp_packet) = &msg.message.packet else {
-            self.read_queue.push_back(msg);
+            crate::enqueue(&mut self.read_queue, msg);
             return Ok(());
         };
         let ssrc = rtp_packet.header.ssrc;
@@ -197,7 +197,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFecReceiveInterceptor {
             _ => Vec::new(),
         };
         let (now, transport) = (msg.now, msg.transport);
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         for packet in recovered {
             let mut message = AttributedPacket::new(Packet::Rtp(packet));
             message.add(Attribute::RecoveredByFec);
@@ -215,7 +215,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFecReceiveInterceptor {
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 

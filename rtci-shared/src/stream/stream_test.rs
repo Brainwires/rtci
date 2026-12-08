@@ -795,3 +795,15 @@ fn ids_are_never_reused() {
     let b = connected(&mut table, Framing::Rfc4571);
     assert_ne!(a, b);
 }
+
+/// A B-tree node holds room for eleven values however few there are: the connections are held
+/// behind a pointer, so the one or two TCP connections of a peer connection take a small node
+/// (it was about 3.5 KB with the connections inline).
+#[test]
+fn the_connections_are_held_behind_a_pointer() {
+    fn value_size<K, V>(_: &BTreeMap<K, V>) -> usize {
+        std::mem::size_of::<V>()
+    }
+    let table = StreamTable::new(StreamConfig::default());
+    assert_eq!(value_size(&table.connections), std::mem::size_of::<usize>());
+}

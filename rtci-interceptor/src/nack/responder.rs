@@ -1055,8 +1055,9 @@ pub struct NackResponderInterceptor {
     /// `max_packet_age` for the streams repaired under that payload type.
     local_rtx_times: BTreeMap<u8, Duration>,
 
-    /// Send buffers per local stream SSRC
-    streams: BTreeMap<u32, LocalStream>,
+    /// Send buffers per local stream SSRC, each behind a pointer: a B-tree node holds room
+    /// for eleven streams (about 560 bytes each) however few there are.
+    streams: BTreeMap<u32, Box<LocalStream>>,
 
     /// The next sequence number of each retransmission SSRC this interceptor has sent on,
     /// kept when its stream is unbound: a stream bound again with the same RTX SSRC (a
@@ -2403,9 +2404,9 @@ impl NackResponderInterceptor {
                     .iter()
                     .filter_map(|(media, stream)| {
                         if stream.ssrc_rtx == Some(ssrc) {
-                            Some((ssrc, stream))
+                            Some((ssrc, &**stream))
                         } else if stream.flexfec.is_some_and(|(fec, _)| fec == ssrc) {
-                            Some((*media, stream))
+                            Some((*media, &**stream))
                         } else {
                             None
                         }
@@ -2899,7 +2900,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
             }
         }
 
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
 
         Ok(())
     }
@@ -3009,7 +3010,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
             }
         }
 
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
 
         Ok(())
     }
@@ -3077,7 +3078,7 @@ impl Interceptor for NackResponderInterceptor {
                 .unwrap_or_else(shared::random::random::<u16>);
             self.streams.insert(
                 info.ssrc,
-                LocalStream {
+                Box::new(LocalStream {
                     send_buffer,
                     ssrc_rtx: info.ssrc_rtx,
                     payload_type_rtx: info.payload_type_rtx,
@@ -3101,7 +3102,7 @@ impl Interceptor for NackResponderInterceptor {
                     video: !info.mime_type.to_ascii_lowercase().starts_with("audio/"),
                     probe_template: None,
                     flexfec: flexfec_retransmission_stream(info),
-                },
+                }),
             );
             if let Some((ssrc_fec, _)) = flexfec_retransmission_stream(info) {
                 self.flexfec_repair.entry(ssrc_fec).or_default();
@@ -3141,6 +3142,18 @@ mod tests {
     const SSRC: u32 = 0x1234;
     const RTX_SSRC: u32 = 0x5678;
     const SIZE: u16 = 64;
+
+    /// A B-tree node holds room for eleven values however few there are: the streams are held
+    /// behind a pointer, so a connection's few streams take a small node (it was about 6 KB
+    /// with the streams inline).
+    #[test]
+    fn the_streams_are_held_behind_a_pointer() {
+        fn value_size<K, V>(_: &BTreeMap<K, V>) -> usize {
+            std::mem::size_of::<V>()
+        }
+        let responder = NackResponderBuilder::new().build();
+        assert_eq!(value_size(&responder.streams), std::mem::size_of::<usize>());
+    }
 
     fn responder() -> NackResponderInterceptor {
         let mut responder = NackResponderBuilder::new()

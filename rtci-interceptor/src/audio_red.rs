@@ -614,7 +614,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RedAudioInterceptor {
             Packet::Rtcp(_) => false,
         };
         if !red {
-            self.read_queue.push_back(msg);
+            crate::enqueue(&mut self.read_queue, msg);
             return Ok(());
         }
         let Packet::Rtp(packet) = &msg.message.packet else {
@@ -671,7 +671,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RedAudioInterceptor {
                 self.primaries_sent.push_back((msg.now, size.0, size.1));
             }
             let Some(stream) = self.senders.get_mut(&packet.header.ssrc) else {
-                self.write_queue.push_back(msg);
+                crate::enqueue(&mut self.write_queue, msg);
                 return Ok(());
             };
             if stream.sends_red(room) {
@@ -697,7 +697,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RedAudioInterceptor {
                 stream.encoder.reset();
             }
         }
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 

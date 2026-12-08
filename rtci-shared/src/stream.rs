@@ -691,7 +691,9 @@ pub struct StreamTable {
     config: StreamConfig,
     next_id: u64,
     next_listener: u64,
-    connections: BTreeMap<StreamId, Connection>,
+    /// Each connection behind a pointer: a B-tree node holds room for eleven connections
+    /// (about 320 bytes each) however few there are.
+    connections: BTreeMap<StreamId, Box<Connection>>,
     listeners: BTreeMap<ListenerId, Listener>,
     commands: VecDeque<StreamCommand>,
     notices: VecDeque<StreamNotice>,
@@ -848,7 +850,7 @@ impl StreamTable {
             messages_dropped: 0,
         };
         connection.collect_layer_output()?;
-        self.connections.insert(id, connection);
+        self.connections.insert(id, Box::new(connection));
         self.commands.push_back(StreamCommand::Connect {
             id,
             local,
@@ -878,7 +880,7 @@ impl StreamTable {
         self.next_id += 1;
         self.connections.insert(
             id,
-            Connection {
+            Box::new(Connection {
                 tag,
                 origin: StreamOrigin::Accepted(listener),
                 state: StreamState::Open,
@@ -896,7 +898,7 @@ impl StreamTable {
                 messages_sent: 0,
                 messages_received: 0,
                 messages_dropped: 0,
-            },
+            }),
         );
         Some(id)
     }

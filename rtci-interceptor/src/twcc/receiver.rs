@@ -319,7 +319,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccReceiverInterceptor {
             }
         }
 
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
 
         Ok(())
     }
@@ -332,7 +332,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccReceiverInterceptor {
         // The media this endpoint sends is part of the session bandwidth, and what the RTCP
         // session is told about its bandwidth passes here on its way to it.
         self.cadence.on_write(&msg);
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 

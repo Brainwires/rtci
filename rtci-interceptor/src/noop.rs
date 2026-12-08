@@ -73,7 +73,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NoopInterceptor {
     fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
         // RTP is media the application asked for; it always passes.
         if matches!(msg.message.packet, Packet::Rtp(_)) {
-            self.read_queue.push_back(msg);
+            crate::enqueue(&mut self.read_queue, msg);
             return Ok(());
         }
 
@@ -91,7 +91,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NoopInterceptor {
         // ([`RtpSession`], put on by every per-session wrapper) is routing, not something for
         // beyond the chain: a report that carries only that ends here too.
         if msg.message.has(&Attribute::DeliverToApplication) {
-            self.read_queue.push_back(msg);
+            crate::enqueue(&mut self.read_queue, msg);
         } else if msg
             .message
             .attributes
@@ -99,7 +99,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NoopInterceptor {
             .any(|attribute| !is_session_tag(attribute))
         {
             msg.message.packet = Packet::Rtcp(Vec::new());
-            self.read_queue.push_back(msg);
+            crate::enqueue(&mut self.read_queue, msg);
         }
         Ok(())
     }
@@ -109,7 +109,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NoopInterceptor {
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 

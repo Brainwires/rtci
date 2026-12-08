@@ -895,7 +895,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for XrReportInterceptor {
             );
             self.arm(msg.now);
         }
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         Ok(())
     }
 
@@ -904,7 +904,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for XrReportInterceptor {
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 

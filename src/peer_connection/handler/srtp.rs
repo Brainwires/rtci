@@ -673,10 +673,10 @@ impl<'a>
             self.ctx.keys_since = Some(evt.now);
             self.ctx.awaiting_new_keys = false;
 
-            self.ctx.local_srtp_context = local_srtp_context.take();
+            self.ctx.local_srtp_context = local_srtp_context.take().map(|context| *context);
             let previous = std::mem::replace(
                 &mut self.ctx.remote_srtp_context,
-                remote_srtp_context.take(),
+                remote_srtp_context.take().map(|context| *context),
             );
             // RFC 5764 section 4.3: the keys of the association before are kept a while for
             // its packets still on their way.
@@ -696,7 +696,7 @@ impl<'a>
             self.ctx.held_inbound.clear();
         }
         let now = evt.now;
-        self.ctx.event_outs.push_back(evt);
+        crate::peer_connection::event::queue_event(&mut self.ctx.event_outs, evt);
         // The packets held for these keys, in the order they came (the contexts' own
         // reports cover any that still fail).
         if retry {
@@ -868,8 +868,8 @@ mod tests {
             .handle_event(TaggedRTCEventInternal {
                 now: Instant::now(),
                 event: RTCEventInternal::DTLSHandshakeComplete(
-                    Some(context(key_byte)),
-                    Some(context(key_byte)),
+                    Some(Box::new(context(key_byte))),
+                    Some(Box::new(context(key_byte))),
                 ),
             })
             .unwrap();
@@ -958,7 +958,10 @@ mod tests {
         SrtpHandler::new(&mut ctx)
             .handle_event(TaggedRTCEventInternal {
                 now: start,
-                event: RTCEventInternal::DTLSHandshakeComplete(Some(context(2)), Some(context(2))),
+                event: RTCEventInternal::DTLSHandshakeComplete(
+                    Some(Box::new(context(2))),
+                    Some(Box::new(context(2))),
+                ),
             })
             .unwrap();
         assert!(
@@ -1122,8 +1125,8 @@ mod tests {
             .handle_event(TaggedRTCEventInternal {
                 now: Instant::now(),
                 event: RTCEventInternal::DTLSHandshakeComplete(
-                    Some(replay_protected()),
-                    Some(replay_protected()),
+                    Some(Box::new(replay_protected())),
+                    Some(Box::new(replay_protected())),
                 ),
             })
             .unwrap();

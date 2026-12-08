@@ -178,7 +178,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for WireImageTap {
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         Ok(())
     }
 
@@ -214,7 +214,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for WireImageTap {
                 });
             }
         }
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 
