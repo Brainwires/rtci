@@ -78,9 +78,11 @@ results are published yet.
 
 ## Limitations
 
-- **No codecs.** rtci is the transport: encoding, decoding, capture and playout are the
-  application's. The receive-side video pipeline (`rtci-video`) is in development and not
-  published.
+- **No codecs in the engine.** rtci is the transport: encoding, decoding, capture and playout
+  are the application's. Its frame-level API (`rtci::frame`, [docs/media.md](docs/media.md))
+  takes and gives whole encoded frames; `rtci-video` adds a full video receiver and sender with
+  opt-in codecs. Its sender has no encoder-driven simulcast, SVC or rate allocator yet (the
+  frame API sends application-encoded simulcast and SVC).
 - **Rust API only.** A C / C++ API is planned ([#112](https://github.com/Brainwires/rtci/issues/112)).
 - **Browser coverage** is Playwright's Linux builds of Chromium, Firefox and WebKit: not Safari on
   Apple platforms, not mobile browsers, not H.264 with Firefox.
@@ -867,9 +869,16 @@ that ported code trips over first:
 - **SDP** (Session Description Protocol) - Offer/answer negotiation, Unified Plan
 - **Data Channels** - Bidirectional peer-to-peer data transfer, in-band (DCEP) and out-of-band
 - **Media Tracks** - Audio/video RTP transport (encoding, decoding, capture and playout are the application's)
-- **Video pipeline** (`rtci-video`, in development, not published) - the receive side beside the engine: frame
-  assembly for VP8, VP9, AV1, H.264 and H.265, the frame reference finder, a jitter buffer with libwebrtc's playout
-  timing, key-frame requests (PLI) and the W3C video statistics; decoders behind a trait. See
+- **Frame-level media API** (`rtci::frame`, types in `rtci_media::frame`) - encoded frames in and out of a
+  negotiated sender / receiver: the payload formats of Opus, VP8, VP9, AV1, H.264 and H.265 with their descriptors,
+  RTP timestamps on the codec's clock, marker bits, simulcast (a frame per RID encoding) and SVC (VP8 temporal
+  layers, VP9 and AV1 spatial and temporal layers with the Dependency Descriptor, `scalabilityMode`), and on receive
+  frame assembly with reordering, a NACK wait and key-frame requests (PLI / FIR). Bring your own encoder. See
+  [docs/media.md](docs/media.md)
+- **Video pipeline** (`rtci-video`) - beside the engine: frame assembly for VP8, VP9, AV1, H.264 and H.265, the
+  frame reference finder, a jitter buffer with libwebrtc's playout timing, key-frame requests (PLI) and the W3C
+  video statistics; a send pipeline with rate control and degradation; decoders and encoders behind traits, with
+  opt-in codec features (pure-Rust VP8 and AV1; libvpx, libdav1d and OpenH264 loaded at run time). See
   [docs/video-pipeline.md](docs/video-pipeline.md)
 - **Trickle ICE** - Progressive candidate gathering, and ICE restart
 - **ICE over TCP** - Active, passive and simultaneous-open, built into the engine (it gathers the TCP candidates,
@@ -1043,13 +1052,14 @@ The engine is the root crate, `rtci`; each protocol is a crate of its own, usabl
 | [`rtci-interceptor`](rtci-interceptor/README.md) | The RTP / RTCP pipeline: RTCP session, NACK, TWCC, GCC, pacing, FEC |
 | [`rtci-interceptor-derive`](rtci-interceptor-derive/README.md) | Macros for writing interceptors |
 | [`rtci-sdp`](rtci-sdp/README.md) | SDP parsing and serialization |
-| [`rtci-media`](rtci-media/README.md) | Media samples and container readers and writers |
+| [`rtci-media`](rtci-media/README.md) | Media samples, container readers and writers, and the frame-level API (`frame`) |
 | [`rtci-sframe`](rtci-sframe/README.md) | SFrame end-to-end media encryption (RFC 9605) |
 | [`rtci-stream-driver`](examples/stream-driver/README.md) | The tokio driver for the engine's stream transports (it does I/O) |
+| [`rtci-video`](rtci-video/README.md) | The video pipeline: frame assembly, playout timing, send pipeline, opt-in codecs |
 
 These are the crates published to crates.io ([docs/releasing.md](docs/releasing.md) has the order). Not published:
-`rtci-signal`, the examples' signalling helper; `rtci-video`, the video pipeline (in development, not
-published); the fuzz crates, the benchmark and the test environment's peers.
+`rtci-signal`, the examples' signalling helper; `rtci-video-interop`, the video interop peer; the fuzz crates,
+the benchmark and the test environment's peers.
 
 ## Common Use Cases
 

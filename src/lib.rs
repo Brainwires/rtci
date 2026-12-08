@@ -879,6 +879,7 @@ pub use {
 };
 
 pub mod data_channel;
+pub mod frame;
 /// Entry points for stateful fuzz targets. Gated behind `cfg(fuzzing)`; not part of the
 /// supported API.
 #[cfg(fuzzing)]

@@ -46,6 +46,7 @@
 
 /// Audio sample types and multi-channel buffers.
 pub mod audio;
+pub mod frame;
 /// Container readers and writers, plus RTP sample reassembly.
 pub mod io;
 /// Video frame helpers.

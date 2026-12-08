@@ -10,7 +10,7 @@ choosing the version. Read the whole procedure before starting.
 
 ## What is published
 
-Nineteen crates, all at the workspace version. Dependencies come first: normal and build
+Twenty crates, all at the workspace version. Dependencies come first: normal and build
 dependencies, and dev-dependencies that carry a version (cargo keeps those in the published
 manifest, so they must resolve on crates.io too).
 
@@ -34,14 +34,16 @@ manifest, so they must resolve on crates.io too).
 18. `rtci`
 19. `rtci-stream-driver` (its default feature `peer` depends on `rtci`; the root crate's
     dev-dependency on it has no version, so `cargo publish` drops it)
+20. `rtci-video` (its default feature `engine` depends on `rtci`; every codec is an opt-in
+    feature, and the default build is pure Rust)
 
 The rename commit gives every crate its `rtci` name (`docs/rename.md`) and keeps this order.
 `scripts/rename-to-rtci.py` prints it and writes it into release.yml.
 
 Not published (`publish = false`): `rtci-signal` (the examples' signalling helper; the root
 crate's dev-dependency on it has no version, so `cargo publish` drops it), the fuzz crates
-(`fuzz/`, `rtci-*/fuzz/`), the benchmark (`benchmarks/aead-gcm`) and the test environment's
-peers (`scripts/test-env/peers/`). The root crate's package holds the library sources, the README
+(`fuzz/`, `rtci-*/fuzz/`), the video interop peer (`rtci-video/interop`), the benchmark
+(`benchmarks/aead-gcm`) and the test environment's peers (`scripts/test-env/peers/`). The root crate's package holds the library sources, the README
 and the licence texts only (`include` in `Cargo.toml`): the examples, integration tests,
 fixtures and documentation stay in the repository.
 
@@ -169,7 +171,7 @@ From a clean checkout of the release commit:
 # What goes into each package, and nothing large or unintended
 for p in rtci-interceptor-derive rtci-shared rtci-crypto rtci-dtls rtci-mdns rtci-rtcp rtci-rtp \
          rtci-interceptor rtci-media rtci-sctp rtci-datachannel rtci-sdp rtci-sframe rtci-srtp \
-         rtci-stun rtci-ice rtci-turn rtci rtci-stream-driver; do
+         rtci-stun rtci-ice rtci-turn rtci rtci-stream-driver rtci-video; do
   cargo package --list -p "$p" > "/tmp/$p.files"
 done
 

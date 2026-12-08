@@ -89,3 +89,4 @@ jobs:
       #     cargo publish -p rtci-turn --token ${{ secrets.CRATES_IO_TOKEN }}
       #     cargo publish -p rtci --token ${{ secrets.CRATES_IO_TOKEN }}
       #     cargo publish -p rtci-stream-driver --token ${{ secrets.CRATES_IO_TOKEN }}
+      #     cargo publish -p rtci-video --token ${{ secrets.CRATES_IO_TOKEN }}
