@@ -21,7 +21,13 @@ fn push(out: &mut Vec<u8>, nal: &[u8]) {
 #[test]
 fn a_stream_of_non_first_slices_is_refused() {
     let mut stream = vec![];
-    for _ in 0..100_000 {
+    // Under Miri (scripts/memory-safety.sh) just past the bound: the reader stops there.
+    let slices = if cfg!(miri) {
+        MAX_ACCESS_UNIT_NALS + 64
+    } else {
+        100_000
+    };
+    for _ in 0..slices {
         push(&mut stream, &NON_FIRST_SLICE);
     }
     let mut reader = H26xSampleReader::new(Cursor::new(stream), 4096, false);

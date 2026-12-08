@@ -219,6 +219,12 @@ merged"; the first definition of a label is the one that counts. -->
   that changes Rust code or a manifest, or a dispatch): Miri over the pure-Rust crates' unit
   tests in three groups, AddressSanitizer over every library crate's unit tests,
   ThreadSanitizer over the stream driver, on `nightly-2026-12-05` (`scripts/memory-safety.sh`).
+- memory-safety.yml, Miri: each group fits its job. Tests with large loops (fuzz-style rounds,
+  long sweeps, random draws, the SVC modes) run fewer rounds under `cfg!(miri)` with the same
+  assertions; the four rtci-rtp tests of the H.264 and H.265 reordering buffers' bounds, whose
+  size is the library's bound, are left out of Miri. nextest's new `miri` profile
+  (`.config/nextest.toml`) reports a test slow every two minutes and stops it at ten; the job
+  timeouts are 60 minutes for codecs and rtp and 20 for chunks (were 120).
 - platforms.yml (new; roadmap #109): every pull request that touches Rust code checks
   wasm32-unknown-unknown (the crates that build there), x86_64-unknown-freebsd and
   aarch64-linux-android (every crate's own code) in one Linux job; the release gate adds the

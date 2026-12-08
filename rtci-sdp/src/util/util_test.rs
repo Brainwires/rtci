@@ -153,7 +153,10 @@ fn test_get_codec_for_payload_type() -> Result<()> {
 fn test_new_session_id() -> Result<()> {
     let mut min = 0x7FFFFFFFFFFFFFFFu64;
     let mut max = 0u64;
-    for _ in 0..10000 {
+    // Under Miri (scripts/memory-safety.sh) 200 draws: each bound is missed by all of them with
+    // a probability of (7/8)^200, about 3e-12.
+    let draws = if cfg!(miri) { 200 } else { 10_000 };
+    for _ in 0..draws {
         let r = new_session_id();
 
         if r > (1 << 63) - 1 {
@@ -193,14 +196,16 @@ fn test_rtcp_feedback_is_deduplicated_and_capped() {
     media
         .attributes
         .push(Attribute::new("rtpmap:96 VP8/90000".to_string(), None));
+    // Under Miri (scripts/memory-safety.sh) 200 of each, still past the cap of 64.
+    let repeats = if cfg!(miri) { 200 } else { 10_000 };
     // The same value many times over keeps one entry.
-    for _ in 0..10_000 {
+    for _ in 0..repeats {
         media
             .attributes
             .push(Attribute::new("rtcp-fb:96 nack".to_string(), None));
     }
     // Distinct values stop at the cap.
-    for i in 0..10_000 {
+    for i in 0..repeats {
         media
             .attributes
             .push(Attribute::new(format!("rtcp-fb:96 x-{i}"), None));

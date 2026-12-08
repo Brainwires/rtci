@@ -458,7 +458,10 @@ fn damaged_datagrams_never_panic_and_keep_one_wire_form() {
 
     let mut state = 0x9e3779b97f4a7c15u64;
     let mut parsed_again = 0usize;
-    for round in 0..60_000usize {
+    // Under Miri (scripts/memory-safety.sh) a sixtieth of the rounds, with the same share of
+    // them required to parse again.
+    let rounds = if cfg!(miri) { 1_000 } else { 60_000usize };
+    for round in 0..rounds {
         // Damage one packet most of the time, the whole datagram now and then.
         let mut raw = if round % 8 == 0 {
             whole.to_vec()
@@ -505,7 +508,7 @@ fn damaged_datagrams_never_panic_and_keep_one_wire_form() {
         }
     }
     assert!(
-        parsed_again > 1_000,
+        parsed_again > rounds / 60,
         "only {parsed_again} damaged datagrams parsed"
     );
 }

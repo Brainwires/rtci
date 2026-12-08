@@ -10,3 +10,11 @@ fixed-ports = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = 'package(rtci-sctp) & test(/^endpoint::endpoint_test::/)'
 test-group = 'fixed-ports'
+
+# Miri (scripts/memory-safety.sh, .github/workflows/memory-safety.yml). Miri runs a test some 50
+# to 100 times slower than an unoptimised native build, so the tests scale their loops down
+# under `cfg!(miri)`; a test that still runs away is reported slow every two minutes and stopped
+# after ten, naming itself, instead of holding the job until its timeout.
+[profile.miri]
+slow-timeout = { period = "120s", terminate-after = 5 }
+fail-fast = false

@@ -10,7 +10,9 @@
 #   RUSTUP_TOOLCHAIN=<nightly> scripts/memory-safety.sh tsan          # ThreadSanitizer (x86_64 Linux)
 #
 # Miri runs the unit tests of the pure-Rust crates (each test in its own Miri process, in
-# parallel, through cargo-nextest). It cannot run foreign code, so the tests that reach ring or
+# parallel, through cargo-nextest, with the `miri` profile of .config/nextest.toml: a test that
+# runs past ten minutes is stopped and named). Tests with large loops run fewer rounds under
+# `cfg!(miri)`; the few whose size is a bound of the library itself are left out below. It cannot run foreign code, so the tests that reach ring or
 # aws-lc-rs (their C and assembly), the operating system's interface tables (rtci-shared's
 # `ifaces`) or real sockets are left out by the filters below; the crypto crates' own unsafe
 # code (rtci-crypto's erasure helpers, which read dead stack on purpose) is covered by the key
@@ -38,7 +40,7 @@ miri() {
     # the caller's `Instant`, which Miri's isolated clock would also give.
     export MIRIFLAGS="${MIRIFLAGS:--Zmiri-disable-isolation}"
     run cargo miri setup
-    local nextest=(cargo miri nextest run --no-fail-fast --no-tests=fail)
+    local nextest=(cargo miri nextest run --profile miri --no-fail-fast --no-tests=fail)
     case "$1" in
         codecs)
             run "${nextest[@]}" -p rtci-sdp --lib
@@ -49,7 +51,18 @@ miri() {
             run "${nextest[@]}" -p rtci-media --lib
             ;;
         rtp)
-            run "${nextest[@]}" -p rtci-rtp --lib
+            # Not the four tests of the reordering buffers' bounds: they fill a buffer to a
+            # bound the library sets (4096 NAL units, 32 MiB) and every push walks the buffer,
+            # tens of millions of steps that cannot shrink with the bound fixed (the H.264 two
+            # ran past 25 minutes under Miri). rtci-rtp forbids unsafe code, and the other
+            # interleaved_test and rfc7798_test tests run the buffers' code under Miri.
+            local bounds=(
+                'test(=codec::h264::interleaved_test::the_buffer_is_bounded_whatever_the_parameters_say)'
+                'test(=codec::h264::interleaved_test::the_buffer_holds_the_deint_buf_cap_it_states)'
+                'test(=codec::h265::rfc7798_test::the_depacketization_buffer_is_bounded)'
+                'test(=codec::h265::rfc7798_test::the_multi_stream_receiver_is_bounded)'
+            )
+            run "${nextest[@]}" -p rtci-rtp --lib -E "not ($(IFS='|'; echo "${bounds[*]}"))"
             # The header codec (RFC 9605 section 4.3) and its vectors; the AEAD and the key
             # schedule call the crypto provider.
             run "${nextest[@]}" -p rtci-sframe --lib -E 'test(/^header/)'

@@ -379,10 +379,13 @@ fn mutated_browser_offers_never_break_the_parse_and_marshal_fixed_point() {
     let lenient = ParseOptions::lenient();
     let mut mutator = Mutator(0x9E37_79B9_7F4A_7C15);
     let (mut accepted, mut refused) = (0usize, 0usize);
+    // Under Miri (scripts/memory-safety.sh) 12 mutations of each offer, with the same share of
+    // them required on each side.
+    let per_offer = if cfg!(miri) { 12 } else { 1500 };
 
     for offer in [SAFARI, FIREFOX, CHROME_FORMAT] {
         let original: Vec<String> = offer.lines().map(str::to_owned).collect();
-        for _ in 0..1500 {
+        for _ in 0..per_offer {
             let mut lines = original.clone();
             for _ in 0..=mutator.below(3) {
                 mutator.mutate(&mut lines);
@@ -417,6 +420,6 @@ fn mutated_browser_offers_never_break_the_parse_and_marshal_fixed_point() {
         }
     }
     // The mutations reach both sides of the parser.
-    assert!(accepted > 500, "{accepted} accepted");
-    assert!(refused > 500, "{refused} refused");
+    assert!(accepted > per_offer / 3, "{accepted} accepted");
+    assert!(refused > per_offer / 3, "{refused} refused");
 }

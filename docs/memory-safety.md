@@ -74,6 +74,11 @@ What they do not cover:
   DTLS, SRTP, ICE, TURN and SFrame tests. The C of the crypto providers is upstream's to check
   (ring and AWS-LC run their own sanitizers and fuzzing); rtci's code around them runs under
   AddressSanitizer.
+- **Miri runs smaller loops.** Miri is some 50 to 100 times slower than an unoptimised build, so
+  tests with large loops run fewer rounds under `cfg!(miri)` with the same assertions, and the
+  four rtci-rtp tests that fill the H.264 and H.265 reordering buffers to the library's bounds
+  are left out (`scripts/memory-safety.sh` names them). nextest's `miri` profile stops a test
+  at ten minutes.
 - **The integration tests are not run under AddressSanitizer.** The key residue and erasure
   tests measure the stack and the heap, which the sanitizer reshapes; they run in cargo.yml and
   the key residue matrices instead. rtci-crypto's measurement of the record paths' stack depth

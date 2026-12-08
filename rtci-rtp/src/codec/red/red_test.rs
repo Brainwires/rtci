@@ -494,7 +494,9 @@ fn decoder_duplicate_window_is_bounded() {
     // Sequence 1 fell out of the 2-entry window, 3 did not.
     assert_eq!(dec.decode(1, 10, &raw(1)).unwrap().len(), 1);
     assert!(dec.decode(3, 30, &raw(3)).unwrap().is_empty());
-    for seq in 0..10_000u16 {
+    // Under Miri (scripts/memory-safety.sh) 500 packets, still far more than the window holds.
+    let packets = if cfg!(miri) { 500 } else { 10_000u16 };
+    for seq in 0..packets {
         dec.decode(seq, u32::from(seq), &raw(0)).unwrap();
     }
     assert!(dec.sequence_numbers.len() <= 2 && dec.timestamps.len() <= 2);

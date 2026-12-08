@@ -60,14 +60,17 @@ jobs:
     needs: runners
     runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}')[matrix.key] || 'ubuntu-latest' }}
     if: github.event_name != 'pull_request_target' && !cancelled()
-    timeout-minutes: 120
+    # Estimated on a 4-core GitHub-hosted runner, with the tests' Miri scaling and nextest's
+    # `miri` profile stopping any test at ten minutes: codecs and rtp about 25 minutes each,
+    # chunks about 5.
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { group: codecs, key: miri_codecs }
-          - { group: rtp, key: miri_rtp }
-          - { group: chunks, key: miri_chunks }
+          - { group: codecs, key: miri_codecs, timeout: 60 }
+          - { group: rtp, key: miri_rtp, timeout: 60 }
+          - { group: chunks, key: miri_chunks, timeout: 20 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable

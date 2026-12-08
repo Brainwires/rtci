@@ -18,6 +18,24 @@ use crate::codec::vp8::{Vp8Packet, Vp8Payloader, Vp8TemporalLayerFilter};
 use crate::codec::vp9::{Vp9LayerFilter, Vp9Packet, Vp9Payloader};
 use crate::packetizer::Depacketizer;
 
+/// The modes the tests below run over: every one, or under Miri (scripts/memory-safety.sh) one
+/// of each kind: one to three spatial and temporal layers, full, key-picture and no inter-layer
+/// prediction, both resolution ratios and the temporal shift.
+fn modes() -> &'static [ScalabilityMode] {
+    use ScalabilityMode::*;
+    if cfg!(miri) {
+        &[L1T3, L2T2h, L3T3, S3T1, S2T3h, L3T3_KEY_SHIFT]
+    } else {
+        ScalabilityMode::ALL
+    }
+}
+
+/// Pictures per mode for the tests that change layers at random: a quarter under Miri, still
+/// past the key picture at 96.
+fn switching_pictures() -> usize {
+    if cfg!(miri) { 100 } else { 400 }
+}
+
 /// `pictures` pictures of a mode, a key picture first, as (frame number, frame).
 fn stream(mode: ScalabilityMode, pictures: usize) -> Vec<(u64, LayerFrame)> {
     let mut pattern = ScalabilityPattern::new(mode);
@@ -71,7 +89,7 @@ fn the_specifications_example_structures_are_reproduced() {
 /// with the temporal patterns of the diagrams, and the inter-layer dependency its name says.
 #[test]
 fn every_mode_has_its_layers_and_its_inter_layer_dependency() {
-    for &mode in ScalabilityMode::ALL {
+    for &mode in modes() {
         let frames = stream(mode, 33);
         let spatial = mode.spatial_layers();
         let temporal = mode.temporal_layers();
@@ -161,7 +179,7 @@ fn references(frames: &[(u64, LayerFrame)]) -> HashMap<u64, Vec<u64>> {
 /// true of the frames' dependencies.
 #[test]
 fn the_indications_and_chains_of_every_mode_hold() {
-    for &mode in ScalabilityMode::ALL {
+    for &mode in modes() {
         let frames = stream(mode, 41);
         let refs = references(&frames);
         let by_number: HashMap<u64, &LayerFrame> = frames.iter().map(|(n, f)| (*n, f)).collect();
@@ -300,7 +318,7 @@ fn the_indications_and_chains_of_every_mode_hold() {
 /// that layer's decode target.
 #[test]
 fn every_mode_is_carried_by_the_dependency_descriptor() {
-    for &mode in ScalabilityMode::ALL {
+    for &mode in modes() {
         let structure = ScalabilityPattern::dependency_structure(mode, Some((1280, 720)));
         structure.validate().unwrap();
         assert_eq!(
@@ -384,7 +402,7 @@ fn a_receiver_switched_between_layers_only_gets_decodable_frames() {
         seed ^= seed << 5;
         seed % n
     };
-    for &mode in ScalabilityMode::ALL {
+    for &mode in modes() {
         let structure = ScalabilityPattern::dependency_structure(mode, None);
         let mut pattern = ScalabilityPattern::new(mode);
         let mut writer = DependencyDescriptorWriter::new(structure.clone(), 0).unwrap();
@@ -392,7 +410,7 @@ fn a_receiver_switched_between_layers_only_gets_decodable_frames() {
         let mut selector = DecodeTargetSelector::new(0, 0);
         let mut sent: BTreeSet<u64> = BTreeSet::new();
         let mut number = 0u64;
-        for picture in 0..400 {
+        for picture in 0..switching_pictures() {
             if random(7) == 0 {
                 selector.set_target(random(3) as u8, random(3) as u8);
             }
@@ -425,7 +443,7 @@ fn a_receiver_switched_between_layers_only_gets_decodable_frames() {
                 );
             }
         }
-        assert!(sent.len() > 100, "{mode}");
+        assert!(sent.len() > switching_pictures() / 4, "{mode}");
     }
 }
 
@@ -526,7 +544,7 @@ struct Vp9Seen {
 /// forwards of each picture.
 #[test]
 fn vp9_carries_every_mode() {
-    for &mode in ScalabilityMode::ALL {
+    for &mode in modes() {
         for flexible in [false, true] {
             let structure =
                 ScalabilityPattern::vp9_scalability_structure(mode, Some((1280, 720)), flexible);
@@ -678,7 +696,7 @@ fn a_vp9_receiver_switched_between_layers_only_gets_decodable_frames() {
         seed ^= seed << 5;
         seed % n
     };
-    for &mode in ScalabilityMode::ALL {
+    for &mode in modes() {
         let mut pattern = ScalabilityPattern::new(mode);
         let mut payloader = Vp9Payloader::default();
         payloader.initial_picture_id_fn = Some(std::sync::Arc::new(|| 0));
@@ -687,7 +705,7 @@ fn a_vp9_receiver_switched_between_layers_only_gets_decodable_frames() {
         let mut packet = Vp9Packet::default();
         let mut sent: BTreeSet<u64> = BTreeSet::new();
         let mut number = 0u64;
-        for picture in 0..400 {
+        for picture in 0..switching_pictures() {
             if random(7) == 0 {
                 filter.set_target(random(3) as u8, random(3) as u8);
             }
@@ -714,6 +732,6 @@ fn a_vp9_receiver_switched_between_layers_only_gets_decodable_frames() {
                 number += 1;
             }
         }
-        assert!(sent.len() > 100, "{mode}");
+        assert!(sent.len() > switching_pictures() / 4, "{mode}");
     }
 }
