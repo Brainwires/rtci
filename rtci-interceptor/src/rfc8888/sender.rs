@@ -478,6 +478,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Rfc8888Interceptor {
 }
 
 impl Interceptor for Rfc8888Interceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     /// Only a stream that negotiated `ack ccfb` is reported on: RTCP feedback is sent for the
     /// payload types whose `a=rtcp-fb` line names it and for no other (RFC 4585 section 4.2,
     /// RFC 8888 section 6). A peer that declined `ack ccfb` gets no report.

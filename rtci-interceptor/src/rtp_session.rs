@@ -563,6 +563,11 @@ impl<T: Interceptor> Protocol<TaggedPacket, TaggedPacket, ()> for PerRtpSession<
 }
 
 impl<T: Interceptor> Interceptor for PerRtpSession<T> {
+    /// As the instances are: the wrapper queues what they hand out, and only on a call.
+    fn idle_until_called(&self) -> bool {
+        self.first().idle_until_called()
+    }
+
     fn bind_local_stream(&mut self, info: &StreamInfo) {
         let session = match self.streams.get(&(true, info.ssrc)) {
             Some((_, bound)) => *bound,

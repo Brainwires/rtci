@@ -803,6 +803,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFecSendInterceptor {
 }
 
 impl Interceptor for FlexFecSendInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     fn bind_local_stream(&mut self, info: &StreamInfo) {
         let (Some(repair_ssrc), Some(payload_type_fec)) = (info.ssrc_fec, info.payload_type_fec)
         else {

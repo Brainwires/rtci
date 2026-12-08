@@ -366,6 +366,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
 }
 
 impl Interceptor for TwccSenderInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     /// The media SSRC and the repair flows that go with it: the retransmission (RTX) SSRC and
     /// the FEC SSRC. The number is attached to every packet sent on the transport
     /// (draft-holmer-rmcat-transport-wide-cc-extensions-01 section 2.2), and a retransmission or

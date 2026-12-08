@@ -3133,7 +3133,9 @@ impl<'a>
     }
 
     fn poll_read(&mut self) -> Option<Self::Rout> {
-        if self.ctx.is_dtls_handshake_complete {
+        // What the chain has goes behind what is queued: while something is, the chain is
+        // not asked (a caller drains until `None`, and the last call asks it).
+        if self.ctx.is_dtls_handshake_complete && self.ctx.read_outs.is_empty() {
             while let Some(packet) = self.interceptor.poll_read() {
                 // Attributes are how information crosses interceptors, and this is where the ones
                 // that mean something beyond the chain are recorded. The estimate reaches the
@@ -3280,7 +3282,8 @@ impl<'a>
     }
 
     fn poll_write(&mut self) -> Option<Self::Wout> {
-        if self.ctx.is_dtls_handshake_complete {
+        // As for `poll_read`: the chain is asked once what is queued is out.
+        if self.ctx.is_dtls_handshake_complete && self.ctx.write_outs.is_empty() {
             while let Some(mut packet) = self.interceptor.poll_write() {
                 // An empty RTCP packet is an attribute carrier (a control message no
                 // interceptor took): nothing to send.

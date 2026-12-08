@@ -71,6 +71,16 @@ pub(crate) struct Chain {
     /// While packets the read leg made wait in `write_outs`: the earliest instant one of them
     /// was made, which `poll_timeout` reports (see [`Chain::collect_read_writes`]).
     read_made_due: Option<Instant>,
+    /// Every interceptor is [`Interceptor::idle_until_called`]: a pass that found nothing
+    /// finds nothing again until the chain is handed something.
+    skips_idle_passes: bool,
+    /// A read pass found nothing, and nothing was handed to the chain since.
+    read_idle: bool,
+    /// A write pass found nothing, and nothing was handed to the chain since.
+    write_idle: bool,
+    /// The belt a pass carries packets on, kept between passes so that a pass does not
+    /// allocate one.
+    belt: VecDeque<TaggedPacket>,
 }
 
 impl Chain {
@@ -80,8 +90,12 @@ impl Chain {
     /// terminus that ends the inbound RTCP path. A caller assembling the vector directly could
     /// leave it out, and the omission would look like working code.
     pub(crate) fn new(interceptors: Vec<Box<dyn Interceptor>>) -> Self {
+        let skips_idle_passes = interceptors
+            .iter()
+            .all(|interceptor| interceptor.idle_until_called());
         Self {
             interceptors,
+            skips_idle_passes,
             ..Self::default()
         }
     }
@@ -96,8 +110,15 @@ impl Chain {
         self.interceptors.is_empty()
     }
 
+    /// Something was handed to the chain (a packet, a timeout, a stream): the next pass in
+    /// either direction may find something.
+    fn called(&mut self) {
+        self.read_idle = false;
+        self.write_idle = false;
+    }
+
     /// One pass over `interceptors`, feeding each from the belt and collecting what it emits back onto
-    /// the belt.
+    /// the belt; whether any interceptor emitted anything.
     ///
     /// `handle` and `poll` pick the direction's method pair; the iterator picks the direction. A
     /// packet an interceptor emits lands on the belt *behind* the ones it passed through, and is then
@@ -105,10 +126,11 @@ impl Chain {
     /// bypass with.
     fn walk<'a, T>(
         interceptors: impl Iterator<Item = &'a mut Box<dyn Interceptor>>,
-        mut belt: VecDeque<T>,
+        belt: &mut VecDeque<T>,
         handle: fn(&mut dyn Interceptor, T) -> Result<(), Error>,
         poll: fn(&mut dyn Interceptor) -> Option<T>,
-    ) -> VecDeque<T> {
+    ) -> bool {
+        let mut moved = false;
         for interceptor in interceptors {
             while let Some(next) = belt.pop_front() {
                 // An interceptor takes the packet and decides what becomes of it: hold it, drop
@@ -120,32 +142,54 @@ impl Chain {
             // Whatever it has ready — passed through, transformed, generated, or released — is
             // what the next interceptor in the walk receives.
             while let Some(next) = poll(interceptor.as_mut()) {
-                belt.push_back(next);
-            }
-        }
-        belt
-    }
-
-    fn drain_read(&mut self) {
-        // As `walk`, noting whether anything crossed the read leg: a pass that moved nothing
-        // made nothing for the write leg either, and is the common case (every `poll_read`
-        // that finds the chain idle).
-        let mut belt = VecDeque::new();
-        let mut moved = false;
-        for interceptor in self.interceptors.iter_mut() {
-            while let Some(next) = belt.pop_front() {
-                if let Err(err) = interceptor.handle_read(next) {
-                    log::warn!("interceptor handle failed: {err}");
-                }
-            }
-            while let Some(next) = interceptor.poll_read() {
                 moved = true;
                 belt.push_back(next);
             }
         }
-        self.read_outs.extend(belt);
-        if moved {
+        moved
+    }
+
+    /// Moves what is on the belt behind what `outs` holds, leaving the belt empty (and keeping
+    /// both buffers).
+    fn unload(belt: &mut VecDeque<TaggedPacket>, outs: &mut VecDeque<TaggedPacket>) {
+        if outs.is_empty() {
+            std::mem::swap(belt, outs);
+        } else {
+            outs.extend(belt.drain(..));
+        }
+    }
+
+    fn walk_read(&mut self) -> bool {
+        let moved = Self::walk(
+            self.interceptors.iter_mut(),
+            &mut self.belt,
+            |s, p| s.handle_read(p),
+            |s| s.poll_read(),
+        );
+        Self::unload(&mut self.belt, &mut self.read_outs);
+        moved
+    }
+
+    fn walk_write(&mut self) -> bool {
+        let moved = Self::walk(
+            self.interceptors.iter_mut().rev(),
+            &mut self.belt,
+            |s, p| s.handle_write(p),
+            |s| s.poll_write(),
+        );
+        Self::unload(&mut self.belt, &mut self.write_outs);
+        moved
+    }
+
+    fn drain_read(&mut self) {
+        // A pass that moved nothing made nothing for the write leg either, and is the common
+        // case (every `poll_read` that finds the chain idle); it also leaves the chain idle on
+        // the read leg until something is handed to it.
+        if self.walk_read() {
+            self.called();
             self.collect_read_writes();
+        } else {
+            self.read_idle = true;
         }
     }
 
@@ -158,26 +202,26 @@ impl Chain {
     /// for whatever wakes the driver next, since no interceptor's own deadline covers what it
     /// has queued for `poll_write`.
     fn collect_read_writes(&mut self) {
-        let belt = Self::walk(
+        let moved = Self::walk(
             self.interceptors.iter_mut().rev(),
-            VecDeque::new(),
+            &mut self.belt,
             |s, p| s.handle_write(p),
             |s| s.poll_write(),
         );
-        if let Some(made) = belt.iter().map(|packet| packet.now).min() {
-            self.read_made_due = Some(self.read_made_due.map_or(made, |due| due.min(made)));
+        if moved {
+            if let Some(made) = self.belt.iter().map(|packet| packet.now).min() {
+                self.read_made_due = Some(self.read_made_due.map_or(made, |due| due.min(made)));
+            }
+            Self::unload(&mut self.belt, &mut self.write_outs);
         }
-        self.write_outs.extend(belt);
     }
 
     fn drain_write(&mut self) {
-        let belt = Self::walk(
-            self.interceptors.iter_mut().rev(),
-            VecDeque::new(),
-            |s, p| s.handle_write(p),
-            |s| s.poll_write(),
-        );
-        self.write_outs.extend(belt);
+        if self.walk_write() {
+            self.called();
+        } else {
+            self.write_idle = true;
+        }
     }
 }
 
@@ -189,41 +233,35 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Chain {
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        let belt = Self::walk(
-            self.interceptors.iter_mut(),
-            VecDeque::from([msg]),
-            |s, p| s.handle_read(p),
-            |s| s.poll_read(),
-        );
-        self.read_outs.extend(belt);
+        self.called();
+        self.belt.push_back(msg);
+        self.walk_read();
         self.collect_read_writes();
         Ok(())
     }
 
     /// Walks with an **empty belt** when nothing is pending, because a jitter buffer may have
     /// released a packet on `handle_timeout` with no inbound packet since to carry it forward.
+    /// A chain whose interceptors are all [`Interceptor::idle_until_called`] does not walk
+    /// again while nothing was handed to it since a walk that found nothing.
     fn poll_read(&mut self) -> Option<Self::Rout> {
-        if self.read_outs.is_empty() {
+        if self.read_outs.is_empty() && !(self.skips_idle_passes && self.read_idle) {
             self.drain_read();
         }
         self.read_outs.pop_front()
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        let belt = Self::walk(
-            self.interceptors.iter_mut().rev(),
-            VecDeque::from([msg]),
-            |s, p| s.handle_write(p),
-            |s| s.poll_write(),
-        );
-        self.write_outs.extend(belt);
+        self.called();
+        self.belt.push_back(msg);
+        self.walk_write();
         Ok(())
     }
 
     /// Same reason as [`poll_read`](Self::poll_read): the pacer releases on a timeout, and
     /// generated RTCP appears with no outbound packet to ride along with.
     fn poll_write(&mut self) -> Option<Self::Wout> {
-        if self.write_outs.is_empty() {
+        if self.write_outs.is_empty() && !(self.skips_idle_passes && self.write_idle) {
             self.drain_write();
         }
         let packet = self.write_outs.pop_front();
@@ -234,6 +272,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Chain {
     }
 
     fn handle_timeout(&mut self, now: Self::Time) -> Result<(), Self::Error> {
+        self.called();
         for interceptor in self.interceptors.iter_mut() {
             interceptor.handle_timeout(now)?;
         }
@@ -253,6 +292,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Chain {
     }
 
     fn close(&mut self) -> Result<(), Self::Error> {
+        self.called();
         for interceptor in self.interceptors.iter_mut() {
             interceptor.close()?;
         }
@@ -265,6 +305,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Chain {
 impl Interceptor for Chain {
     /// A local stream this endpoint is now sending.
     fn bind_local_stream(&mut self, info: &StreamInfo) {
+        self.called();
         for interceptor in self.interceptors.iter_mut() {
             interceptor.bind_local_stream(info);
         }
@@ -272,6 +313,7 @@ impl Interceptor for Chain {
 
     /// A local stream this endpoint has stopped sending.
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
+        self.called();
         for interceptor in self.interceptors.iter_mut() {
             interceptor.unbind_local_stream(info);
         }
@@ -279,6 +321,7 @@ impl Interceptor for Chain {
 
     /// A remote stream this endpoint is now receiving.
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
+        self.called();
         for interceptor in self.interceptors.iter_mut() {
             interceptor.bind_remote_stream(info);
         }
@@ -286,8 +329,134 @@ impl Interceptor for Chain {
 
     /// A remote stream this endpoint has stopped receiving.
     fn unbind_remote_stream(&mut self, info: &StreamInfo) {
+        self.called();
         for interceptor in self.interceptors.iter_mut() {
             interceptor.unbind_remote_stream(info);
         }
+    }
+
+    /// Whether every interceptor in it is.
+    fn idle_until_called(&self) -> bool {
+        self.skips_idle_passes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AttributedPacket, Packet};
+    use shared::TransportContext;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Passes packets through, queues one of its own on each timeout, and counts its polls.
+    struct Counting {
+        idle_until_called: bool,
+        polls: Arc<AtomicUsize>,
+        reads: VecDeque<TaggedPacket>,
+        writes: VecDeque<TaggedPacket>,
+    }
+
+    impl Protocol<TaggedPacket, TaggedPacket, ()> for Counting {
+        type Rout = TaggedPacket;
+        type Wout = TaggedPacket;
+        type Eout = ();
+        type Error = Error;
+        type Time = Instant;
+
+        fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+            self.reads.push_back(msg);
+            Ok(())
+        }
+        fn poll_read(&mut self) -> Option<TaggedPacket> {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            self.reads.pop_front()
+        }
+        fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+            self.writes.push_back(msg);
+            Ok(())
+        }
+        fn poll_write(&mut self) -> Option<TaggedPacket> {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            self.writes.pop_front()
+        }
+        fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
+            self.writes.push_back(packet(now));
+            Ok(())
+        }
+    }
+
+    impl Interceptor for Counting {
+        fn bind_local_stream(&mut self, _: &StreamInfo) {}
+        fn unbind_local_stream(&mut self, _: &StreamInfo) {}
+        fn bind_remote_stream(&mut self, _: &StreamInfo) {}
+        fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
+        fn idle_until_called(&self) -> bool {
+            self.idle_until_called
+        }
+    }
+
+    fn packet(now: Instant) -> TaggedPacket {
+        TaggedPacket {
+            now,
+            transport: TransportContext::default(),
+            message: AttributedPacket::new(Packet::Rtcp(vec![])),
+        }
+    }
+
+    fn chain(idle: [bool; 3]) -> (Chain, Arc<AtomicUsize>) {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let interceptors = idle
+            .into_iter()
+            .map(|idle_until_called| {
+                Box::new(Counting {
+                    idle_until_called,
+                    polls: polls.clone(),
+                    reads: VecDeque::new(),
+                    writes: VecDeque::new(),
+                }) as Box<dyn Interceptor>
+            })
+            .collect();
+        (Chain::new(interceptors), polls)
+    }
+
+    #[test]
+    fn an_idle_chain_is_not_walked_again_until_it_is_handed_something() {
+        let (mut chain, polls) = chain([true; 3]);
+        assert!(chain.idle_until_called());
+        let now = Instant::now();
+        assert!(chain.poll_write().is_none());
+        assert!(chain.poll_read().is_none());
+        let walked = polls.load(Ordering::Relaxed);
+        assert!(walked > 0, "the first passes walk");
+        for _ in 0..5 {
+            assert!(chain.poll_write().is_none());
+            assert!(chain.poll_read().is_none());
+        }
+        assert_eq!(polls.load(Ordering::Relaxed), walked, "idle: no more passes");
+
+        // What a timeout queues is found by the next pass, as before.
+        chain.handle_timeout(now).unwrap();
+        let written = std::iter::from_fn(|| chain.poll_write()).count();
+        assert_eq!(written, 3, "one packet from each interceptor");
+        assert!(polls.load(Ordering::Relaxed) > walked);
+
+        // A packet handed in goes through as it did.
+        chain.handle_read(packet(now)).unwrap();
+        assert!(chain.poll_read().is_some());
+        assert!(chain.poll_read().is_none());
+        let walked = polls.load(Ordering::Relaxed);
+        assert!(chain.poll_read().is_none());
+        assert_eq!(polls.load(Ordering::Relaxed), walked);
+    }
+
+    #[test]
+    fn a_chain_with_an_interceptor_that_is_not_idle_until_called_walks_every_time() {
+        let (mut chain, polls) = chain([true, false, true]);
+        assert!(!chain.idle_until_called());
+        assert!(chain.poll_write().is_none());
+        let walked = polls.load(Ordering::Relaxed);
+        assert!(chain.poll_write().is_none());
+        assert!(polls.load(Ordering::Relaxed) > walked);
     }
 }

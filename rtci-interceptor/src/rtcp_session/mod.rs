@@ -3679,6 +3679,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
 }
 
 impl Interceptor for RtcpSessionInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     /// A stream this endpoint sends: its SSRC reports from now on, and its RTX and FEC SSRCs
     /// from their first packet. A stream unbound a moment ago and bound again with the same
     /// SSRC (a renegotiation) carries on: no BYE, and its counts are kept. A stream bound under

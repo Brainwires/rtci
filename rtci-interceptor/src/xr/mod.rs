@@ -946,6 +946,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for XrReportInterceptor {
 }
 
 impl Interceptor for XrReportInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     /// A remote stream is reported on when it negotiated at least one unilateral XR format
     /// (or the builder named some for every stream).
     fn bind_remote_stream(&mut self, info: &StreamInfo) {

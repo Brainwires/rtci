@@ -1569,6 +1569,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for CircuitBreakerInterceptor {
 }
 
 impl Interceptor for CircuitBreakerInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     /// The media SSRC and its repair flows are each a flow on the transport.
     fn bind_local_stream(&mut self, info: &StreamInfo) {
         for ssrc in flow_ssrcs(info) {

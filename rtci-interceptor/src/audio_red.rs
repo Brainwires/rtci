@@ -715,6 +715,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RedAudioInterceptor {
 }
 
 impl Interceptor for RedAudioInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     fn bind_local_stream(&mut self, info: &StreamInfo) {
         match self.red_mode(info) {
             Some((red_payload_type, on_loss)) => {

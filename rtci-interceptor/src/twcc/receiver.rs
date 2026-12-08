@@ -361,6 +361,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccReceiverInterceptor {
 }
 
 impl Interceptor for TwccReceiverInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         // One feedback mechanism per stream: a stream that negotiated RFC 8888 is reported by
         // the RFC 8888 recorder and not here as well.

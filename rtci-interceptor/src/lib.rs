@@ -559,6 +559,19 @@ pub trait Interceptor:
 
     /// unbind_remote_stream is called when the Stream is removed. It can be used to clean up any data related to that track.
     fn unbind_remote_stream(&mut self, info: &StreamInfo);
+
+    /// Whether everything `poll_read` and `poll_write` hand out was queued by a call into this
+    /// interceptor (`handle_read`, `handle_write`, `handle_timeout`, `close`, a stream bound or
+    /// unbound), so that once both return `None` they keep returning `None` until the next such
+    /// call. `false` by default: an interceptor whose output can appear from elsewhere (a
+    /// channel or a handle the application feeds) is polled on every pass.
+    ///
+    /// A chain whose interceptors all say `true` skips the pass over them that a `poll_read` or
+    /// `poll_write` would make while nothing has been handed to it since a pass that found
+    /// nothing: what it hands out, and when, is the same.
+    fn idle_until_called(&self) -> bool {
+        false
+    }
 }
 
 /// An interceptor whose concrete type has been erased.
@@ -582,6 +595,10 @@ impl<P: Interceptor + ?Sized> Interceptor for Box<P> {
 
     fn unbind_remote_stream(&mut self, info: &StreamInfo) {
         (**self).unbind_remote_stream(info)
+    }
+
+    fn idle_until_called(&self) -> bool {
+        (**self).idle_until_called()
     }
 }
 
@@ -610,5 +627,9 @@ impl<P: Interceptor + ?Sized> Interceptor for &mut P {
 
     fn unbind_remote_stream(&mut self, info: &StreamInfo) {
         (**self).unbind_remote_stream(info)
+    }
+
+    fn idle_until_called(&self) -> bool {
+        (**self).idle_until_called()
     }
 }

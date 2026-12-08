@@ -139,6 +139,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RemoteBitrateLimitInterceptor 
 }
 
 impl Interceptor for RemoteBitrateLimitInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     fn bind_local_stream(&mut self, _info: &StreamInfo) {}
     fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}

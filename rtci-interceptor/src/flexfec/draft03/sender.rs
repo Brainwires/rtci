@@ -604,6 +604,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFec03SendInterceptor {
 }
 
 impl Interceptor for FlexFec03SendInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     fn bind_local_stream(&mut self, info: &StreamInfo) {
         // The gate FEC-PRE-01 exists to open. Both halves or neither: an SSRC with no payload
         // type has nothing to mark its packets with, and a payload type with no SSRC has nowhere
