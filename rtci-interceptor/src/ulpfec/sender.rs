@@ -1596,11 +1596,16 @@ impl Interceptor for UlpfecSendInterceptor {
                 .into_control(msg.now),
             );
         }
+        // It goes on behind what came before it here (a target held for a packet and applied
+        // on its own above), and ahead of the target it made: handed back, the chain would put
+        // it ahead of both.
+        let (now, session) = (msg.now, msg.session);
+        self.read_queue.push_control(msg);
         if let Some(target) = announced {
             self.read_queue
-                .push_control(crate::ControlMsg::new(msg.now, target).with_session(msg.session));
+                .push_control(crate::ControlMsg::new(now, target).with_session(session));
         }
-        Some(msg)
+        None
     }
 
     fn poll_control(&mut self, leg: crate::Leg) -> Option<crate::ControlMsg> {
