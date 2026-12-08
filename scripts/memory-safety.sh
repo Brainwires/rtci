@@ -76,12 +76,14 @@ miri() {
                 'test(=codec::h264::interleaved_test::the_buffer_holds_the_deint_buf_cap_it_states)'
                 'test(=codec::h265::rfc7798_test::the_depacketization_buffer_is_bounded)'
                 'test(=codec::h265::rfc7798_test::the_multi_stream_receiver_is_bounded)'
-                # Past the 10-minute cut-off as well (job 147118191572, 590 of 593 passing): the
-                # SVC pattern tests that walk every scalability mode, and the VP9 payloader test,
-                # whose 32,768 payloads check the picture ID's wrap from 0x7FFF to 0. The other
-                # svc_pattern_test and vp9_test tests run the same code.
-                'test(=codec::svc::svc_pattern_test::every_mode_is_carried_by_the_dependency_descriptor)'
-                'test(=codec::svc::svc_pattern_test::the_indications_and_chains_of_every_mode_hold)'
+                # Past the 10-minute cut-off as well, different ones on different runners (jobs
+                # 147118191572 and 147162377253; 588 to 590 of 593 passing, no Undefined
+                # Behavior): the scalability-pattern module, whose tests walk every mode or switch
+                # layers over hundreds of pictures; the Dependency Descriptor mutation sweep; and
+                # the VP9 payloader test, whose 32,768 payloads check the picture ID's wrap. The
+                # descriptor's and VP9's other tests run the same parsers and writers.
+                'test(/^codec::svc::svc_pattern_test::/)'
+                'test(=codec::dependency_descriptor::dependency_descriptor_test::mutated_descriptors_never_panic_and_round_trip)'
                 'test(=codec::vp9::vp9_test::test_vp9_payloader_payload)'
             )
             run "${nextest[@]}" -p rtci-rtp --lib -E "not ($(IFS='|'; echo "${bounds[*]}"))"
