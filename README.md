@@ -1292,7 +1292,8 @@ This project follows [Semantic Versioning](https://semver.org/):
   `MockRuntime::deterministic` and `NackGeneratorBuilder::with_repeat_interval`, 0.6.9
   `with_require_post_quantum_key_exchange`, 0.6.10 `dtls::rustls_provider::require_post_quantum_key_exchange`,
   0.6.11 `rtci_stun::server` and `rtci::observability`, 0.6.12 `rtci::frame`, the TURN server and the
-  loss-based estimator). Each release's CHANGELOG
+  loss-based estimator, 0.6.13 `Interceptor::idle_until_called` and the pass hooks of the ICE agent, SRTP
+  context and data channel). Each release's CHANGELOG
   entry says which it is, and the SemVer Check job compares every published crate with the last tag.
 - **From `1.0.0`**: a patch (`x.y.Z`) is fixes only, a minor (`x.Y.0`) backwards-compatible additions or
   deprecations, a major (`X.0.0`) breaking changes.
