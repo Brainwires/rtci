@@ -43,7 +43,11 @@ miri() {
     local nextest=(cargo miri nextest run --profile miri --no-fail-fast --no-tests=fail)
     case "$1" in
         codecs)
-            run "${nextest[@]}" -p rtci-sdp --lib
+            # Not two of the input-limit tests: one parses past MAX_SDP_LINES (65,536 lines, a
+            # bound the library sets) and the other times parses of up to 100,000 sections to
+            # check the cost grows linearly, which Miri's timing cannot show. Both ran past the
+            # 10-minute cut-off (job 147095371659); the other limit tests run under Miri.
+            run "${nextest[@]}" -p rtci-sdp --lib -E 'not (test(=description::description_test::test_unmarshal_rejects_too_many_lines) | test(=description::description_test::test_unmarshal_scales_with_section_count))'
             run "${nextest[@]}" -p rtci-rtcp --lib
             # Not `ifaces`: the interface tables come from the operating system (ioctl,
             # getifaddrs, GetAdaptersAddresses), which Miri does not provide.
