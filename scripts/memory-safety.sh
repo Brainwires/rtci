@@ -53,7 +53,10 @@ miri() {
             run "${nextest[@]}" -p rtci-rtcp --lib
             # Not `ifaces`: the interface tables come from the operating system (ioctl,
             # getifaddrs, GetAdaptersAddresses), which Miri does not provide.
-            run "${nextest[@]}" -p rtci-shared --lib -E 'not test(/^ifaces::/)'
+            # Not `stream::stream_test::rfc4571_messages_survive_any_segmentation` either: it cuts
+            # each framed message at every boundary, combinatorial work past the 10-minute
+            # cut-off under Miri (job 147118191577); the stream module's other tests run.
+            run "${nextest[@]}" -p rtci-shared --lib -E 'not (test(/^ifaces::/) | test(=stream::stream_test::rfc4571_messages_survive_any_segmentation))'
             run "${nextest[@]}" -p rtci-media --lib
             ;;
         rtp)
