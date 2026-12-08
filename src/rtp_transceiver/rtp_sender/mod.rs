@@ -1068,9 +1068,20 @@ impl RTCRtpSender<'_> {
             .setting_engine
             .unnegotiated_header_extensions;
         let ssrc_per_clock_rate = self.peer_connection.setting_engine.ssrc_per_clock_rate;
-        let negotiated_header_extensions = self.peer_connection.rtp_transceivers[self.id.0]
-            .negotiated_header_extensions()
-            .to_vec();
+        // Only read when the sender's parameters are made again (`get_parameters` keeps them
+        // until something changes them): not copied for every packet.
+        let negotiated_header_extensions = {
+            let transceiver = &self.peer_connection.rtp_transceivers[self.id.0];
+            if transceiver
+                .sender()
+                .as_ref()
+                .is_some_and(|sender| sender.has_parameters())
+            {
+                Vec::new()
+            } else {
+                transceiver.negotiated_header_extensions().to_vec()
+            }
+        };
         let sender = self.peer_connection.rtp_transceivers[self.id.0]
             .sender_mut()
             .as_mut()
@@ -1264,13 +1275,16 @@ impl RTCRtpSender<'_> {
                         crate::peer_connection::configuration::media_engine::MIME_TYPE_AV1,
                     )
                 });
-            let restrictions = sender
+            let (max_pps, max_fps) = sender
                 .send_encodings()
                 .iter()
                 .find(|e| e.rtp_coding_parameters.ssrc == Some(packet.header.ssrc))
-                .map(|e| e.rtp_coding_parameters.rid_restrictions.clone())
+                .map(|e| {
+                    let restrictions = &e.rtp_coding_parameters.rid_restrictions;
+                    (restrictions.max_pps, restrictions.max_fps)
+                })
                 .unwrap_or_default();
-            let pps_fps = restrictions.max_pps.filter(|_| !av1).and_then(|pps| {
+            let pps_fps = max_pps.filter(|_| !av1).and_then(|pps| {
                 let (width, height) = sender
                     .frame_size(packet.header.ssrc)
                     .map(|(w, h)| (u32::from(w), u32::from(h)))
@@ -1278,14 +1292,10 @@ impl RTCRtpSender<'_> {
                 let pixels = f64::from(width) * f64::from(height);
                 (pixels > 0.0).then(|| pps as f64 / pixels)
             });
-            let max_framerate = [
-                max_framerate,
-                restrictions.max_fps.map(|fps| fps as f64),
-                pps_fps,
-            ]
-            .into_iter()
-            .flatten()
-            .reduce(f64::min);
+            let max_framerate = [max_framerate, max_fps.map(|fps| fps as f64), pps_fps]
+                .into_iter()
+                .flatten()
+                .reduce(f64::min);
             if !sender.admit_under_max_framerate(
                 packet.header.ssrc,
                 packet.header.timestamp,
@@ -1338,24 +1348,6 @@ impl RTCRtpSender<'_> {
             );
             return Ok(());
         }
-        // The payload types of comfort noise (13, and any the application registered) and of
-        // telephone events: formats that ride an audio stream and are not media.
-        let auxiliary_payload_types: Vec<u8> = std::iter::once(13)
-            .chain(
-                media_engine
-                    .audio_codecs
-                    .iter()
-                    .filter(|codec| {
-                        let mime_type = &codec.rtp_codec.mime_type;
-                        mime_type.eq_ignore_ascii_case(
-                            crate::peer_connection::configuration::media_engine::MIME_TYPE_CN,
-                        ) || mime_type.eq_ignore_ascii_case(
-                            crate::peer_connection::configuration::media_engine::MIME_TYPE_TELEPHONE_EVENT,
-                        )
-                    })
-                    .map(|codec| codec.payload_type),
-            )
-            .collect();
         let mixed = sender.extmap_allow_mixed();
         let two_byte_stream = sender.is_two_byte_stream(packet.header.ssrc);
         let kind = sender.kind();
@@ -1399,6 +1391,24 @@ impl RTCRtpSender<'_> {
             // negotiate is not media: rewritten to the media payload type, its noise
             // parameters or event would be decoded as audio (RFC 3389 section 5.1, RFC 4733
             // section 2.1: each is sent only when its format was negotiated). It is dropped.
+            // The payload types of comfort noise (13, and any the application registered) and of
+            // telephone events: formats that ride an audio stream and are not media.
+            let auxiliary_payload_types: Vec<u8> = std::iter::once(13)
+                .chain(
+                    media_engine
+                        .audio_codecs
+                        .iter()
+                        .filter(|codec| {
+                            let mime_type = &codec.rtp_codec.mime_type;
+                            mime_type.eq_ignore_ascii_case(
+                                crate::peer_connection::configuration::media_engine::MIME_TYPE_CN,
+                            ) || mime_type.eq_ignore_ascii_case(
+                                crate::peer_connection::configuration::media_engine::MIME_TYPE_TELEPHONE_EVENT,
+                            )
+                        })
+                        .map(|codec| codec.payload_type),
+                )
+                .collect();
             let pt = packet.header.payload_type;
             if auxiliary_payload_types.contains(&pt) {
                 trace!(

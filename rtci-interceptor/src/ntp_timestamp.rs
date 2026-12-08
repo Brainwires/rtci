@@ -255,6 +255,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NtpTimestampInterceptor {
 }
 
 impl Interceptor for NtpTimestampInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     fn bind_local_stream(&mut self, info: &StreamInfo) {
         let id = |uri: &str| {
             info.rtp_header_extensions

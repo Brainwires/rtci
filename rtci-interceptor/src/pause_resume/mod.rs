@@ -1410,6 +1410,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PauseResumeInterceptor {
 }
 
 impl Interceptor for PauseResumeInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         if let Some(capability) = negotiated_pause(info) {
             self.receivers

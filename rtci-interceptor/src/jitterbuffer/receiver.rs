@@ -374,6 +374,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for JitterBufferInterceptor {
 }
 
 impl Interceptor for JitterBufferInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         // Keyed by SSRC, unlike upstream, whose single buffer interleaves every remote stream
         // into one sequence-number ordering.

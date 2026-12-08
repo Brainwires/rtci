@@ -331,6 +331,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TstnResponderInterceptor {
 }
 
 impl Interceptor for TstnResponderInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
 
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}

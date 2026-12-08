@@ -1511,12 +1511,14 @@ impl MediaEngine {
         &self,
         extension: RTCRtpHeaderExtensionCapability,
     ) -> (u16, bool, bool) {
-        if self.negotiated_header_extensions.is_empty() {
-            return (0, false, false);
-        }
+        self.header_extension_id(&extension.uri)
+    }
 
+    /// [`Self::get_header_extension_id`] of the extension `uri`, without a capability to
+    /// build: for what looks one up per packet.
+    pub(crate) fn header_extension_id(&self, uri: &str) -> (u16, bool, bool) {
         for (id, h) in &self.negotiated_header_extensions {
-            if extension.uri == h.uri {
+            if uri == h.uri {
                 return (*id, h.is_audio, h.is_video);
             }
         }
@@ -1720,54 +1722,65 @@ impl MediaEngine {
         self.negotiate_multi_codecs
     }
 
-    pub(crate) fn get_codec_by_payload(
+    /// The codec `payload_type` names, by reference: [`Self::get_codec_by_payload`] without
+    /// the copy, for what reads it per packet.
+    pub(crate) fn codec_by_payload(
         &self,
         payload_type: PayloadType,
-    ) -> Result<(RTCRtpCodecParameters, RtpCodecKind)> {
+    ) -> Option<(&RTCRtpCodecParameters, RtpCodecKind)> {
         if self.negotiated_video {
             for codec in &self.negotiated_video_codecs {
                 if codec.payload_type == payload_type {
-                    return Ok((codec.clone(), RtpCodecKind::Video));
+                    return Some((codec, RtpCodecKind::Video));
                 }
             }
         }
         if self.negotiated_audio {
             for codec in &self.negotiated_audio_codecs {
                 if codec.payload_type == payload_type {
-                    return Ok((codec.clone(), RtpCodecKind::Audio));
+                    return Some((codec, RtpCodecKind::Audio));
                 }
             }
         }
         if self.negotiated_application {
             for codec in &self.negotiated_application_codecs {
                 if codec.payload_type == payload_type {
-                    return Ok((codec.clone(), RtpCodecKind::Application));
+                    return Some((codec, RtpCodecKind::Application));
                 }
             }
         }
         if !self.negotiated_video {
             for codec in &self.video_codecs {
                 if codec.payload_type == payload_type {
-                    return Ok((codec.clone(), RtpCodecKind::Video));
+                    return Some((codec, RtpCodecKind::Video));
                 }
             }
         }
         if !self.negotiated_audio {
             for codec in &self.audio_codecs {
                 if codec.payload_type == payload_type {
-                    return Ok((codec.clone(), RtpCodecKind::Audio));
+                    return Some((codec, RtpCodecKind::Audio));
                 }
             }
         }
         if !self.negotiated_application {
             for codec in &self.application_codecs {
                 if codec.payload_type == payload_type {
-                    return Ok((codec.clone(), RtpCodecKind::Application));
+                    return Some((codec, RtpCodecKind::Application));
                 }
             }
         }
 
-        Err(Error::ErrCodecNotFound)
+        None
+    }
+
+    pub(crate) fn get_codec_by_payload(
+        &self,
+        payload_type: PayloadType,
+    ) -> Result<(RTCRtpCodecParameters, RtpCodecKind)> {
+        self.codec_by_payload(payload_type)
+            .map(|(codec, kind)| (codec.clone(), kind))
+            .ok_or(Error::ErrCodecNotFound)
     }
 
     /// Look up a codec and enable if it exists

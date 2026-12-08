@@ -2314,6 +2314,11 @@ impl PacerInterceptor {
 }
 
 impl Interceptor for PacerInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     /// Audio streams (and their repair flows) are not queued behind others. The repair flows of
     /// the other streams are remembered: a discard on one asks for no key frame.
     fn bind_local_stream(&mut self, info: &StreamInfo) {

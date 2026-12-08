@@ -418,6 +418,11 @@ fn abs_send_time_id(info: &StreamInfo) -> Option<u8> {
 }
 
 impl Interceptor for RembGeneratorInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         if !wants_remb(info) {
             self.streams.remove(&info.ssrc);
@@ -546,6 +551,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for AbsSendTimeInterceptor {
 }
 
 impl Interceptor for AbsSendTimeInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
 
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
