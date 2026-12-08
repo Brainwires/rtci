@@ -494,7 +494,6 @@ legacy::legacy_stage!(
     FlexFec03SendInterceptor,
     RtcpSessionInterceptor,
     NackGeneratorInterceptor,
-    NackResponderInterceptor,
     SenderReportInterceptor,
     ReceiverReportInterceptor,
     IntervalPliInterceptor,

@@ -622,7 +622,7 @@ fn with_keep_a_collapse_pauses_the_source_and_delivers_the_queue() {
 #[test]
 fn after_a_flush_the_responder_repairs_only_what_was_written_since() {
     let epoch = Instant::now();
-    let mut responder = NackResponderBuilder::new().build();
+    let mut responder = rtci_interceptor::compat::Solo::new(NackResponderBuilder::new().build());
     responder.bind_local_stream(&stream_info());
     for sequence_number in 1..=5u16 {
         responder
@@ -646,7 +646,10 @@ fn after_a_flush_the_responder_repairs_only_what_was_written_since() {
                 .collect(),
         })])),
     };
-    let repaired = |responder: &mut rtci_interceptor::NackResponderInterceptor, now: Instant| {
+    let repaired = |responder: &mut rtci_interceptor::compat::Solo<
+        rtci_interceptor::NackResponderInterceptor,
+    >,
+                    now: Instant| {
         responder.handle_timeout(now).unwrap();
         let mut repaired = Vec::new();
         while let Some(packet) = responder.poll_write() {

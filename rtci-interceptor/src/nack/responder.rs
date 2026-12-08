@@ -3,12 +3,13 @@
 use super::send_buffer::SendBuffer;
 use super::stream_supports_nack;
 use crate::cc::probe::{ProbeRequest, ProbeUnsent};
-use crate::legacy::LegacyInterceptor as Interceptor;
+use crate::control::Out;
 use crate::stream_info::StreamInfo;
-use crate::{AttributedPacket, Packet, PacketFlags, TaggedPacket, TargetBitrateChanged};
-use sansio::Protocol;
+use crate::{
+    AttributedPacket, Context, ControlPass, Interceptor, Interest, Leg, Packet, PacketFlags, Pass,
+    RtcpCompound, RtpPacket, TaggedPacket, TargetBitrateChanged,
+};
 use shared::TransportContext;
-use shared::error::Error;
 use shared::marshal::MarshalSize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -2917,15 +2918,10 @@ fn padding_packet(
     packet
 }
 
-impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
-    type Rout = TaggedPacket;
-    type Wout = TaggedPacket;
-    type Eout = ();
-    type Error = Error;
-    type Time = Instant;
-
-    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        let now = msg.now;
+impl NackResponderInterceptor {
+    /// A packet read at `now` (with its RTCP, `rtcp`): a target read right ahead of it is
+    /// applied with it; NACKs and key-frame requests in it are answered.
+    fn on_read(&mut self, now: Instant, rtcp: Option<&[Box<dyn rtcp::Packet>]>) {
         // A target read right ahead of this packet is applied with it.
         let pending = self.pending_target.take();
         let announced_before = pending
@@ -2934,7 +2930,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
 
         // What RFC 8888 feedback reports on the RTX streams: read here, where the sequence
         // number each RTX packet was given is known.
-        if let Packet::Rtcp(ref rtcp_packets) = msg.message.packet {
+        if let Some(rtcp_packets) = rtcp {
             let report = self.ccfb_report(rtcp_packets);
             if !report.received.is_empty() || !report.lost.is_empty() {
                 self.repairs_reported(now, &report);
@@ -2943,7 +2939,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
         }
 
         // Process NACK packets
-        if let Packet::Rtcp(ref rtcp_packets) = msg.message.packet {
+        if let Some(rtcp_packets) = rtcp {
             for rtcp_packet in rtcp_packets {
                 if let Some(nack) = rtcp_packet
                     .as_any()
@@ -2985,39 +2981,31 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
             }
             None => self.after_read(now, announced_before, None),
         }
-        self.read_queue.push_back(msg);
-
-        Ok(())
     }
 
-    fn poll_read(&mut self) -> Option<Self::Rout> {
+    /// An RTP packet written: buffered against a NACK, counted against the target.
+    fn on_write(&mut self, packet: &mut RtpPacket) {
         self.flush_pending_target();
-        self.read_queue.pop_front()
-    }
-
-    fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.flush_pending_target();
+        let now = packet.now;
+        let retransmission = packet.meta.flags.contains(PacketFlags::RETRANSMISSION);
         // A packet of a FlexFEC repair stream this responder retransmits on (the encoder's
         // repair packets): numbered in the one sequence space the retransmissions share.
-        if let Packet::Rtp(packet) = &mut msg.message.packet
-            && let Some(repair) = self.flexfec_repair.get_mut(&packet.header.ssrc)
-        {
-            packet.header.sequence_number =
-                repair.take(Some(packet.header.sequence_number), packet.header.ssrc);
-            repair.last = Some((msg.now, packet.header.timestamp));
+        if let Some(repair) = self.flexfec_repair.get_mut(&packet.rtp.header.ssrc) {
+            packet.rtp.header.sequence_number = repair.take(
+                Some(packet.rtp.header.sequence_number),
+                packet.rtp.header.ssrc,
+            );
+            repair.last = Some((now, packet.rtp.header.timestamp));
         }
+        let rtp_packet = &packet.rtp;
         // Every original packet counts against the target (RFC 4588 section 7), whether or
         // not its stream is repaired.
-        if let Packet::Rtp(ref rtp_packet) = msg.message.packet
-            && !msg.message.has_flags(PacketFlags::RETRANSMISSION)
-        {
-            self.originals.expire(msg.now);
-            self.originals.add(msg.now, rtp_packet.marshal_size());
+        if !retransmission {
+            self.originals.expire(now);
+            self.originals.add(now, rtp_packet.marshal_size());
         }
         // Buffer outgoing RTP packets
-        if let Packet::Rtp(ref rtp_packet) = msg.message.packet
-            && let Some(stream) = self.streams.get_mut(&rtp_packet.header.ssrc)
-        {
+        if let Some(stream) = self.streams.get_mut(&rtp_packet.header.ssrc) {
             for id in [stream.mid_extension_id, stream.rid_extension_id]
                 .into_iter()
                 .flatten()
@@ -3034,45 +3022,28 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
                 }
             }
             stream.send_buffer.add(rtp_packet.clone());
-            stream.last_sent = Some((rtp_packet.header.sequence_number, msg.now));
+            stream.last_sent = Some((rtp_packet.header.sequence_number, now));
             stream.written += 1;
             let slot = usize::from(rtp_packet.header.sequence_number) % stream.sent_at.len();
             if let Some((held, _, serial)) = stream.sent_at[slot] {
                 // What is remembered of that packet's repair no longer has a packet.
                 stream.repairs.written_over(held, serial);
             }
-            stream.sent_at[slot] =
-                Some((rtp_packet.header.sequence_number, msg.now, stream.written));
+            stream.sent_at[slot] = Some((rtp_packet.header.sequence_number, now, stream.written));
             stream.retransmit_budget =
                 (stream.retransmit_budget + 1).min(stream.retransmit_budget_max);
         }
-        if matches!(msg.message.packet, Packet::Rtp(_)) {
-            self.release_at = None;
-            if !self.pending.is_empty() {
-                // The budget may have room again.
-                self.release(msg.now);
-            }
-            if !self.pending.is_empty() || self.announced_reserve > 0.0 {
-                self.announce_reserve(msg.now, true);
-            }
+        self.release_at = None;
+        if !self.pending.is_empty() {
+            // The budget may have room again.
+            self.release(now);
         }
-
-        self.write_queue.push_back(msg);
-
-        Ok(())
+        if !self.pending.is_empty() || self.announced_reserve > 0.0 {
+            self.announce_reserve(now, true);
+        }
     }
 
-    fn poll_write(&mut self) -> Option<TaggedPacket> {
-        self.flush_pending_target();
-        // First drain retransmitted packets
-        let packet = self.write_queue.pop_front()?;
-        if packet.message.has_flags(PacketFlags::RETRANSMISSION) {
-            self.retransmissions_queued = self.retransmissions_queued.saturating_sub(1);
-        }
-        Some(packet)
-    }
-
-    fn handle_timeout(&mut self, now: Instant) -> Result<(), Self::Error> {
+    fn on_timeout(&mut self, now: Instant) {
         self.flush_pending_target();
         // What is remembered of retransmissions ends by this clock, with or without a
         // request or a report to end it.
@@ -3086,7 +3057,68 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
             self.release(now);
             self.announce_reserve(now, true);
         }
-        Ok(())
+    }
+
+    /// Hands on what the call made, in the order made. What was made for the leg of the item
+    /// visited goes ahead of it when `ahead` (it was queued before it, as a target read right
+    /// ahead of a packet and lowered with it); everything else behind it.
+    fn hand_on(&mut self, visiting: Option<Leg>, ahead: bool, cx: &mut Context<'_>) {
+        for leg in [Leg::Read, Leg::Write] {
+            let ahead = ahead && visiting == Some(leg);
+            loop {
+                let out = match leg {
+                    Leg::Read => self.read_queue.pop(),
+                    Leg::Write => self.write_queue.pop(),
+                };
+                match out {
+                    None => break,
+                    Some(Out::Control(msg)) if ahead => cx.emit_control_ahead(leg, msg),
+                    Some(Out::Control(msg)) => cx.emit_control(leg, msg),
+                    Some(Out::Packet(packet)) => {
+                        if packet.message.has_flags(PacketFlags::RETRANSMISSION) {
+                            self.retransmissions_queued =
+                                self.retransmissions_queued.saturating_sub(1);
+                        }
+                        cx.emit_tagged(leg, packet, ahead);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Interceptor for NackResponderInterceptor {
+    /// Both legs' RTP (a target read right ahead of an inbound packet is applied with it; an
+    /// outbound one is buffered), inbound RTCP (the NACKs) and the control messages; outbound
+    /// RTCP passes it without a call.
+    fn interest(&self) -> Interest {
+        Interest::RTP | Interest::READ_RTCP | Interest::CONTROL
+    }
+
+    fn read_rtp(&mut self, packet: Pass<'_, RtpPacket>, cx: &mut Context<'_>) {
+        self.on_read(packet.now, None);
+        self.hand_on(Some(Leg::Read), true, cx);
+    }
+
+    /// What was made reading it (the target held for it, a lowered target, a key-frame request
+    /// given up on) goes on right ahead of the packet; the retransmissions it asks for go down
+    /// the write leg.
+    fn read_rtcp(&mut self, packet: Pass<'_, RtcpCompound>, cx: &mut Context<'_>) {
+        self.on_read(packet.now, Some(&packet.packets));
+        self.hand_on(Some(Leg::Read), true, cx);
+    }
+
+    /// Retransmissions the write let go (the budget had room again) leave ahead of it, as
+    /// they were queued ahead of it.
+    fn write_rtp(&mut self, mut packet: Pass<'_, RtpPacket>, cx: &mut Context<'_>) {
+        self.on_write(&mut packet);
+        self.hand_on(Some(Leg::Write), true, cx);
+    }
+
+    fn handle_timeout(&mut self, now: Instant, cx: &mut Context<'_>) {
+        self.flush_pending_target();
+        self.on_timeout(now);
+        self.hand_on(None, false, cx);
     }
 
     /// Due at once while packets wait in the write queue. A retransmission or a probe cluster's
@@ -3102,17 +3134,14 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
     /// the instant the limit next has room for it ([`Self::next_release`]), never earlier (a
     /// driver woken at once would spin), and the same for a waiting request running out and
     /// the reserve falling back to zero.
-    fn poll_timeout(&mut self) -> Option<Self::Time> {
-        self.flush_pending_target();
-        let queued = self.write_queue.packets().next().map(|packet| packet.now);
-        queued.into_iter().chain(self.next_release()).min()
+    fn poll_timeout(&mut self) -> Option<Instant> {
+        self.next_release()
     }
-}
 
-impl Interceptor for NackResponderInterceptor {
-    /// Its output is queued by the calls into it.
-    fn idle_until_called(&self) -> bool {
-        true
+    /// A target held for the packet right behind it that did not come: applied on its own.
+    fn external_input(&mut self, cx: &mut Context<'_>) {
+        self.flush_pending_target();
+        self.hand_on(None, false, cx);
     }
 
     fn bind_local_stream(&mut self, info: &StreamInfo) {
@@ -3191,32 +3220,31 @@ impl Interceptor for NackResponderInterceptor {
     /// the application is told is lowered by the reserve as it is after the NACK (as when the
     /// target rode on the packet). Anything else handed in or asked for first applies it on its
     /// own.
-    fn handle_control(
-        &mut self,
-        leg: crate::Leg,
-        msg: crate::ControlMsg,
-    ) -> Option<crate::ControlMsg> {
+    /// A target read is held and applied with the packet right behind it (as when it rode on
+    /// that packet: the NACKs in the feedback are answered under the new target), or on its
+    /// own once the chain's work is done; what else is read goes on behind what it made. On the
+    /// write leg, a setting of the responder's, taken here or handed on.
+    fn control(&mut self, leg: Leg, msg: ControlPass<'_>, cx: &mut Context<'_>) {
         self.flush_pending_target();
         match leg {
-            crate::Leg::Read => {
+            Leg::Read => {
                 let announced_before = self.announced_reserve;
                 if self.read_control(&msg) {
-                    self.pending_target = Some((msg, announced_before));
+                    self.pending_target = Some((msg.take(), announced_before));
+                    cx.defer();
                 } else {
                     self.after_read(msg.now, announced_before, None);
-                    self.read_queue.push_control(msg);
                 }
-                None
+                // A target held before goes on ahead of this message, and what this one made
+                // too: it was queued before it.
+                self.hand_on(Some(Leg::Read), true, cx);
             }
-            crate::Leg::Write => self.write_control(&msg).then_some(msg),
-        }
-    }
-
-    fn poll_control(&mut self, leg: crate::Leg) -> Option<crate::ControlMsg> {
-        self.flush_pending_target();
-        match leg {
-            crate::Leg::Read => self.read_queue.pop_control(),
-            crate::Leg::Write => self.write_queue.pop_control(),
+            Leg::Write => {
+                if !self.write_control(&msg) {
+                    msg.discard();
+                }
+                self.hand_on(Some(Leg::Write), false, cx);
+            }
         }
     }
 }
@@ -3224,10 +3252,12 @@ impl Interceptor for NackResponderInterceptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain::Solo;
     use crate::stream_info::RTCPFeedback;
     use rtcp::transport_feedbacks::transport_layer_nack::{
         TransportLayerNack, nack_pairs_from_sequence_numbers,
     };
+    use sansio::Protocol;
 
     const SSRC: u32 = 0x1234;
     const RTX_SSRC: u32 = 0x5678;
@@ -3245,11 +3275,13 @@ mod tests {
         assert_eq!(value_size(&responder.streams), std::mem::size_of::<usize>());
     }
 
-    fn responder() -> NackResponderInterceptor {
-        let mut responder = NackResponderBuilder::new()
-            .with_size(SIZE)
-            .with_rate_limit(RetransmissionRateLimit::Unlimited)
-            .build();
+    fn responder() -> Solo<NackResponderInterceptor> {
+        let mut responder = Solo::new(
+            NackResponderBuilder::new()
+                .with_size(SIZE)
+                .with_rate_limit(RetransmissionRateLimit::Unlimited)
+                .build(),
+        );
         responder.bind_local_stream(&StreamInfo {
             ssrc: SSRC,
             ssrc_rtx: Some(RTX_SSRC),
@@ -3265,7 +3297,7 @@ mod tests {
     }
 
     /// Takes everything the responder hands on, on both legs.
-    fn drain(responder: &mut NackResponderInterceptor) {
+    fn drain(responder: &mut Solo<NackResponderInterceptor>) {
         for leg in [crate::Leg::Write, crate::Leg::Read] {
             loop {
                 let packet = match leg {
@@ -3287,7 +3319,11 @@ mod tests {
         }
     }
 
-    fn original(responder: &mut NackResponderInterceptor, now: Instant, sequence_number: u16) {
+    fn original(
+        responder: &mut Solo<NackResponderInterceptor>,
+        now: Instant,
+        sequence_number: u16,
+    ) {
         let packet = rtp::Packet {
             header: rtp::header::Header {
                 version: 2,
@@ -3409,11 +3445,13 @@ mod tests {
     }
 
     /// A responder with a send buffer of `size` places, retransmitting without a rate limit.
-    fn responder_of(size: u16) -> NackResponderInterceptor {
-        let mut responder = NackResponderBuilder::new()
-            .with_size(size)
-            .with_rate_limit(RetransmissionRateLimit::Unlimited)
-            .build();
+    fn responder_of(size: u16) -> Solo<NackResponderInterceptor> {
+        let mut responder = Solo::new(
+            NackResponderBuilder::new()
+                .with_size(size)
+                .with_rate_limit(RetransmissionRateLimit::Unlimited)
+                .build(),
+        );
         responder.bind_local_stream(&StreamInfo {
             ssrc: SSRC,
             ssrc_rtx: Some(RTX_SSRC),

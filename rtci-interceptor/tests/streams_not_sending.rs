@@ -183,7 +183,8 @@ fn nack(media_ssrc: u32, packet_id: u16) -> TaggedPacket {
 fn the_nack_responder_repairs_and_pads_nothing_of_a_stream_that_may_not_send() {
     let start = Instant::now();
     let make = || {
-        let mut responder = NackResponderBuilder::new().build();
+        let mut responder =
+            rtci_interceptor::compat::Solo::new(NackResponderBuilder::new().build());
         responder.bind_local_stream(&stream_info(VIDEO, Some(RTX)));
         for seq in 0..5 {
             responder.handle_write(media(start, VIDEO, seq)).unwrap();

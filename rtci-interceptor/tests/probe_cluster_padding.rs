@@ -262,7 +262,8 @@ fn padding_outside_a_cluster_is_sent_when_budget_is_spare() {
 fn the_responder_makes_the_padding_the_pacer_asks_for() {
     let epoch = Instant::now();
     let padding_made = |fill: Option<usize>| {
-        let mut responder = NackResponderBuilder::new().build();
+        let mut responder =
+            rtci_interceptor::compat::Solo::new(NackResponderBuilder::new().build());
         responder.bind_local_stream(&stream_info());
         responder.handle_write(media(epoch, 1)).unwrap();
         while responder.poll_write().is_some() {}
@@ -291,7 +292,8 @@ fn the_responder_makes_the_padding_the_pacer_asks_for() {
     assert_eq!(0, padding_made(Some(0)));
     // A word about another cluster is not this one's.
     let other = {
-        let mut responder = NackResponderBuilder::new().build();
+        let mut responder =
+            rtci_interceptor::compat::Solo::new(NackResponderBuilder::new().build());
         responder.bind_local_stream(&stream_info());
         responder.handle_write(media(epoch, 1)).unwrap();
         while responder.poll_write().is_some() {}
@@ -318,7 +320,7 @@ fn the_responder_makes_the_padding_the_pacer_asks_for() {
 fn a_probe_on_the_rtx_stream_is_padded_as_any_rtp_packet() {
     use shared::marshal::{Marshal, MarshalSize, Unmarshal};
     let epoch = Instant::now();
-    let mut responder = NackResponderBuilder::new().build();
+    let mut responder = rtci_interceptor::compat::Solo::new(NackResponderBuilder::new().build());
     responder.bind_local_stream(&stream_info());
     responder.handle_write(media(epoch, 1)).unwrap();
     while responder.poll_write().is_some() {}
@@ -364,9 +366,11 @@ fn a_probe_on_the_rtx_stream_is_padded_as_any_rtp_packet() {
 fn without_probe_padding_no_cluster_is_filled_with_padding() {
     let epoch = Instant::now();
     let padding_made = |probe_padding: bool, fill: Option<usize>| {
-        let mut responder = NackResponderBuilder::new()
-            .with_probe_padding(probe_padding)
-            .build();
+        let mut responder = rtci_interceptor::compat::Solo::new(
+            NackResponderBuilder::new()
+                .with_probe_padding(probe_padding)
+                .build(),
+        );
         responder.bind_local_stream(&stream_info());
         responder.handle_write(media(epoch, 1)).unwrap();
         while responder.poll_write().is_some() {}
