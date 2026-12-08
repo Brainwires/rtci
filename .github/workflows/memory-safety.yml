@@ -51,7 +51,7 @@ jobs:
       - id: pick
         uses: Brainwires/.github/actions/pick-runners@7475d2c4523faa74d428c3607a8fe195c1f782ac # pick-runners
         with:
-          jobs: miri_codecs=linux-x64 miri_rtp=linux-x64 miri_chunks=linux-x64 asan=linux-x64 tsan=linux-x64
+          jobs: miri_codecs=linux-x64 miri_rtp=linux-x64 miri_chunks=linux-x64 miri_media=linux-x64 asan=linux-x64 tsan=linux-x64
           vars: ${{ toJSON(vars) }}
           runner-token: ${{ secrets.RUNNER_STATUS_TOKEN }}
 
@@ -71,6 +71,7 @@ jobs:
           - { group: codecs, key: miri_codecs, timeout: 60 }
           - { group: rtp, key: miri_rtp, timeout: 60 }
           - { group: chunks, key: miri_chunks, timeout: 20 }
+          - { group: media, key: miri_media, timeout: 40 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable

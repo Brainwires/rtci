@@ -57,7 +57,13 @@ miri() {
             # each framed message at every boundary, combinatorial work past the 10-minute
             # cut-off under Miri (job 147118191577); the stream module's other tests run.
             run "${nextest[@]}" -p rtci-shared --lib -E 'not (test(/^ifaces::/) | test(=stream::stream_test::rfc4571_messages_survive_any_segmentation))'
-            run "${nextest[@]}" -p rtci-media --lib
+            ;;
+        media)
+            # Its own job: rtci-media alone ran 37 minutes in the codecs group (job on
+            # 47962872756). Not the sample builder's tests: they push sequence numbers through
+            # long windows and the 16-bit wrap, five of them past the 10-minute cut-off under
+            # Miri. rtci-media forbids unsafe code; its other modules run under Miri.
+            run "${nextest[@]}" -p rtci-media --lib -E 'not test(/^io::sample_builder::/)'
             ;;
         rtp)
             # Not the four tests of the reordering buffers' bounds: they fill a buffer to a
