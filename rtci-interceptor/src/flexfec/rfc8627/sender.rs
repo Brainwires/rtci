@@ -735,7 +735,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFecSendInterceptor {
                 self.retransmit(msg.now, media_ssrc, sequence_numbers);
             }
         }
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         Ok(())
     }
 
@@ -764,17 +764,17 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFecSendInterceptor {
         if self.wire.is_some() {
             // The packets are protected as they leave, from the tap: here they only pass.
             self.protect_wire_images();
-            self.write_queue.push_back(msg);
+            crate::enqueue(&mut self.write_queue, msg);
             return Ok(());
         }
 
         let Packet::Rtp(rtp_packet) = &msg.message.packet else {
-            self.write_queue.push_back(msg);
+            crate::enqueue(&mut self.write_queue, msg);
             return Ok(());
         };
         if msg.message.has(&Attribute::Retransmission) {
             // Protected when it was first sent (see `protect_wire_images`).
-            self.write_queue.push_back(msg);
+            crate::enqueue(&mut self.write_queue, msg);
             return Ok(());
         }
         let rtp_packet = rtp_packet.clone();
@@ -783,7 +783,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFecSendInterceptor {
 
         // The source packet goes out first, as it was handed over; the repair packets protect
         // what has already left.
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         self.protect(now, transport, &rtp_packet);
         Ok(())
     }

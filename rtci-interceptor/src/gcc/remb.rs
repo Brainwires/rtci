@@ -372,7 +372,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RembGeneratorInterceptor {
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         self.record(&msg);
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         Ok(())
     }
 
@@ -381,7 +381,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RembGeneratorInterceptor {
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 
@@ -499,7 +499,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for AbsSendTimeInterceptor {
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         Ok(())
     }
 
@@ -535,7 +535,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for AbsSendTimeInterceptor {
                 .header
                 .set_extension_upgrading(id, bytes::Bytes::copy_from_slice(&stamp));
         }
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 

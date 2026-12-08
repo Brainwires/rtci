@@ -22,6 +22,7 @@
 //! further along and the peer connection route it to that session's transport. With one
 //! session (every section bundled) the wrapper holds one instance and changes nothing.
 
+use crate::enqueue;
 use crate::stream_info::StreamInfo;
 use crate::{Attribute, AttributedPacket, Interceptor, Packet, TaggedPacket};
 use sansio::Protocol;
@@ -135,16 +136,6 @@ fn rtcp_sender_ssrc(packet: &dyn rtcp::Packet) -> Option<u32> {
             any.downcast_ref::<rtcp::sender_report::SenderReport>()
                 .map(|sr| sr.ssrc)
         })
-}
-
-/// Queues `packet`. An empty queue's first place is made alone: a queue grows from nothing to
-/// four places (about 900 bytes of packets), and most of these hold one packet at a time, so
-/// a queue that only ever saw control messages keeps one place instead of four.
-fn enqueue(queue: &mut VecDeque<TaggedPacket>, packet: TaggedPacket) {
-    if queue.capacity() == 0 {
-        queue.reserve_exact(1);
-    }
-    queue.push_back(packet);
 }
 
 /// A broadcast control message kept for a session that starts later. A control message is an

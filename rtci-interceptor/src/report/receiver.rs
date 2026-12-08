@@ -232,7 +232,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for ReceiverReportInterceptor {
             }
         }
 
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
 
         Ok(())
     }
@@ -242,7 +242,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for ReceiverReportInterceptor {
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 

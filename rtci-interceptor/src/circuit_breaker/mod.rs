@@ -1531,7 +1531,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for CircuitBreakerInterceptor {
             let packets: Vec<_> = packets.to_vec();
             self.on_rtcp(msg.now, &packets);
         }
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         Ok(())
     }
 
@@ -1581,7 +1581,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for CircuitBreakerInterceptor {
                 }
             }
         }
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 

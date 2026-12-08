@@ -394,7 +394,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyFrameRequestInterceptor {
         {
             msg.message.attributes.push(Attribute::DeliverToApplication);
         }
-        self.reads.push_back(msg);
+        crate::enqueue(&mut self.reads, msg);
         Ok(())
     }
 
@@ -403,7 +403,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyFrameRequestInterceptor {
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.writes.push_back(msg);
+        crate::enqueue(&mut self.writes, msg);
         Ok(())
     }
 

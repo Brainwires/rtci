@@ -224,6 +224,17 @@
 
 use std::time::Instant;
 
+/// Queues `item` on an interceptor's queue. An empty queue's first place is made alone: the
+/// chain hands an interceptor one packet at a time, and a queue growing from nothing takes four
+/// places (about 900 bytes of packets), which every queue a control message passed through
+/// would then keep for the life of the connection. A queue that holds more grows as before.
+pub(crate) fn enqueue<T>(queue: &mut std::collections::VecDeque<T>, item: T) {
+    if queue.capacity() == 0 {
+        queue.reserve_exact(1);
+    }
+    queue.push_back(item);
+}
+
 pub(crate) mod chain;
 pub(crate) mod noop;
 pub(crate) mod pass_through;
@@ -634,5 +645,32 @@ impl<P: Interceptor + ?Sized> Interceptor for &mut P {
 
     fn idle_until_called(&self) -> bool {
         (**self).idle_until_called()
+    }
+}
+
+#[cfg(test)]
+mod enqueue_test {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// A queue that hands on one packet at a time keeps one place (a packet's worth, about
+    /// 220 bytes), not the four a growing queue starts with; one that holds more grows.
+    #[test]
+    fn a_queue_of_one_packet_at_a_time_keeps_one_place() {
+        let packet = || TaggedPacket {
+            now: Instant::now(),
+            transport: shared::TransportContext::default(),
+            message: AttributedPacket::new(Packet::Rtcp(vec![])),
+        };
+        let mut queue = VecDeque::new();
+        for _ in 0..3 {
+            enqueue(&mut queue, packet());
+            assert!(queue.pop_front().is_some());
+        }
+        assert_eq!(queue.capacity(), 1);
+        for _ in 0..5 {
+            enqueue(&mut queue, packet());
+        }
+        assert_eq!(queue.len(), 5, "a queue that holds more grows as before");
     }
 }

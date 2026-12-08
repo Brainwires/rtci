@@ -148,7 +148,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for IntervalPliInterceptor {
         // A keyframe request arrives as an attribute on a packet rather than out of band: with no
         // event channel, that is how one interceptor tells another something.
 
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         Ok(())
     }
 
@@ -161,7 +161,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for IntervalPliInterceptor {
 
         // The leg an application's request arrives on.
 
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 

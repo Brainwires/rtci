@@ -1312,7 +1312,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PauseResumeInterceptor {
             }
         }
         self.publish();
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         self.flush_stop_repeating(now);
         Ok(())
     }
@@ -1376,7 +1376,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PauseResumeInterceptor {
                 pause_after = Some((stream.ssrc, stream.state));
             }
         }
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         if let Some((ssrc, state)) = pause_after {
             // After the packet that ended the frame, which PAUSED names.
             self.enter_paused(now, ssrc, state, PAUSED_REPETITIONS);

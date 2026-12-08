@@ -253,7 +253,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
                 }
             }
         }
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         if !report.received.is_empty() || !report.lost.is_empty() {
             let retransmissions = &self.retransmissions;
             self.retransmission_order.retain(|(number, sent)| {
@@ -347,7 +347,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
         }
         // Over the count, or the numbering now half a cycle on: the oldest go.
         self.forget_old_retransmissions(now);
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 
