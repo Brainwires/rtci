@@ -55,26 +55,27 @@ use std::time::{Duration, Instant};
 //
 // Phase 0 (rtci 0.7, issue #123). The design's starting point is the comparison harness's
 // 53 to 56 allocations per media packet, both ends, through `rtci-stream-driver` (bench-compare
-// on train/0.6.13); this test counts the engine alone. These budgets are set at that harness
-// figure plus a margin until the first CI run of this test prints the engine's own figures;
-// the change that reads them tightens each budget to the printed figure plus about 5 %.
+// on train/0.6.13); this test counts the engine alone. Its first CI run (P0 + P1, agent-test
+// 48052422887) printed media-1200 29.82 / 22.66 / 52.49 and dc-1024 20.51 / 21.50 / 42.01
+// (sender / receiver / both): each budget is that figure plus about 5 %. A phase that removes
+// allocations lowers its budgets to its own printed figures plus about 5 %.
 // ---------------------------------------------------------------------------------------------
 
 /// Allocations per media packet at the sender (`write_rtp`, its interceptors, SRTP, the
 /// datagram, and its share of the RTCP it reads and writes).
-const MEDIA_SENDER_BUDGET: f64 = 45.0;
+const MEDIA_SENDER_BUDGET: f64 = 31.5;
 /// Allocations per media packet at the receiver (SRTP, its interceptors, the packet the
 /// application reads, and its share of the RTCP it writes and reads).
-const MEDIA_RECEIVER_BUDGET: f64 = 45.0;
+const MEDIA_RECEIVER_BUDGET: f64 = 24.0;
 /// Both ends.
-const MEDIA_BOTH_BUDGET: f64 = 60.0;
+const MEDIA_BOTH_BUDGET: f64 = 55.0;
 /// Allocations per 1 KiB data channel message at the sender (SCTP, DTLS, the SACK read).
-const DC_SENDER_BUDGET: f64 = 40.0;
+const DC_SENDER_BUDGET: f64 = 21.5;
 /// Allocations per 1 KiB data channel message at the receiver (DTLS, SCTP, the message the
 /// application reads, the SACK written).
-const DC_RECEIVER_BUDGET: f64 = 40.0;
+const DC_RECEIVER_BUDGET: f64 = 22.5;
 /// Both ends.
-const DC_BOTH_BUDGET: f64 = 55.0;
+const DC_BOTH_BUDGET: f64 = 44.0;
 
 /// Packets or messages sent before counting: streams bound, the receiver's track event, the
 /// first reports, the congestion controller settled at its floor.
