@@ -373,6 +373,27 @@ impl Candidate {
         format!("{checksum}")
     }
 
+    /// Whether `other` is shown exactly as this candidate is, in its candidate-attribute and
+    /// wherever else a candidate is shown: the same id, foundation, component, transport,
+    /// priority, address, port, type, related address (signalled or hidden) and TCP type,
+    /// gathered from the same server. It compares the fields these are made from, so it
+    /// allocates nothing, where comparing what [`Candidate::marshal`] or
+    /// [`Candidate::foundation`] make allocates several strings for each candidate.
+    pub fn shows_as(&self, other: &Candidate) -> bool {
+        self.id == other.id
+            && self.network_type == other.network_type
+            && self.candidate_type == other.candidate_type
+            && self.component == other.component
+            && self.address == other.address
+            && self.port == other.port
+            && self.related_address == other.related_address
+            && self.hide_related_address == other.hide_related_address
+            && self.tcp_type == other.tcp_type
+            && self.foundation_override == other.foundation_override
+            && self.url == other.url
+            && self.priority() == other.priority()
+    }
+
     /// Returns Candidate ID.
     pub fn id(&self) -> &str {
         self.id.as_str()

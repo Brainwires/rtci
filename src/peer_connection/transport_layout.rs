@@ -297,7 +297,7 @@ impl RTCPeerConnection {
         self.flush_writes();
         let default = self.pipeline_context.transports.default_id();
         // The others first: the default one, which is replaced, is the one that stays.
-        let mut ids = self.pipeline_context.transports.ids();
+        let mut ids = self.pipeline_context.transports.ids().to_vec();
         ids.retain(|id| *id != default);
         ids.push(default);
         for id in ids {
@@ -1179,7 +1179,7 @@ impl RTCPeerConnection {
     pub fn dtls_transports(&self) -> Vec<RTCDtlsTransport<'_>> {
         let transports = &self.pipeline_context.transports;
         let default = transports.default_id();
-        let mut ids = transports.ids();
+        let mut ids = transports.ids().to_vec();
         ids.sort_by_key(|id| *id != default);
         ids.into_iter()
             .map(|transport| RTCDtlsTransport {

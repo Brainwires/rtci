@@ -55,6 +55,18 @@ pub(crate) struct TransportBundle {
 pub(crate) struct TransportAnnounced {
     pub(crate) ice: RTCIceTransportState,
     pub(crate) selected_pair: Option<RTCIceCandidatePair>,
+    /// The agent's candidates [`Self::selected_pair`] was made from, as they were then, and
+    /// whether the remote one's address was shown: while the agent's pair still shows as
+    /// these, the pair it makes is the one announced, and is not made again to be compared
+    /// (making it allocates a dozen strings). `None` whenever `selected_pair` was set
+    /// otherwise.
+    pub(crate) selected_pair_source: Option<
+        Box<(
+            ::ice::candidate::Candidate,
+            ::ice::candidate::Candidate,
+            bool,
+        )>,
+    >,
     pub(crate) dtls: RTCDtlsTransportState,
     /// The gatherer state last announced. The field on the ICE transport can run ahead of it:
     /// `create_offer` with an ICE restart moves it to "gathering" for the description it
@@ -73,6 +85,7 @@ impl Default for TransportAnnounced {
         Self {
             ice: RTCIceTransportState::New,
             selected_pair: None,
+            selected_pair_source: None,
             dtls: RTCDtlsTransportState::New,
             gathering: RTCIceGatheringState::New,
             gathering_ufrag: None,
@@ -666,9 +679,15 @@ impl TransportSet {
         Some(bundle)
     }
 
-    /// The ids of every transport, in the order they were created.
-    pub(crate) fn ids(&self) -> Vec<TransportId> {
-        self.bundles.iter().map(|bundle| bundle.id).collect()
+    /// The ids of every transport, in the order they were created, as they are now: held
+    /// without an allocation for up to [`TransportIds::INLINE`] transports (a connection
+    /// usually has one), since the per-packet and per-poll paths take them.
+    pub(crate) fn ids(&self) -> TransportIds {
+        let mut ids = TransportIds::default();
+        for bundle in &self.bundles {
+            ids.push(bundle.id);
+        }
+        ids
     }
 
     /// The id of the default transport.
@@ -893,11 +912,102 @@ impl TransportSet {
     }
 }
 
+/// The ids of the transports as they were when taken ([`TransportSet::ids`]): held
+/// inline up to [`Self::INLINE`] of them, in a vector beyond.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TransportIds {
+    len: usize,
+    inline: [TransportId; TransportIds::INLINE],
+    spilled: Vec<TransportId>,
+}
+
+impl TransportIds {
+    /// How many ids are held without an allocation.
+    pub(crate) const INLINE: usize = 4;
+
+    fn push(&mut self, id: TransportId) {
+        if self.len < Self::INLINE {
+            self.inline[self.len] = id;
+        } else {
+            if self.spilled.is_empty() {
+                self.spilled.extend_from_slice(&self.inline);
+            }
+            self.spilled.push(id);
+        }
+        self.len += 1;
+    }
+}
+
+impl std::ops::Deref for TransportIds {
+    type Target = [TransportId];
+
+    fn deref(&self) -> &[TransportId] {
+        if self.len <= Self::INLINE {
+            &self.inline[..self.len]
+        } else {
+            &self.spilled
+        }
+    }
+}
+
+impl IntoIterator for TransportIds {
+    type Item = TransportId;
+    type IntoIter = TransportIdsIter;
+
+    fn into_iter(self) -> TransportIdsIter {
+        TransportIdsIter { ids: self, at: 0 }
+    }
+}
+
+impl<'a> IntoIterator for &'a TransportIds {
+    type Item = &'a TransportId;
+    type IntoIter = std::slice::Iter<'a, TransportId>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// The by-value iterator of [`TransportIds`].
+pub(crate) struct TransportIdsIter {
+    ids: TransportIds,
+    at: usize,
+}
+
+impl Iterator for TransportIdsIter {
+    type Item = TransportId;
+
+    fn next(&mut self) -> Option<TransportId> {
+        let id = self.ids.get(self.at).copied();
+        self.at += 1;
+        id
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::peer_connection::RTCPeerConnectionBuilder;
     use std::time::Instant;
+
+    /// The ids hold the transports in order and as they were when taken, inline up to
+    /// `INLINE` of them and past it too.
+    #[test]
+    fn transport_ids_keep_order_inline_and_spilled() {
+        for count in [0, 1, TransportIds::INLINE, TransportIds::INLINE + 3] {
+            let mut ids = TransportIds::default();
+            let expected: Vec<TransportId> = (0..count).map(|i| TransportId(i * 7)).collect();
+            for id in &expected {
+                ids.push(*id);
+            }
+            assert_eq!(&*ids, expected.as_slice(), "as a slice, {count} ids");
+            assert_eq!(ids.len(), count);
+            let by_ref: Vec<TransportId> = (&ids).into_iter().copied().collect();
+            assert_eq!(by_ref, expected, "by reference, {count} ids");
+            let by_value: Vec<TransportId> = ids.into_iter().collect();
+            assert_eq!(by_value, expected, "by value, {count} ids");
+        }
+    }
 
     /// What a peer connection is built with: one transport, the default, the data one and the
     /// one every section and datagram goes to.

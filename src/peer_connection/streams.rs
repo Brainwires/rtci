@@ -726,7 +726,7 @@ impl RTCPeerConnection {
     /// gives what arrives on the shared port to the transport its checks name.
     pub fn ice_username_fragments(&self) -> Vec<String> {
         let default = self.pipeline_context.transports.default_id();
-        let mut ids = self.pipeline_context.transports.ids();
+        let mut ids = self.pipeline_context.transports.ids().to_vec();
         ids.sort_by_key(|id| *id != default);
         ids.into_iter()
             .map(|id| {
@@ -1217,7 +1217,7 @@ impl RTCPeerConnection {
         let now = self.pipeline_context.now;
         let on = match self.streams.connection_transport.remove(&id) {
             Some(on) => vec![on],
-            None => self.pipeline_context.transports.ids(),
+            None => self.pipeline_context.transports.ids().to_vec(),
         };
         for t in on {
             self.with_transport(t, |pc| {
@@ -1357,7 +1357,7 @@ impl RTCPeerConnection {
     pub(crate) fn route_stream_writes(&mut self) {
         if self.streams.active.is_empty()
             && self.streams.bound.is_empty()
-            && self.streams.turn.relays().is_empty()
+            && !self.streams.turn.has_relays()
         {
             return;
         }
@@ -1489,6 +1489,14 @@ impl RTCPeerConnection {
             return;
         }
         let ids = self.pipeline_context.transports.ids();
+        // Whether there is a connection to close at all. Without one, each transport is
+        // still looked at (whether it has settled is recorded as it is seen), and nothing is
+        // gathered for the connections (the poll that calls this runs after every input).
+        let any_open = self
+            .streams
+            .table
+            .connections()
+            .any(|c| c.tag == ICE_TCP && c.state != StreamState::Closing);
         let mut completed: Vec<(TransportId, Vec<StreamId>)> = vec![];
         for t in &ids {
             let agent = &self.ice_transport_of(*t).agent;
@@ -1503,7 +1511,7 @@ impl RTCPeerConnection {
                 continue;
             }
             // RFC 8445 section 8.3.1: three seconds after the pair was selected.
-            if !self.ice_settled(*t) {
+            if !self.ice_settled(*t) || !any_open {
                 continue;
             }
             let agent = &self.ice_transport_of(*t).agent;

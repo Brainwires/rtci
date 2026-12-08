@@ -137,6 +137,28 @@ pub(crate) struct PipelineContext {
 
     /// The event log, plaintext capture and `tracing` span ([`crate::observability`]).
     pub(crate) observability: crate::observability::ObservabilityState,
+
+    /// The queues a pass of the pipeline carries messages on, kept between passes (empty) so
+    /// that a pass does not allocate them again.
+    pub(crate) scratch: PipelineScratch,
+}
+
+/// The queues of [`PipelineContext::scratch`]. Each is taken for a pass and given back empty;
+/// a pass that runs inside another (it finds one taken) works with a new one.
+#[derive(Default)]
+pub(crate) struct PipelineScratch {
+    /// The write pass's messages above SRTP.
+    pub(crate) wouts: VecDeque<TaggedRTCMessageInternal>,
+    /// The write pass's messages of each transport, SRTP and below.
+    pub(crate) per_transport: Vec<VecDeque<TaggedRTCMessageInternal>>,
+    /// The DTLS datagrams the write pass made of the data transport's SCTP packets.
+    pub(crate) protected: VecDeque<TaggedRTCMessageInternal>,
+    /// What DTLS made of one SCTP packet.
+    pub(crate) written: Vec<TaggedRTCMessageInternal>,
+    /// The read pass's messages.
+    pub(crate) routs: VecDeque<TaggedRTCMessageInternal>,
+    /// The event pass's events.
+    pub(crate) eouts: VecDeque<crate::peer_connection::event::TaggedRTCEventInternal>,
 }
 
 /// How many [`PipelineContext::fragmentable_datagrams`] are remembered: more than one flush
@@ -479,7 +501,7 @@ impl RTCPeerConnection {
         WRITE_PASSES.with(|passes| passes.set(passes.get() + 1));
 
         // The stages above SRTP are the connection's: they run once.
-        let mut intermediate_wouts = VecDeque::new();
+        let mut intermediate_wouts = std::mem::take(&mut self.pipeline_context.scratch.wouts);
         process_handler_list!(call_macro: process_handler!(self, handler, {
             while let Some(msg) = intermediate_wouts.pop_front() {
                 if let Err(err) = handler.handle_write(msg) {
@@ -496,8 +518,8 @@ impl RTCPeerConnection {
         // (RFC 9143 section 9; RFC 9429 section 5.2.1: a transport per unbundled section).
         let ids = self.pipeline_context.transports.ids();
         let data = self.pipeline_context.transports.data_transport_id();
-        let mut per_transport: Vec<VecDeque<TaggedRTCMessageInternal>> =
-            ids.iter().map(|_| VecDeque::new()).collect();
+        let mut per_transport = std::mem::take(&mut self.pipeline_context.scratch.per_transport);
+        per_transport.resize_with(ids.len(), VecDeque::new);
         while let Some(mut msg) = intermediate_wouts.pop_front() {
             // RTCP an RTP session's instance wrote goes down that session's transport.
             let mut named = None;
@@ -558,8 +580,10 @@ impl RTCPeerConnection {
             .interceptor_handler_context
             .rtcp_leaving
             .clear();
+        self.pipeline_context.scratch.wouts = intermediate_wouts;
 
-        for (id, mut wouts) in ids.into_iter().zip(per_transport) {
+        for (index, id) in ids.into_iter().enumerate() {
+            let mut wouts = std::mem::take(&mut per_transport[index]);
             // Plaintext capture (off by default): RTP and RTCP before SRTP encrypts them.
             self.capture_outbound(id, CapturePoint::Srtp, &wouts);
             let previous = self.pipeline_context.transports.active_id();
@@ -598,7 +622,8 @@ impl RTCPeerConnection {
                 // close_notify, runs after the last SCTP packet, so that the alert follows the
                 // data written before the close (and the association it closes is still there
                 // to protect that data).
-                let mut protected = VecDeque::new();
+                let mut protected = std::mem::take(&mut self.pipeline_context.scratch.protected);
+                let mut written = std::mem::take(&mut self.pipeline_context.scratch.written);
                 {
                     let mut handler = self.get_dtls_handler();
                     while let Some(out) = handler.take_queued_write() {
@@ -617,11 +642,10 @@ impl RTCPeerConnection {
                     if let Err(err) = handler.handle_write(msg) {
                         warn!("{}.handle_write got error: {}", handler.name(), err);
                     }
-                    let mut written = vec![];
                     while let Some(out) = handler.take_queued_write() {
                         written.push(out);
                     }
-                    for out in written {
+                    for out in written.drain(..) {
                         if let (Some(size), RTCMessageInternal::Dtls(DTLSMessage::Raw(datagram))) =
                             (fragment, &out.message)
                             && datagram.len() > size
@@ -642,7 +666,10 @@ impl RTCPeerConnection {
                         protected.push_back(out);
                     }
                 }
-                wouts = protected;
+                self.pipeline_context.scratch.written = written;
+                // `wouts`, drained, is kept for the next pass's DTLS datagrams.
+                std::mem::swap(&mut wouts, &mut protected);
+                self.pipeline_context.scratch.protected = protected;
                 process_handler_list!(call_macro: process_handler!(self, handler, {
                     while let Some(msg) = wouts.pop_front() {
                         if let Err(err) = handler.handle_write(msg) {
@@ -688,7 +715,9 @@ impl RTCPeerConnection {
                     self.pipeline_context.write_outs.push_back(out);
                 }
             }
+            per_transport[index] = wouts;
         }
+        self.pipeline_context.scratch.per_transport = per_transport;
     }
 
     /// The transport an RTP or RTCP packet on its way to SRTP goes down: that of the m=
@@ -860,7 +889,7 @@ impl RTCPeerConnection {
         self.pipeline_context
             .interceptor_handler_context
             .arrival_mids = self.active_transport_mids();
-        let mut intermediate_routs = VecDeque::<TaggedRTCMessageInternal>::new();
+        let mut intermediate_routs = std::mem::take(&mut self.pipeline_context.scratch.routs);
         // The datagram's 5-tuple, for the capture: past the ICE handler the messages carry an
         // unspecified one (DTLS is tunneled, `IceHandler::handle_read`).
         let arrival = msg.as_ref().map(|msg| msg.transport);
@@ -966,6 +995,7 @@ impl RTCPeerConnection {
                 }
             }
         }
+        self.pipeline_context.scratch.routs = intermediate_routs;
     }
 
     /// RFC 5764 section 4.4: "Once the key lifetime has been reached, a new DTLS session SHOULD
@@ -1209,7 +1239,7 @@ impl RTCPeerConnection {
     }
 
     fn pump_events_on_active(&mut self) -> bool {
-        let mut intermediate_eouts = VecDeque::new();
+        let mut intermediate_eouts = std::mem::take(&mut self.pipeline_context.scratch.eouts);
         let mut raised = false;
 
         use sansio::Protocol;
@@ -1343,6 +1373,7 @@ impl RTCPeerConnection {
                 _ => {}
             }
         }
+        self.pipeline_context.scratch.eouts = intermediate_eouts;
 
         raised
     }

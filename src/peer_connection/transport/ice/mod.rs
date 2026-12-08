@@ -237,15 +237,20 @@ impl IceTransport {
     /// with an empty (null) address.
     pub(crate) fn exposed_remote(&self, remote: &ice::candidate::Candidate) -> RTCIceCandidate {
         let mut exposed: RTCIceCandidate = remote.into();
-        let learned = remote.candidate_type() != ice::candidate::CandidateType::PeerReflexive
-            || self.agent.get_remote_candidates().iter().any(|signalled| {
-                signalled.candidate_type() != ice::candidate::CandidateType::PeerReflexive
-                    && signalled.address() == remote.address()
-            });
-        if !learned {
+        if !self.remote_address_exposed(remote) {
             exposed.address = String::new();
         }
         exposed
+    }
+
+    /// Whether [`Self::exposed_remote`] shows `remote`'s address: one the application
+    /// supplied, not that of a peer-reflexive candidate learned at another address.
+    pub(crate) fn remote_address_exposed(&self, remote: &ice::candidate::Candidate) -> bool {
+        remote.candidate_type() != ice::candidate::CandidateType::PeerReflexive
+            || self.agent.get_remote_candidates().iter().any(|signalled| {
+                signalled.candidate_type() != ice::candidate::CandidateType::PeerReflexive
+                    && signalled.address() == remote.address()
+            })
     }
 
     /// The agent's candidates of the listed pair that matches `pair` (webrtc-extensions 7.2:

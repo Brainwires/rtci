@@ -67,6 +67,10 @@ pub(crate) struct DtlsHandlerContext {
     /// local and remote addresses), as `RTCPeerConnection::handle_datagram_too_big` took it:
     /// a later report lowers it, never raises it (RFC 8201 section 4).
     pub(crate) reported_path_mtu: Option<(std::net::SocketAddr, std::net::SocketAddr, u32)>,
+
+    /// The remotes `handle_timeout` runs the timers of, kept between timeouts (empty) so that
+    /// one does not allocate the list again.
+    pub(crate) timeout_remotes: Vec<SocketAddr>,
 }
 
 impl DtlsHandlerContext {
@@ -81,6 +85,7 @@ impl DtlsHandlerContext {
             waiting_for_session: None,
             first_flight_due: None,
             reported_path_mtu: None,
+            timeout_remotes: Vec::new(),
         }
     }
 }
@@ -965,10 +970,11 @@ impl<'a>
         // fatal alert or a close. Only a deadline configured on the association fails it here.
         // That failure is reported as the transport's state, not as an error, so the other
         // handlers still get their timeout.
-        let remotes: Vec<SocketAddr> = dtls_endpoint.get_connections_keys().copied().collect();
+        let mut remotes = std::mem::take(&mut self.ctx.timeout_remotes);
+        remotes.extend(dtls_endpoint.get_connections_keys().copied());
         let mut failed = false;
         let mut timeout_error = None;
-        for remote in remotes {
+        for remote in remotes.drain(..) {
             if let Err(err) = dtls_endpoint.handle_timeout(remote, now) {
                 if dtls_endpoint.is_connection_failed(&remote) {
                     debug!("dtls handshake with {} gave up: {}", remote, err);
@@ -978,6 +984,7 @@ impl<'a>
                 }
             }
         }
+        self.ctx.timeout_remotes = remotes;
         while let Some(transmit) = dtls_endpoint.poll_transmit() {
             self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
                 now: transmit.now,

@@ -881,3 +881,50 @@ fn test_tcp_host_candidate_under_an_mdns_name_is_signalled_as_tcp() -> Result<()
     assert_eq!(udp.network_type(), NetworkType::Udp4, "a UDP one stays UDP");
     Ok(())
 }
+
+/// `shows_as` holds exactly when the two candidates are shown alike: their candidate-attribute
+/// is the same; a clone does, one whose address, port, TCP type or id moved does not.
+#[test]
+fn test_shows_as_follows_what_is_shown() -> Result<()> {
+    let host = |address: &str, port: u16| {
+        CandidateHostConfig {
+            base_config: CandidateConfig {
+                candidate_id: "candidate:one".to_owned(),
+                network: "udp".to_owned(),
+                address: address.to_owned(),
+                port,
+                component: COMPONENT_RTP,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .new_candidate_host()
+        .unwrap()
+    };
+    let a = host("10.0.0.1", 4000);
+    let mut same = a.clone();
+    same.last_received = Some(Instant::now());
+    assert!(a.shows_as(&same), "liveness is not shown");
+    assert_eq!(a.marshal(), same.marshal());
+
+    for other in [host("10.0.0.2", 4000), host("10.0.0.1", 4001)] {
+        assert!(!a.shows_as(&other));
+        assert_ne!(a.marshal(), other.marshal());
+    }
+    let mut moved = a.clone();
+    moved.address = "10.0.0.9".to_owned();
+    assert!(!a.shows_as(&moved), "an address changed in place");
+    let mut renamed = a.clone();
+    renamed.id = "candidate:two".to_owned();
+    assert!(!a.shows_as(&renamed), "another id");
+    let mut retyped = a.clone();
+    retyped.set_tcp_type(TcpType::Passive);
+    assert!(!a.shows_as(&retyped), "another TCP type");
+    let mut reprioritized = a.clone();
+    reprioritized.priority_override = a.priority() - 1;
+    assert!(!a.shows_as(&reprioritized), "another priority");
+    let mut hidden = a.clone();
+    hidden.hide_related_address = true;
+    assert!(!a.shows_as(&hidden), "a related address hidden");
+    Ok(())
+}
