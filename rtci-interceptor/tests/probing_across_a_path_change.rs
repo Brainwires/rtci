@@ -17,7 +17,7 @@
 
 use rtci_interceptor::{
     AttributedPacket, BandwidthEstimator, CongestionControlBuilder, CongestionControlHandle,
-    Interceptor, NackResponderBuilder, PacerBuilder, Packet, PacketReport, PathChanged,
+    Interceptor, Leg, NackResponderBuilder, PacerBuilder, Packet, PacketReport, PathChanged,
     ProbeRequest, RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo, TaggedPacket,
     TwccSenderBuilder,
 };
@@ -135,9 +135,9 @@ fn run(told: Told) -> (Requests, Requests) {
         } else if !changed {
             changed = true;
             match told {
-                Told::PeerConnection => chain
-                    .handle_read(PathChanged.into_packet(now, None))
-                    .unwrap(),
+                Told::PeerConnection => {
+                    chain.handle_control(Leg::Read, PathChanged.into_control(now, None));
+                }
                 // The handle's word is taken at the controller's next read or timeout.
                 Told::Application => {
                     handle.notify_path_change();
@@ -175,8 +175,9 @@ fn run(told: Told) -> (Requests, Requests) {
             }
         }
         while chain.poll_write().is_some() {}
-        while let Some(read) = chain.poll_read() {
-            if let Some(request) = read.message.custom::<ProbeRequest>() {
+        while chain.poll_read().is_some() {}
+        while let Some(event) = chain.poll_chain_event() {
+            if let Some(request) = event.control().get::<ProbeRequest>() {
                 println!("MEASURE {told:?}: {elapsed:?} {request:?}");
                 let list = if elapsed < CHANGE_AT {
                     &mut before

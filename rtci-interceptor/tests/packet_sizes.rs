@@ -15,14 +15,19 @@
 //! | `Packet` | 112 | 112 |
 //! | `rtp::header::Header` | 80 | 80 |
 //! | `shared::TransportContext` | 68 | 68 |
+//! | `ControlMsg` (phase 2; a carrier was a `TaggedPacket`) | — | 136 |
+//! | `Control` | — | 88 |
 //!
 //! Phase 1 grew the packet by 24 bytes: `PacketMeta`'s typed fields (the session, the flags,
 //! where a retransmission came from, the transport-wide sequence number, the probe cluster and
 //! the extras, 48 bytes) replace a 24-byte `Vec` that allocated for every packet carrying
-//! anything, the session tag every packet carries included. Phase 3 takes the transport
-//! context (68 bytes) out of the packet for a 4-byte path id.
+//! anything, the session tag every packet carries included. Phase 2 moves the control messages
+//! off empty RTCP packets onto a lane of their own: a `ControlMsg` (136 bytes, its largest
+//! body an `RtcpSessionControl` naming a stream's MID and RIDs) is what moved where a 248-byte
+//! carrier did. Phase 3 takes the transport context (68 bytes) out of the packet for a 4-byte
+//! path id.
 
-use rtci_interceptor::{AttributedPacket, Packet, PacketMeta, TaggedPacket};
+use rtci_interceptor::{AttributedPacket, Control, ControlMsg, Packet, PacketMeta, TaggedPacket};
 use std::mem::size_of;
 
 /// `TransportMessage<AttributedPacket>`: the packet, its metadata, its arrival or send time
@@ -38,6 +43,10 @@ const PACKET: usize = 112;
 const RTP_HEADER: usize = 80;
 /// The transport context: local and peer address, ECN, protocol.
 const TRANSPORT_CONTEXT: usize = 68;
+/// A control message: its time, its session, its body and its companions.
+const CONTROL_MSG: usize = 136;
+/// A control message's body.
+const CONTROL: usize = 88;
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
@@ -47,6 +56,8 @@ const _: () = {
     assert!(size_of::<Packet>() <= PACKET);
     assert!(size_of::<rtp::header::Header>() <= RTP_HEADER);
     assert!(size_of::<shared::TransportContext>() <= TRANSPORT_CONTEXT);
+    assert!(size_of::<ControlMsg>() <= CONTROL_MSG);
+    assert!(size_of::<Control>() <= CONTROL);
 };
 
 #[test]
@@ -70,6 +81,8 @@ fn what_the_chain_moves_per_packet_does_not_grow() {
             size_of::<shared::TransportContext>(),
             TRANSPORT_CONTEXT,
         ),
+        ("ControlMsg", size_of::<ControlMsg>(), CONTROL_MSG),
+        ("Control", size_of::<Control>(), CONTROL),
     ];
     for (name, size, limit) in sizes {
         eprintln!("packet_sizes: {name}: {size} bytes (limit {limit} on 64-bit targets)");

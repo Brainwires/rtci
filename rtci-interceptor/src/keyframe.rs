@@ -127,9 +127,13 @@ impl KeyFrameRequestInterceptor {
 ///
 /// ```
 /// use rtci_interceptor::{AttributedPacket, LocalKeyFrameRequest, Packet};
+/// use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 ///
-/// let notice = AttributedPacket::new(Packet::Rtcp(vec![]))
-///     .with_custom(LocalKeyFrameRequest::PacerDiscard);
+/// let notice = AttributedPacket::new(Packet::Rtcp(vec![Box::new(PictureLossIndication {
+///     sender_ssrc: 0,
+///     media_ssrc: 0x1234,
+/// })]))
+/// .with_custom(LocalKeyFrameRequest::PacerDiscard);
 /// assert_eq!(
 ///     Some(&LocalKeyFrameRequest::PacerDiscard),
 ///     notice.custom::<LocalKeyFrameRequest>()

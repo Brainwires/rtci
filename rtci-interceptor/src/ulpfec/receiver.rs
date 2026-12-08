@@ -39,11 +39,11 @@ pub struct FecSessionPacket {
 
 /// What the ULPFEC decoder of one protected stream has received and done so far.
 ///
-/// The receive interceptor passes it application-ward in [`Extras`](crate::Extras) on an empty
-/// RTCP packet (a carrier, which the chain's terminus lets through) whenever it changed, so
-/// whoever drives the chain can report it: `rtci`'s peer connection puts it in the stream's
+/// The receive interceptor passes it application-ward in a control message
+/// ([`Control::UlpfecReceiveStats`](crate::Control::UlpfecReceiveStats)) whenever it changed,
+/// so whoever drives the chain can report it: `rtci`'s peer connection puts it in the stream's
 /// webrtc-stats `fecPacketsReceived`, `fecBytesReceived` and `fecPacketsDiscarded`. The counts
-/// are totals since the stream was bound, so a carrier that is lost loses nothing.
+/// are totals since the stream was bound, so a message that is lost loses nothing.
 ///
 /// FEC on a repair SSRC or in a FEC session of its own arrives as packets of its own, which
 /// the one who reads them off the wire can count; FEC blocks in RED packets of the media
@@ -177,7 +177,7 @@ impl UlpfecReceiveBuilder {
             repair_to_media: BTreeMap::new(),
             media_transport: BTreeMap::new(),
             media_payload_type: BTreeMap::new(),
-            read_queue: VecDeque::new(),
+            read_queue: crate::control::Outbox::new(),
             write_queue: VecDeque::new(),
         }
     }
@@ -230,7 +230,8 @@ pub struct UlpfecReceiveInterceptor {
     /// The payload type of each protected stream's last media packet, which a FEC-only packet
     /// of the stream goes on under, emptied ([`PacketFlags::FEC_REPAIR`]).
     media_payload_type: BTreeMap<u32, u8>,
-    read_queue: VecDeque<TaggedPacket>,
+    /// Packets and the decoder's totals, in order.
+    read_queue: crate::control::Outbox,
     write_queue: VecDeque<TaggedPacket>,
 }
 
@@ -266,12 +267,10 @@ impl UlpfecReceiveInterceptor {
         if self.reported.get(&media_ssrc) == Some(&stats) {
             return;
         }
+        let _ = transport;
         self.reported.insert(media_ssrc, stats);
-        self.read_queue.push_back(TaggedPacket {
-            now,
-            transport,
-            message: AttributedPacket::new(Packet::Rtcp(Vec::new())).with_custom(stats),
-        });
+        self.read_queue
+            .push_control(crate::ControlMsg::new(now, stats));
     }
 
     fn queue_recovered(
@@ -304,7 +303,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecReceiveInterceptor {
     fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
         let of_fec_session = msg.message.custom::<FecSessionPacket>().copied();
         let Packet::Rtp(rtp_packet) = &mut msg.message.packet else {
-            crate::enqueue(&mut self.read_queue, msg);
+            self.read_queue.push_back(msg);
             return Ok(());
         };
         let ssrc = rtp_packet.header.ssrc;
@@ -355,7 +354,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecReceiveInterceptor {
         }
 
         let Some(decoder) = self.decoders.get_mut(&ssrc) else {
-            crate::enqueue(&mut self.read_queue, msg);
+            self.read_queue.push_back(msg);
             return Ok(());
         };
 
@@ -397,7 +396,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecReceiveInterceptor {
                                 .unwrap_or(fec_payload_type);
                             rtp_packet.payload = Bytes::new();
                             msg.message.meta.flags.insert(PacketFlags::FEC_REPAIR);
-                            crate::enqueue(&mut self.read_queue, msg);
+                            self.read_queue.push_back(msg);
                         }
                         self.queue_recovered(now, transport, recovered);
                         self.report(now, transport, ssrc);
@@ -418,7 +417,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecReceiveInterceptor {
         self.media_transport.insert(ssrc, transport);
         self.media_payload_type
             .insert(ssrc, rtp_packet.header.payload_type);
-        crate::enqueue(&mut self.read_queue, msg);
+        self.read_queue.push_back(msg);
         self.queue_recovered(now, transport, recovered);
         self.report(now, transport, ssrc);
         Ok(())
@@ -512,6 +511,13 @@ impl Interceptor for UlpfecReceiveInterceptor {
             UlpfecDecoder::new(info.ssrc).with_one_level_only(one_level_only),
         );
         self.carriages.insert(info.ssrc, carriage);
+    }
+
+    fn poll_control(&mut self, leg: crate::Leg) -> Option<crate::ControlMsg> {
+        match leg {
+            crate::Leg::Read => self.read_queue.pop_control(),
+            crate::Leg::Write => None,
+        }
     }
 
     fn unbind_remote_stream(&mut self, info: &StreamInfo) {

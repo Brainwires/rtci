@@ -9,7 +9,7 @@
 use bytes::Bytes;
 use rtci_interceptor::{
     AttributedPacket, BandwidthEstimator, CongestionControlBuilder, CongestionControlHandle, Gcc,
-    Interceptor, Packet, PacketReport, RTCPFeedback, RTPHeaderExtension, Registry, Slot,
+    Interceptor, Leg, Packet, PacketReport, RTCPFeedback, RTPHeaderExtension, Registry, Slot,
     StreamInfo, TaggedPacket, TargetBitrateChanged, TwccSenderBuilder,
 };
 use rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
@@ -155,9 +155,10 @@ impl Harness {
                 self.sent_rtcp.extend(packets);
             }
         }
-        while let Some(packet) = self.chain.poll_read() {
+        while self.chain.poll_read().is_some() {}
+        while let Some(event) = self.chain.poll_chain_event() {
             if let Some(TargetBitrateChanged { bits_per_second }) =
-                packet.message.custom::<TargetBitrateChanged>()
+                event.control().get::<TargetBitrateChanged>()
             {
                 self.announced.push(*bits_per_second);
             }
@@ -654,12 +655,10 @@ fn the_flows_codepoints_reach_the_estimator() {
     let told = Told::default();
     let mut harness = Harness::new(told.clone());
     for codepoints in [vec![(LOCAL, 36), (LOCAL + 1, 36)], vec![(LOCAL, 0)]] {
-        harness
-            .chain
-            .handle_write(
-                rtci_interceptor::FlowCodepoints::new(codepoints).into_packet(harness.epoch),
-            )
-            .unwrap();
+        harness.chain.handle_control(
+            Leg::Write,
+            rtci_interceptor::FlowCodepoints::new(codepoints).into_control(harness.epoch),
+        );
         harness.drain();
     }
     assert_eq!(
@@ -695,8 +694,8 @@ fn the_peer_connections_path_change_reaches_the_estimator_with_the_same_addresse
     }
     assert_eq!(0, *told.path_changes.lock().unwrap());
 
-    let carrier = rtci_interceptor::PathChanged.into_packet(harness.epoch + ms(300), None);
-    harness.chain.handle_read(carrier).expect("read");
+    let carrier = rtci_interceptor::PathChanged.into_control(harness.epoch + ms(300), None);
+    harness.chain.handle_control(Leg::Read, carrier);
     harness.drain();
     assert_eq!(1, *told.path_changes.lock().unwrap(), "told");
 
@@ -744,8 +743,8 @@ fn packets_sent_before_a_path_change_are_no_loss_of_the_new_path() {
     for index in 0..10u64 {
         harness.send(ms(index * 10), 1200);
     }
-    let carrier = rtci_interceptor::PathChanged.into_packet(harness.epoch + ms(2_000), None);
-    harness.chain.handle_read(carrier).expect("read");
+    let carrier = rtci_interceptor::PathChanged.into_control(harness.epoch + ms(2_000), None);
+    harness.chain.handle_control(Leg::Read, carrier);
     harness.drain();
     for index in 0..10u64 {
         harness.send(ms(2_010 + index * 10), 1200);

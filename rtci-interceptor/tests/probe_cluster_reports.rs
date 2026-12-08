@@ -158,8 +158,9 @@ impl<I: Interceptor> Sender<I> {
     /// The probe cluster the controller asks for, read from what it hands application-ward.
     fn asked(&mut self) -> Option<u32> {
         let mut cluster = None;
-        while let Some(read) = self.chain.poll_read() {
-            if let Some(request) = read.message.custom::<ProbeRequest>() {
+        while self.chain.poll_read().is_some() {}
+        while let Some(read) = self.chain.poll_chain_event() {
+            if let Some(request) = read.control().get::<ProbeRequest>() {
                 cluster = Some(request.cluster);
             }
         }

@@ -10,7 +10,7 @@
 //! instant the application enqueued.
 
 use rtci_interceptor::{
-    AttributedPacket, CircuitBreakerNotice, CircuitBreakerReason, Interceptor,
+    AttributedPacket, CircuitBreakerNotice, CircuitBreakerReason, ControlMsg, Interceptor, Leg,
     LocalKeyFrameRequest, MinimumTarget, PacerBuilder, PacerDiscard, PacerPause, PacerPriorities,
     PacerQueueOverflow as QueueOverflow, Packet, PacketFlags, Registry, RetransmissionsLeft, Slot,
     StreamInfo, TaggedPacket, TargetBitrateChanged,
@@ -87,6 +87,33 @@ const PACKET_BITS: f64 = 12_000.0;
 
 /// 1.2 Mb/s: one 12 000-bit packet every 10 ms, which makes the schedule easy to read.
 const BITRATE: f64 = 1_200_000.0;
+
+/// What the chain handed application-ward: a packet, or a control message.
+enum Read {
+    Packet(TaggedPacket),
+    Control(ControlMsg),
+}
+
+impl Read {
+    /// The value of type `T` it carries.
+    fn custom<T: std::any::Any + Send + Sync>(&self) -> Option<&T> {
+        match self {
+            Read::Packet(packet) => packet.message.custom::<T>(),
+            Read::Control(msg) => msg.get::<T>(),
+        }
+    }
+
+    fn has_flags(&self, flags: PacketFlags) -> bool {
+        matches!(self, Read::Packet(packet) if packet.message.has_flags(flags))
+    }
+
+    fn packet(&self) -> Option<&Packet> {
+        match self {
+            Read::Packet(packet) => Some(&packet.message.packet),
+            Read::Control(_) => None,
+        }
+    }
+}
 
 struct Harness {
     chain: Box<dyn Interceptor>,
@@ -198,10 +225,23 @@ impl Harness {
             .expect("handle_write");
     }
 
-    /// What the chain hands application-ward: the pacer's discard notices and key-frame
-    /// requests.
-    fn reads(&mut self) -> Vec<TaggedPacket> {
-        std::iter::from_fn(|| self.chain.poll_read()).collect()
+    /// What the chain hands application-ward: the pacer's notices (control messages, the
+    /// chain's events) and key-frame requests (packets), in the order a driver takes them.
+    fn reads(&mut self) -> Vec<Read> {
+        let mut reads = Vec::new();
+        loop {
+            while let Some(event) = self.chain.poll_chain_event() {
+                reads.push(Read::Control(event.into_control()));
+            }
+            match self.chain.poll_read() {
+                Some(packet) => reads.push(Read::Packet(packet)),
+                None => break,
+            }
+        }
+        while let Some(event) = self.chain.poll_chain_event() {
+            reads.push(Read::Control(event.into_control()));
+        }
+        reads
     }
 
     /// A padding-only packet (RFC 3550 section 5.1), as the NACK responder fills a probe
@@ -270,18 +310,13 @@ impl Harness {
     ///
     /// On the **read** leg, because that is the only one the estimate can cross on: the congestion
     /// controller is wire-*ward* of the pacer, so on the write leg it never sees a packet before the
-    /// pacer does. It attaches the attribute to the inbound feedback packet that produced the
-    /// estimate, and the pacer reads it on the way past.
+    /// pacer does. It announces the estimate behind the inbound feedback packet that produced it,
+    /// and the pacer reads it on the way past.
     fn retarget(&mut self, bits_per_second: f64) {
-        let mut msg = TaggedPacket {
-            now: self.epoch,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])),
-        };
-        msg.message
-            .add_custom(TargetBitrateChanged { bits_per_second });
-        self.chain.handle_read(msg).expect("handle_read");
+        let msg = ControlMsg::new(self.epoch, TargetBitrateChanged { bits_per_second });
+        self.chain.handle_control(Leg::Read, msg);
         while self.chain.poll_read().is_some() {}
+        while self.chain.poll_chain_event().is_some() {}
     }
 
     fn tick(&mut self, at: Duration) {
@@ -559,10 +594,10 @@ fn write_stream(harness: &mut Harness, ssrc: u32, first: u16, count: u16) {
 
 /// Tells the pacer the streams' weights, as the peer connection does.
 fn give_priorities(harness: &mut Harness, weights: Vec<(u32, f64)>) {
-    harness
-        .chain
-        .handle_write(PacerPriorities::new(weights).into_packet(harness.epoch))
-        .expect("handle_write");
+    harness.chain.handle_control(
+        Leg::Write,
+        PacerPriorities::new(weights).into_control(harness.epoch),
+    );
     harness.drain();
 }
 
@@ -1052,10 +1087,10 @@ fn by_default_a_full_queue_drops_its_oldest() {
 }
 
 /// The discard notices ([`PacerDiscard`]) among `reads`: (stream, sequence numbers, frames).
-fn discards(reads: &[TaggedPacket]) -> Vec<(u32, Vec<u16>, u32)> {
+fn discards(reads: &[Read]) -> Vec<(u32, Vec<u16>, u32)> {
     reads
         .iter()
-        .filter_map(|read| read.message.custom::<PacerDiscard>())
+        .filter_map(|read| read.custom::<PacerDiscard>())
         .map(|discard| {
             (
                 discard.ssrc,
@@ -1068,12 +1103,12 @@ fn discards(reads: &[TaggedPacket]) -> Vec<(u32, Vec<u16>, u32)> {
 
 /// The streams `reads` ask a key frame for: a Picture Loss Indication delivered to the
 /// application, as a receiver's would be.
-fn key_frame_requests(reads: &[TaggedPacket]) -> Vec<u32> {
+fn key_frame_requests(reads: &[Read]) -> Vec<u32> {
     reads
         .iter()
-        .filter(|read| read.message.has_flags(PacketFlags::DELIVER_TO_APPLICATION))
-        .filter_map(|read| match &read.message.packet {
-            Packet::Rtcp(packets) => Some(packets),
+        .filter(|read| read.has_flags(PacketFlags::DELIVER_TO_APPLICATION))
+        .filter_map(|read| match read.packet() {
+            Some(Packet::Rtcp(packets)) => Some(packets),
             _ => None,
         })
         .flatten()
@@ -1088,12 +1123,12 @@ fn key_frame_requests(reads: &[TaggedPacket]) -> Vec<u32> {
 
 /// The reason each key-frame request among `reads` carries ([`LocalKeyFrameRequest`], `None`
 /// for a request without one), by stream.
-fn key_frame_request_origins(reads: &[TaggedPacket]) -> Vec<(u32, Option<LocalKeyFrameRequest>)> {
+fn key_frame_request_origins(reads: &[Read]) -> Vec<(u32, Option<LocalKeyFrameRequest>)> {
     reads
         .iter()
-        .filter(|read| read.message.has_flags(PacketFlags::DELIVER_TO_APPLICATION))
-        .filter_map(|read| match &read.message.packet {
-            Packet::Rtcp(packets) => Some((packets, read.message.custom::<LocalKeyFrameRequest>())),
+        .filter(|read| read.has_flags(PacketFlags::DELIVER_TO_APPLICATION))
+        .filter_map(|read| match read.packet() {
+            Some(Packet::Rtcp(packets)) => Some((packets, read.custom::<LocalKeyFrameRequest>())),
             _ => None,
         })
         .flat_map(|(packets, why)| {
@@ -1160,7 +1195,7 @@ fn an_overdue_frame_is_discarded_whole_with_every_frame_of_its_stream_that_waits
     assert_eq!(vec![(1, vec![2, 3, 4, 5], 2)], discards(&reads));
     let target = reads
         .iter()
-        .find_map(|read| read.message.custom::<PacerDiscard>())
+        .find_map(|read| read.custom::<PacerDiscard>())
         .map(|discard| discard.target_bitrate);
     assert_eq!(Some(SLOW), target, "the target at the discard");
 }
@@ -1324,20 +1359,18 @@ fn a_full_queue_discards_the_oldest_frame_with_its_stream() {
 }
 
 /// The targets among `reads`, with the congestion controller's target riding a pause.
-fn targets(reads: &[TaggedPacket]) -> Vec<(f64, Option<f64>)> {
+fn targets(reads: &[Read]) -> Vec<(f64, Option<f64>)> {
     reads
         .iter()
         .filter_map(|read| {
-            read.message.custom::<TargetBitrateChanged>().map(
-                |TargetBitrateChanged { bits_per_second }| {
+            read.custom::<TargetBitrateChanged>()
+                .map(|TargetBitrateChanged { bits_per_second }| {
                     (
                         *bits_per_second,
-                        read.message
-                            .custom::<PacerPause>()
+                        read.custom::<PacerPause>()
                             .map(|pause| pause.target_bits_per_second),
                     )
-                },
-            )
+                })
         })
         .collect()
 }
@@ -1375,15 +1408,13 @@ fn a_source_above_the_target_is_paused_before_anything_waits_the_bound() {
     assert_eq!(vec![(0.0, Some(BITRATE))], targets(&reads));
 
     // A target from the congestion controller while paused reaches the application as zero.
-    let mut msg = TaggedPacket {
-        now: harness.epoch + paused_at,
-        transport: TransportContext::default(),
-        message: AttributedPacket::new(Packet::Rtcp(vec![])),
-    };
-    msg.message.add_custom(TargetBitrateChanged {
-        bits_per_second: BITRATE,
-    });
-    harness.chain.handle_read(msg).expect("handle_read");
+    let msg = ControlMsg::new(
+        harness.epoch + paused_at,
+        TargetBitrateChanged {
+            bits_per_second: BITRATE,
+        },
+    );
+    harness.chain.handle_control(Leg::Read, msg);
     let while_paused = harness.reads();
     assert_eq!(vec![(0.0, Some(BITRATE))], targets(&while_paused));
 
@@ -1425,16 +1456,15 @@ fn a_source_above_the_target_is_paused_before_anything_waits_the_bound() {
 /// the minimum off the next announcement.
 #[test]
 fn the_target_the_pacer_announces_carries_the_controllers_minimum() {
-    let minimum_of = |reads: &[TaggedPacket]| -> Vec<(f64, Option<f64>)> {
+    let minimum_of = |reads: &[Read]| -> Vec<(f64, Option<f64>)> {
         reads
             .iter()
             .filter_map(|read| {
-                read.message.custom::<TargetBitrateChanged>().map(
+                read.custom::<TargetBitrateChanged>().map(
                     |TargetBitrateChanged { bits_per_second }| {
                         (
                             *bits_per_second,
-                            read.message
-                                .custom::<MinimumTarget>()
+                            read.custom::<MinimumTarget>()
                                 .map(|minimum| minimum.bits_per_second),
                         )
                     },
@@ -1443,18 +1473,16 @@ fn the_target_the_pacer_announces_carries_the_controllers_minimum() {
             .collect()
     };
     let target = |harness: &mut Harness, at: Duration, minimum: Option<f64>| {
-        let mut msg = TaggedPacket {
-            now: harness.epoch + at,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])),
-        };
-        msg.message.add_custom(TargetBitrateChanged {
-            bits_per_second: BITRATE,
-        });
+        let mut msg = ControlMsg::new(
+            harness.epoch + at,
+            TargetBitrateChanged {
+                bits_per_second: BITRATE,
+            },
+        );
         if let Some(bits_per_second) = minimum {
-            msg.message.add_custom(MinimumTarget { bits_per_second });
+            msg.add(MinimumTarget { bits_per_second });
         }
-        harness.chain.handle_read(msg).expect("handle_read");
+        harness.chain.handle_control(Leg::Read, msg);
     };
     // Writes at twice the target from `from` until the pause begins, then waits for its end:
     // the targets the pacer announced, and when the last came.
@@ -1532,7 +1560,7 @@ fn a_retransmission_already_waiting_is_not_queued_again() {
     let departed: Vec<(u32, u16)> = harness
         .reads()
         .iter()
-        .filter_map(|read| read.message.custom::<RetransmissionsLeft>())
+        .filter_map(|read| read.custom::<RetransmissionsLeft>())
         .flat_map(|notice| notice.departed.clone())
         .collect();
     assert_eq!(vec![(3, 0)], departed);
@@ -1806,7 +1834,7 @@ fn an_audio_stream_above_its_share_is_held_to_it_and_the_others_get_theirs() {
         harness
             .reads()
             .iter()
-            .all(|read| read.message.custom::<PacerDiscard>().is_none()),
+            .all(|read| read.custom::<PacerDiscard>().is_none()),
         "nothing discarded"
     );
 }
@@ -1943,19 +1971,17 @@ fn pacing_meters_the_wire_size() {
 #[test]
 fn a_flow_the_circuit_breaker_ceased_is_not_charged_to_the_budget() {
     let notice = |harness: &mut Harness, ceased: Option<CircuitBreakerReason>| {
-        let msg = TaggedPacket {
-            now: harness.epoch,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(
-                CircuitBreakerNotice {
-                    ssrc: 7,
-                    ceased,
-                    restart_after: Duration::ZERO,
-                },
-            ),
-        };
-        harness.chain.handle_read(msg).expect("handle_read");
+        let msg = ControlMsg::new(
+            harness.epoch,
+            CircuitBreakerNotice {
+                ssrc: 7,
+                ceased,
+                restart_after: Duration::ZERO,
+            },
+        );
+        harness.chain.handle_control(Leg::Read, msg);
         while harness.chain.poll_read().is_some() {}
+        while harness.chain.poll_chain_event().is_some() {}
     };
     // The schedule of ten full packets of the flow (120 000 bits: 100 ms of the 1.2 Mb/s
     // budget) and then stream 1's packet, all written at 0 ms.

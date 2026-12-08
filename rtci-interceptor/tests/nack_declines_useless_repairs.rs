@@ -18,15 +18,16 @@
 //! `docs/capacity-collapse.md`.
 
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, LocalKeyFrameRequest, NACK_MAX_REPAIR_AGE, NackResponderBuilder,
-    Packet, PacketFlags, ProbeRequest, RTCPFeedback, Registry, RetransmissionRateLimit,
-    RetransmissionReserve, Slot, StreamInfo, TaggedPacket, TargetBitrateChanged,
+    AttributedPacket, ControlMsg, Interceptor, Leg, LocalKeyFrameRequest, NACK_MAX_REPAIR_AGE,
+    NackResponderBuilder, Packet, PacketFlags, ProbeRequest, RTCPFeedback, Registry,
+    RetransmissionRateLimit, RetransmissionReserve, Slot, StreamInfo, TaggedPacket,
+    TargetBitrateChanged,
 };
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtcp::transport_feedbacks::transport_layer_nack::{
     TransportLayerNack, nack_pairs_from_sequence_numbers,
 };
-use sansio::Protocol;
+
 use shared::TransportContext;
 use std::time::{Duration, Instant};
 
@@ -114,9 +115,6 @@ struct Seen {
 
 fn drain(chain: &mut impl Interceptor, seen: &mut Seen) {
     while let Some(written) = chain.poll_write() {
-        if let Some(reserve) = written.message.custom::<RetransmissionReserve>() {
-            seen.reserves.push(reserve.bits_per_second);
-        }
         let Packet::Rtp(packet) = &written.message.packet else {
             continue;
         };
@@ -136,12 +134,20 @@ fn drain(chain: &mut impl Interceptor, seen: &mut Seen) {
                 .push((packet.header.ssrc, packet.header.sequence_number));
         }
     }
-    while let Some(read) = chain.poll_read() {
-        for TargetBitrateChanged { bits_per_second } in
-            read.message.meta.extras.all::<TargetBitrateChanged>()
+    // The reserve goes wire-ward as a control message, and leaves the chain's wire end.
+    while let Some(written) = chain.poll_control(Leg::Write) {
+        if let Some(reserve) = written.get::<RetransmissionReserve>() {
+            seen.reserves.push(reserve.bits_per_second);
+        }
+    }
+    while let Some(event) = chain.poll_chain_event() {
+        if let Some(TargetBitrateChanged { bits_per_second }) =
+            event.control().get::<TargetBitrateChanged>()
         {
             seen.targets.push(*bits_per_second);
         }
+    }
+    while let Some(read) = chain.poll_read() {
         let Packet::Rtcp(packets) = &read.message.packet else {
             continue;
         };
@@ -206,13 +212,10 @@ fn nack(chain: &mut impl Interceptor, now: Instant, ssrc: u32, sequence_numbers:
 
 /// The congestion controller's target passes application-ward at `now`.
 fn target(chain: &mut impl Interceptor, now: Instant, bits_per_second: f64) {
-    chain
-        .handle_read(tagged(
-            now,
-            AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with_custom(TargetBitrateChanged { bits_per_second }),
-        ))
-        .unwrap();
+    chain.handle_control(
+        Leg::Read,
+        ControlMsg::new(now, TargetBitrateChanged { bits_per_second }),
+    );
 }
 
 /// Runs the responder's own deadlines from `from` up to `until`.
@@ -586,16 +589,15 @@ fn a_probe_requested_after_a_give_up_is_still_sent() {
     drain(&mut chain, &mut seen);
     assert_eq!(vec![VIDEO], seen.key_frames);
 
-    chain
-        .handle_read(
-            ProbeRequest {
-                cluster: 7,
-                bits_per_second: 600_000.0,
-                octets: 3_000,
-            }
-            .into_packet(late + ms(1)),
-        )
-        .unwrap();
+    chain.handle_control(
+        Leg::Read,
+        ProbeRequest {
+            cluster: 7,
+            bits_per_second: 600_000.0,
+            octets: 3_000,
+        }
+        .into_control(late + ms(1)),
+    );
     drain(&mut chain, &mut seen);
     assert!(
         seen.padding.len() >= 10,

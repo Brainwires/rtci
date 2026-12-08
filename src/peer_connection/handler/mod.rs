@@ -1353,8 +1353,8 @@ impl RTCPeerConnection {
     /// alone: "No need to reset BWE if this is the first time the network connects"). The
     /// controllers also follow the addresses inbound packets arrive between, but those do not
     /// change when a TURN relay keeps them or the application hands every datagram over with
-    /// one placeholder pair. With several transports the carrier names the RTP session of the
-    /// transport whose pair changed.
+    /// one placeholder pair. With several transports the control message names the RTP session
+    /// of the transport whose pair changed.
     fn tell_chain_of_path_changes(&mut self, now: Instant) {
         let several = self.pipeline_context.transports.len() > 1;
         let mut changed = Vec::new();
@@ -1367,14 +1367,10 @@ impl RTCPeerConnection {
                 }
             }
         }
-        use sansio::Protocol;
         for session in changed {
-            let carrier = ::interceptor::PathChanged.into_packet(now, several.then_some(session));
-            if let Err(err) = self.interceptor.handle_read(carrier) {
-                warn!(
-                    "the path change of transport {session} did not reach the interceptors: {err}"
-                );
-            }
+            let control = ::interceptor::PathChanged.into_control(now, several.then_some(session));
+            self.interceptor
+                .handle_control(::interceptor::Leg::Read, control);
         }
     }
 

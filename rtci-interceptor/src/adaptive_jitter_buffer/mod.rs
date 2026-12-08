@@ -33,7 +33,7 @@
 
 use crate::jitterbuffer::discards::JitterBufferDiscards;
 use crate::stream_info::StreamInfo;
-use crate::{Interceptor, Packet, TaggedPacket, interceptor};
+use crate::{ChainEvent, ControlMsg, Interceptor, Leg, Packet, TaggedPacket, interceptor};
 use log::error;
 use shared::error::Error;
 use std::collections::BTreeMap;
@@ -44,11 +44,12 @@ mod stream;
 use stream::{JitterBufferStream, PLAYOUT_DELAY_URI};
 
 /// The application's jitter buffer target for the streams of one receiver (W3C webrtc 5.3
-/// `jitterBufferTarget`): written into the chain ([`into_packet`](Self::into_packet)), the
+/// `jitterBufferTarget`): written into the chain ([`into_control`](Self::into_control)), the
 /// jitter buffer takes it for each SSRC, now or when the stream is bound, and holds those
 /// streams' packets for `target` clamped to its minimum and maximum delay instead of its
 /// adaptive target; `None` returns them to the adaptive target. Consumed by the jitter
-/// buffer; without one in the chain it reaches the terminus and is dropped there.
+/// buffer; without one in the chain it reaches the wire end of the write leg and is dropped
+/// there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JitterBufferControl {
     /// The SSRCs the target is for.
@@ -58,14 +59,10 @@ pub struct JitterBufferControl {
 }
 
 impl JitterBufferControl {
-    /// The packet that carries this to the jitter buffer when written into the chain at
+    /// The control message that carries this to the jitter buffer when written into the chain at
     /// `now`.
-    pub fn into_packet(self, now: Instant) -> TaggedPacket {
-        TaggedPacket {
-            now,
-            transport: shared::TransportContext::default(),
-            message: crate::AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
-        }
+    pub fn into_control(self, now: Instant) -> crate::ControlMsg {
+        crate::ControlMsg::new(now, self)
     }
 }
 
@@ -220,10 +217,13 @@ impl<P: Interceptor> JitterBufferInterceptor<P> {
         self.inner.handle_read(msg)
     }
 
-    /// A [`JitterBufferControl`] is taken here, not passed on; anything else goes on.
+    /// A [`JitterBufferControl`] is taken here, not passed on; anything else goes on to the
+    /// inner interceptor.
     #[overrides]
-    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        if let Some(control) = msg.message.custom::<JitterBufferControl>() {
+    fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
+        if leg == Leg::Write
+            && let Some(control) = msg.get::<JitterBufferControl>()
+        {
             for &ssrc in &control.ssrcs {
                 match control.target {
                     Some(target) => self.targets.insert(ssrc, target),
@@ -233,9 +233,9 @@ impl<P: Interceptor> JitterBufferInterceptor<P> {
                     stream.set_application_target(control.target);
                 }
             }
-            return Ok(());
+            return None;
         }
-        self.inner.handle_write(msg)
+        self.inner.handle_control(leg, msg)
     }
 
     /// Flush ready buffered packets into the inner chain, then poll the inner chain.
@@ -609,7 +609,7 @@ mod tests {
                 ssrcs: vec![ssrc],
                 target: target.map(Duration::from_millis),
             }
-            .into_packet(base)
+            .into_control(base)
         };
         fn held(
             chain: &mut impl crate::Interceptor,
@@ -638,7 +638,7 @@ mod tests {
         ];
         for (n, (control_now, expected)) in steps.into_iter().enumerate() {
             if let Some(target) = control_now {
-                chain.handle_write(control(target)).unwrap();
+                chain.handle_control(Leg::Write, control(target));
             }
             let n = u16::try_from(n).unwrap();
             assert_eq!(
@@ -664,17 +664,21 @@ mod tests {
                 ssrcs,
                 target: target.map(Duration::from_millis),
             }
-            .into_packet(base)
+            .into_control(base)
         };
 
-        chain.handle_write(control(Some(300), vec![ssrc])).unwrap();
+        chain.handle_control(Leg::Write, control(Some(300), vec![ssrc]));
         assert!(chain.poll_write().is_none(), "the control is consumed");
+        assert!(
+            chain.poll_control(Leg::Write).is_none(),
+            "the control is consumed"
+        );
         chain.handle_read(make_rtp_at(ssrc, 1, 0, base)).unwrap();
         assert!(!released_by(&mut chain, base, 299));
         assert!(released_by(&mut chain, base, 300), "held for the target");
 
         // Above the maximum: the maximum (reached gradually, at 80 ms a second: 3 s later).
-        chain.handle_write(control(Some(4000), vec![ssrc])).unwrap();
+        chain.handle_control(Leg::Write, control(Some(4000), vec![ssrc]));
         let base2 = base + Duration::from_secs(3);
         chain
             .handle_read(make_rtp_at(ssrc, 2, 270_000, base2))
@@ -683,7 +687,7 @@ mod tests {
         assert!(released_by(&mut chain, base2, 500));
 
         // Below the minimum: the minimum (450 ms down, 6 s later).
-        chain.handle_write(control(Some(5), vec![ssrc])).unwrap();
+        chain.handle_control(Leg::Write, control(Some(5), vec![ssrc]));
         let base3 = base + Duration::from_secs(9);
         chain
             .handle_read(make_rtp_at(ssrc, 3, 810_000, base3))
@@ -693,14 +697,14 @@ mod tests {
 
         // A stream bound later takes the target set for its SSRC.
         let later = 5555;
-        chain.handle_write(control(Some(200), vec![later])).unwrap();
+        chain.handle_control(Leg::Write, control(Some(200), vec![later]));
         chain.bind_remote_stream(&make_stream_info(later, 90000));
         chain.handle_read(make_rtp_at(later, 1, 0, base3)).unwrap();
         assert!(!released_by(&mut chain, base3, 199));
         assert!(released_by(&mut chain, base3, 200));
 
         // No preference: the adaptive target (50 ms here) again.
-        chain.handle_write(control(None, vec![ssrc])).unwrap();
+        chain.handle_control(Leg::Write, control(None, vec![ssrc]));
         let base4 = base + Duration::from_secs(10);
         chain
             .handle_read(make_rtp_at(ssrc, 4, 900_000, base4))

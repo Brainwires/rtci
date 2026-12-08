@@ -1080,12 +1080,10 @@ impl<'a> InterceptorHandler<'a> {
                     // SSRC takes the encoding's priority.
                     let weights =
                         crate::peer_connection::priority::pacer_priorities(self.rtp_transceivers);
-                    if let Err(err) = self
-                        .interceptor
-                        .handle_write(interceptor::PacerPriorities::new(weights).into_packet(now))
-                    {
-                        log::warn!("pacer priorities after the collision of ssrc {ssrc}: {err}");
-                    }
+                    self.interceptor.handle_control(
+                        interceptor::Leg::Write,
+                        interceptor::PacerPriorities::new(weights).into_control(now),
+                    );
                     self.ctx.event_outs.push_back(TaggedRTCEventInternal {
                         now,
                         event: RTCEventInternal::RTCPeerConnectionEvent(
@@ -1146,9 +1144,10 @@ impl<'a> InterceptorHandler<'a> {
             RtcpSessionControl::SrtpOverhead(srtp_overhead),
             RtcpSessionControl::Start,
         ] {
-            let mut packet = control.into_packet(now);
-            packet.message.meta.set_session(Some(session));
-            self.interceptor.handle_write(packet)?;
+            self.interceptor.handle_control(
+                interceptor::Leg::Write,
+                control.into_control(now).with_session(Some(session)),
+            );
         }
         Ok(())
     }
@@ -1160,18 +1159,23 @@ impl<'a> InterceptorHandler<'a> {
     /// The RTP session `session` has no negotiated RTP m= section any more: its RTCP session
     /// says BYE for every SSRC it used (RFC 3550 section 6.6) and is silent from then on.
     pub(crate) fn leave_rtcp_session(&mut self, now: Instant, session: usize) -> Result<()> {
-        let mut packet = RtcpSessionControl::Leave.into_packet(now);
-        packet.message.meta.set_session(Some(session));
-        self.interceptor.handle_write(packet)
+        self.interceptor.handle_control(
+            interceptor::Leg::Write,
+            RtcpSessionControl::Leave
+                .into_control(now)
+                .with_session(Some(session)),
+        );
+        Ok(())
     }
 
     /// RFC 3550 6.6: the connection is closing, so every local SSRC says BYE. Called before
     /// the transports are torn down, while the BYE can still be routed.
     pub(crate) fn request_goodbye(&mut self, now: Instant) {
         if self.ctx.is_dtls_handshake_complete {
-            let _ = self
-                .interceptor
-                .handle_write(RtcpSessionControl::Leave.into_packet(now));
+            self.interceptor.handle_control(
+                interceptor::Leg::Write,
+                RtcpSessionControl::Leave.into_control(now),
+            );
         }
     }
 
@@ -2484,6 +2488,57 @@ impl<'a> InterceptorHandler<'a> {
         }
     }
 
+    /// What the chain tells the application ([`interceptor::ChainEvent`]), recorded where it
+    /// means something beyond the chain. The estimate reaches the application through
+    /// `get_stats` rather than through an event of its own: it is one more number about the
+    /// send side, and it belongs with the rest of them.
+    fn process_chain_event(&mut self, event: interceptor::ChainEvent) {
+        let msg = event.into_control();
+        let now = msg.now;
+        match &msg.body {
+            interceptor::Control::TargetBitrate(TargetBitrateChanged { bits_per_second }) => {
+                let bits_per_second = *bits_per_second;
+                // One controller per transport (`PerRtpSession`): the estimate is that
+                // transport's, named by the message's session. Its selected pair's
+                // `availableOutgoingBitrate`, and the `targetBitrate` of each outbound stream
+                // on it: its share by priority and maxBitrate (`allocate_target_bitrate_on`).
+                // The connection's figure is the sum over the transports.
+                let key = msg.session.unwrap_or_else(|| self.stats.active_transport());
+                self.ctx.transport_targets.insert(key, bits_per_second);
+                self.ctx.target_bitrate = Some(self.ctx.transport_targets.values().sum());
+                let stats = &*self.stats;
+                let on_transport = |mid: &str| stats.section_transport_key(mid) == key;
+                let shares = crate::peer_connection::priority::allocate_target_bitrate_on(
+                    self.rtp_transceivers,
+                    bits_per_second,
+                    on_transport,
+                    &self.ctx.ceased_flows,
+                    self.ctx.data_channel_flows.get(&key).copied(),
+                );
+                self.stats.on_target_bitrate(key, bits_per_second, &shares);
+                // A pause of the source (the pacer's queue is long) is a target of zero for
+                // the streams; the path's estimate is unchanged.
+                if let Some(pause) = msg.get::<interceptor::PacerPause>() {
+                    self.stats
+                        .on_outgoing_estimate(key, pause.target_bits_per_second);
+                }
+            }
+            interceptor::Control::RtcpSessionEvent(event) => {
+                self.process_session_event(now, event);
+            }
+            interceptor::Control::PacerDiscard(discard) => {
+                self.announce_pacer_discard(now, discard);
+            }
+            interceptor::Control::CircuitBreaker(notice) => {
+                self.announce_circuit_breaker(now, notice);
+            }
+            interceptor::Control::UlpfecReceiveStats(fec) => {
+                self.stats.on_ulpfec_receive_stats(*fec);
+            }
+            _ => {}
+        }
+    }
+
     /// Media the pacer discarded (`PacerDiscard`): `OnPacerDiscard` for the sender that sends
     /// the stream, with its RID.
     fn announce_pacer_discard(&mut self, now: Instant, discard: &interceptor::PacerDiscard) {
@@ -2738,9 +2793,8 @@ impl<'a> InterceptorHandler<'a> {
                     ssrcs: vec![header.ssrc],
                     target: Some(target),
                 };
-                if let Err(err) = self.interceptor.handle_write(control.into_packet(now)) {
-                    log::warn!("jitter buffer target for ssrc {}: {err}", header.ssrc);
-                }
+                self.interceptor
+                    .handle_control(interceptor::Leg::Write, control.into_control(now));
             }
             // webrtc-extensions 11: `ssrcchange`, then `csrcchange`, once both lists are
             // updated.
@@ -3127,66 +3181,10 @@ impl<'a>
         // What the chain has goes behind what is queued: while something is, the chain is
         // not asked (a caller drains until `None`, and the last call asks it).
         if self.ctx.is_dtls_handshake_complete && self.ctx.read_outs.is_empty() {
+            // The chain's packets, then its events (what its interceptors tell the application
+            // on the control lane): the last `poll_read` walked the chain, and the events that
+            // walk left are taken without another (`Interceptor::poll_chain_event`).
             while let Some(packet) = self.interceptor.poll_read() {
-                // What rides with a packet is how information crosses interceptors, and this is
-                // where what means something beyond the chain is recorded. The estimate reaches the
-                // application through `get_stats` rather than through an event of its own: it is
-                // one more number about the send side, and it belongs with the rest of them.
-                for value in packet.message.meta.extras.iter() {
-                    if let Some(&TargetBitrateChanged { bits_per_second }) =
-                        value.downcast_ref::<TargetBitrateChanged>()
-                    {
-                        // One controller per transport (`PerRtpSession`): the estimate is
-                        // that transport's, named by the session tag. Its selected pair's
-                        // `availableOutgoingBitrate`, and the `targetBitrate` of each
-                        // outbound stream on it: its share by priority and maxBitrate
-                        // (`allocate_target_bitrate_on`). The connection's figure is the
-                        // sum over the transports.
-                        let key = interceptor::RtpSession::of(&packet.message)
-                            .unwrap_or_else(|| self.stats.active_transport());
-                        self.ctx.transport_targets.insert(key, bits_per_second);
-                        self.ctx.target_bitrate = Some(self.ctx.transport_targets.values().sum());
-                        let stats = &*self.stats;
-                        let on_transport = |mid: &str| stats.section_transport_key(mid) == key;
-                        let shares = crate::peer_connection::priority::allocate_target_bitrate_on(
-                            self.rtp_transceivers,
-                            bits_per_second,
-                            on_transport,
-                            &self.ctx.ceased_flows,
-                            self.ctx.data_channel_flows.get(&key).copied(),
-                        );
-                        self.stats.on_target_bitrate(key, bits_per_second, &shares);
-                        // A pause of the source (the pacer's queue is long) is a target
-                        // of zero for the streams; the path's estimate is unchanged.
-                        if let Some(pause) = packet.message.custom::<interceptor::PacerPause>() {
-                            self.stats
-                                .on_outgoing_estimate(key, pause.target_bits_per_second);
-                        }
-                    } else if let Some(event) = value.downcast_ref::<RtcpSessionEvent>() {
-                        let event = event.clone();
-                        self.process_session_event(packet.now, &event);
-                    } else if let Some(discard) = value.downcast_ref::<interceptor::PacerDiscard>()
-                    {
-                        self.announce_pacer_discard(packet.now, discard);
-                    } else if let Some(notice) =
-                        value.downcast_ref::<interceptor::CircuitBreakerNotice>()
-                    {
-                        let notice = *notice;
-                        self.announce_circuit_breaker(packet.now, &notice);
-                    } else if let Some(fec) =
-                        value.downcast_ref::<interceptor::UlpfecReceiveStats>()
-                    {
-                        self.stats.on_ulpfec_receive_stats(*fec);
-                    }
-                }
-
-                // An empty RTCP packet is an attribute carrier, not a message: the terminus strips
-                // an annotated report down to this so its attributes can reach here. Its work is
-                // done, and surfacing it would hand the application a packet with nothing in it.
-                if matches!(&packet.message.packet, Packet::Rtcp(packets) if packets.is_empty()) {
-                    continue;
-                }
-
                 // A RED packet that held only ULPFEC travels the read leg emptied, so the
                 // interceptors that count sequence numbers see its number, and it is delivered
                 // so for the same reason: it took a sequence number of the media stream (RFC
@@ -3234,6 +3232,9 @@ impl<'a>
                     message: RTCMessageInternal::Rtp(RTPMessage::Packet(packet.message.packet)),
                 });
             }
+            while let Some(event) = self.interceptor.poll_chain_event() {
+                self.process_chain_event(event);
+            }
         }
 
         self.ctx.read_outs.pop_front()
@@ -3268,11 +3269,6 @@ impl<'a>
         // As for `poll_read`: the chain is asked once what is queued is out.
         if self.ctx.is_dtls_handshake_complete && self.ctx.write_outs.is_empty() {
             while let Some(mut packet) = self.interceptor.poll_write() {
-                // An empty RTCP packet is an attribute carrier (a control message no
-                // interceptor took): nothing to send.
-                if matches!(&packet.message.packet, Packet::Rtcp(packets) if packets.is_empty()) {
-                    continue;
-                }
                 // RFC 4588 section 5.3: no two outstanding requests for one sequence number in
                 // two original streams awaiting association by request.
                 if let Packet::Rtcp(rtcp_packets) = &mut packet.message.packet {
@@ -3342,6 +3338,13 @@ impl<'a>
                 });
                 trace!("interceptor write {:?}", packet.transport.peer_addr);
             }
+            // A control message that passed every interceptor of the write leg was for them:
+            // nothing to send.
+            while self
+                .interceptor
+                .poll_control(interceptor::Leg::Write)
+                .is_some()
+            {}
         }
 
         self.ctx.write_outs.pop_front()
@@ -3493,6 +3496,8 @@ mod boundary_tests {
     struct FakeChain {
         reads: VecDeque<TaggedPacket>,
         writes: VecDeque<TaggedPacket>,
+        /// Control messages handed to the read leg: what the chain hands out as events.
+        events: VecDeque<interceptor::ControlMsg>,
     }
 
     impl Protocol<TaggedPacket, TaggedPacket, ()> for FakeChain {
@@ -3538,9 +3543,26 @@ mod boundary_tests {
         fn unbind_local_stream(&mut self, _: &StreamInfo) {}
         fn bind_remote_stream(&mut self, _: &StreamInfo) {}
         fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
+        fn handle_control(
+            &mut self,
+            leg: interceptor::Leg,
+            msg: interceptor::ControlMsg,
+        ) -> Option<interceptor::ControlMsg> {
+            if leg == interceptor::Leg::Read {
+                self.events.push_back(msg);
+            }
+            None
+        }
+        fn poll_control(&mut self, leg: interceptor::Leg) -> Option<interceptor::ControlMsg> {
+            match leg {
+                interceptor::Leg::Read => self.events.pop_front(),
+                interceptor::Leg::Write => None,
+            }
+        }
     }
 
-    fn carrier(annotate: impl FnOnce(AttributedPacket) -> AttributedPacket) -> TaggedPacket {
+    /// An empty compound RTCP packet with what `annotate` attaches.
+    fn empty_rtcp(annotate: impl FnOnce(AttributedPacket) -> AttributedPacket) -> TaggedPacket {
         TaggedPacket {
             now: Instant::now(),
             transport: TransportContext::default(),
@@ -3570,13 +3592,15 @@ mod boundary_tests {
             },
         );
 
-        chain
-            .handle_read(carrier(|message| {
-                message.with_custom(TargetBitrateChanged {
+        chain.handle_control(
+            interceptor::Leg::Read,
+            interceptor::ControlMsg::new(
+                Instant::now(),
+                TargetBitrateChanged {
                     bits_per_second: 750_000.0,
-                })
-            }))
-            .expect("seed");
+                },
+            ),
+        );
 
         let mut transceivers = vec![];
         let media_engine = MediaEngine::default();
@@ -3592,7 +3616,7 @@ mod boundary_tests {
 
         assert!(
             message.is_none(),
-            "the carrier is not a message — an empty RTCP packet means nothing to an application"
+            "a control message is not a message for the application: nothing is delivered"
         );
         assert_eq!(
             750_000.0, stats.outbound_rtp_streams[&7].target_bitrate,
@@ -3671,7 +3695,7 @@ mod boundary_tests {
         );
 
         chain
-            .handle_read(carrier(|message| {
+            .handle_read(empty_rtcp(|message| {
                 message.with_flags(PacketFlags::RECOVERED_BY_FEC)
             }))
             .expect("seed");
@@ -3694,8 +3718,8 @@ mod boundary_tests {
         );
     }
 
-    /// A real RTCP packet still reaches the application when it asked for one — the carrier drop
-    /// keys on emptiness, not on RTCP.
+    /// A real RTCP packet the chain hands out reaches the application (it asked for it): only
+    /// control messages are taken out of what the chain hands on.
     #[test]
     fn a_real_report_still_reaches_the_application() {
         let mut ctx = connected();
@@ -3725,7 +3749,7 @@ mod boundary_tests {
 
         assert!(
             handler.poll_read().is_some(),
-            "dropping the carrier must not drop RTCP the application asked for"
+            "reading the chain's events must not drop RTCP the application asked for"
         );
     }
 

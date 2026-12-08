@@ -362,8 +362,8 @@ fn red_is_preferred(info: &StreamInfo, red: u8) -> bool {
 impl RedAudioInterceptor {
     /// Reads what the congestion controller says on its way to the application: its estimate
     /// (and whether it fell), its target and its floor.
-    fn observe_congestion(&mut self, msg: &TaggedPacket) {
-        if let Some(estimate) = msg.message.custom::<crate::SendEstimate>() {
+    fn observe_congestion(&mut self, msg: &crate::ControlMsg) {
+        if let Some(estimate) = msg.get::<crate::SendEstimate>() {
             let estimate = estimate.bits_per_second;
             if self
                 .estimate
@@ -373,10 +373,10 @@ impl RedAudioInterceptor {
             }
             self.estimate = Some(estimate);
         }
-        if let Some(minimum) = msg.message.custom::<crate::MinimumTarget>() {
+        if let Some(minimum) = msg.get::<crate::MinimumTarget>() {
             self.minimum = minimum.bits_per_second;
         }
-        for target in msg.message.meta.extras.all::<crate::TargetBitrateChanged>() {
+        if let Some(target) = msg.get::<crate::TargetBitrateChanged>() {
             let bits_per_second = target.bits_per_second;
             // A controller that announces no estimate (`GccInterceptor`): its target's fall is
             // the estimate's.
@@ -461,26 +461,18 @@ impl RedAudioInterceptor {
 
     /// A target on its way to the application (`TargetBitrateChanged`) is lowered by the rate
     /// of the redundancy sent, to half of it at most (RFC 8854 section 8).
-    fn lower_target(&mut self, msg: &mut TaggedPacket) {
-        if !msg
-            .message
-            .meta
-            .extras
-            .contains::<crate::TargetBitrateChanged>()
-        {
+    fn lower_target(&mut self, msg: &mut crate::ControlMsg) {
+        if !msg.contains::<crate::TargetBitrateChanged>() {
             return;
         }
         let redundancy = self.redundancy_bits_per_second(msg.now);
         if redundancy <= 0.0 {
             return;
         }
-        msg.message
-            .meta
-            .extras
-            .update::<crate::TargetBitrateChanged>(|target| {
-                target.bits_per_second =
-                    (target.bits_per_second - redundancy).max(target.bits_per_second / 2.0);
-            });
+        msg.update::<crate::TargetBitrateChanged>(|target| {
+            target.bits_per_second =
+                (target.bits_per_second - redundancy).max(target.bits_per_second / 2.0);
+        });
     }
 
     /// The RED payload type a local stream may be sent with, and whether only while the loss
@@ -576,12 +568,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RedAudioInterceptor {
     type Error = Error;
     type Time = Instant;
 
-    fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
-        // The congestion state the loss rule reads (before this interceptor lowers the target).
-        self.observe_congestion(&msg);
-        // RFC 8854 section 8: what RED adds is taken out of the target the application
-        // encodes at, so media and redundancy together stay within the estimate.
-        self.lower_target(&mut msg);
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         // The receiver reports of the streams sent in RED on loss.
         if let Packet::Rtcp(packets) = &msg.message.packet
             && self.senders.values().any(|stream| stream.on_loss)
@@ -770,6 +757,23 @@ impl Interceptor for RedAudioInterceptor {
 
     fn unbind_remote_stream(&mut self, info: &StreamInfo) {
         self.receivers.remove(&info.ssrc);
+    }
+
+    /// Read leg: what the congestion controller says on its way to the application, and the
+    /// target, which RED's redundancy is taken out of (RFC 8854 section 8: media and
+    /// redundancy together stay within the estimate).
+    fn handle_control(
+        &mut self,
+        leg: crate::Leg,
+        mut msg: crate::ControlMsg,
+    ) -> Option<crate::ControlMsg> {
+        if leg == crate::Leg::Read {
+            // The congestion state the loss rule reads (before this interceptor lowers the
+            // target).
+            self.observe_congestion(&msg);
+            self.lower_target(&mut msg);
+        }
+        Some(msg)
     }
 }
 
@@ -1097,22 +1101,19 @@ mod tests {
             (last, epoch + at)
         };
         let told = |sender: &mut RedAudioInterceptor, now: Instant, estimate: f64, target: f64| {
-            let carrier = TaggedPacket {
+            let announcement = crate::ControlMsg::new(
                 now,
-                transport: TransportContext::default(),
-                message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                    .with_custom(TargetBitrateChanged {
-                        bits_per_second: target,
-                    })
-                    .with_custom(crate::SendEstimate {
-                        bits_per_second: estimate,
-                    })
-                    .with_custom(crate::MinimumTarget {
-                        bits_per_second: 100_000.0,
-                    }),
-            };
-            sender.handle_read(carrier).unwrap();
-            while sender.poll_read().is_some() {}
+                TargetBitrateChanged {
+                    bits_per_second: target,
+                },
+            )
+            .with(crate::SendEstimate {
+                bits_per_second: estimate,
+            })
+            .with(crate::MinimumTarget {
+                bits_per_second: 100_000.0,
+            });
+            sender.handle_control(crate::Leg::Read, announcement);
         };
         told(&mut sender, epoch, 1_000_000.0, 1_000_000.0);
         let (last, now) = second(&mut sender);
@@ -1154,20 +1155,19 @@ mod tests {
                 sender.handle_write(packet).unwrap();
                 red += usize::from(rtp(sender.poll_write().unwrap()).header.payload_type == RED);
             }
-            let carrier = TaggedPacket {
-                now: epoch + std::time::Duration::from_millis(1000),
-                transport: TransportContext::default(),
-                message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(
-                    TargetBitrateChanged {
-                        bits_per_second: 300_000.0,
-                    },
-                ),
-            };
-            sender.handle_read(carrier).unwrap();
-            let out = sender.poll_read().unwrap();
+            let out = sender
+                .handle_control(
+                    crate::Leg::Read,
+                    crate::ControlMsg::new(
+                        epoch + std::time::Duration::from_millis(1000),
+                        TargetBitrateChanged {
+                            bits_per_second: 300_000.0,
+                        },
+                    ),
+                )
+                .expect("the target goes on");
             let target = out
-                .message
-                .custom::<crate::TargetBitrateChanged>()
+                .get::<crate::TargetBitrateChanged>()
                 .map(|target| target.bits_per_second);
             (red, target.unwrap())
         };

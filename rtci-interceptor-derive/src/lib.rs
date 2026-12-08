@@ -50,16 +50,22 @@
 //!
 //! # Required Imports
 //!
-//! The generated code names `Interceptor`, `TaggedPacket`, `StreamInfo`, `Error` and the
-//! `sansio` crate unqualified, so all five must be in scope where the macros are used:
+//! The generated code names `Interceptor`, `TaggedPacket`, `StreamInfo`, the control lane's
+//! `Leg`, `ControlMsg` and `ChainEvent` (since 0.7: the wrapper hands control messages to the
+//! interceptor it wraps and asks it for its own), `Error` and the `sansio` crate unqualified,
+//! so all of them must be in scope where the macros are used:
 //!
 //! ```ignore
-//! use rtci_interceptor::{Interceptor, StreamInfo, TaggedPacket, interceptor};
+//! use rtci_interceptor::{
+//!     ChainEvent, ControlMsg, Interceptor, Leg, StreamInfo, TaggedPacket, interceptor,
+//! };
 //! use shared::error::Error; // `rtci-shared`, a dependency of its own
 //! // `sansio` a dependency of its own
 //!
 //! // Or through the rtci crate:
-//! use rtci::interceptor::{Interceptor, StreamInfo, TaggedPacket, interceptor};
+//! use rtci::interceptor::{
+//!     ChainEvent, ControlMsg, Interceptor, Leg, StreamInfo, TaggedPacket, interceptor,
+//! };
 //! use rtci::sansio;
 //! use rtci::shared::error::Error;
 //! ```
@@ -248,6 +254,9 @@ pub fn interceptor(_attr: TokenStream, item: TokenStream) -> TokenStream {
         "unbind_local_stream",
         "bind_remote_stream",
         "unbind_remote_stream",
+        "handle_control",
+        "poll_control",
+        "poll_chain_event",
     ];
 
     // Extract Protocol overridden methods
@@ -456,6 +465,32 @@ fn generate_interceptor_methods(override_methods: &[Ident]) -> proc_macro2::Toke
         methods.extend(quote! {
             fn unbind_remote_stream(&mut self, info: &StreamInfo) {
                 self.__interceptor_inner_mut().unbind_remote_stream(info);
+            }
+        });
+    }
+
+    // The control lane: left to the trait's defaults, a wrapper would hand every control
+    // message past the interceptor it wraps and never ask it for its own.
+    if !override_methods.iter().any(|m| m == "handle_control") {
+        methods.extend(quote! {
+            fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
+                self.__interceptor_inner_mut().handle_control(leg, msg)
+            }
+        });
+    }
+
+    if !override_methods.iter().any(|m| m == "poll_control") {
+        methods.extend(quote! {
+            fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
+                self.__interceptor_inner_mut().poll_control(leg)
+            }
+        });
+    }
+
+    if !override_methods.iter().any(|m| m == "poll_chain_event") {
+        methods.extend(quote! {
+            fn poll_chain_event(&mut self) -> Option<ChainEvent> {
+                self.__interceptor_inner_mut().poll_chain_event()
             }
         });
     }

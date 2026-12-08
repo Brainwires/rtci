@@ -3,7 +3,7 @@
 //! with (`rtx-time`, RFC 4588 8.1).
 
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, NACK_SUGGESTED_MAX_NACKS_PER_PACKET,
+    AttributedPacket, ControlMsg, Interceptor, Leg, NACK_SUGGESTED_MAX_NACKS_PER_PACKET,
     NACK_SUGGESTED_MAX_PACKET_AGE, NackControl, NackGeneratorBuilder, NackResponderBuilder, Packet,
     RTCPFeedback, Registry, Retransmitted, RtcpSessionEvent, Slot, StreamInfo, TaggedPacket,
 };
@@ -200,18 +200,16 @@ fn the_measured_round_trip_time_paces_the_requests() {
     let asked = requests(&mut chain, base, 3);
     assert_eq!(vec![true, true, true, true], asked);
 
-    chain
-        .handle_read(TaggedPacket {
-            now: base + TICK * 3,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(
-                RtcpSessionEvent::RoundTripTime {
-                    ssrc: 1,
-                    rtt: Duration::from_millis(250),
-                },
-            ),
-        })
-        .unwrap();
+    chain.handle_control(
+        Leg::Read,
+        ControlMsg::new(
+            base + TICK * 3,
+            RtcpSessionEvent::RoundTripTime {
+                ssrc: 1,
+                rtt: Duration::from_millis(250),
+            },
+        ),
+    );
     while chain.poll_read().is_some() {}
 
     // Last asked at cycle 3: again at 6 and 9.
@@ -492,16 +490,15 @@ fn the_next_loss_after_a_late_retransmission(repair: Repair) -> Vec<u16> {
         }
         if seq == 17 {
             // 300 ms after the gap opened (at 3): the application gives 2 up.
-            chain
-                .handle_write(
-                    NackControl::Horizon {
-                        media_ssrc: SSRC,
-                        oldest_useful: Some(3),
-                    }
-                    .into_packet(now),
-                )
-                .unwrap();
-            // Only the carrier goes on.
+            chain.handle_control(
+                Leg::Write,
+                NackControl::Horizon {
+                    media_ssrc: SSRC,
+                    oldest_useful: Some(3),
+                }
+                .into_control(now),
+            );
+            // Only the control message goes on.
             assert!(written_nacks(&mut chain).is_empty());
             given_up = true;
         }

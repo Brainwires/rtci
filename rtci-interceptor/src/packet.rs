@@ -13,17 +13,12 @@ pub enum Packet {
     Rtp(rtp::Packet),
     /// RTCP (RTP Control Protocol) packets for feedback and statistics.
     ///
-    /// # An empty vector is reserved
-    ///
-    /// `Packet::Rtcp(vec![])` means **carrier** and nothing else: a packet that exists only to
-    /// carry [`PacketMeta`] (a control message in its [`Extras`]) when no real packet is going
-    /// the same way. `rtci`'s handler reads what it carries and then drops it, so it never
-    /// reaches the wire or the application.
-    ///
-    /// An interceptor must therefore never emit an empty compound packet meaning anything else —
-    /// it would be discarded with no error and no trace. Generators that build from a
-    /// variable-length list return early when that list is empty rather than emitting nothing-shaped
-    /// output; `rtci-interceptor/tests/empty_rtcp_is_reserved.rs` holds them to it.
+    /// An empty vector is nothing (RFC 3550 section 6.1: a compound packet starts with a
+    /// report), and since 0.7 it is not reserved for anything either: a control message travels
+    /// the control lane ([`ControlMsg`](crate::ControlMsg)), not an empty "carrier" packet.
+    /// Generators that build from a variable-length list return early when that list is empty
+    /// rather than emitting nothing-shaped output; `rtci-interceptor/tests/control_delivery.rs`
+    /// holds them to it.
     Rtcp(Vec<Box<dyn rtcp::Packet>>),
 }
 
@@ -42,17 +37,17 @@ pub enum Packet {
 /// The facts the built-in interceptors attach to packets are fields: the RTP session the packet
 /// travels in, [`PacketFlags`], where a retransmission arrived from, its transport-wide sequence
 /// number and its probe cluster. Reading one is a field access, and a packet that carries
-/// nothing else allocates nothing for them. Anything else (an application's own marks, and the
-/// built-in control messages until they move to a control lane of their own) goes in
-/// [`extras`](Self::extras), reached by type.
+/// nothing else allocates nothing for them. Anything else about the packet (an application's
+/// own marks, the FEC an encoder put in it) goes in [`extras`](Self::extras), reached by type.
 ///
-/// # When there is no packet to ride
+/// # Not for what is not about the packet
 ///
-/// A connection-level fact — a bandwidth estimate, a keyframe request from the application — often
-/// needs to travel when no media is going that way. The carrier for those is an RTCP packet with an
-/// empty payload, [`Packet::Rtcp(vec![])`](Packet::Rtcp), which is inert to every interceptor that
-/// does not look for what it carries and is dropped at the crate boundary once that is read.
-/// That makes an empty compound RTCP packet **reserved**: see [`Packet::Rtcp`].
+/// A connection-level fact — a bandwidth estimate, a probe request, a setting for the RTCP
+/// session — is not about any one packet and often needs to travel when no packet is going
+/// that way. It travels the control lane: a [`ControlMsg`](crate::ControlMsg) handed to the
+/// chain with [`Interceptor::handle_control`](crate::Interceptor::handle_control), passed
+/// between the interceptors in its place among the packets, and handed out at the end of the
+/// read leg as an event ([`Interceptor::poll_chain_event`](crate::Interceptor::poll_chain_event)).
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct PacketMeta {
@@ -124,8 +119,7 @@ impl PacketMeta {
     }
 
     /// Whether the packet carries nothing beyond its session: no flag, no field, no extra. The
-    /// session is routing, not something for anyone to act on, so a carrier that holds only
-    /// that carries nothing.
+    /// session is routing, not something for anyone to act on.
     pub fn is_empty(&self) -> bool {
         self.flags.is_empty()
             && self.rtx_origin.is_none()
@@ -410,11 +404,12 @@ impl std::fmt::Debug for Extras {
     }
 }
 
-/// The congestion controller's estimate, in bits per second, carried in [`Extras`].
+/// The congestion controller's estimate, in bits per second: a control message
+/// ([`Control::TargetBitrate`](crate::Control::TargetBitrate)) on the read leg.
 ///
-/// Rides outbound so the pacer reads it on the way past. A bitrate is connection state rather
-/// than a property of the packet carrying it — it travels this way because with no event
-/// channel there is nowhere else for it to go.
+/// Travels application-ward so the pacer reads it on the way past, and leaves the chain as an
+/// event. A bitrate is connection state rather than a property of any packet, which is why it
+/// travels the control lane.
 ///
 /// **Zero means pause**: produce nothing until the next target. The pacer hands zero
 /// application-ward while its queue would take half its queue time bound or more to drain

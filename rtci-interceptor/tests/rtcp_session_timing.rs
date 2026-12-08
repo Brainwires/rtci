@@ -789,12 +789,14 @@ fn reports_of_a_sender_told_its_send_rate(follows: bool, told: Option<u64>) -> (
             chain
                 .handle_read(rtcp(now, remote_receiver_report(77)))
                 .unwrap();
-            // The chain's end keeps the attributes and hands on an empty carrier in place
-            // of the report (the application did not ask for RTCP): every item is looked at.
-            while let Some(packet) = chain.poll_read() {
-                if let Some(interval) = packet
-                    .message
-                    .custom::<rtci_interceptor::RtcpReportingInterval>()
+            // The session hands its calculated interval on as a control message with the
+            // report; the chain's end drops the report (the application did not ask for RTCP)
+            // and hands the message out as an event.
+            while chain.poll_read().is_some() {}
+            while let Some(event) = chain.poll_chain_event() {
+                if let Some(interval) = event
+                    .control()
+                    .get::<rtci_interceptor::RtcpReportingInterval>()
                 {
                     calculated = interval.sender;
                 }

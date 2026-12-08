@@ -1,13 +1,13 @@
-//! An attribute reaching the end of the chain, where it becomes a statistic.
+//! What the congestion controller tells the application reaching the end of the chain, where it
+//! becomes a statistic.
 //!
-//! `Ein`/`Eout` on the interceptor trait are `()`, so an attribute riding on a packet is the only
-//! way information crosses an interceptor. That gets it as far as the end of the chain and no
-//! further — these tests are about the last hop, and about the carrier that makes it possible when
-//! there is no real packet going the same way.
+//! An estimate travels the control lane (a `ControlMsg` on the read leg), not the packets: it
+//! passes every interceptor after the controller and leaves the chain as an event
+//! (`poll_chain_event`). These tests are about that last hop.
 
 use rtci::interceptor::Registry;
 use rtci::interceptor::{
-    AttributedPacket, Gcc, Interceptor, Packet, TaggedPacket, TargetBitrateChanged,
+    AttributedPacket, ControlMsg, Gcc, Interceptor, Leg, Packet, TaggedPacket, TargetBitrateChanged,
 };
 use rtci::peer_connection::configuration::interceptor_registry::{
     CongestionFeedback, configure_congestion_control,
@@ -32,54 +32,45 @@ fn chain_with_congestion_control() -> impl Interceptor {
     .build()
 }
 
-fn annotated_report<T: std::any::Any + Send + Sync>(value: T) -> TaggedPacket {
-    TaggedPacket {
-        now: Instant::now(),
-        transport: TransportContext::default(),
-        message: AttributedPacket::new(Packet::Rtcp(vec![Box::new(
-            rtcp::receiver_report::ReceiverReport::default(),
-        )]))
-        .with_custom(value),
-    }
-}
-
-/// An estimate attached to inbound feedback survives the terminus
-/// as an empty-RTCP carrier — payload stripped, attribute intact — which is the only way it can
-/// reach the handler that turns it into an event.
+/// An estimate the congestion controller announces on the read leg (a control message) passes
+/// every interceptor after it and the terminus, and leaves the chain as an event: the only way
+/// it can reach the handler that turns it into an event of the application's. No packet comes
+/// with it.
 #[test]
-fn an_estimate_reaches_the_end_of_the_chain_as_a_carrier() {
+fn an_estimate_reaches_the_end_of_the_chain_as_an_event() {
     let mut chain = chain_with_congestion_control();
 
-    chain
-        .handle_read(annotated_report(TargetBitrateChanged {
-            bits_per_second: 640_000.0,
-        }))
-        .expect("read");
+    chain.handle_control(
+        Leg::Read,
+        ControlMsg::new(
+            Instant::now(),
+            TargetBitrateChanged {
+                bits_per_second: 640_000.0,
+            },
+        ),
+    );
 
-    let mut carriers = 0;
-    while let Some(packet) = chain.poll_read() {
+    assert!(chain.poll_read().is_none(), "no packet comes with it");
+    let mut events = 0;
+    while let Some(event) = chain.poll_chain_event() {
         if let Some(TargetBitrateChanged { bits_per_second }) =
-            packet.message.custom::<TargetBitrateChanged>()
+            event.control().get::<TargetBitrateChanged>()
         {
             assert_eq!(640_000.0, *bits_per_second);
-            assert!(
-                matches!(&packet.message.packet, Packet::Rtcp(packets) if packets.is_empty()),
-                "the payload must be stripped — the application did not ask for RTCP"
-            );
-            carriers += 1;
+            events += 1;
         }
     }
 
     assert_eq!(
-        1, carriers,
+        1, events,
         "the estimate must reach the crate boundary, or #840's third requirement cannot be met"
     );
 }
 
-/// A report nobody annotated still stops at the terminus, so turning this on has not quietly turned
+/// A report nobody marked still stops at the terminus, so turning this on has not quietly turned
 /// inbound RTCP into something the application receives. The first inbound packet is the one the
-/// congestion controller announces its starting target on: it leaves as a carrier, its payload
-/// stripped. Every report after it leaves nothing.
+/// congestion controller announces its starting target with: the target leaves as an event, the
+/// report does not. Every report after it leaves nothing.
 #[test]
 fn an_unannotated_report_still_stops_at_the_terminus() {
     let mut chain = chain_with_congestion_control();
@@ -92,12 +83,15 @@ fn an_unannotated_report_still_stops_at_the_terminus() {
     };
 
     chain.handle_read(report()).expect("read");
-    while let Some(packet) = chain.poll_read() {
-        assert!(
-            matches!(&packet.message.packet, Packet::Rtcp(packets) if packets.is_empty()),
-            "the starting target leaves on a carrier, not with the report"
-        );
-    }
+    assert!(
+        chain.poll_read().is_none(),
+        "the starting target leaves as an event, not with the report"
+    );
+    assert!(
+        std::iter::from_fn(|| chain.poll_chain_event())
+            .any(|event| event.control().contains::<TargetBitrateChanged>()),
+        "the starting target"
+    );
 
     chain.handle_read(report()).expect("read");
     assert!(

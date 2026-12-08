@@ -59,6 +59,17 @@ use std::time::{Duration, Instant};
 // 48052422887) printed media-1200 29.82 / 22.66 / 52.49 and dc-1024 20.51 / 21.50 / 42.01
 // (sender / receiver / both): each budget is that figure plus about 5 %. A phase that removes
 // allocations lowers its budgets to its own printed figures plus about 5 %.
+//
+// Phase 2 (the control lane) leaves the budgets as they are, by reasoning: the carriers were no
+// heap allocation of their own (a carrier was a `TaggedPacket` moved through queues that keep
+// their room), only what rode on them was, and on this path that is per RTCP packet, not per
+// media packet. The sender's RTCP session attached its reporting interval and bandwidth share
+// to each inbound RTCP packet (two `Arc`s and two slice allocations, now none: typed control
+// messages), and a target announcement carries two companions where its carrier held three
+// values (four allocations where there were six). At some 20 inbound RTCP packets a second
+// against 1000 media packets that is about 0.1 allocations per media packet at the sender,
+// under the 5 % margin; the receiver's RTCP (a sender report a second) changes nothing
+// measurable, and the data channel path had no carrier. CI prints the figures.
 // ---------------------------------------------------------------------------------------------
 
 /// Allocations per media packet at the sender (`write_rtp`, its interceptors, SRTP, the

@@ -283,17 +283,16 @@ fn voip_metrics_are_populated_from_the_reception() {
     assert_eq!(127, first.mos_lq, "not available");
 
     // The RTCP session measures a round trip time.
-    xr.handle_read(TaggedPacket {
-        now: base + ms(1_100),
-        transport: TransportContext::default(),
-        message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(
+    xr.handle_control(
+        crate::Leg::Read,
+        crate::ControlMsg::new(
+            base + ms(1_100),
             RtcpSessionEvent::RoundTripTime {
                 ssrc: 9,
                 rtt: ms(87),
             },
         ),
-    })
-    .unwrap();
+    );
     while xr.poll_read().is_some() {}
     // 50 to 99 with a burst: 60, 61 and 63 lost.
     let lossy: Vec<(u16, u64)> = (50u16..100)

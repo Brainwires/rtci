@@ -80,12 +80,7 @@ impl Pair {
     /// The sender reads what the RTCP session tells the chain.
     fn session_event(&mut self, event: RtcpSessionEvent) {
         self.sender
-            .handle_read(TaggedPacket {
-                now: self.now,
-                transport: TransportContext::default(),
-                message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(event),
-            })
-            .unwrap();
+            .handle_control(crate::Leg::Read, crate::ControlMsg::new(self.now, event));
         while self.sender.poll_read().is_some() {}
     }
 
@@ -104,15 +99,24 @@ impl Pair {
     fn exchange(&mut self) {
         loop {
             let mut moved = false;
-            while let Some(out) = self.sender.poll_write() {
+            loop {
+                // What the sender writes, control messages and packets in turn as the chain
+                // takes them: the RTCP session's `StopRepeating` is a control message.
+                if let Some(control) = self.sender.poll_control(crate::Leg::Write) {
+                    moved = true;
+                    if let Some(RtcpSessionControl::StopRepeating { key }) =
+                        control.get::<RtcpSessionControl>()
+                    {
+                        self.stops.push(*key);
+                    }
+                    continue;
+                }
+                let Some(out) = self.sender.poll_write() else {
+                    break;
+                };
                 moved = true;
                 if let Some(repeat) = out.message.custom::<RepeatInRegularReports>() {
                     self.repeats.push(*repeat);
-                }
-                if let Some(RtcpSessionControl::StopRepeating { key }) =
-                    out.message.custom::<RtcpSessionControl>()
-                {
-                    self.stops.push(*key);
                 }
                 match &out.message.packet {
                     Packet::Rtp(packet) => {

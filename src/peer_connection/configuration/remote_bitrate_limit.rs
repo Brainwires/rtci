@@ -1,11 +1,8 @@
 //! The bitrate limit of the remote description (`b=TIAS` / `b=AS`, RFC 9429 section 5.10) as
 //! the upper bound of the congestion controller's estimate.
 
-use interceptor::{
-    AttributedPacket, Interceptor, Packet, StreamInfo, TaggedPacket, TargetBitrateChanged,
-};
+use interceptor::{ControlMsg, Interceptor, Leg, StreamInfo, TaggedPacket, TargetBitrateChanged};
 use sansio::Protocol;
-use shared::TransportContext;
 use shared::error::Error;
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -20,19 +17,17 @@ pub const REMOTE_BITRATE_LIMIT_SLOT: usize = 2_250;
 
 /// The most this endpoint may send, in bits per second, as the remote description says
 /// (`None`: it sets no limit). The peer connection writes it into the chain when an answer is
-/// applied, in the [`Extras`](interceptor::Extras) of an empty RTCP packet
-/// ([`RemoteBitrateLimit::into_packet`]); [`RemoteBitrateLimitInterceptor`] takes it.
+/// applied, as a control message of the write leg ([`RemoteBitrateLimit::into_control`], an
+/// application's own: [`Control::Custom`](interceptor::Control::Custom));
+/// [`RemoteBitrateLimitInterceptor`] takes it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RemoteBitrateLimit(pub Option<f64>);
 
 impl RemoteBitrateLimit {
-    /// The packet that carries this to the interceptor when written into the chain at `now`.
-    pub fn into_packet(self, now: Instant) -> TaggedPacket {
-        TaggedPacket {
-            now,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
-        }
+    /// The control message that carries this to the interceptor when written into the chain
+    /// at `now`.
+    pub fn into_control(self, now: Instant) -> ControlMsg {
+        ControlMsg::custom(now, self)
     }
 }
 
@@ -59,6 +54,8 @@ pub struct RemoteBitrateLimitInterceptor {
     estimate: f64,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
+    /// A bounded target announced when the limit changed, for the read leg.
+    announced: VecDeque<ControlMsg>,
 }
 
 impl RemoteBitrateLimitInterceptor {
@@ -70,6 +67,7 @@ impl RemoteBitrateLimitInterceptor {
             estimate: initial_estimate,
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
+            announced: VecDeque::new(),
         }
     }
 
@@ -90,15 +88,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RemoteBitrateLimitInterceptor 
     type Error = Error;
     type Time = Instant;
 
-    fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
-        let (limit, estimate) = (self.limit, &mut self.estimate);
-        msg.message
-            .meta
-            .extras
-            .update::<TargetBitrateChanged>(|target| {
-                *estimate = target.bits_per_second;
-                target.bits_per_second = bounded(*estimate, limit);
-            });
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         self.read_queue.push_back(msg);
         Ok(())
     }
@@ -107,32 +97,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RemoteBitrateLimitInterceptor 
         self.read_queue.pop_front()
     }
 
-    fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
-        if let Some(RemoteBitrateLimit(limit)) = msg.message.custom::<RemoteBitrateLimit>().copied()
-        {
-            let before = self.bounded();
-            self.limit = limit.filter(|limit| limit.is_finite() && *limit >= 0.0);
-            let bounded = self.bounded();
-            if bounded != before {
-                // What reads the estimate is application-ward of here and reads it on the
-                // read leg: an attribute carrier takes the new target there.
-                self.read_queue.push_back(TaggedPacket {
-                    now: msg.now,
-                    transport: msg.transport,
-                    message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(
-                        TargetBitrateChanged {
-                            bits_per_second: bounded,
-                        },
-                    ),
-                });
-            }
-            msg.message.meta.extras.remove::<RemoteBitrateLimit>();
-            if msg.message.meta.is_empty()
-                && matches!(&msg.message.packet, Packet::Rtcp(packets) if packets.is_empty())
-            {
-                return Ok(());
-            }
-        }
+    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         self.write_queue.push_back(msg);
         Ok(())
     }
@@ -152,29 +117,76 @@ impl Interceptor for RemoteBitrateLimitInterceptor {
     fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+
+    /// Read leg: the controller's target, held to the limit. Write leg: a new limit, taken
+    /// here; when it moves the bounded target, that is announced on the read leg at once.
+    fn handle_control(&mut self, leg: Leg, mut msg: ControlMsg) -> Option<ControlMsg> {
+        match leg {
+            Leg::Read => {
+                let (limit, estimate) = (self.limit, &mut self.estimate);
+                msg.update::<TargetBitrateChanged>(|target| {
+                    *estimate = target.bits_per_second;
+                    target.bits_per_second = bounded(*estimate, limit);
+                });
+                Some(msg)
+            }
+            Leg::Write => {
+                let Some(RemoteBitrateLimit(limit)) = msg.get::<RemoteBitrateLimit>().copied()
+                else {
+                    return Some(msg);
+                };
+                let before = self.bounded();
+                self.limit = limit.filter(|limit| limit.is_finite() && *limit >= 0.0);
+                let bounded = self.bounded();
+                if bounded != before {
+                    // What reads the estimate is application-ward of here and reads it on the
+                    // read leg.
+                    self.announced.push_back(ControlMsg::new(
+                        msg.now,
+                        TargetBitrateChanged {
+                            bits_per_second: bounded,
+                        },
+                    ));
+                }
+                None
+            }
+        }
+    }
+
+    fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
+        match leg {
+            Leg::Read => self.announced.pop_front(),
+            Leg::Write => None,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use interceptor::{PacerBuilder, Registry, Slot};
+    use interceptor::{AttributedPacket, PacerBuilder, Packet, Registry, Slot};
+    use shared::TransportContext;
     use std::time::Duration;
 
-    fn feedback_with_estimate(now: Instant, bits_per_second: f64) -> TaggedPacket {
-        TaggedPacket {
-            now,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with_custom(TargetBitrateChanged { bits_per_second }),
-        }
+    /// The controller's estimate, as it reaches the interceptor on the read leg.
+    fn estimate(chain: &mut impl Interceptor, now: Instant, bits_per_second: f64) {
+        chain.handle_control(
+            Leg::Read,
+            ControlMsg::new(now, TargetBitrateChanged { bits_per_second }),
+        );
+    }
+
+    /// A new limit, written into the chain.
+    fn limit(chain: &mut impl Interceptor, now: Instant, limit: Option<f64>) {
+        chain.handle_control(Leg::Write, RemoteBitrateLimit(limit).into_control(now));
     }
 
     /// The targets that come out of the chain's read side, in order.
     fn targets(chain: &mut impl Interceptor) -> Vec<f64> {
         let mut out = vec![];
-        while let Some(packet) = chain.poll_read() {
-            for TargetBitrateChanged { bits_per_second } in
-                packet.message.meta.extras.all::<TargetBitrateChanged>()
+        while let Some(event) = chain.poll_chain_event() {
+            if let Some(TargetBitrateChanged { bits_per_second }) =
+                event.control().get::<TargetBitrateChanged>()
             {
                 out.push(*bits_per_second);
             }
@@ -197,34 +209,26 @@ mod tests {
         let mut chain = chain();
 
         // No limit: the estimate as it is.
-        chain
-            .handle_read(feedback_with_estimate(now, 3_000_000.0))
-            .unwrap();
+        estimate(&mut chain, now, 3_000_000.0);
         assert_eq!(targets(&mut chain), vec![3_000_000.0]);
 
         // A limit below the estimate takes effect at once, without new feedback.
-        chain
-            .handle_write(RemoteBitrateLimit(Some(500_000.0)).into_packet(now))
-            .unwrap();
+        limit(&mut chain, now, Some(500_000.0));
         assert_eq!(targets(&mut chain), vec![500_000.0]);
-        assert!(chain.poll_write().is_none(), "the control is not sent");
+        assert!(chain.poll_write().is_none(), "nothing is sent");
+        assert!(
+            chain.poll_control(Leg::Write).is_none(),
+            "the control is taken"
+        );
 
-        chain
-            .handle_read(feedback_with_estimate(now, 4_000_000.0))
-            .unwrap();
-        chain
-            .handle_read(feedback_with_estimate(now, 200_000.0))
-            .unwrap();
+        estimate(&mut chain, now, 4_000_000.0);
+        estimate(&mut chain, now, 200_000.0);
         assert_eq!(targets(&mut chain), vec![500_000.0, 200_000.0]);
 
         // The limit lifted: the last estimate is the target again.
-        chain
-            .handle_read(feedback_with_estimate(now, 4_000_000.0))
-            .unwrap();
+        estimate(&mut chain, now, 4_000_000.0);
         assert_eq!(targets(&mut chain), vec![500_000.0]);
-        chain
-            .handle_write(RemoteBitrateLimit(None).into_packet(now))
-            .unwrap();
+        limit(&mut chain, now, None);
         assert_eq!(targets(&mut chain), vec![4_000_000.0]);
     }
 
@@ -233,13 +237,9 @@ mod tests {
         let now = Instant::now();
         let mut chain = chain();
         // Above the starting rate: nothing changes, nothing is announced.
-        chain
-            .handle_write(RemoteBitrateLimit(Some(2_000_000.0)).into_packet(now))
-            .unwrap();
+        limit(&mut chain, now, Some(2_000_000.0));
         assert!(targets(&mut chain).is_empty());
-        chain
-            .handle_write(RemoteBitrateLimit(Some(300_000.0)).into_packet(now))
-            .unwrap();
+        limit(&mut chain, now, Some(300_000.0));
         assert_eq!(targets(&mut chain), vec![300_000.0]);
     }
 
@@ -264,10 +264,8 @@ mod tests {
                         .build(),
                 )
                 .build();
-            chain
-                .handle_write(RemoteBitrateLimit(limit).into_packet(base))
-                .unwrap();
-            while chain.poll_read().is_some() {}
+            chain.handle_control(Leg::Write, RemoteBitrateLimit(limit).into_control(base));
+            while chain.poll_chain_event().is_some() {}
             // 2000 packets of 1000 bytes: 16 Mbit, two seconds' worth at the starting rate.
             for sequence_number in 0..2000u16 {
                 chain

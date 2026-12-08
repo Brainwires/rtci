@@ -5,7 +5,7 @@
 
 #![allow(dead_code)]
 
-use rtci_interceptor::{Interceptor, TaggedPacket};
+use rtci_interceptor::{ControlMsg, Interceptor, Leg, TaggedPacket};
 use std::time::Instant;
 
 /// Reads `packet` as a driver does (`handle_read`, then `poll_read` until empty), then checks
@@ -16,6 +16,17 @@ pub fn read_then_sleep(chain: &mut impl Interceptor, packet: TaggedPacket) -> Ve
     chain.handle_read(packet).expect("handle_read");
     while chain.poll_read().is_some() {}
     sleep(chain, now, "after the read")
+}
+
+/// Reads the control message `msg` as a driver hands one to the read leg (`handle_control`,
+/// then `poll_read` until empty and the events), then checks the invariant at its instant, as
+/// [`read_then_sleep`].
+pub fn read_control_then_sleep(chain: &mut impl Interceptor, msg: ControlMsg) -> Vec<TaggedPacket> {
+    let now = msg.now;
+    chain.handle_control(Leg::Read, msg);
+    while chain.poll_read().is_some() {}
+    while chain.poll_chain_event().is_some() {}
+    sleep(chain, now, "after the control message")
 }
 
 /// A timeout as a driver handles one (`handle_timeout`, then `poll_write` until empty, then

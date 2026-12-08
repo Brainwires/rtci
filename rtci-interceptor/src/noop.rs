@@ -70,31 +70,22 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NoopInterceptor {
     type Error = Error;
     type Time = Instant;
 
-    fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         // RTP is media the application asked for; it always passes.
         if matches!(msg.message.packet, Packet::Rtp(_)) {
             crate::enqueue(&mut self.read_queue, msg);
             return Ok(());
         }
 
-        // Inbound RTCP is for the interceptors. Two ways past this point:
+        // Inbound RTCP is for the interceptors. One way past this point: an interceptor judged
+        // this particular packet worth forwarding, by attaching
+        // `PacketFlags::DELIVER_TO_APPLICATION` — the per-packet judgement, made by whichever
+        // interceptor is qualified to make it.
         //
-        // 1. an interceptor judged this particular packet worth forwarding, by attaching
-        //    `PacketFlags::DELIVER_TO_APPLICATION` — the per-packet judgement, made by whichever
-        //    interceptor is qualified to make it;
-        // 2. it carries facts an interceptor attached for something beyond the chain. The
-        //    *payload* still stops here — nothing asked for this packet, and handing it over
-        //    because an interceptor annotated it would be a surprise — but the packet carries on
-        //    as an empty-RTCP carrier so they reach the crate boundary.
-        //
-        // Anything else ends here. The tag naming the RTP session a packet travels in
-        // ([`RtpSession`](crate::RtpSession), put on by every per-session wrapper) is routing,
-        // not something for beyond the chain: a report that carries only that ends here too
-        // (`PacketMeta::is_empty` leaves the session out).
+        // Anything else ends here, whatever it carries in its metadata: what an interceptor
+        // has to tell the application travels the control lane (`ControlMsg`), which passes
+        // this terminus untouched.
         if msg.message.has_flags(PacketFlags::DELIVER_TO_APPLICATION) {
-            crate::enqueue(&mut self.read_queue, msg);
-        } else if !msg.message.meta.is_empty() {
-            msg.message.packet = Packet::Rtcp(Vec::new());
             crate::enqueue(&mut self.read_queue, msg);
         }
         Ok(())
@@ -235,9 +226,9 @@ mod tests {
 }
 
 #[cfg(test)]
-mod carrier_tests {
+mod metadata_tests {
     use super::*;
-    use crate::{AttributedPacket, PacketMeta, Registry, RtpSession, TargetBitrateChanged};
+    use crate::{AttributedPacket, ControlMsg, Leg, PacketMeta, Registry, TargetBitrateChanged};
     use sansio::Protocol;
     use shared::TransportContext;
     use std::time::Instant;
@@ -254,12 +245,30 @@ mod carrier_tests {
         }
     }
 
-    /// An annotated report is stripped, not dropped: the payload stops here — the application did
-    /// not ask for RTCP — but the attributes carry on to the crate boundary, which is the only way
-    /// a bandwidth estimate reaches the application.
+    /// What an interceptor tells the application (a bandwidth estimate) passes the terminus
+    /// on the control lane; a report the application did not ask for stops here, whatever it
+    /// carries in its metadata (since 0.7 nothing is stripped down to an empty carrier).
     #[test]
-    fn an_annotated_report_passes_on_as_an_empty_carrier() {
+    fn a_control_message_passes_and_an_annotated_report_stops() {
         let mut chain = Registry::new().build();
+        chain.handle_control(
+            Leg::Read,
+            ControlMsg::new(
+                Instant::now(),
+                TargetBitrateChanged {
+                    bits_per_second: 750_000.0,
+                },
+            ),
+        );
+        let event = chain.poll_chain_event().expect("the estimate gets through");
+        assert_eq!(
+            event
+                .control()
+                .get::<TargetBitrateChanged>()
+                .map(|target| target.bits_per_second),
+            Some(750_000.0)
+        );
+
         chain
             .handle_read(annotated(|meta| {
                 meta.extras.add(TargetBitrateChanged {
@@ -267,15 +276,13 @@ mod carrier_tests {
                 })
             }))
             .unwrap();
-
-        let carrier = chain.poll_read().expect("the attributes must get through");
         assert!(
-            matches!(&carrier.message.packet, Packet::Rtcp(packets) if packets.is_empty()),
-            "the payload must be stripped: the application did not ask for RTCP"
+            chain.poll_read().is_none(),
+            "the payload stops: the application did not ask for RTCP"
         );
         assert!(
-            carrier.message.custom::<TargetBitrateChanged>().is_some(),
-            "but the attribute must survive"
+            chain.poll_chain_event().is_none(),
+            "and nothing else leaves"
         );
     }
 
@@ -288,8 +295,8 @@ mod carrier_tests {
     }
 
     /// The tag a per-RTP-session wrapper puts on what it hands on names the transport; it is
-    /// not an annotation for beyond the chain. A report carrying only that still stops here,
-    /// while one with a real annotation besides keeps its tag on the carrier.
+    /// not something for beyond the chain. A report carrying only that still stops here, while
+    /// a control message for that session leaves with its session.
     #[test]
     fn a_report_tagged_only_with_its_rtp_session_still_stops_here() {
         let mut chain = Registry::new().build();
@@ -298,13 +305,18 @@ mod carrier_tests {
             .unwrap();
         assert!(chain.poll_read().is_none());
 
-        let mut annotated_too = annotated(|meta| meta.set_session(Some(1)));
-        annotated_too.message.add_custom(TargetBitrateChanged {
-            bits_per_second: 1.0,
-        });
-        chain.handle_read(annotated_too).unwrap();
-        let carrier = chain.poll_read().expect("the annotation gets through");
-        assert_eq!(RtpSession::of(&carrier.message), Some(1));
+        chain.handle_control(
+            Leg::Read,
+            ControlMsg::new(
+                Instant::now(),
+                TargetBitrateChanged {
+                    bits_per_second: 1.0,
+                },
+            )
+            .with_session(Some(1)),
+        );
+        let event = chain.poll_chain_event().expect("the estimate gets through");
+        assert_eq!(event.control().session, Some(1));
     }
 
     /// `DeliverToApplication` is the per-packet judgement its documentation always described:

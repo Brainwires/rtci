@@ -287,8 +287,8 @@ fn lock(shared: &Arc<Mutex<Shared>>) -> MutexGuard<'_, Shared> {
 /// announced with PAUSED) and resume. A stream that did not negotiate pause and resume is
 /// not affected.
 ///
-/// It travels in the [`Extras`](crate::Extras) of an empty RTCP packet written into the chain
-/// ([`PauseResumeControl::into_packet`]), which the interceptor hands on.
+/// It is a control message written into the chain ([`PauseResumeControl::into_control`]),
+/// which the interceptor hands on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PauseResumeControl {
@@ -299,14 +299,10 @@ pub enum PauseResumeControl {
 }
 
 impl PauseResumeControl {
-    /// The packet that carries this to the pause-resume interceptor when written into the
+    /// The control message that carries this to the pause-resume interceptor when written into the
     /// chain at `now`.
-    pub fn into_packet(self, now: Instant) -> TaggedPacket {
-        TaggedPacket {
-            now,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
-        }
+    pub fn into_control(self, now: Instant) -> crate::ControlMsg {
+        crate::ControlMsg::new(now, self)
     }
 }
 
@@ -440,7 +436,7 @@ impl PauseResumeBuilder {
                 fallback_ssrc: shared::random::random(),
                 now: None,
                 read_queue: VecDeque::new(),
-                write_queue: VecDeque::new(),
+                write_queue: crate::control::Outbox::new(),
             },
             PauseResumeHandle { shared },
         )
@@ -645,7 +641,8 @@ pub struct PauseResumeInterceptor {
     fallback_ssrc: u32,
     now: Option<Instant>,
     read_queue: VecDeque<TaggedPacket>,
-    write_queue: VecDeque<TaggedPacket>,
+    /// Packets and control messages (the RTCP session's `StopRepeating`) in the order made.
+    write_queue: crate::control::Outbox,
 }
 
 impl PauseResumeInterceptor {
@@ -750,7 +747,7 @@ impl PauseResumeInterceptor {
         }
         for key in std::mem::take(&mut self.stop_repeating) {
             self.write_queue
-                .push_back(RtcpSessionControl::StopRepeating { key }.into_packet(now));
+                .push_control(RtcpSessionControl::StopRepeating { key }.into_control(now));
         }
     }
 
@@ -1286,25 +1283,6 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PauseResumeInterceptor {
                         self.observe_report_blocks(&report.reports);
                     }
                 }
-                // What the RTCP session learned: round trips (section 6.2: "the longest
-                // round trip known") and the CNAMEs of the remote sources (section 6.2: one
-                // CNAME across the received SSRCs is a single receiver).
-                match msg.message.custom::<RtcpSessionEvent>() {
-                    Some(RtcpSessionEvent::RoundTripTime { ssrc, rtt }) => {
-                        self.round_trips.insert(*ssrc, *rtt);
-                    }
-                    Some(RtcpSessionEvent::RemoteCname { ssrc, cname }) => {
-                        let new_endpoint = !self.cnames.values().any(|known| known == cname);
-                        self.cnames.insert(*ssrc, cname.clone());
-                        if new_endpoint {
-                            self.announce_to_new_endpoint(now);
-                        }
-                    }
-                    Some(RtcpSessionEvent::SourceTimedOut { ssrc }) => {
-                        self.cnames.remove(ssrc);
-                    }
-                    _ => {}
-                }
                 if deliver && !msg.message.has_flags(PacketFlags::DELIVER_TO_APPLICATION) {
                     msg.message
                         .meta
@@ -1325,12 +1303,6 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PauseResumeInterceptor {
 
     fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
         self.now = Some(self.now.map_or(msg.now, |n| n.max(msg.now)));
-        if let Some(control) = msg.message.custom::<PauseResumeControl>() {
-            lock(&self.shared).commands.push(match *control {
-                PauseResumeControl::LocalPause(ssrc) => Command::LocalPause(ssrc),
-                PauseResumeControl::LocalResume(ssrc) => Command::LocalResume(ssrc),
-            });
-        }
         // A local pause asked for before this packet applies to it.
         self.run_commands(msg.now);
         self.flush_stop_repeating(msg.now);
@@ -1378,7 +1350,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PauseResumeInterceptor {
                 pause_after = Some((stream.ssrc, stream.state));
             }
         }
-        crate::enqueue(&mut self.write_queue, msg);
+        self.write_queue.push_back(msg);
         if let Some((ssrc, state)) = pause_after {
             // After the packet that ended the frame, which PAUSED names.
             self.enter_paused(now, ssrc, state, PAUSED_REPETITIONS);
@@ -1438,6 +1410,63 @@ impl Interceptor for PauseResumeInterceptor {
     fn unbind_remote_stream(&mut self, info: &StreamInfo) {
         self.receivers.remove(&info.ssrc);
         self.publish();
+    }
+
+    /// Read leg: what the RTCP session learned. Write leg: a pause or resume the application
+    /// asks for, which goes on behind what it makes.
+    fn handle_control(
+        &mut self,
+        leg: crate::Leg,
+        msg: crate::ControlMsg,
+    ) -> Option<crate::ControlMsg> {
+        let now = msg.now;
+        self.now = Some(self.now.map_or(now, |n| n.max(now)));
+        match leg {
+            crate::Leg::Read => {
+                self.run_commands(now);
+                // What the RTCP session learned: round trips (section 6.2: "the longest
+                // round trip known") and the CNAMEs of the remote sources (section 6.2: one
+                // CNAME across the received SSRCs is a single receiver).
+                match msg.get::<RtcpSessionEvent>() {
+                    Some(RtcpSessionEvent::RoundTripTime { ssrc, rtt }) => {
+                        self.round_trips.insert(*ssrc, *rtt);
+                    }
+                    Some(RtcpSessionEvent::RemoteCname { ssrc, cname }) => {
+                        let new_endpoint = !self.cnames.values().any(|known| known == cname);
+                        self.cnames.insert(*ssrc, cname.clone());
+                        if new_endpoint {
+                            self.announce_to_new_endpoint(now);
+                        }
+                    }
+                    Some(RtcpSessionEvent::SourceTimedOut { ssrc }) => {
+                        self.cnames.remove(ssrc);
+                    }
+                    _ => {}
+                }
+                self.publish();
+                self.flush_stop_repeating(now);
+                Some(msg)
+            }
+            crate::Leg::Write => {
+                if let Some(control) = msg.get::<PauseResumeControl>() {
+                    lock(&self.shared).commands.push(match *control {
+                        PauseResumeControl::LocalPause(ssrc) => Command::LocalPause(ssrc),
+                        PauseResumeControl::LocalResume(ssrc) => Command::LocalResume(ssrc),
+                    });
+                }
+                self.run_commands(now);
+                self.flush_stop_repeating(now);
+                self.write_queue.push_control(msg);
+                None
+            }
+        }
+    }
+
+    fn poll_control(&mut self, leg: crate::Leg) -> Option<crate::ControlMsg> {
+        match leg {
+            crate::Leg::Read => None,
+            crate::Leg::Write => self.write_queue.pop_control(),
+        }
     }
 
     fn bind_local_stream(&mut self, info: &StreamInfo) {

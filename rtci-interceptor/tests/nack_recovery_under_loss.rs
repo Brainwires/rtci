@@ -15,7 +15,7 @@
 //! generator paces its repeats by.
 
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, NackGeneratorBuilder, NackResponderBuilder, Packet,
+    AttributedPacket, Interceptor, Leg, NackGeneratorBuilder, NackResponderBuilder, Packet,
     RTCPFeedback, Registry, RtcpRandom, RtcpSessionBuilder, RtcpSessionControl, Slot, StreamInfo,
     TaggedPacket,
 };
@@ -134,12 +134,11 @@ fn run(chain: Chain, seed: u64) -> (Vec<u16>, u16) {
     let mut receiver = endpoint(chain, seed.wrapping_add(1));
     if chain == Chain::WithRtcpSession {
         for (endpoint, cname) in [(&mut sender, "sender"), (&mut receiver, "receiver")] {
-            endpoint
-                .handle_write(RtcpSessionControl::Cname(cname.to_owned()).into_packet(epoch))
-                .unwrap();
-            endpoint
-                .handle_write(RtcpSessionControl::Start.into_packet(epoch))
-                .unwrap();
+            endpoint.handle_control(
+                Leg::Write,
+                RtcpSessionControl::Cname(cname.to_owned()).into_control(epoch),
+            );
+            endpoint.handle_control(Leg::Write, RtcpSessionControl::Start.into_control(epoch));
         }
     }
     let info = stream();

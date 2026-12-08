@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use jsep_common::{TestResult, media_sections, video_track};
 use rtci::interceptor::{
-    Gcc, Interceptor, NackControl, Registry, RtcpBandwidth, RtcpSessionControl, Slot, StreamInfo,
-    TaggedPacket,
+    ControlMsg, Gcc, Interceptor, Leg, NackControl, Registry, RtcpBandwidth, RtcpSessionControl,
+    Slot, StreamInfo, TaggedPacket,
 };
 use rtci::peer_connection::configuration::interceptor_registry::{
     CongestionFeedback, configure_congestion_control, register_default_interceptors,
@@ -68,20 +68,6 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Probe {
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Error> {
-        let mut seen = self.seen.lock().expect("probe");
-        if let Some(control) = msg.message.custom::<RtcpSessionControl>() {
-            seen.push(Control::Session(control.clone()));
-        }
-        if let Some(RemoteBitrateLimit(limit)) = msg.message.custom::<RemoteBitrateLimit>() {
-            seen.push(Control::BitrateLimit(*limit));
-        }
-        if let Some(control) = msg.message.custom::<NackControl>() {
-            seen.push(Control::Nack(*control));
-        }
-        if let Some(codepoints) = msg.message.custom::<rtci::interceptor::FlowCodepoints>() {
-            seen.push(Control::Codepoints(codepoints.codepoints.clone()));
-        }
-        drop(seen);
         self.write_queue.push_back(msg);
         Ok(())
     }
@@ -96,6 +82,25 @@ impl Interceptor for Probe {
     fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+
+    fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
+        if leg == Leg::Write {
+            let mut seen = self.seen.lock().expect("probe");
+            if let Some(control) = msg.get::<RtcpSessionControl>() {
+                seen.push(Control::Session(control.clone()));
+            }
+            if let Some(RemoteBitrateLimit(limit)) = msg.get::<RemoteBitrateLimit>() {
+                seen.push(Control::BitrateLimit(*limit));
+            }
+            if let Some(control) = msg.get::<NackControl>() {
+                seen.push(Control::Nack(*control));
+            }
+            if let Some(codepoints) = msg.get::<rtci::interceptor::FlowCodepoints>() {
+                seen.push(Control::Codepoints(codepoints.codepoints.clone()));
+            }
+        }
+        Some(msg)
+    }
 }
 
 fn codec(mime_type: &str, clock_rate: u32, channels: u16, fmtp: &str) -> RTCRtpCodec {

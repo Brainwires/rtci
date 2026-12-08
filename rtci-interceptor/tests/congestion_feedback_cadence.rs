@@ -11,10 +11,10 @@
 //! is acceptable to send them less frequently".
 
 use rtci_interceptor::{
-    AttributedPacket, CongestionControlBuilder, CongestionFeedbackCadence, Gcc, Interceptor,
-    PER_FRAME_MAX_INTERVAL, Packet, RTCPFeedback, RTPHeaderExtension, Registry, Rfc8888Builder,
-    RtcpBandwidthShare, SendEstimate, Slot, StreamInfo, TaggedPacket, TwccReceiverBuilder,
-    TwccSenderBuilder,
+    AttributedPacket, CongestionControlBuilder, CongestionFeedbackCadence, ControlMsg, Gcc,
+    Interceptor, Leg, PER_FRAME_MAX_INTERVAL, Packet, RTCPFeedback, RTPHeaderExtension, Registry,
+    Rfc8888Builder, RtcpBandwidthShare, SendEstimate, Slot, StreamInfo, TaggedPacket,
+    TwccReceiverBuilder, TwccSenderBuilder,
 };
 use sansio::Protocol;
 use shared::TransportContext;
@@ -132,13 +132,9 @@ fn rtp(
 }
 
 /// What the RTCP session (its share of the RTCP bandwidth) or the congestion controller (its
-/// estimate) attaches to a packet on its way application-ward.
-fn carrier<T: Send + Sync + 'static>(now: Instant, value: T) -> TaggedPacket {
-    TaggedPacket {
-        now,
-        transport: TransportContext::default(),
-        message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(value),
-    }
+/// estimate) says on its way application-ward.
+fn carrier(now: Instant, value: impl Into<rtci_interceptor::Control>) -> ControlMsg {
+    ControlMsg::new(now, value)
 }
 
 /// Takes what the chain wrote: the instants of its feedback packets go to `times`.
@@ -317,14 +313,15 @@ fn the_interval_is_increased_to_100_ms_where_the_rtcp_bandwidth_does_not_hold_mo
     // 200 ms. The draft's ceiling holds: ten a second.
     let mut chain = twcc(per_frame_twcc());
     chain.bind_remote_stream(&stream(AUDIO, "audio/opus", TWCC));
-    chain
-        .handle_read(carrier(
+    chain.handle_control(
+        Leg::Read,
+        carrier(
             epoch,
             RtcpBandwidthShare {
                 bits_per_second: 3_800.0,
             },
-        ))
-        .unwrap();
+        ),
+    );
     let times = feedback_times(&mut chain, epoch, &AUDIO_ALONE);
     assert!((19..=20).contains(&times.len()), "{}", times.len());
     assert!(
@@ -339,14 +336,15 @@ fn the_interval_is_increased_to_100_ms_where_the_rtcp_bandwidth_does_not_hold_mo
     // most (a frame ends every 40 ms, the interval is 100 ms).
     let mut chain = twcc(per_frame_twcc());
     chain.bind_remote_stream(&stream(VIDEO, "video/VP8", TWCC));
-    chain
-        .handle_read(carrier(
+    chain.handle_control(
+        Leg::Read,
+        carrier(
             epoch,
             RtcpBandwidthShare {
                 bits_per_second: 3_800.0,
             },
-        ))
-        .unwrap();
+        ),
+    );
     let times = feedback_times(&mut chain, epoch, &VIDEO_ALONE);
     assert!((16..=20).contains(&times.len()), "{}", times.len());
     assert!(
@@ -380,14 +378,15 @@ fn the_send_estimate_cadence_is_sized_to_five_percent_of_the_endpoints_own_estim
     for (estimate, interval_ms) in [(1_000_000.0, 50.0), (100_000.0, 108.8), (20_000.0, 250.0)] {
         let mut chain = twcc(builder());
         chain.bind_remote_stream(&stream(VIDEO, "video/VP8", TWCC));
-        chain
-            .handle_read(carrier(
+        chain.handle_control(
+            Leg::Read,
+            carrier(
                 epoch,
                 SendEstimate {
                     bits_per_second: estimate,
                 },
-            ))
-            .unwrap();
+            ),
+        );
         let times = feedback_times(&mut chain, epoch, &VIDEO_ALONE);
         let expected = 2_000.0 / interval_ms;
         assert!(
@@ -432,14 +431,15 @@ fn estimator_updates(cadence: CongestionFeedbackCadence) -> (Vec<Duration>, Dura
     sender.bind_local_stream(&info);
     let mut receiver = twcc(TwccReceiverBuilder::new().with_cadence(cadence));
     receiver.bind_remote_stream(&info);
-    receiver
-        .handle_read(carrier(
+    receiver.handle_control(
+        Leg::Read,
+        carrier(
             epoch,
             RtcpBandwidthShare {
                 bits_per_second: 800.0,
             },
-        ))
-        .unwrap();
+        ),
+    );
 
     let mut to_receiver: VecDeque<TaggedPacket> = VecDeque::new();
     let mut to_sender: VecDeque<TaggedPacket> = VecDeque::new();

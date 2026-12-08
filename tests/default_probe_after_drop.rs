@@ -102,8 +102,9 @@ fn requests(options: &DefaultInterceptorOptions) -> (f64, Vec<(u64, f64)>) {
             }
         }
         while chain.poll_write().is_some() {}
-        while let Some(read) = chain.poll_read() {
-            if let Some(request) = read.message.custom::<ProbeRequest>() {
+        while chain.poll_read().is_some() {}
+        while let Some(event) = chain.poll_chain_event() {
+            if let Some(request) = event.control().get::<ProbeRequest>() {
                 seen.push((millisecond, request.bits_per_second));
             }
         }

@@ -146,8 +146,9 @@ fn drop_probes(form: AfterDropProbe, media_share: f64) -> Vec<Duration> {
             }
         }
         while chain.poll_write().is_some() {}
-        while let Some(read) = chain.poll_read() {
-            if let Some(request) = read.message.custom::<ProbeRequest>() {
+        while chain.poll_read().is_some() {}
+        while let Some(read) = chain.poll_chain_event() {
+            if let Some(request) = read.control().get::<ProbeRequest>() {
                 println!("MEASURE {form:?} share {media_share}: {elapsed:?} {request:?}");
                 if elapsed > DROP_AT && request.bits_per_second == 0.85 * BEFORE {
                     seen.push(elapsed);

@@ -13,10 +13,10 @@
 //! interval. Without transport-wide feedback every request is answered as before.
 
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, NackResponderBuilder, Packet, RTCPFeedback, RTPHeaderExtension,
-    Registry, ReportedRetransmission, RetransmissionRateLimit, RetransmissionsLeft,
-    RetransmissionsReported, Slot, StreamInfo, TaggedPacket, TargetBitrateChanged,
-    TwccSenderBuilder,
+    AttributedPacket, ControlMsg, Interceptor, Leg, NackResponderBuilder, Packet, RTCPFeedback,
+    RTPHeaderExtension, Registry, ReportedRetransmission, RetransmissionRateLimit,
+    RetransmissionsLeft, RetransmissionsReported, Slot, StreamInfo, TaggedPacket,
+    TargetBitrateChanged, TwccSenderBuilder,
 };
 use rtcp::transport_feedbacks::cc_feedback_report::{
     CcFeedbackMetricBlock, CcFeedbackReport, CcFeedbackReportBlock, Ecn,
@@ -153,6 +153,15 @@ fn send_originals(chain: &mut impl Interceptor, base: Instant) {
     drain(chain);
 }
 
+/// What the TWCC sender, the pacer or the congestion controller says on the read leg, at `now`.
+fn read_control(
+    chain: &mut (impl Interceptor + ?Sized),
+    now: Instant,
+    value: impl Into<rtci_interceptor::Control>,
+) {
+    chain.handle_control(Leg::Read, ControlMsg::new(now, value));
+}
+
 fn read(chain: &mut (impl Interceptor + ?Sized), now: Instant, message: AttributedPacket) {
     chain
         .handle_read(TaggedPacket {
@@ -285,9 +294,6 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Reports {
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        if let Some(report) = msg.message.custom::<RetransmissionsReported>() {
-            REPORTS.with(|reports| reports.borrow_mut().push(report.clone()));
-        }
         self.reads.push_back(msg);
         Ok(())
     }
@@ -314,6 +320,12 @@ impl Interceptor for Reports {
     fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+    fn handle_control(&mut self, _leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
+        if let Some(report) = msg.get::<RetransmissionsReported>() {
+            REPORTS.with(|reports| reports.borrow_mut().push(report.clone()));
+        }
+        Some(msg)
+    }
 }
 
 /// A request that reaches the sender after the feedback reported the retransmission of its
@@ -417,20 +429,20 @@ fn without_transport_wide_feedback_a_crossing_request_is_answered() {
 }
 
 /// A report on a retransmission reaches the responder only as the TWCC sender's notice; the
-/// notice alone, read on its own carrier, does it.
+/// notice alone, a control message of its own, does it.
 #[test]
-fn the_report_rides_an_empty_carrier() {
+fn the_report_is_a_control_message_of_its_own() {
     let base = Instant::now();
     let mut chain = chain(true);
     send_originals(&mut chain, base);
     nack(&mut chain, ms(base, 200), &[3]);
-    read(
+    read_control(
         &mut chain,
         ms(base, 250),
-        AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(RetransmissionsReported {
+        RetransmissionsReported {
             received: vec![reported(3, ms(base, 200))],
             lost: vec![],
-        }),
+        },
     );
     drain(&mut chain);
     assert!(nack(&mut chain, ms(base, 300), &[3]).is_empty());
@@ -494,12 +506,12 @@ fn rfc_8888_feedback_on_the_rtx_stream_counts_as_the_report() {
 fn a_held_request_under_a_rate_limit_is_due_when_its_wait_ends() {
     let base = Instant::now();
     let mut chain = chain_with(true, RetransmissionRateLimit::UpToTarget);
-    read(
+    read_control(
         &mut chain,
         base,
-        AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(TargetBitrateChanged {
+        TargetBitrateChanged {
             bits_per_second: 10_000_000.0,
-        }),
+        },
     );
     send_originals(&mut chain, base);
     let first = nack(&mut chain, ms(base, 200), &[1]);
@@ -579,8 +591,9 @@ fn reports_of_feedback(
         })])),
     );
     let mut reported = Vec::new();
-    while let Some(tagged) = chain.poll_read() {
-        if let Some(report) = tagged.message.custom::<RetransmissionsReported>() {
+    while chain.poll_read().is_some() {}
+    while let Some(event) = chain.poll_chain_event() {
+        if let Some(report) = event.control().get::<RetransmissionsReported>() {
             reported.push(report.clone());
         }
     }
@@ -782,13 +795,13 @@ fn a_retransmission_the_pacer_never_reports_on_holds_its_packet_for_four_seconds
     let mut chain = chain(true);
     send_originals(&mut chain, base);
     // A pacer is there: it has reported once.
-    read(
+    read_control(
         &mut chain,
         ms(base, 100),
-        AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(RetransmissionsLeft {
+        RetransmissionsLeft {
             departed: vec![],
             dropped: vec![(RTX_SSRC, 9)],
-        }),
+        },
     );
     drain(&mut chain);
     assert_eq!(1, nack(&mut chain, ms(base, 200), &[3]).len());
@@ -913,8 +926,9 @@ fn feedback_naming_every_number_reports_only_the_retransmissions_made() {
                     ],
                 })])),
             );
-            while let Some(tagged) = chain.poll_read() {
-                if let Some(report) = tagged.message.custom::<RetransmissionsReported>() {
+            while chain.poll_read().is_some() {}
+            while let Some(event) = chain.poll_chain_event() {
+                if let Some(report) = event.control().get::<RetransmissionsReported>() {
                     reports.push(report.clone());
                 }
             }
@@ -948,12 +962,12 @@ fn feedback_naming_every_number_reports_only_the_retransmissions_made() {
 fn requests_and_lost_reports_without_end_stay_within_the_rate_limit() {
     let base = Instant::now();
     let mut chain = chain_with(true, RetransmissionRateLimit::UpToTarget);
-    read(
+    read_control(
         &mut chain,
         base,
-        AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(TargetBitrateChanged {
+        TargetBitrateChanged {
             bits_per_second: 400_000.0,
-        }),
+        },
     );
     drain(&mut chain);
     // The instant (ms) of every retransmission; each is 514 octets (12 of header, 2 of
@@ -1067,12 +1081,7 @@ fn a_waiting_request_is_not_answered_with_the_packet_that_has_its_number_a_cycle
         ..stream_info(true)
     });
     let target = |chain: &mut dyn Interceptor, now: Instant, bits_per_second: f64| {
-        read(
-            chain,
-            now,
-            AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with_custom(TargetBitrateChanged { bits_per_second }),
-        );
+        read_control(chain, now, TargetBitrateChanged { bits_per_second });
     };
     // 2 kbit/s: 250 octets a second, less than one retransmission (514 octets).
     target(&mut chain, base, 2_000.0);

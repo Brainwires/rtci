@@ -14,26 +14,27 @@
 //! - a packet carrying [`RtpSession`] goes to that session (the peer connection tags what
 //!   it reads with the transport it arrived on), an RTP packet without one to the session of
 //!   its SSRC, an RTCP packet to that of the first SSRC it names that has one;
-//! - an empty RTCP packet without a tag (a control message for the chain) goes to every
-//!   session, and leaves the wrapper once; a session started later is given the ones it
-//!   missed.
+//! - a control message ([`ControlMsg`]) for a session goes to that session's instance; one
+//!   for every session (`session: None`) goes to every instance, and leaves the wrapper once,
+//!   as the first session's instance hands it on; a session started later is given the ones
+//!   of the write leg it missed.
 //!
-//! What an instance writes or reads out is tagged with its session, so the interceptors
-//! further along and the peer connection route it to that session's transport. With one
-//! session (every section bundled) the wrapper holds one instance and changes nothing.
+//! What an instance writes or reads out, packets and control messages of its own, is tagged
+//! with its session, so the interceptors further along and the peer connection route it to
+//! that session's transport. With one session (every section bundled) the wrapper holds one
+//! instance and changes nothing.
 
-use crate::enqueue;
+use crate::control::{ChainEvent, Control, ControlMsg, Leg, Outbox};
 use crate::stream_info::StreamInfo;
-use crate::{AttributedPacket, Interceptor, Packet, PacketMeta, TaggedPacket};
+use crate::{AttributedPacket, Interceptor, Packet, TaggedPacket};
 use sansio::Protocol;
-use shared::TransportContext;
 use shared::error::Error;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
 use std::time::Instant;
 
 /// Names the RTP session (the transport) a packet belongs to. A packet carries it in its
-/// [`PacketMeta`] ([`PacketMeta::session`], [`PacketMeta::set_session`]); read it with
+/// [`PacketMeta`](crate::PacketMeta) ([`PacketMeta::session`](crate::PacketMeta::session),
+/// [`PacketMeta::set_session`](crate::PacketMeta::set_session)); read it with
 /// [`RtpSession::of`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RtpSession(pub usize);
@@ -46,8 +47,8 @@ impl RtpSession {
 }
 
 /// A control message: the SSRCs (local and remote, media and repair) of the m= sections that
-/// run in RTP session `session`. Written into the chain as an empty RTCP packet
-/// ([`RtpSessionAssignment::into_packet`]); every [`PerRtpSession`] on the way takes note and
+/// run in RTP session `session`. Written into the chain's write leg
+/// ([`RtpSessionAssignment::into_control`]); every [`PerRtpSession`] on the way takes note and
 /// moves a stream it holds in another session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RtpSessionAssignment {
@@ -58,59 +59,44 @@ pub struct RtpSessionAssignment {
 }
 
 impl RtpSessionAssignment {
-    /// The packet that carries this into the chain at `now`.
-    pub fn into_packet(self, now: Instant) -> TaggedPacket {
-        TaggedPacket {
-            now,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
-        }
+    /// The control message that carries this into the chain at `now`.
+    pub fn into_control(self, now: Instant) -> ControlMsg {
+        ControlMsg::new(now, self)
     }
 }
 
 /// A control message: the transport moved to another selected candidate pair (an ICE restart,
 /// a switch to another pair, a move to another network), after its first one. The peer
-/// connection reads it into the chain on the read leg, as an empty RTCP packet
-/// ([`PathChanged::into_packet`]), so it passes the congestion controllers first: they sit
-/// wire-most. Each starts its estimate over and forgets what it sent before (RFC 8836
-/// section 2, requirement 1: a congestion controller reacts to a change of the path; as
-/// libwebrtc's `RtpTransportControllerSend::OnNetworkRouteChanged` restarts the bandwidth
-/// estimate and has its feedback adapter report only the packets sent on the new route).
+/// connection hands it to the chain's read leg ([`PathChanged::into_control`]), so it passes
+/// the congestion controllers first: they sit wire-most. Each starts its estimate over and
+/// forgets what it sent before (RFC 8836 section 2, requirement 1: a congestion controller
+/// reacts to a change of the path; as libwebrtc's
+/// `RtpTransportControllerSend::OnNetworkRouteChanged` restarts the bandwidth estimate and has
+/// its feedback adapter report only the packets sent on the new route).
 ///
 /// The congestion controllers also follow the addresses inbound packets arrive between, which
 /// shows most changes; this one is told also when the addresses do not change (a TURN relay
 /// that keeps them, or an application that hands every datagram over with one placeholder
-/// address pair). With several transports it is tagged with the session ([`RtpSession`]) of
+/// address pair). With several transports it is for the session ([`ControlMsg::session`]) of
 /// the transport whose pair changed, and reaches only that session's instances.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PathChanged;
 
 impl PathChanged {
-    /// The packet that carries this into the chain's read leg at `now`, tagged with
+    /// The control message that carries this into the chain's read leg at `now`, for
     /// `session` when the peer connection runs several transports.
-    pub fn into_packet(self, now: Instant, session: Option<usize>) -> TaggedPacket {
-        let mut message = AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self);
-        if let Some(session) = session {
-            message.meta.set_session(Some(session));
-        }
-        TaggedPacket {
-            now,
-            transport: TransportContext::default(),
-            message,
-        }
+    pub fn into_control(self, now: Instant, session: Option<usize>) -> ControlMsg {
+        ControlMsg::new(now, self).with_session(session)
     }
 }
 
-/// Marks a copy of a broadcast control message given to a session other than the first:
-/// whatever of it comes out again is dropped, so the message leaves the wrapper once. The
-/// mark goes on last: what an instance attaches after it is its own and leaves on a carrier
-/// tagged with its session.
+/// Marks a copy of a control message for every session given to a session other than the
+/// first: whatever of it comes out again is dropped, so the message leaves the wrapper once.
 #[derive(Debug)]
 struct BroadcastCopy;
 
-/// Marks the copy of a broadcast control message given to the first session: it leaves the
-/// wrapper as it came, untagged; what an instance attaches to it leaves as for
-/// [`BroadcastCopy`].
+/// Marks the copy of a control message for every session given to the first session: it
+/// leaves the wrapper as it came, untagged.
 #[derive(Debug)]
 struct Passthrough;
 
@@ -131,45 +117,6 @@ fn rtcp_sender_ssrc(packet: &dyn rtcp::Packet) -> Option<u32> {
         })
 }
 
-/// A broadcast control message kept for a session that starts later. A control message is an
-/// empty RTCP packet: what is kept is what makes it one message rather than another, not the
-/// place of a whole packet (about 220 bytes, the room an RTP packet needs).
-struct KeptControl {
-    now: Instant,
-    transport: TransportContext,
-    meta: PacketMeta,
-}
-
-impl KeptControl {
-    /// `msg` kept, if it is a control message (an empty RTCP packet).
-    fn of(msg: &TaggedPacket) -> Option<Self> {
-        matches!(&msg.message.packet, Packet::Rtcp(packets) if packets.is_empty()).then(|| Self {
-            now: msg.now,
-            transport: msg.transport,
-            meta: msg.message.meta.clone(),
-        })
-    }
-
-    /// The control message again, as it was handed to the wrapper.
-    fn message(&self) -> TaggedPacket {
-        let mut message = AttributedPacket::new(Packet::Rtcp(vec![]));
-        message.meta = self.meta.clone();
-        TaggedPacket {
-            now: self.now,
-            transport: self.transport,
-            message,
-        }
-    }
-}
-
-fn duplicate(msg: &TaggedPacket) -> TaggedPacket {
-    TaggedPacket {
-        now: msg.now,
-        transport: msg.transport,
-        message: msg.message.clone(),
-    }
-}
-
 type Factory<T> = Box<dyn FnMut(usize) -> T + Send + Sync>;
 
 /// An interceptor instance per RTP session; see the `rtp_session` module's source documentation.
@@ -184,10 +131,11 @@ pub struct PerRtpSession<T: Interceptor> {
     /// The streams bound, by media SSRC and direction (`true`: local), with the session
     /// each is bound in.
     streams: BTreeMap<(bool, u32), (StreamInfo, usize)>,
-    /// Broadcast control messages, for a session that starts later.
-    controls: VecDeque<KeptControl>,
-    read_queue: VecDeque<TaggedPacket>,
-    write_queue: VecDeque<TaggedPacket>,
+    /// Control messages of the write leg for every session, for a session that starts later.
+    controls: VecDeque<ControlMsg>,
+    /// What the instances hand on, packets and control messages in order, per leg.
+    read_queue: Outbox,
+    write_queue: Outbox,
 }
 
 impl<T: Interceptor> PerRtpSession<T> {
@@ -216,8 +164,8 @@ impl<T: Interceptor> PerRtpSession<T> {
             sessions: BTreeMap::new(),
             streams: BTreeMap::new(),
             controls: VecDeque::new(),
-            read_queue: VecDeque::new(),
-            write_queue: VecDeque::new(),
+            read_queue: Outbox::new(),
+            write_queue: Outbox::new(),
         }
     }
 
@@ -253,9 +201,9 @@ impl<T: Interceptor> PerRtpSession<T> {
         if !self.instances.contains_key(&session) {
             let mut instance = (self.factory)(session);
             for control in &self.controls {
-                let mut copy = control.message();
-                copy.message.add_custom(BroadcastCopy);
-                let _ = instance.handle_write(copy);
+                let copy = control.clone().with(BroadcastCopy);
+                // A copy: what comes of it is dropped, here or when it is polled.
+                drop(instance.handle_control(Leg::Write, copy));
             }
             self.instances.insert(session, Box::new(instance));
         }
@@ -303,7 +251,12 @@ impl<T: Interceptor> PerRtpSession<T> {
             && !self.streams.values().any(|(_, s)| *s == session)
             && let Some(mut instance) = self.instances.remove(&session)
         {
-            self.drain_instance(session, &mut instance);
+            Self::drain_instance(
+                session,
+                &mut instance,
+                &mut self.read_queue,
+                &mut self.write_queue,
+            );
         }
     }
 
@@ -349,39 +302,35 @@ impl<T: Interceptor> PerRtpSession<T> {
         }
     }
 
-    /// The session a packet without a tag belongs to; `None` for a broadcast control message.
-    fn session_of_packet(&self, packet: &Packet) -> Option<usize> {
+    /// The session a packet without a tag belongs to.
+    fn session_of_packet(&self, packet: &Packet) -> usize {
         match packet {
-            Packet::Rtp(rtp) => Some(
-                self.sessions
-                    .get(&rtp.header.ssrc)
-                    .copied()
-                    .or_else(|| self.stream_session(rtp.header.ssrc))
-                    .unwrap_or_else(|| self.home()),
-            ),
-            Packet::Rtcp(packets) if packets.is_empty() => None,
+            Packet::Rtp(rtp) => self
+                .sessions
+                .get(&rtp.header.ssrc)
+                .copied()
+                .or_else(|| self.stream_session(rtp.header.ssrc))
+                .unwrap_or_else(|| self.home()),
             // The session of the first SSRC the compound packet is about, else that of its
             // sender (a receiver report without blocks names no stream, only who sent it), else
             // the first session.
-            Packet::Rtcp(packets) => Some(
-                packets
-                    .iter()
-                    .flat_map(|packet| packet.destination_ssrc())
-                    .chain(
-                        packets
-                            .iter()
-                            .filter_map(|packet| rtcp_sender_ssrc(packet.as_ref())),
-                    )
-                    .find_map(|ssrc| {
-                        self.sessions
-                            .get(&ssrc)
-                            .copied()
-                            .or_else(|| self.stream_session(ssrc))
-                    })
-                    .unwrap_or_else(|| self.home()),
-            ),
+            Packet::Rtcp(packets) => packets
+                .iter()
+                .flat_map(|packet| packet.destination_ssrc())
+                .chain(
+                    packets
+                        .iter()
+                        .filter_map(|packet| rtcp_sender_ssrc(packet.as_ref())),
+                )
+                .find_map(|ssrc| {
+                    self.sessions
+                        .get(&ssrc)
+                        .copied()
+                        .or_else(|| self.stream_session(ssrc))
+                })
+                .unwrap_or_else(|| self.home()),
             #[allow(unreachable_patterns)]
-            _ => Some(self.home()),
+            _ => self.home(),
         }
     }
 
@@ -395,152 +344,113 @@ impl<T: Interceptor> PerRtpSession<T> {
         })
     }
 
-    /// What an instance hands on, tagged with its session (or, for a broadcast control
-    /// message, as it came, once).
-    fn emit(session: usize, mut packet: TaggedPacket, queue: &mut VecDeque<TaggedPacket>) {
-        // The first mark (a broadcast copy's or the first session's), if any: one pass over
-        // the extras, which a packet that is not a control message does not have.
-        let mark = packet
-            .message
-            .meta
-            .extras
-            .iter()
-            .enumerate()
-            .find_map(|(index, value)| {
-                if value.is::<BroadcastCopy>() {
-                    Some((index, true))
-                } else if value.is::<Passthrough>() {
-                    Some((index, false))
-                } else {
-                    None
-                }
-            });
-        let Some((mark, copy)) = mark else {
-            if packet.message.meta.session().is_none() {
-                packet.message.meta.set_session(Some(session));
-            }
-            enqueue(queue, packet);
-            return;
-        };
-        // What an instance attached to a broadcast copy (an estimate riding on a carrier
-        // that every session was given) is that session's: it leaves on a carrier of its own,
-        // tagged with the session, whatever becomes of the copy.
-        // The mark goes on last, so what follows it was attached by the instance.
-        if packet.message.meta.extras.len() > mark + 1 {
-            let mut carrier = AttributedPacket::new(Packet::Rtcp(vec![]));
-            carrier.meta.extras = packet.message.meta.extras.split_off(mark + 1);
-            carrier.meta.set_session(Some(session));
-            enqueue(
-                queue,
-                TaggedPacket {
-                    now: packet.now,
-                    transport: packet.transport,
-                    message: carrier,
-                },
-            );
+    /// A packet an instance hands on, tagged with its session.
+    fn emit(session: usize, mut packet: TaggedPacket, queue: &mut Outbox) {
+        if packet.message.meta.session().is_none() {
+            packet.message.meta.set_session(Some(session));
         }
-        // A copy given to another session leaves no more; the first session's leaves as it
-        // came, its mark (now the last extra, the first of either mark) taken off.
-        if copy {
-            return;
-        }
-        packet.message.meta.extras.truncate(mark);
-        enqueue(queue, packet);
+        queue.push_back(packet);
     }
 
-    fn drain_instance(&mut self, session: usize, instance: &mut T) {
-        while let Some(packet) = instance.poll_read() {
-            Self::emit(session, packet, &mut self.read_queue);
+    /// A control message an instance hands on: a copy of a message for every session given
+    /// to another session than the first is dropped; the first session's copy leaves as it
+    /// came, untagged; a message of the instance's own is tagged with its session.
+    fn emit_control(session: usize, mut msg: ControlMsg, queue: &mut Outbox) {
+        if !msg.extras.is_empty() {
+            if msg.extras.contains::<BroadcastCopy>() {
+                return;
+            }
+            if msg.extras.remove::<Passthrough>() {
+                queue.push_control(msg);
+                return;
+            }
         }
-        while let Some(packet) = instance.poll_write() {
-            Self::emit(session, packet, &mut self.write_queue);
+        if msg.session.is_none() {
+            msg.session = Some(session);
+        }
+        queue.push_control(msg);
+    }
+
+    /// Takes what `instance` has ready on each leg, control messages and packets in turn.
+    fn drain_instance(
+        session: usize,
+        instance: &mut T,
+        read_queue: &mut Outbox,
+        write_queue: &mut Outbox,
+    ) {
+        loop {
+            if let Some(msg) = instance.poll_control(Leg::Read) {
+                Self::emit_control(session, msg, read_queue);
+            } else if let Some(packet) = instance.poll_read() {
+                Self::emit(session, packet, read_queue);
+            } else {
+                break;
+            }
+        }
+        loop {
+            if let Some(msg) = instance.poll_control(Leg::Write) {
+                Self::emit_control(session, msg, write_queue);
+            } else if let Some(packet) = instance.poll_write() {
+                Self::emit(session, packet, write_queue);
+            } else {
+                break;
+            }
         }
     }
 
     fn drain(&mut self) {
         for (session, instance) in self.instances.iter_mut() {
-            while let Some(packet) = instance.poll_read() {
-                Self::emit(*session, packet, &mut self.read_queue);
-            }
-            while let Some(packet) = instance.poll_write() {
-                Self::emit(*session, packet, &mut self.write_queue);
-            }
+            Self::drain_instance(
+                *session,
+                instance,
+                &mut self.read_queue,
+                &mut self.write_queue,
+            );
         }
     }
 
-    /// Hands `msg` to its session, or to all of them.
+    /// Hands `msg` to its session.
     fn dispatch(&mut self, msg: TaggedPacket, write: bool) -> Result<(), Error> {
-        // The session tag is a field; an assignment rides in the extras.
         let tag = msg.message.meta.session();
-        let assignment = msg.message.custom::<RtpSessionAssignment>();
-        if let Some(assignment) = assignment {
-            let assignment = assignment.clone();
-            self.reassign(assignment.session, &assignment.ssrcs);
-            // Every wrapper on the way takes note: it goes on as it came.
-            if write {
-                enqueue(&mut self.write_queue, msg);
-            } else {
-                enqueue(&mut self.read_queue, msg);
-            }
-            return Ok(());
+        let session = tag.unwrap_or_else(|| self.session_of_packet(&msg.message.packet));
+        // A read names the transport it arrived on: its media SSRC belongs to that session
+        // from now on.
+        if !write
+            && tag.is_some()
+            && let Packet::Rtp(rtp) = &msg.message.packet
+            && self.sessions.get(&rtp.header.ssrc) != Some(&session)
+        {
+            let ssrc = rtp.header.ssrc;
+            self.reassign(session, &[ssrc]);
         }
-        let session = tag.or_else(|| self.session_of_packet(&msg.message.packet));
-        let handle = |instance: &mut T, msg: TaggedPacket| {
-            if write {
-                instance.handle_write(msg)
-            } else {
-                instance.handle_read(msg)
-            }
-        };
-        match session {
-            Some(session) => {
-                // A read names the transport it arrived on: its media SSRC belongs to that
-                // session from now on.
-                if !write
-                    && tag.is_some()
-                    && let Packet::Rtp(rtp) = &msg.message.packet
-                    && self.sessions.get(&rtp.header.ssrc) != Some(&session)
-                {
-                    let ssrc = rtp.header.ssrc;
-                    self.reassign(session, &[ssrc]);
-                }
-                // The sender of a report read on a transport is in that transport's session,
-                // so a later report from it routes there without a tag.
-                if !write
-                    && tag.is_some()
-                    && let Packet::Rtcp(packets) = &msg.message.packet
-                {
-                    for ssrc in packets.iter().filter_map(|p| rtcp_sender_ssrc(p.as_ref())) {
-                        if !self.sessions.contains_key(&ssrc)
-                            && self.sessions.len() < MAX_LEARNED_SSRCS
-                        {
-                            self.sessions.insert(ssrc, session);
-                        }
-                    }
-                }
-                handle(self.ensure(session), msg)?;
-            }
-            None => {
-                if write && let Some(control) = KeptControl::of(&msg) {
-                    if self.controls.len() == MAX_REPLAYED_CONTROLS {
-                        self.controls.pop_front();
-                    }
-                    self.controls.push_back(control);
-                }
-                let home = self.home();
-                for (session, instance) in self.instances.iter_mut() {
-                    let mut copy = duplicate(&msg);
-                    copy.message.add_extra(if *session == home {
-                        Arc::new(Passthrough) as Arc<dyn std::any::Any + Send + Sync>
-                    } else {
-                        Arc::new(BroadcastCopy)
-                    });
-                    handle(instance, copy)?;
+        // The sender of a report read on a transport is in that transport's session, so a
+        // later report from it routes there without a tag.
+        if !write
+            && tag.is_some()
+            && let Packet::Rtcp(packets) = &msg.message.packet
+        {
+            for ssrc in packets.iter().filter_map(|p| rtcp_sender_ssrc(p.as_ref())) {
+                if !self.sessions.contains_key(&ssrc) && self.sessions.len() < MAX_LEARNED_SSRCS {
+                    self.sessions.insert(ssrc, session);
                 }
             }
+        }
+        let instance = self.ensure(session);
+        if write {
+            instance.handle_write(msg)?;
+        } else {
+            instance.handle_read(msg)?;
         }
         self.drain();
         Ok(())
+    }
+
+    /// The queue of `leg`.
+    fn queue(&mut self, leg: Leg) -> &mut Outbox {
+        match leg {
+            Leg::Read => &mut self.read_queue,
+            Leg::Write => &mut self.write_queue,
+        }
     }
 }
 
@@ -638,6 +548,74 @@ impl<T: Interceptor> Interceptor for PerRtpSession<T> {
     fn unbind_remote_stream(&mut self, info: &StreamInfo) {
         self.unbind(false, info.ssrc);
     }
+
+    /// An assignment is taken note of and handed on as it came; a message for a session goes
+    /// to that session's instance; a message for every session to every instance, and on
+    /// once, as the first session's instance hands it on (a message of the write leg is also
+    /// kept for a session that starts later). What the instances hand on is queued in order
+    /// behind what they had ready, so the wrapper keeps the message (`None`) and hands it on
+    /// from [`poll_control`](Interceptor::poll_control).
+    fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
+        // What the instances had ready goes first.
+        self.drain();
+        if let Control::SessionAssignment(assignment) = &msg.body {
+            let (session, ssrcs) = (assignment.session, assignment.ssrcs.clone());
+            self.reassign(session, &ssrcs);
+            // Every wrapper on the way takes note: it goes on as it came.
+            self.queue(leg).push_control(msg);
+            return None;
+        }
+        match msg.session {
+            Some(session) => {
+                let instance = self.ensure(session);
+                if let Some(msg) = instance.handle_control(leg, msg) {
+                    let queue = self.queue(leg);
+                    Self::emit_control(session, msg, queue);
+                }
+            }
+            None => {
+                if leg == Leg::Write {
+                    if self.controls.len() == MAX_REPLAYED_CONTROLS {
+                        self.controls.pop_front();
+                    }
+                    self.controls.push_back(msg.clone());
+                }
+                let home = self.home();
+                let (read_queue, write_queue) = (&mut self.read_queue, &mut self.write_queue);
+                for (session, instance) in self.instances.iter_mut() {
+                    let copy = if *session == home {
+                        msg.clone().with(Passthrough)
+                    } else {
+                        msg.clone().with(BroadcastCopy)
+                    };
+                    if let Some(copy) = instance.handle_control(leg, copy) {
+                        let queue = match leg {
+                            Leg::Read => &mut *read_queue,
+                            Leg::Write => &mut *write_queue,
+                        };
+                        Self::emit_control(*session, copy, queue);
+                    }
+                }
+            }
+        }
+        // What the instances made in answer is taken when the wrapper is polled: an instance
+        // may hold the message until what is handed to it next (the NACK responder applies a
+        // target with the packet right behind it).
+        None
+    }
+
+    fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
+        if self.queue(leg).is_empty() {
+            self.drain();
+        }
+        self.queue(leg).pop_control()
+    }
+
+    /// What the instances hand on for the read leg, as [`poll_control`](Interceptor::poll_control)
+    /// does.
+    fn poll_chain_event(&mut self) -> Option<ChainEvent> {
+        self.poll_control(Leg::Read).map(ChainEvent::Control)
+    }
 }
 
 #[cfg(test)]
@@ -645,7 +623,9 @@ mod tests {
     use super::*;
     use crate::TargetBitrateChanged;
     use crate::{RtcpSessionBuilder, RtcpSessionControl};
+    use shared::TransportContext;
     use std::collections::BTreeSet;
+    use std::sync::Arc;
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -657,6 +637,8 @@ mod tests {
         log: Log,
         queue: VecDeque<TaggedPacket>,
         read: VecDeque<TaggedPacket>,
+        /// Control messages of its own, for the read leg.
+        made: VecDeque<ControlMsg>,
     }
 
     impl Protocol<TaggedPacket, TaggedPacket, ()> for Recorder {
@@ -665,13 +647,7 @@ mod tests {
         type Eout = ();
         type Error = Error;
         type Time = Instant;
-        fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Error> {
-            // An estimate riding on a carrier, as a congestion controller attaches one.
-            if matches!(&msg.message.packet, Packet::Rtcp(packets) if packets.is_empty()) {
-                msg.message.add_custom(TargetBitrateChanged {
-                    bits_per_second: self.number as f64,
-                });
-            }
+        fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Error> {
             self.read.push_back(msg);
             Ok(())
         }
@@ -697,6 +673,26 @@ mod tests {
         fn unbind_local_stream(&mut self, _: &StreamInfo) {}
         fn bind_remote_stream(&mut self, _: &StreamInfo) {}
         fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
+        /// Logs a message of the write leg as `(number, None)`; answers one of the read leg
+        /// with an estimate of its own, as a congestion controller answers a path change.
+        fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
+            match leg {
+                Leg::Write => self.log.lock().unwrap().push((self.number, None)),
+                Leg::Read => self.made.push_back(ControlMsg::new(
+                    msg.now,
+                    TargetBitrateChanged {
+                        bits_per_second: self.number as f64,
+                    },
+                )),
+            }
+            Some(msg)
+        }
+        fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
+            match leg {
+                Leg::Read => self.made.pop_front(),
+                Leg::Write => None,
+            }
+        }
     }
 
     fn recorders(log: &Log) -> PerRtpSession<Recorder> {
@@ -709,6 +705,7 @@ mod tests {
                 log: log.clone(),
                 queue: VecDeque::new(),
                 read: VecDeque::new(),
+                made: VecDeque::new(),
             }
         })
     }
@@ -730,6 +727,26 @@ mod tests {
         }
     }
 
+    /// Everything `wrapper` hands on along `leg`, control messages and packets taken in turn
+    /// as a chain takes them.
+    fn drain_leg(wrapper: &mut impl Interceptor, leg: Leg) -> (Vec<TaggedPacket>, Vec<ControlMsg>) {
+        let (mut packets, mut controls) = (vec![], vec![]);
+        loop {
+            if let Some(msg) = wrapper.poll_control(leg) {
+                controls.push(msg);
+                continue;
+            }
+            let packet = match leg {
+                Leg::Read => wrapper.poll_read(),
+                Leg::Write => wrapper.poll_write(),
+            };
+            match packet {
+                Some(packet) => packets.push(packet),
+                None => return (packets, controls),
+            }
+        }
+    }
+
     fn stream(ssrc: u32) -> StreamInfo {
         StreamInfo {
             ssrc,
@@ -746,15 +763,14 @@ mod tests {
         let mut wrapper = recorders(&log);
         let now = Instant::now();
         for (session, ssrc) in [(0, 1), (1, 2)] {
-            wrapper
-                .handle_write(
-                    RtpSessionAssignment {
-                        session,
-                        ssrcs: vec![ssrc],
-                    }
-                    .into_packet(now),
-                )
-                .unwrap();
+            wrapper.handle_control(
+                Leg::Write,
+                RtpSessionAssignment {
+                    session,
+                    ssrcs: vec![ssrc],
+                }
+                .into_control(now),
+            );
         }
         wrapper.bind_local_stream(&stream(1));
         wrapper.bind_local_stream(&stream(2));
@@ -771,7 +787,7 @@ mod tests {
             "{got:?}"
         );
         let mut out = vec![];
-        while let Some(packet) = wrapper.poll_write() {
+        for packet in drain_leg(&mut wrapper, Leg::Write).0 {
             if let Packet::Rtp(rtp) = &packet.message.packet {
                 out.push((rtp.header.ssrc, RtpSession::of(&packet.message)));
             }
@@ -802,15 +818,14 @@ mod tests {
         wrapper.bind_local_stream(&info);
         wrapper.bind_local_stream(&stream(fec));
         for (session, ssrc) in [(0, media), (1, fec)] {
-            wrapper
-                .handle_write(
-                    RtpSessionAssignment {
-                        session,
-                        ssrcs: vec![ssrc],
-                    }
-                    .into_packet(now),
-                )
-                .unwrap();
+            wrapper.handle_control(
+                Leg::Write,
+                RtpSessionAssignment {
+                    session,
+                    ssrcs: vec![ssrc],
+                }
+                .into_control(now),
+            );
         }
         wrapper.handle_write(rtp(now, media, 1)).unwrap();
         wrapper.handle_write(rtp(now, fec, 1)).unwrap();
@@ -841,33 +856,30 @@ mod tests {
         let log = Log::default();
         let mut wrapper = recorders(&log);
         let now = Instant::now();
-        wrapper
-            .handle_write(
-                RtpSessionAssignment {
-                    session: 1,
-                    ssrcs: vec![2],
-                }
-                .into_packet(now),
-            )
-            .unwrap();
+        wrapper.handle_control(
+            Leg::Write,
+            RtpSessionAssignment {
+                session: 1,
+                ssrcs: vec![2],
+            }
+            .into_control(now),
+        );
         wrapper.bind_local_stream(&stream(1));
         wrapper.bind_local_stream(&stream(2));
-        while wrapper.poll_write().is_some() {}
+        drain_leg(&mut wrapper, Leg::Write);
         log.lock().unwrap().clear();
-        wrapper
-            .handle_write(RtcpSessionControl::Start.into_packet(now))
-            .unwrap();
+        wrapper.handle_control(Leg::Write, RtcpSessionControl::Start.into_control(now));
         let got = log.lock().unwrap().clone();
         assert_eq!(got, vec![(1, None), (2, None)]);
-        let out: Vec<_> = std::iter::from_fn(|| wrapper.poll_write()).collect();
+        let (packets, out) = drain_leg(&mut wrapper, Leg::Write);
+        assert!(packets.is_empty());
         assert_eq!(out.len(), 1, "the control leaves the wrapper once");
-        assert_eq!(
-            RtpSession::of(&out[0].message),
-            None,
-            "as it came, untagged"
-        );
-        assert!(out[0].message.custom::<RtcpSessionControl>().is_some());
-        assert!(out[0].message.custom::<Passthrough>().is_none());
+        assert_eq!(out[0].session, None, "as it came, untagged");
+        assert!(matches!(
+            out[0].body,
+            Control::RtcpSession(RtcpSessionControl::Start)
+        ));
+        assert!(out[0].extras.is_empty(), "the mark is taken off");
     }
 
     #[test]
@@ -875,19 +887,16 @@ mod tests {
         let log = Log::default();
         let mut wrapper = recorders(&log);
         let now = Instant::now();
-        wrapper
-            .handle_write(RtcpSessionControl::Start.into_packet(now))
-            .unwrap();
-        while wrapper.poll_write().is_some() {}
-        wrapper
-            .handle_write(
-                RtpSessionAssignment {
-                    session: 4,
-                    ssrcs: vec![9],
-                }
-                .into_packet(now),
-            )
-            .unwrap();
+        wrapper.handle_control(Leg::Write, RtcpSessionControl::Start.into_control(now));
+        drain_leg(&mut wrapper, Leg::Write);
+        wrapper.handle_control(
+            Leg::Write,
+            RtpSessionAssignment {
+                session: 4,
+                ssrcs: vec![9],
+            }
+            .into_control(now),
+        );
         wrapper.bind_local_stream(&stream(9));
         let got = log.lock().unwrap().clone();
         assert_eq!(
@@ -895,10 +904,9 @@ mod tests {
             vec![(1, None), (2, None)],
             "the new instance got the Start it missed"
         );
-        let out: Vec<_> = std::iter::from_fn(|| wrapper.poll_write()).collect();
+        let (_, out) = drain_leg(&mut wrapper, Leg::Write);
         assert!(
-            out.iter()
-                .all(|p| p.message.custom::<RtcpSessionControl>().is_none()),
+            out.iter().all(|msg| !msg.contains::<RtcpSessionControl>()),
             "a replayed control does not leave the wrapper again"
         );
         // The first session lost its last stream to none: it stays while it is not empty.
@@ -933,21 +941,18 @@ mod tests {
         // Session 0: local 0x10, remote 0x20; session 1: local 0x11, remote 0x21.
         let sessions = [(0usize, [0x10u32, 0x20u32]), (1, [0x11, 0x21])];
         for (session, ssrcs) in sessions {
-            wrapper
-                .handle_write(
-                    RtpSessionAssignment {
-                        session,
-                        ssrcs: ssrcs.to_vec(),
-                    }
-                    .into_packet(now),
-                )
-                .unwrap();
+            wrapper.handle_control(
+                Leg::Write,
+                RtpSessionAssignment {
+                    session,
+                    ssrcs: ssrcs.to_vec(),
+                }
+                .into_control(now),
+            );
             wrapper.bind_local_stream(&stream(ssrcs[0]));
             wrapper.bind_remote_stream(&stream(ssrcs[1]));
         }
-        wrapper
-            .handle_write(RtcpSessionControl::Start.into_packet(now))
-            .unwrap();
+        wrapper.handle_control(Leg::Write, RtcpSessionControl::Start.into_control(now));
         let mut reports = vec![];
         for step in 0..400u16 {
             now += Duration::from_millis(20);
@@ -958,8 +963,8 @@ mod tests {
                 wrapper.handle_read(arrival).unwrap();
             }
             wrapper.handle_timeout(now).unwrap();
-            while wrapper.poll_read().is_some() {}
-            while let Some(packet) = wrapper.poll_write() {
+            drain_leg(&mut wrapper, Leg::Read);
+            for packet in drain_leg(&mut wrapper, Leg::Write).0 {
                 if let Packet::Rtcp(packets) = &packet.message.packet
                     && !packets.is_empty()
                 {
@@ -987,19 +992,18 @@ mod tests {
         let log = Log::default();
         let mut wrapper = recorders(&log);
         let now = Instant::now();
-        wrapper
-            .handle_write(
-                RtpSessionAssignment {
-                    session: 1,
-                    ssrcs: vec![0x21],
-                }
-                .into_packet(now),
-            )
-            .unwrap();
+        wrapper.handle_control(
+            Leg::Write,
+            RtpSessionAssignment {
+                session: 1,
+                ssrcs: vec![0x21],
+            }
+            .into_control(now),
+        );
         wrapper.bind_remote_stream(&stream(0x21));
         wrapper.bind_local_stream(&stream(0x10));
-        while wrapper.poll_write().is_some() {}
-        while wrapper.poll_read().is_some() {}
+        drain_leg(&mut wrapper, Leg::Write);
+        drain_leg(&mut wrapper, Leg::Read);
         let report = TaggedPacket {
             now,
             transport: TransportContext::default(),
@@ -1027,44 +1031,40 @@ mod tests {
         let mut now = Instant::now();
         let sections = [(0usize, 0x10u32, 0x20u32), (1, 0x11, 0x21), (1, 0x12, 0x22)];
         for (session, local, remote) in sections {
-            wrapper
-                .handle_write(
-                    RtpSessionAssignment {
-                        session,
-                        ssrcs: vec![local, remote],
-                    }
-                    .into_packet(now),
-                )
-                .unwrap();
+            wrapper.handle_control(
+                Leg::Write,
+                RtpSessionAssignment {
+                    session,
+                    ssrcs: vec![local, remote],
+                }
+                .into_control(now),
+            );
             wrapper.bind_local_stream(&stream(local));
             wrapper.bind_remote_stream(&stream(remote));
         }
-        wrapper
-            .handle_write(RtcpSessionControl::Start.into_packet(now))
-            .unwrap();
+        wrapper.handle_control(Leg::Write, RtcpSessionControl::Start.into_control(now));
         let mut goodbyes = vec![];
         let mut reported_in_zero = false;
         for step in 0..600u16 {
             now += Duration::from_millis(20);
             if step == 200 {
                 // The section of 0x11 moves to the first transport; 0x12's stays.
-                wrapper
-                    .handle_write(
-                        RtpSessionAssignment {
-                            session: 0,
-                            ssrcs: vec![0x10, 0x20, 0x11, 0x21],
-                        }
-                        .into_packet(now),
-                    )
-                    .unwrap();
+                wrapper.handle_control(
+                    Leg::Write,
+                    RtpSessionAssignment {
+                        session: 0,
+                        ssrcs: vec![0x10, 0x20, 0x11, 0x21],
+                    }
+                    .into_control(now),
+                );
             }
             for (_, local, remote) in sections {
                 wrapper.handle_write(rtp(now, local, step)).unwrap();
                 wrapper.handle_read(rtp(now, remote, step)).unwrap();
             }
             wrapper.handle_timeout(now).unwrap();
-            while wrapper.poll_read().is_some() {}
-            while let Some(packet) = wrapper.poll_write() {
+            drain_leg(&mut wrapper, Leg::Read);
+            for packet in drain_leg(&mut wrapper, Leg::Write).0 {
                 if let Packet::Rtcp(packets) = &packet.message.packet {
                     for p in packets {
                         if let Some(bye) = p.as_any().downcast_ref::<rtcp::goodbye::Goodbye>() {
@@ -1097,42 +1097,41 @@ mod tests {
         );
     }
 
-    /// A carrier read without a tag goes to every session. What each session's instance
-    /// attaches to it (a congestion controller's estimate) leaves tagged with that session, the
-    /// first session's included: it is that transport's, not the transport the connection
-    /// happens to be working on.
+    /// A control message read for every session goes to every session. What each session's
+    /// instance makes in answer (a congestion controller's estimate) leaves tagged with that
+    /// session, the first session's included: it is that transport's, not the transport the
+    /// connection happens to be working on. The message itself leaves once, untagged.
     #[test]
-    fn what_a_session_attaches_to_a_broadcast_leaves_tagged_with_it() {
+    fn what_a_session_makes_in_answer_to_a_broadcast_leaves_tagged_with_it() {
         let log = Log::default();
         let mut wrapper = recorders(&log);
         let now = Instant::now();
-        wrapper
-            .handle_write(
-                RtpSessionAssignment {
-                    session: 1,
-                    ssrcs: vec![2],
-                }
-                .into_packet(now),
-            )
-            .unwrap();
+        wrapper.handle_control(
+            Leg::Write,
+            RtpSessionAssignment {
+                session: 1,
+                ssrcs: vec![2],
+            }
+            .into_control(now),
+        );
         wrapper.bind_local_stream(&stream(1));
         wrapper.bind_local_stream(&stream(2));
-        while wrapper.poll_read().is_some() {}
-        let carrier = TaggedPacket {
-            now,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])),
-        };
-        wrapper.handle_read(carrier).unwrap();
+        drain_leg(&mut wrapper, Leg::Read);
+        wrapper.handle_control(Leg::Read, PathChanged.into_control(now, None));
         let mut estimates = vec![];
-        while let Some(packet) = wrapper.poll_read() {
-            for target in packet.message.meta.extras.all::<TargetBitrateChanged>() {
-                estimates.push((RtpSession::of(&packet.message), target.bits_per_second));
+        let mut changes = vec![];
+        for msg in drain_leg(&mut wrapper, Leg::Read).1 {
+            if let Some(target) = msg.get::<TargetBitrateChanged>() {
+                estimates.push((msg.session, target.bits_per_second));
+            }
+            if msg.contains::<PathChanged>() {
+                changes.push(msg.session);
             }
         }
         estimates.sort_by(|a, b| a.partial_cmp(b).unwrap());
         // Instance 1 serves session 0, instance 2 session 1.
         assert_eq!(estimates, vec![(Some(0), 1.0), (Some(1), 2.0)]);
+        assert_eq!(changes, [None], "the broadcast leaves once, as it came");
     }
 
     /// A B-tree node holds room for eleven values however few there are: the instances are
@@ -1151,15 +1150,14 @@ mod tests {
     }
 
     /// A control message kept for a later session is kept without the room of a whole packet,
-    /// and the wrapper's queues, which hand on one packet at a time here, keep one place. The
-    /// limit is 144 bytes: a kept control carries the packet's metadata (48 bytes since the
-    /// typed `PacketMeta`), well under a packet's 248.
+    /// and the wrapper's queues, which hand on one message at a time here, keep one place. The
+    /// limit is 144 bytes, well under a packet's 248.
     #[test]
     fn a_kept_control_is_small_and_the_queues_keep_one_place() {
         assert!(
-            std::mem::size_of::<KeptControl>() <= 144,
+            std::mem::size_of::<ControlMsg>() <= 144,
             "a kept control is {} bytes (a packet is {})",
-            std::mem::size_of::<KeptControl>(),
+            std::mem::size_of::<ControlMsg>(),
             std::mem::size_of::<TaggedPacket>()
         );
         let log = Log::default();
@@ -1167,10 +1165,8 @@ mod tests {
         let now = Instant::now();
         assert_eq!(wrapper.write_queue.capacity(), 0, "nothing queued yet");
         for _ in 0..3 {
-            wrapper
-                .handle_write(RtcpSessionControl::Start.into_packet(now))
-                .unwrap();
-            while wrapper.poll_write().is_some() {}
+            wrapper.handle_control(Leg::Write, RtcpSessionControl::Start.into_control(now));
+            drain_leg(&mut wrapper, Leg::Write);
         }
         assert_eq!(
             wrapper.controls.len(),
@@ -1183,9 +1179,8 @@ mod tests {
             "one control at a time: one place"
         );
         // The kept controls replay as they came.
-        let replayed = wrapper.controls[0].message();
-        assert!(replayed.message.custom::<RtcpSessionControl>().is_some());
-        assert!(matches!(&replayed.message.packet, Packet::Rtcp(packets) if packets.is_empty()));
+        assert!(wrapper.controls[0].contains::<RtcpSessionControl>());
+        assert!(wrapper.controls[0].extras.is_empty());
     }
 
     /// Counts the moves and unbinds of local streams it is given.

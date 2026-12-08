@@ -7,8 +7,8 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, NackResponderBuilder, Packet, ProbeRequest, RTCPFeedback,
-    StreamInfo, TaggedPacket,
+    AttributedPacket, ControlMsg, Interceptor, Leg, NackResponderBuilder, Packet, ProbeRequest,
+    RTCPFeedback, StreamInfo, TaggedPacket,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
 use sansio::Protocol;
@@ -86,6 +86,14 @@ fn sender(start: Instant) -> impl Interceptor {
 fn read(chain: &mut impl Interceptor, packet: TaggedPacket) {
     chain.handle_read(packet).unwrap();
     while chain.poll_read().is_some() {}
+    while chain.poll_chain_event().is_some() {}
+}
+
+/// [`read`] for a control message handed to the read leg.
+fn read_control(chain: &mut impl Interceptor, msg: ControlMsg) {
+    chain.handle_control(Leg::Read, msg);
+    while chain.poll_read().is_some() {}
+    while chain.poll_chain_event().is_some() {}
 }
 
 /// The RTP packets on the RTX SSRC the chain hands to the wire now.
@@ -126,14 +134,14 @@ fn the_padding_of_a_probe_cluster_is_due_at_once() {
     let mut chain = sender(start);
     let at = start + Duration::from_millis(100);
 
-    read(
+    read_control(
         &mut chain,
         ProbeRequest {
             cluster: 1,
             bits_per_second: 600_000.0,
             octets: 6000,
         }
-        .into_packet(at),
+        .into_control(at),
     );
 
     let due = chain

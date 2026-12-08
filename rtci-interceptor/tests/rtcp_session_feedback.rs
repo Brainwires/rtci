@@ -4,7 +4,7 @@
 
 mod rtcp_session_common;
 
-use rtci_interceptor::{Interceptor, NackControl, Packet, RtcpBandwidth, RtcpSessionControl};
+use rtci_interceptor::{Interceptor, Leg, NackControl, Packet, RtcpBandwidth, RtcpSessionControl};
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
 use rtcp::receiver_report::ReceiverReport;
@@ -91,23 +91,22 @@ fn feedback_leaves_at_once_in_a_minimal_compound_packet_from_the_endpoints_ssrc(
 }
 
 /// Writes the application's NACK horizon for `media_ssrc` into the chain, as the peer
-/// connection does on its way to the NACK generator; only its carrier comes out.
+/// connection does on its way to the NACK generator; only the control message comes out, and
+/// no packet.
 fn nack_horizon(chain: &mut impl Interceptor, now: Instant, media_ssrc: u32, oldest_useful: u16) {
-    chain
-        .handle_write(
-            NackControl::Horizon {
-                media_ssrc,
-                oldest_useful: Some(oldest_useful),
-            }
-            .into_packet(now),
-        )
-        .unwrap();
-    while let Some(tagged) = chain.poll_write() {
-        match tagged.message.packet {
-            Packet::Rtcp(packets) => assert!(packets.is_empty(), "only the carrier: {packets:?}"),
-            _ => panic!("only the carrier is written"),
+    chain.handle_control(
+        Leg::Write,
+        NackControl::Horizon {
+            media_ssrc,
+            oldest_useful: Some(oldest_useful),
         }
-    }
+        .into_control(now),
+    );
+    assert!(
+        chain.poll_write().is_none(),
+        "only the control message comes out"
+    );
+    while chain.poll_control(Leg::Write).is_some() {}
 }
 
 /// The sequence numbers the NACKs for `media_ssrc` in `sent` ask for.
@@ -1069,15 +1068,14 @@ fn a_repeated_tmmbr_waits_for_the_regular_compound_packet() {
         read(&mut chain);
         if !limited && at >= limit_at {
             limited = true;
-            chain
-                .handle_write(
-                    TmmbrControl::Limit {
-                        media_ssrc: 200,
-                        bitrate: 250_000,
-                    }
-                    .into_packet(at),
-                )
-                .unwrap();
+            chain.handle_control(
+                Leg::Write,
+                TmmbrControl::Limit {
+                    media_ssrc: 200,
+                    bitrate: 250_000,
+                }
+                .into_control(at),
+            );
             sent.extend(datagrams(&mut chain));
         }
         at += secs(0.02);

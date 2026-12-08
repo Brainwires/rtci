@@ -7,7 +7,7 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, NackResponderBuilder, PacerBuilder, Packet, PacketFlags,
+    AttributedPacket, Interceptor, Leg, NackResponderBuilder, PacerBuilder, Packet, PacketFlags,
     ProbeRequest, RTCPFeedback, StreamInfo, StreamsNotSending, TaggedPacket,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
@@ -108,14 +108,13 @@ fn the_pacer_drops_what_it_holds_of_a_stream_that_may_not_send() {
     assert!(at_once.len() <= 2, "{at_once:?}");
     assert!(pacer.queued() >= 10, "queued: {}", pacer.queued());
 
-    pacer
-        .handle_write(
-            StreamsNotSending {
-                ssrcs: vec![VIDEO, RTX],
-            }
-            .into_packet(start),
-        )
-        .unwrap();
+    pacer.handle_control(
+        Leg::Write,
+        StreamsNotSending {
+            ssrcs: vec![VIDEO, RTX],
+        }
+        .into_control(start),
+    );
     // Written after: a retransmission and padding of the stream, nothing leaves of them.
     pacer.handle_write(retransmission(start, 502, 4)).unwrap();
     pacer.handle_write(padding(start, 503)).unwrap();
@@ -143,9 +142,10 @@ fn the_pacer_drops_what_it_holds_of_a_stream_that_may_not_send() {
 
     // Sending again.
     let now = start + Duration::from_secs(3);
-    pacer
-        .handle_write(StreamsNotSending { ssrcs: vec![] }.into_packet(now))
-        .unwrap();
+    pacer.handle_control(
+        Leg::Write,
+        StreamsNotSending { ssrcs: vec![] }.into_control(now),
+    );
     pacer.handle_write(media(now, VIDEO, 10)).unwrap();
     pacer.handle_write(retransmission(now, 504, 10)).unwrap();
     let mut again = left(&mut pacer);
@@ -200,7 +200,7 @@ fn the_nack_responder_repairs_and_pads_nothing_of_a_stream_that_may_not_send() {
             bits_per_second: 1_000_000.0,
             octets: 5_000,
         }
-        .into_packet(at)
+        .into_control(at)
     };
 
     // Sending: the NACK is answered on the RTX stream, the probe padded on it.
@@ -211,7 +211,7 @@ fn the_nack_responder_repairs_and_pads_nothing_of_a_stream_that_may_not_send() {
         left(&mut responder).iter().any(|(ssrc, _)| *ssrc == RTX),
         "a sending stream is repaired"
     );
-    responder.handle_read(probe()).unwrap();
+    responder.handle_control(Leg::Read, probe());
     responder.handle_timeout(at).unwrap();
     assert!(
         left(&mut responder).iter().any(|(ssrc, _)| *ssrc == RTX),
@@ -220,16 +220,15 @@ fn the_nack_responder_repairs_and_pads_nothing_of_a_stream_that_may_not_send() {
 
     // Not sending: neither.
     let mut responder = make();
-    responder
-        .handle_write(
-            StreamsNotSending {
-                ssrcs: vec![VIDEO, RTX],
-            }
-            .into_packet(start),
-        )
-        .unwrap();
+    responder.handle_control(
+        Leg::Write,
+        StreamsNotSending {
+            ssrcs: vec![VIDEO, RTX],
+        }
+        .into_control(start),
+    );
     responder.handle_read(nack_at(nack(VIDEO, 2))).unwrap();
-    responder.handle_read(probe()).unwrap();
+    responder.handle_control(Leg::Read, probe());
     responder.handle_timeout(at).unwrap();
     assert_eq!(
         left(&mut responder),
@@ -238,9 +237,10 @@ fn the_nack_responder_repairs_and_pads_nothing_of_a_stream_that_may_not_send() {
     );
 
     // Sending again: a packet from before is not sent again.
-    responder
-        .handle_write(StreamsNotSending { ssrcs: vec![] }.into_packet(at))
-        .unwrap();
+    responder.handle_control(
+        Leg::Write,
+        StreamsNotSending { ssrcs: vec![] }.into_control(at),
+    );
     responder.handle_read(nack_at(nack(VIDEO, 3))).unwrap();
     responder.handle_timeout(at).unwrap();
     assert_eq!(

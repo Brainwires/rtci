@@ -39,9 +39,8 @@
 //! cluster that no packet left for, until another stream starts to send: a request that can
 //! have no result is not made again.
 
+use crate::Usage;
 use crate::rtpfb::acknowledgement::PacketReport;
-use crate::{AttributedPacket, Packet, TaggedPacket, Usage};
-use shared::TransportContext;
 use std::time::{Duration, Instant};
 
 /// How long a cluster lasts at its rate, at least.
@@ -138,9 +137,9 @@ pub enum AfterDropProbe {
 
 /// A probe cluster the congestion controller asks for.
 ///
-/// Carried in the [`Extras`](crate::Extras) of an empty RTCP packet on the read leg
-/// ([`ProbeRequest::into_packet`]), from the congestion controller towards the application:
-/// the pacer and the NACK responder read it on its way past.
+/// A control message on the read leg ([`ProbeRequest::into_control`]), from the congestion
+/// controller towards the application: the pacer and the NACK responder read it on its way
+/// past.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProbeRequest {
     /// Which cluster this is; the packets sent for it carry the same number.
@@ -152,13 +151,9 @@ pub struct ProbeRequest {
 }
 
 impl ProbeRequest {
-    /// The packet that carries this application-ward from where it is read at `now`.
-    pub fn into_packet(self, now: Instant) -> TaggedPacket {
-        TaggedPacket {
-            now,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
-        }
+    /// The control message that carries this application-ward from where it is read at `now`.
+    pub fn into_control(self, now: Instant) -> crate::ControlMsg {
+        crate::ControlMsg::new(now, self)
     }
 }
 
@@ -185,8 +180,8 @@ pub(crate) struct FecProbeFiller {
 }
 
 /// Said by a FEC encoder after it filled a probe cluster ([`FecProbeFiller`]): how many octets
-/// of repair packets it made for it, on an empty RTCP packet written wire-ward after them
-/// ([`FecProbeFilled::into_packet`]). The NACK responder, which left the cluster to the encoder,
+/// of repair packets it made for it, in a control message written wire-ward after them
+/// ([`FecProbeFilled::into_control`]). The NACK responder, which left the cluster to the encoder,
 /// pads what the repair packets did not fill (RFC 8854 section 8: FEC is the additional data
 /// where it can be; the encoder makes at most one repair packet per source packet it still
 /// holds, and with a layered codec those are only the newest base-layer frame's few).
@@ -199,25 +194,21 @@ pub(crate) struct FecProbeFilled {
 }
 
 impl FecProbeFilled {
-    /// The packet that carries this wire-ward from where it is written at `now`.
-    pub(crate) fn into_packet(self, now: Instant, transport: TransportContext) -> TaggedPacket {
-        TaggedPacket {
-            now,
-            transport,
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
-        }
+    /// The control message that carries this wire-ward from where it is written at `now`.
+    pub(crate) fn into_control(self, now: Instant) -> crate::ControlMsg {
+        crate::ControlMsg::custom(now, self)
     }
 }
 
 /// How much padding a probe cluster needs, from the pacer that sends it.
 ///
-/// The pacer reads a [`ProbeRequest`] first on its way application-ward and adds this to the
-/// same carrier: the cluster's size less the media and retransmissions already waiting in its
+/// The pacer reads a [`ProbeRequest`] first on its way application-ward and attaches this to
+/// the same control message (a companion, [`ControlMsg::get`](crate::ControlMsg::get)): the cluster's size less the media and retransmissions already waiting in its
 /// queue, which leave first, at the cluster's rate and with its mark, and so fill the cluster
 /// in place of padding. The NACK responder makes that much padding and no more (none at all
 /// while a backlog waits, as during the pacer's pause): padding made for a cluster that media
 /// fills never leaves in it, and each such packet uses up a sequence number of the RTX stream.
-/// Without a pacer in the chain there is no such attribute and the responder fills the whole
+/// Without a pacer in the chain there is no such companion and the responder fills the whole
 /// cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbeFill {
@@ -230,8 +221,8 @@ pub struct ProbeFill {
 /// A cluster nothing in the chain could carry: the NACK responder had no stream to pad on and
 /// no pacer took the request on its way ([`ProbeFill`] absent), so no packet leaves for it.
 ///
-/// The responder writes it wire-ward as an empty RTCP packet ([`ProbeUnsent::into_packet`]),
-/// tagged with the request's RTP session when it had one; the congestion controller takes it
+/// The responder writes it wire-ward as a control message ([`ProbeUnsent::into_control`]), for
+/// the request's RTP session when it had one; the congestion controller takes it
 /// out of the chain and counts the cluster as never asked for
 /// ([`ProbeController::on_unsent`]), instead of waiting [`PROBE_RESULT_TIMEOUT`] for a result
 /// that cannot come and spending the cluster's place in the start-up sequence on it.
@@ -242,17 +233,10 @@ pub(crate) struct ProbeUnsent {
 }
 
 impl ProbeUnsent {
-    /// The packet that carries this wire-ward from where it is written at `now`.
-    pub(crate) fn into_packet(self, now: Instant, session: Option<usize>) -> TaggedPacket {
-        let mut message = AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self);
-        if let Some(session) = session {
-            message.meta.set_session(Some(session));
-        }
-        TaggedPacket {
-            now,
-            transport: TransportContext::default(),
-            message,
-        }
+    /// The control message that carries this wire-ward from where it is written at `now`,
+    /// for the request's RTP session when it had one.
+    pub(crate) fn into_control(self, now: Instant, session: Option<usize>) -> crate::ControlMsg {
+        crate::ControlMsg::custom(now, self).with_session(session)
     }
 }
 

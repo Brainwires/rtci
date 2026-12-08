@@ -106,15 +106,8 @@ fn ulpfec_feed(
             break;
         };
         budget -= 1;
-        // The decoder's counts travel on an empty carrier, never on media. FEC reaches the
-        // RED chain's decoder only from RED packets: it cannot discard more than came in them.
-        if let Some(report) = out.message.custom::<UlpfecReceiveStats>() {
-            assert!(matches!(&out.message.packet, Packet::Rtcp(packets) if packets.is_empty()));
-            assert_eq!(MEDIA_SSRC, report.media_ssrc);
-            if !binds_fec_stream {
-                assert!(report.decoder.discarded() <= report.fec_packets_in_red);
-            }
-        }
+        // The decoder's counts are a control message, never on media.
+        assert!(out.message.custom::<UlpfecReceiveStats>().is_none());
         if let Packet::Rtp(delivered) = &out.message.packet {
             if foreign {
                 assert_eq!(
@@ -128,6 +121,16 @@ fn ulpfec_feed(
             if out.message.has_flags(PacketFlags::FEC_REPAIR) {
                 assert!(delivered.payload.is_empty());
                 assert!(!out.message.has_flags(PacketFlags::RECOVERED_BY_FEC));
+            }
+        }
+    }
+    // FEC reaches the RED chain's decoder only from RED packets: it cannot discard more than
+    // came in them.
+    while let Some(event) = chain.poll_chain_event() {
+        if let Some(report) = event.control().get::<UlpfecReceiveStats>() {
+            assert_eq!(MEDIA_SSRC, report.media_ssrc);
+            if !binds_fec_stream {
+                assert!(report.decoder.discarded() <= report.fec_packets_in_red);
             }
         }
     }

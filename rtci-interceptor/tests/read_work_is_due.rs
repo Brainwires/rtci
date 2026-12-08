@@ -10,9 +10,9 @@ mod wakeup_common;
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, NackResponderBuilder, PAUSE_MEDIA_BOUNDARY_MAX_WAIT, Packet,
-    PauseResumeBuilder, ProbeRequest, RTCPFeedback, Registry, RtcpBandwidth, RtcpSessionControl,
-    Slot, StreamInfo, TaggedPacket, TargetBitrateChanged,
+    AttributedPacket, ControlMsg, Interceptor, NackResponderBuilder, PAUSE_MEDIA_BOUNDARY_MAX_WAIT,
+    Packet, PauseResumeBuilder, ProbeRequest, RTCPFeedback, Registry, RtcpBandwidth,
+    RtcpSessionControl, Slot, StreamInfo, TaggedPacket, TargetBitrateChanged,
 };
 use rtcp::sender_report::SenderReport;
 use rtcp::transport_feedbacks::pause_resume::{PauseResume, PauseResumeEntry};
@@ -21,7 +21,7 @@ use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNa
 use sansio::Protocol;
 use shared::TransportContext;
 use std::time::{Duration, Instant};
-use wakeup_common::read_then_sleep;
+use wakeup_common::{read_control_then_sleep, read_then_sleep};
 
 const MEDIA: u32 = 0x1234;
 const RTX: u32 = 0x5678;
@@ -107,14 +107,14 @@ fn a_probe_clusters_padding_is_due_when_the_request_is_read() {
     chain.handle_write(media(start, 0)).unwrap();
     while chain.poll_write().is_some() {}
     let at = start + Duration::from_millis(50);
-    let written = read_then_sleep(
+    let written = read_control_then_sleep(
         &mut chain,
         ProbeRequest {
             cluster: 1,
             bits_per_second: 600_000.0,
             octets: 6000,
         }
-        .into_packet(at),
+        .into_control(at),
     );
     assert!(!written.is_empty(), "the padding");
 }
@@ -260,15 +260,13 @@ fn a_retransmission_the_rate_limit_refuses_leaves_nothing_due() {
     }
     while chain.poll_write().is_some() {}
     // A target of 800 bit/s: 100 octets a second, less than one 112-octet packet.
-    let mut target = TaggedPacket {
-        now: start,
-        transport: TransportContext::default(),
-        message: AttributedPacket::new(Packet::Rtcp(vec![])),
-    };
-    target.message.add_custom(TargetBitrateChanged {
-        bits_per_second: 800.0,
-    });
-    read_then_sleep(&mut chain, target);
+    let target = ControlMsg::new(
+        start,
+        TargetBitrateChanged {
+            bits_per_second: 800.0,
+        },
+    );
+    read_control_then_sleep(&mut chain, target);
 
     let at = start + Duration::from_millis(50);
     let written = read_then_sleep(

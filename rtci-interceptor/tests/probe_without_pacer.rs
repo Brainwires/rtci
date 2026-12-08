@@ -163,8 +163,9 @@ impl<I: Interceptor> Sender<I> {
         // The request travels application-ward (the responder fills it on the way), the
         // padding wire-ward after it: twice round is enough for both.
         for _ in 0..2 {
-            while let Some(read) = self.chain.poll_read() {
-                if let Some(request) = read.message.custom::<ProbeRequest>() {
+            while self.chain.poll_read().is_some() {}
+            while let Some(read) = self.chain.poll_chain_event() {
+                if let Some(request) = read.control().get::<ProbeRequest>() {
                     self.requests.push((now, *request));
                 }
             }

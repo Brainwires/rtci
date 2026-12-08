@@ -16,8 +16,8 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, NackResponderBuilder, PacerBuilder, Packet, PacketFlags,
-    ProbeFill, ProbeRequest, RTCPFeedback, StreamInfo, TaggedPacket,
+    AttributedPacket, ControlMsg, Interceptor, Leg, NackResponderBuilder, PacerBuilder, Packet,
+    PacketFlags, ProbeFill, ProbeRequest, RTCPFeedback, StreamInfo, TaggedPacket,
 };
 use sansio::Protocol;
 use shared::TransportContext;
@@ -84,13 +84,13 @@ fn padding(now: Instant, sequence_number: u16) -> TaggedPacket {
     }
 }
 
-fn request(cluster: u32, at: Instant) -> TaggedPacket {
+fn request(cluster: u32, at: Instant) -> ControlMsg {
     ProbeRequest {
         cluster,
         bits_per_second: 2.0 * TARGET,
         octets: 6000,
     }
-    .into_packet(at)
+    .into_control(at)
 }
 
 fn pacer() -> impl Interceptor {
@@ -99,15 +99,21 @@ fn pacer() -> impl Interceptor {
     pacer
 }
 
-/// Hands `packet` to the chain on its read leg and returns the padding the pacer asks for on
-/// it (`ProbeFill`), if it says.
-fn read_fill(chain: &mut impl Interceptor, packet: TaggedPacket) -> Option<usize> {
-    chain.handle_read(packet).unwrap();
+/// Hands the request `msg` to the pacer (or chain) on its read leg and returns the padding the
+/// pacer asks for with it (`ProbeFill`, attached to the request), if it says.
+fn read_fill(chain: &mut impl Interceptor, msg: ControlMsg) -> Option<usize> {
     let mut fill = None;
-    while let Some(read) = chain.poll_read() {
-        if let Some(asked) = read.message.custom::<ProbeFill>() {
+    let mut note = |msg: &ControlMsg| {
+        if let Some(asked) = msg.get::<ProbeFill>() {
             fill = Some(asked.octets);
         }
+    };
+    if let Some(passed) = chain.handle_control(Leg::Read, msg) {
+        note(&passed);
+    }
+    while chain.poll_read().is_some() {}
+    while let Some(msg) = chain.poll_control(Leg::Read) {
+        note(&msg);
     }
     fill
 }
@@ -260,9 +266,9 @@ fn the_responder_makes_the_padding_the_pacer_asks_for() {
         let at = epoch + Duration::from_millis(100);
         let mut carrier = request(1, at);
         if let Some(octets) = fill {
-            carrier.message.add_custom(ProbeFill { cluster: 1, octets });
+            carrier.add(ProbeFill { cluster: 1, octets });
         }
-        responder.handle_read(carrier).unwrap();
+        responder.handle_control(Leg::Read, carrier);
         while responder.poll_read().is_some() {}
         responder.handle_timeout(at).unwrap();
         let mut count = 0;
@@ -288,11 +294,11 @@ fn the_responder_makes_the_padding_the_pacer_asks_for() {
         while responder.poll_write().is_some() {}
         let at = epoch + Duration::from_millis(100);
         let mut carrier = request(2, at);
-        carrier.message.add_custom(ProbeFill {
+        carrier.add(ProbeFill {
             cluster: 1,
             octets: 0,
         });
-        responder.handle_read(carrier).unwrap();
+        responder.handle_control(Leg::Read, carrier);
         while responder.poll_read().is_some() {}
         responder.handle_timeout(at).unwrap();
         std::iter::from_fn(|| responder.poll_write()).count()
@@ -314,7 +320,7 @@ fn a_probe_on_the_rtx_stream_is_padded_as_any_rtp_packet() {
     responder.handle_write(media(epoch, 1)).unwrap();
     while responder.poll_write().is_some() {}
     let at = epoch + Duration::from_millis(100);
-    responder.handle_read(request(1, at)).unwrap();
+    responder.handle_control(Leg::Read, request(1, at));
     while responder.poll_read().is_some() {}
     responder.handle_timeout(at).unwrap();
     // Every packet on the RTX stream without a payload: what the cluster was filled with,
@@ -364,9 +370,9 @@ fn without_probe_padding_no_cluster_is_filled_with_padding() {
         let at = epoch + Duration::from_millis(100);
         let mut carrier = request(1, at);
         if let Some(octets) = fill {
-            carrier.message.add_custom(ProbeFill { cluster: 1, octets });
+            carrier.add(ProbeFill { cluster: 1, octets });
         }
-        responder.handle_read(carrier).unwrap();
+        responder.handle_control(Leg::Read, carrier);
         while responder.poll_read().is_some() {}
         responder.handle_timeout(at).unwrap();
         std::iter::from_fn(|| responder.poll_write())

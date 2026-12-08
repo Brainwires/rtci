@@ -85,7 +85,7 @@ use crate::cc::interceptor::{
 use crate::gcc::estimator::{DEFAULT_INITIAL_BITRATE, Gcc};
 use crate::gcc::rate_control::ReceivedRateBound;
 use crate::stream_info::StreamInfo;
-use crate::{Interceptor, Packet, TaggedPacket, interceptor};
+use crate::{ChainEvent, ControlMsg, Interceptor, Leg, Packet, TaggedPacket, interceptor};
 use rtcp::transport_feedbacks::transport_layer_cc::TransportLayerCc;
 use sansio::Protocol;
 use shared::error::Error;
@@ -317,6 +317,8 @@ impl<P> GccInterceptorBuilder<P> {
                 min_bitrate_bps: self.min_bitrate_bps,
                 fed_back: false,
                 shared: self.shared,
+                returned_read: Default::default(),
+                returned_write: Default::default(),
             }
         }
     }
@@ -343,6 +345,10 @@ pub struct GccInterceptor<P> {
 
     /// Shared state — written here, read via [`GccHandle`].
     shared: Arc<Mutex<GccShared>>,
+
+    /// Control messages the inner interceptor handed straight back, per leg.
+    returned_read: std::collections::VecDeque<ControlMsg>,
+    returned_write: std::collections::VecDeque<ControlMsg>,
 }
 
 #[interceptor]
@@ -354,17 +360,29 @@ impl<P: Interceptor> GccInterceptor<P> {
     /// already been stamped by the time this method is called.
     #[overrides]
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        // The NACK responder's retransmission reserve, which the target for the original
-        // media leaves out.
-        if let Some(reserve) = msg.message.custom::<crate::RetransmissionReserve>()
+        self.control.handle_write(msg)?;
+        self.forward()
+    }
+
+    /// Control messages pass the controller too (a path change, the streams' codepoints, a
+    /// cluster nothing could carry); the NACK responder's retransmission reserve on the write
+    /// leg is the target for the original media leaves out.
+    #[overrides]
+    fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
+        if let Some(reserve) = msg.get::<crate::RetransmissionReserve>()
             && reserve.bits_per_second.is_finite()
         {
             let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             shared.retransmission_reserve_bps = reserve.bits_per_second.max(0.0);
             shared.update_target(self.min_bitrate_bps);
         }
-        self.control.handle_write(msg)?;
-        self.forward()
+        if let Some(msg) = self.control.handle_control(leg, msg) {
+            self.hand_inner(leg, msg);
+        }
+        if let Err(err) = self.forward() {
+            log::warn!("gcc: forward failed: {err}");
+        }
+        None
     }
 
     /// Incoming packets pass the controller, which reads the transport-wide feedback (and the
@@ -425,6 +443,22 @@ impl<P: Interceptor> GccInterceptor<P> {
         self.control.unbind_remote_stream(info);
         self.inner.unbind_remote_stream(info);
     }
+
+    #[overrides]
+    fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
+        let returned = match leg {
+            Leg::Read => &mut self.returned_read,
+            Leg::Write => &mut self.returned_write,
+        };
+        returned
+            .pop_front()
+            .or_else(|| self.inner.poll_control(leg))
+    }
+
+    #[overrides]
+    fn poll_chain_event(&mut self) -> Option<ChainEvent> {
+        self.poll_control(Leg::Read).map(ChainEvent::Control)
+    }
 }
 
 impl<P: Interceptor> GccInterceptor<P> {
@@ -440,13 +474,38 @@ impl<P: Interceptor> GccInterceptor<P> {
             shared.stats = self.handle.stats();
             shared.update_target(self.min_bitrate_bps);
         }
-        while let Some(msg) = self.control.poll_write() {
-            self.inner.handle_write(msg)?;
+        // Control messages and packets in turn, as the chain takes them.
+        loop {
+            if let Some(msg) = self.control.poll_control(Leg::Write) {
+                self.hand_inner(Leg::Write, msg);
+            } else if let Some(msg) = self.control.poll_write() {
+                self.inner.handle_write(msg)?;
+            } else {
+                break;
+            }
         }
-        while let Some(msg) = self.control.poll_read() {
-            self.inner.handle_read(msg)?;
+        loop {
+            if let Some(msg) = self.control.poll_control(Leg::Read) {
+                self.hand_inner(Leg::Read, msg);
+            } else if let Some(msg) = self.control.poll_read() {
+                self.inner.handle_read(msg)?;
+            } else {
+                break;
+            }
         }
         Ok(())
+    }
+
+    /// Hands a control message the controller let through or made to the inner interceptor;
+    /// one the inner interceptor hands straight back is kept for [`Self::poll_control`]
+    /// (`PassThroughInterceptor`, the inner end this is meant for, queues it in order).
+    fn hand_inner(&mut self, leg: Leg, msg: ControlMsg) {
+        if let Some(msg) = self.inner.handle_control(leg, msg) {
+            match leg {
+                Leg::Read => self.returned_read.push_back(msg),
+                Leg::Write => self.returned_write.push_back(msg),
+            }
+        }
     }
 }
 
@@ -556,13 +615,15 @@ mod tests {
         (chain, handle)
     }
 
-    /// The next packet on the read leg that is not a probe request: the feedback. The
-    /// controller's requests come first (each on a carrier of its own: the builder probes by
-    /// default, and the first cluster is asked for with the first packets written).
-    fn next_feedback(chain: &mut impl crate::Interceptor) -> Option<TaggedPacket> {
-        while let Some(read) = chain.poll_read() {
-            if read.message.custom::<crate::ProbeRequest>().is_none() {
-                return Some(read);
+    /// The next target the chain hands out, behind the feedback that produced it. The
+    /// controller's probe requests come first (each a control message of its own: the builder
+    /// probes by default, and the first cluster is asked for with the first packets written).
+    fn next_target(chain: &mut impl crate::Interceptor) -> Option<crate::ControlMsg> {
+        while chain.poll_read().is_some() {}
+        while let Some(event) = chain.poll_chain_event() {
+            let msg = event.into_control();
+            if msg.contains::<crate::TargetBitrateChanged>() {
+                return Some(msg);
             }
         }
         None
@@ -603,9 +664,9 @@ mod tests {
             "should have an estimate after feedback"
         );
 
-        // The estimate rides out on the feedback packet, so a pacer in the chain follows it.
-        let feedback = next_feedback(&mut chain).expect("the feedback carries on");
-        let announced = match feedback.message.custom::<crate::TargetBitrateChanged>() {
+        // The estimate goes out behind the feedback packet, so a pacer in the chain follows it.
+        let feedback = next_target(&mut chain).expect("the estimate goes on");
+        let announced = match feedback.get::<crate::TargetBitrateChanged>() {
             Some(crate::TargetBitrateChanged { bits_per_second }) => Some(*bits_per_second as u32),
             _ => None,
         };
@@ -643,18 +704,18 @@ mod tests {
         let estimate = handle.estimate_bps().expect("an estimate");
         assert_eq!(Some(estimate), handle.target_bitrate_bps());
 
-        let reserve = |bits_per_second: f64| TaggedPacket {
-            now: base + Duration::from_millis(250),
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with_custom(crate::RetransmissionReserve { bits_per_second }),
+        let reserve = |bits_per_second: f64| {
+            crate::ControlMsg::new(
+                base + Duration::from_millis(250),
+                crate::RetransmissionReserve { bits_per_second },
+            )
         };
-        chain.handle_write(reserve(100_000.0)).unwrap();
+        chain.handle_control(crate::Leg::Write, reserve(100_000.0));
         assert_eq!(Some(estimate), handle.estimate_bps());
         assert_eq!(Some(estimate - 100_000), handle.target_bitrate_bps());
 
-        let announced = next_feedback(&mut chain).and_then(|feedback| {
-            match feedback.message.custom::<crate::TargetBitrateChanged>() {
+        let announced = next_target(&mut chain).and_then(|feedback| {
+            match feedback.get::<crate::TargetBitrateChanged>() {
                 Some(crate::TargetBitrateChanged { bits_per_second }) => {
                     Some(*bits_per_second as u32)
                 }
@@ -664,10 +725,10 @@ mod tests {
         assert_eq!(
             Some(estimate),
             announced,
-            "the feedback carries the estimate"
+            "the target behind the feedback is the estimate"
         );
 
-        chain.handle_write(reserve(0.0)).unwrap();
+        chain.handle_control(crate::Leg::Write, reserve(0.0));
         assert_eq!(Some(estimate), handle.target_bitrate_bps(), "released");
     }
 
@@ -775,8 +836,8 @@ mod tests {
     /// The peer connection's word that it selected another candidate pair
     /// ([`crate::PathChanged`]) is a new path also when every packet keeps its addresses (a
     /// TURN relay that keeps them, an application that hands datagrams over with one
-    /// placeholder pair): the estimate starts over from the start rate, announced on the
-    /// carrier for a pacer, and twenty packets sent into the old path before it are no loss of
+    /// placeholder pair): the estimate starts over from the start rate, announced behind the
+    /// message for a pacer, and twenty packets sent into the old path before it are no loss of
     /// the new path's (counted, 80 % would cut the estimate to 60 %).
     #[test]
     fn the_peer_connections_path_change_starts_over_with_the_same_addresses() {
@@ -813,6 +874,7 @@ mod tests {
         }
         while chain.poll_write().is_some() {}
         while chain.poll_read().is_some() {}
+        while chain.poll_chain_event().is_some() {}
         let climbed = handle.estimate_bps().unwrap();
         assert!(climbed > 300_000, "climbed to {climbed}");
         // Packets `next - 10 .. next + 20` go into the old path, which is gone.
@@ -823,14 +885,20 @@ mod tests {
         }
         let lost_from = next - 10;
         next += 20;
-        chain
-            .handle_read(crate::PathChanged.into_packet(at(7_000), None))
-            .unwrap();
+        chain.handle_control(
+            crate::Leg::Read,
+            crate::PathChanged.into_control(at(7_000), None),
+        );
         assert_eq!(Some(300_000), handle.estimate_bps(), "the start rate");
-        let carrier = chain.poll_read().expect("the carrier goes on");
-        assert!(carrier.message.custom::<crate::PathChanged>().is_some());
-        let announced = match carrier.message.custom::<crate::TargetBitrateChanged>() {
-            Some(crate::TargetBitrateChanged { bits_per_second }) => Some(*bits_per_second as u32),
+        let change = chain.poll_chain_event().expect("the change goes on");
+        assert!(change.control().contains::<crate::PathChanged>());
+        let announced = match chain.poll_chain_event().and_then(|event| {
+            event
+                .into_control()
+                .get::<crate::TargetBitrateChanged>()
+                .copied()
+        }) {
+            Some(crate::TargetBitrateChanged { bits_per_second }) => Some(bits_per_second as u32),
             _ => None,
         };
         assert_eq!(Some(300_000), announced, "announced for a pacer");
@@ -956,9 +1024,10 @@ mod tests {
             chain
                 .handle_read(make_twcc_feedback(0, &recv_us, at(250)))
                 .unwrap();
-            chain
-                .handle_read(crate::PathChanged.into_packet(at(7_000), None))
-                .unwrap();
+            chain.handle_control(
+                crate::Leg::Read,
+                crate::PathChanged.into_control(at(7_000), None),
+            );
             // 10..34 at the instant of the change: the path does not carry them.
             for i in 10..34u16 {
                 chain.handle_write(make_rtp(ssrc, i, at(7_000))).unwrap();
@@ -1029,12 +1098,12 @@ mod tests {
                 base + Duration::from_millis(200),
             ))
             .unwrap();
-        let feedback = next_feedback(&mut chain).expect("the feedback carries on");
+        let feedback = next_target(&mut chain).expect("the target goes on");
         assert_eq!(
             Some(&crate::MinimumTarget {
                 bits_per_second: 123_000.0
             }),
-            feedback.message.custom::<crate::MinimumTarget>()
+            feedback.get::<crate::MinimumTarget>()
         );
     }
 
@@ -1186,8 +1255,9 @@ mod tests {
             .with(Slot::from(3_500), observer)
             .with(Slot::KeyFrameRequests, KeyFrameRequestInterceptor::new())
             .build();
-        // The first inbound packet carries the starting estimate for the chain (an attribute:
-        // a terminus passes a marked packet on); the key-frame request comes after it.
+        // The first inbound packet is the one the starting estimate for the chain is announced
+        // with (a control message, an event at the chain's end); the key-frame request comes
+        // after it.
         chain
             .handle_read(TaggedPacket {
                 now: Instant::now(),

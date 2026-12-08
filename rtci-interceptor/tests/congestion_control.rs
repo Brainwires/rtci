@@ -254,10 +254,11 @@ fn reports_carry_the_transport_wide_sequence_numbers() {
     );
 }
 
-/// A changed estimate leaves on the feedback packet that produced it, so the pacer — which sits
-/// application-ward — reads it on its way past.
+/// A changed estimate leaves right behind the feedback packet that produced it (a control
+/// message on the read leg), so the pacer — which sits application-ward — reads it on its way
+/// past.
 #[test]
-fn a_changed_estimate_rides_out_on_the_feedback_packet() {
+fn a_changed_estimate_leaves_behind_the_feedback_packet() {
     let epoch = Instant::now();
     let estimator = Recorder::new(BITRATE);
     let mut chain = chain(estimator.clone());
@@ -269,24 +270,28 @@ fn a_changed_estimate_rides_out_on_the_feedback_packet() {
     chain
         .handle_read(twcc_feedback(epoch + Duration::from_millis(200), 0, 3))
         .expect("read");
-    let first = chain.poll_read().expect("the feedback packet carries on");
-    assert!(matches!(
-        first.message.custom::<TargetBitrateChanged>(),
-        Some(TargetBitrateChanged { bits_per_second }) if *bits_per_second == BITRATE
-    ));
+    assert!(
+        chain.poll_read().is_some(),
+        "the feedback packet carries on"
+    );
     while chain.poll_read().is_some() {}
+    let first = targets(&mut chain);
+    assert_eq!(vec![BITRATE], first);
 
     // Unchanged: nothing to announce.
     send_and_drain(&mut chain, epoch + Duration::from_millis(210), 3);
     chain
         .handle_read(twcc_feedback(epoch + Duration::from_millis(280), 3, 3))
         .expect("read");
-    let unchanged = chain.poll_read().expect("the feedback packet carries on");
     assert!(
-        !unchanged.message.custom::<TargetBitrateChanged>().is_some(),
-        "an estimate that did not move must not re-announce itself"
+        chain.poll_read().is_some(),
+        "the feedback packet carries on"
     );
     while chain.poll_read().is_some() {}
+    assert!(
+        targets(&mut chain).is_empty(),
+        "an estimate that did not move must not re-announce itself"
+    );
 
     // Moved: it rides out.
     estimator.set_target(BITRATE / 2.0);
@@ -295,20 +300,26 @@ fn a_changed_estimate_rides_out_on_the_feedback_packet() {
         .handle_read(twcc_feedback(epoch + Duration::from_millis(500), 6, 3))
         .expect("read");
 
-    let mut announced = None;
-    while let Some(packet) = chain.poll_read() {
-        if let Some(TargetBitrateChanged { bits_per_second }) =
-            packet.message.custom::<TargetBitrateChanged>()
-        {
-            announced = Some(*bits_per_second);
-        }
-    }
+    while chain.poll_read().is_some() {}
+    let announced = targets(&mut chain).last().copied();
     assert_eq!(
         Some(BITRATE / 2.0),
         announced,
-        "a moved estimate must leave on the feedback packet that produced it — that is the only \
-         leg on which it can reach the pacer"
+        "a moved estimate must leave behind the feedback packet that produced it, on the read \
+         leg — the only one on which it can reach the pacer"
     );
+}
+
+/// The targets the chain handed out since the last call.
+fn targets(chain: &mut impl Interceptor) -> Vec<f64> {
+    std::iter::from_fn(|| chain.poll_chain_event())
+        .filter_map(|event| {
+            event
+                .control()
+                .get::<TargetBitrateChanged>()
+                .map(|target| target.bits_per_second)
+        })
+        .collect()
 }
 
 /// An idle interceptor asks for no wake-up. Its estimator has no timer, and pruning is bounded work

@@ -4,7 +4,7 @@
 //! received"): packets older than the horizon are not asked for, newer ones still are.
 
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, NackControl, NackGeneratorBuilder, Packet, RTCPFeedback,
+    AttributedPacket, Interceptor, Leg, NackControl, NackGeneratorBuilder, Packet, RTCPFeedback,
     Registry, Slot, StreamInfo, TaggedPacket,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack;
@@ -68,21 +68,17 @@ fn receive(chain: &mut impl Interceptor, now: Instant, ssrc: u32, sequence_numbe
 }
 
 fn horizon(chain: &mut impl Interceptor, now: Instant, media_ssrc: u32, oldest: Option<u16>) {
-    chain
-        .handle_write(
-            NackControl::Horizon {
-                media_ssrc,
-                oldest_useful: oldest,
-            }
-            .into_packet(now),
-        )
-        .unwrap();
-    // The carrier goes on down the chain; no NACK is written for it.
-    while let Some(tagged) = chain.poll_write() {
-        if let Packet::Rtcp(packets) = tagged.message.packet {
-            assert!(packets.is_empty(), "only the carrier: {packets:?}");
+    chain.handle_control(
+        Leg::Write,
+        NackControl::Horizon {
+            media_ssrc,
+            oldest_useful: oldest,
         }
-    }
+        .into_control(now),
+    );
+    // The control message goes on down the chain; no NACK is written for it.
+    assert!(chain.poll_write().is_none(), "no packet for it");
+    while chain.poll_control(Leg::Write).is_some() {}
 }
 
 /// The sequence numbers of `ssrc` the NACK cycle at `now` asks for.

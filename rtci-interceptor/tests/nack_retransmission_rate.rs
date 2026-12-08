@@ -5,10 +5,13 @@
 //! while they wait the target reported for the original media is lowered by a retransmission
 //! reserve; with libwebrtc's rule the retransmissions alone stay under the target.
 
+mod alone;
+use alone::{Announce, Announcer};
+
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, MinimumTarget, NackResponderBuilder, PacerBuilder, PacerDiscard,
-    Packet, PacketFlags, RTCPFeedback, Registry, RetransmissionRateLimit, RetransmissionReserve,
-    Slot, StreamInfo, TaggedPacket, TargetBitrateChanged,
+    AttributedPacket, Interceptor, Leg, NackResponderBuilder, PacerBuilder, PacerDiscard, Packet,
+    PacketFlags, RTCPFeedback, Registry, RetransmissionRateLimit, RetransmissionReserve, Slot,
+    StreamInfo, TaggedPacket, TargetBitrateChanged,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::{
     TransportLayerNack, nack_pairs_from_sequence_numbers,
@@ -45,8 +48,10 @@ fn stream_info() -> StreamInfo {
     }
 }
 
+/// The responder, with [`Announcer`] wire-most for the targets that come with a NACK.
 fn responder(builder: NackResponderBuilder) -> impl Interceptor {
     let mut chain = Registry::new()
+        .with(Slot::from(100), Announcer::default())
         .with(Slot::NackResponder, builder.build())
         .build();
     chain.bind_local_stream(&stream_info());
@@ -90,17 +95,15 @@ struct Seen {
 /// Takes everything the chain has for the wire and the application.
 fn drain(chain: &mut impl Interceptor) -> Seen {
     let mut seen = Seen::default();
-    while let Some(tagged) = chain.poll_read() {
+    while chain.poll_read().is_some() {}
+    while let Some(event) = chain.poll_chain_event() {
         if let Some(TargetBitrateChanged { bits_per_second }) =
-            tagged.message.custom::<TargetBitrateChanged>()
+            event.control().get::<TargetBitrateChanged>()
         {
             seen.targets.push(*bits_per_second);
         }
     }
     while let Some(tagged) = chain.poll_write() {
-        if let Some(reserve) = tagged.message.custom::<RetransmissionReserve>() {
-            seen.reserves.push(reserve.bits_per_second);
-        }
         if let Packet::Rtp(packet) = &tagged.message.packet {
             assert_eq!(RTX_SSRC, packet.header.ssrc);
             assert_eq!(
@@ -110,12 +113,19 @@ fn drain(chain: &mut impl Interceptor) -> Seen {
             seen.retransmitted += 1;
         }
     }
+    // The reserve goes wire-ward as a control message, and leaves the chain's wire end.
+    while let Some(written) = chain.poll_control(Leg::Write) {
+        if let Some(reserve) = written.get::<RetransmissionReserve>() {
+            seen.reserves.push(reserve.bits_per_second);
+        }
+    }
     seen
 }
 
-/// Reads a NACK for `sequence_numbers` at `now`, riding with the estimate `target_bps` when
-/// given (as a congestion controller wire-ward of the responder attaches it), with the
-/// controller's minimum `minimum_bps` when given ([`MinimumTarget`]).
+/// Reads a NACK for `sequence_numbers` at `now`, right behind the estimate `target_bps` when
+/// given (as a congestion controller wire-ward of the responder announces it with the feedback
+/// that produced it), with the controller's minimum `minimum_bps` when given
+/// ([`MinimumTarget`]).
 fn read_nack(
     chain: &mut impl Interceptor,
     now: Instant,
@@ -129,10 +139,10 @@ fn read_nack(
         nacks: nack_pairs_from_sequence_numbers(sequence_numbers),
     })]));
     if let Some(bits_per_second) = target_bps {
-        message.add_custom(TargetBitrateChanged { bits_per_second });
-        if let Some(bits_per_second) = minimum_bps {
-            message.add_custom(MinimumTarget { bits_per_second });
-        }
+        message.add_custom(Announce {
+            bits_per_second,
+            minimum: minimum_bps,
+        });
     }
     chain
         .handle_read(TaggedPacket {
@@ -525,6 +535,7 @@ fn a_held_retransmission_wakes_the_driver_once_at_its_due_time() {
 fn a_nack_for_a_packet_the_pacer_discarded_is_answered_by_nothing() {
     let base = Instant::now();
     let mut chain = Registry::new()
+        .with(Slot::from(100), Announcer::default())
         .with(
             Slot::Pacer,
             PacerBuilder::new().with_target_bitrate(12_000.0).build(),
@@ -545,8 +556,9 @@ fn a_nack_for_a_packet_the_pacer_discarded_is_answered_by_nothing() {
                 discarded: &mut BTreeSet<u16>|
      -> Vec<u16> {
         let mut resent = Vec::new();
-        while let Some(tagged) = chain.poll_read() {
-            if let Some(discard) = tagged.message.custom::<PacerDiscard>() {
+        while chain.poll_read().is_some() {}
+        while let Some(event) = chain.poll_chain_event() {
+            if let Some(discard) = event.control().get::<PacerDiscard>() {
                 assert_eq!(SSRC, discard.ssrc);
                 discarded.extend(discard.sequence_numbers.iter().copied());
             }

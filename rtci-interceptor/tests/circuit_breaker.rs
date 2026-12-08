@@ -5,8 +5,8 @@
 
 use rtci_interceptor::{
     AttributedPacket, CircuitBreakerBuilder, CircuitBreakerHandle, CircuitBreakerNotice,
-    CircuitBreakerPacketSize, CircuitBreakerReason, CircuitBreakerState, Interceptor,
-    MediaUsability, Packet, Registry, RtcpReportingInterval, Slot, StreamInfo, TaggedPacket,
+    CircuitBreakerPacketSize, CircuitBreakerReason, CircuitBreakerState, ControlMsg, Interceptor,
+    Leg, MediaUsability, Packet, Registry, RtcpReportingInterval, Slot, StreamInfo, TaggedPacket,
 };
 use rtcp::receiver_report::ReceiverReport;
 use rtcp::reception_report::ReceptionReport;
@@ -76,8 +76,9 @@ impl Harness {
                 self.left += 1;
             }
         }
-        while let Some(read) = self.chain.poll_read() {
-            if let Some(notice) = read.message.custom::<CircuitBreakerNotice>() {
+        while self.chain.poll_read().is_some() {}
+        while let Some(event) = self.chain.poll_chain_event() {
+            if let Some(notice) = event.control().get::<CircuitBreakerNotice>() {
                 self.notices.push(*notice);
             }
         }
@@ -163,9 +164,11 @@ impl Harness {
     }
 
     fn receive(&mut self, at: Duration, packets: Vec<Box<dyn rtcp::Packet>>) {
-        let mut message = self.tagged(at, Packet::Rtcp(packets));
+        let message = self.tagged(at, Packet::Rtcp(packets));
+        // The RTCP session's calculated interval goes ahead of the packet it read.
         if let Some(interval) = self.interval {
-            message.message.add_custom(interval);
+            self.chain
+                .handle_control(Leg::Read, ControlMsg::new(message.now, interval));
         }
         self.chain.handle_read(message).expect("read");
         self.drain();
@@ -2041,8 +2044,8 @@ fn grouped_flows_of_different_codepoints_cease_apart() {
         let mut harness = Harness::new(CircuitBreakerBuilder::new().with_grouped_flows(true));
         let codepoints =
             rtci_interceptor::FlowCodepoints::new(vec![(VIDEO, 34), (AUDIO, audio_dscp)])
-                .into_packet(harness.epoch);
-        harness.chain.handle_write(codepoints).expect("write");
+                .into_control(harness.epoch);
+        harness.chain.handle_control(Leg::Write, codepoints);
         harness.drain();
         for second in 0..8u64 {
             harness.send_for(ms(second * 1000), ms(second * 1000 + 1000), VIDEO, 10);

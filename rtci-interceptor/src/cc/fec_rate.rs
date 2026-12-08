@@ -45,12 +45,12 @@
 //!   the stronger amount would add (its share of the protected packets) within the target (5%
 //!   tolerance for an encoder's aim). Meanwhile the target on its way to the application is
 //!   lowered by the FEC asked for, not only by the FEC sent, so the application makes the room;
-//!   when it passes no target, the lowered one rides up on the next inbound packet. Less FEC is
+//!   when it passes no target, the lowered one is announced behind the next thing read. Less FEC is
 //!   never held. Without a target (no congestion controller in the chain) the amount follows
 //!   the loss as before; [`FecRate::with_source_rate_first`] `false` turns the rule off.
 
 use crate::rtpfb::acknowledgement::Acknowledgement;
-use crate::{Packet, PacketFlags, TaggedPacket, TargetBitrateChanged};
+use crate::{ControlMsg, Packet, PacketFlags, TaggedPacket, TargetBitrateChanged};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -592,18 +592,41 @@ impl FecRate {
         (target - self.reserve(now)).max(0.0)
     }
 
-    /// Reads what an inbound packet tells the FEC rate, and takes the FEC out of a target it
-    /// carries: the receiver reports of `protected` streams feed the loss, the round trip the
-    /// RTCP session measured to one of them the latency rule, per-packet feedback (transport-wide,
-    /// and RFC 8888 reports on `protected` streams) the loss pattern, and an
-    /// [`TargetBitrateChanged`] on the packet is lowered by the FEC bit rate.
-    pub fn on_read(&mut self, msg: &mut TaggedPacket, protected: impl Fn(u32) -> bool) {
+    /// Reads what an inbound packet tells the FEC rate: the receiver reports of `protected`
+    /// streams feed the loss, per-packet feedback (transport-wide, and RFC 8888 reports on
+    /// `protected` streams) the loss pattern. Returns the target to announce behind the packet
+    /// when the reservation moved.
+    pub fn on_read(
+        &mut self,
+        msg: &TaggedPacket,
+        protected: impl Fn(u32) -> bool,
+    ) -> Option<TargetBitrateChanged> {
+        self.on_packet(msg, protected);
+        self.settle(msg.now, None)
+    }
+
+    /// Reads what a control message of the read leg tells the FEC rate, and takes the FEC out
+    /// of a target it carries: the round trip the RTCP session measured to one of the
+    /// `protected` streams feeds the latency rule, and a [`TargetBitrateChanged`] is lowered by
+    /// the FEC bit rate. Returns the target to announce behind the message when the
+    /// reservation moved and the message is not a target.
+    pub fn on_control(
+        &mut self,
+        msg: &mut ControlMsg,
+        protected: impl Fn(u32) -> bool,
+    ) -> Option<TargetBitrateChanged> {
         if let Some(crate::RtcpSessionEvent::RoundTripTime { ssrc, rtt }) =
-            msg.message.custom::<crate::RtcpSessionEvent>()
+            msg.get::<crate::RtcpSessionEvent>()
             && protected(*ssrc)
         {
             self.round_trip_time = Some(*rtt);
         }
+        let now = msg.now;
+        self.settle(now, msg.body_mut::<TargetBitrateChanged>())
+    }
+
+    /// The loss and the loss pattern an inbound packet reports.
+    pub(crate) fn on_packet(&mut self, msg: &TaggedPacket, protected: impl Fn(u32) -> bool) {
         if let Packet::Rtcp(packets) = &msg.message.packet {
             for packet in packets {
                 let any = packet.as_any();
@@ -642,27 +665,35 @@ impl FecRate {
                 }
             }
         }
-        let now = msg.now;
+    }
+
+    /// After what was read at `now`: the controller's target `carried` (if the message read
+    /// was one) is lowered by the FEC bit rate in place; otherwise the target to announce, when
+    /// the reservation moved since the last one the application was told.
+    fn settle(
+        &mut self,
+        now: Instant,
+        carried: Option<&mut TargetBitrateChanged>,
+    ) -> Option<TargetBitrateChanged> {
         // The congestion controller's target, before the FEC is taken out of it.
-        for target in msg.message.meta.extras.all::<TargetBitrateChanged>() {
-            if target.bits_per_second.is_finite() && target.bits_per_second >= 0.0 {
-                self.target = Some(target.bits_per_second);
-            }
+        if let Some(target) = carried.as_deref()
+            && target.bits_per_second.is_finite()
+            && target.bits_per_second >= 0.0
+        {
+            self.target = Some(target.bits_per_second);
         }
         self.admit(now);
         let reserve = self.reserve(now);
-        let mut carried = false;
-        let announced = &mut self.announced;
-        msg.message
-            .meta
-            .extras
-            .update::<TargetBitrateChanged>(|target| {
-                carried = true;
+        let carried = match carried {
+            Some(target) => {
                 if reserve > 0.0 {
                     target.bits_per_second = (target.bits_per_second - reserve).max(0.0);
                 }
-                *announced = Some(target.bits_per_second);
-            });
+                self.announced = Some(target.bits_per_second);
+                true
+            }
+            None => false,
+        };
         // RFC 8627 section 8: while stronger FEC waits for the source to give up rate, the
         // application is asked for the room even when no new target goes by.
         if !carried
@@ -675,27 +706,28 @@ impl FecRate {
                 .announced
                 .is_none_or(|announced| lowered < announced - ANNOUNCE_STEP * target)
             {
-                msg.message.add_custom(TargetBitrateChanged {
+                self.announced = Some(lowered);
+                return Some(TargetBitrateChanged {
                     bits_per_second: lowered,
                 });
-                self.announced = Some(lowered);
             }
         } else if !carried && let (Some(target), Some(announced)) = (self.target, self.announced) {
             // A reservation that went (the loss fell, the FEC stopped, retransmission took
             // over) gives the room back: the controller's target need not move for the
-            // application to hear of it, so the raised target rides up the same way.
+            // application to hear of it, so the raised target is announced the same way.
             // A reservation gone to nothing gives the whole target back however small it was:
             // the step that keeps small moves quiet must not keep the application under the
             // controller's target for good while that target stands still.
             let raised = (target - reserve).max(0.0);
             if raised > announced + ANNOUNCE_STEP * target || (reserve == 0.0 && raised > announced)
             {
-                msg.message.add_custom(TargetBitrateChanged {
+                self.announced = Some(raised);
+                return Some(TargetBitrateChanged {
                     bits_per_second: raised,
                 });
-                self.announced = Some(raised);
             }
         }
+        None
     }
 }
 
@@ -751,34 +783,36 @@ mod tests {
         assert_eq!(rate.fec_packets(), 1);
     }
 
-    fn carrier(now: Instant, target: Option<f64>, fraction_lost: Option<u8>) -> TaggedPacket {
-        let mut packets: Vec<Box<dyn rtcp::Packet>> = Vec::new();
+    /// What the FEC rate makes of a receiver report of `fraction_lost` and the controller's
+    /// `target`, read together at `now` (as when the target rode on the report): the target
+    /// the application is told, lowered by the FEC, or announced because the reservation moved.
+    fn read(
+        rate: &mut FecRate,
+        now: Instant,
+        target: Option<f64>,
+        fraction_lost: Option<u8>,
+    ) -> Option<f64> {
         if let Some(fraction_lost) = fraction_lost {
-            packets.push(Box::new(rtcp::receiver_report::ReceiverReport {
-                ssrc: 0x7777,
-                reports: vec![rtcp::reception_report::ReceptionReport {
-                    ssrc: 1000,
-                    fraction_lost,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }));
+            let report = TaggedPacket {
+                now,
+                transport: shared::TransportContext::default(),
+                message: crate::AttributedPacket::new(Packet::Rtcp(vec![Box::new(
+                    rtcp::receiver_report::ReceiverReport {
+                        ssrc: 0x7777,
+                        reports: vec![rtcp::reception_report::ReceptionReport {
+                            ssrc: 1000,
+                            fraction_lost,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                )])),
+            };
+            rate.on_packet(&report, |_| true);
         }
-        let mut message = crate::AttributedPacket::new(Packet::Rtcp(packets));
-        if let Some(bits_per_second) = target {
-            message.add_custom(TargetBitrateChanged { bits_per_second });
-        }
-        TaggedPacket {
-            now,
-            transport: shared::TransportContext::default(),
-            message,
-        }
-    }
-
-    fn target_of(msg: &TaggedPacket) -> Option<f64> {
-        msg.message
-            .custom::<TargetBitrateChanged>()
-            .map(|target| target.bits_per_second)
+        let mut carried = target.map(|bits_per_second| TargetBitrateChanged { bits_per_second });
+        let announced = rate.settle(now, carried.as_mut());
+        carried.or(announced).map(|target| target.bits_per_second)
     }
 
     /// `count` source packets of 1000 octets of the protected stream, `interval_ms` apart from
@@ -801,9 +835,8 @@ mod tests {
     fn stronger_fec_waits_for_room_under_the_target_and_less_is_never_held() {
         let t0 = Instant::now();
         let mut rate = FecRate::new(10, 1, true);
-        let mut msg = carrier(t0, Some(800_000.0), None);
-        rate.on_read(&mut msg, |_| true);
-        assert_eq!(target_of(&msg), Some(800_000.0));
+        let msg = read(&mut rate, t0, Some(800_000.0), None);
+        assert_eq!(msg, Some(800_000.0));
         let at = source(&mut rate, t0, 100, 10);
         assert!((rate.media_bitrate(at) - 800_000.0).abs() < 1e-6);
         rate.on_fraction_lost(51);
@@ -834,7 +867,7 @@ mod tests {
     fn a_fixed_shape_waits_for_room_for_the_whole_shape() {
         let t0 = Instant::now();
         let mut rate = FecRate::new(12, 7, true).with_fixed_shape(true);
-        rate.on_read(&mut carrier(t0, Some(800_000.0), Some(0)), |_| true);
+        read(&mut rate, t0, Some(800_000.0), Some(0));
         let at = source(&mut rate, t0, 100, 10);
         assert_eq!(rate.fec_packets(), 0, "no loss, no repair");
         rate.on_fraction_lost(51);
@@ -850,22 +883,20 @@ mod tests {
         assert!(rate.fec_packets() > 0, "room for the shape");
     }
 
-    /// While stronger FEC waits and no target goes by, the lowered target rides up on an inbound
-    /// packet, once until it falls further.
+    /// While stronger FEC waits and no target goes by, the lowered target is announced behind
+    /// an inbound packet, once until it falls further.
     #[test]
     fn a_held_increase_asks_the_application_for_room() {
         let t0 = Instant::now();
         let mut rate = FecRate::new(10, 1, true);
-        rate.on_read(&mut carrier(t0, Some(800_000.0), None), |_| true);
+        read(&mut rate, t0, Some(800_000.0), None);
         let at = source(&mut rate, t0, 100, 10);
-        let mut report = carrier(at, None, Some(51));
-        rate.on_read(&mut report, |_| true);
+        let report = read(&mut rate, at, None, Some(51));
         assert_eq!(rate.fec_packets(), 1, "held at the amount in force");
-        let told = target_of(&report).expect("the room is asked for");
+        let told = report.expect("the room is asked for");
         assert!((told - 480_000.0).abs() < 10_000.0, "{told}");
-        let mut again = carrier(at + Duration::from_millis(5), None, None);
-        rate.on_read(&mut again, |_| true);
-        assert_eq!(target_of(&again), None, "told once");
+        let again = read(&mut rate, at + Duration::from_millis(5), None, None);
+        assert_eq!(again, None, "told once");
     }
 
     /// RFC 8854 section 8: a stream that retransmission repairs gets no FEC within the latency
@@ -879,7 +910,7 @@ mod tests {
             let mut rate = FecRate::new(10, 1, true);
             rate.set_retransmission_repairable(repairable);
             rate.on_round_trip_time(Duration::from_millis(20));
-            rate.on_read(&mut carrier(t0, Some(800_000.0), None), |_| true);
+            read(&mut rate, t0, Some(800_000.0), None);
             let at = source(&mut rate, t0, 100, 10);
             rate.on_fraction_lost(51);
             let told = rate.media_target(at, 800_000.0);
@@ -899,7 +930,7 @@ mod tests {
     fn the_fec_asked_for_is_that_of_a_source_at_the_target() {
         let t0 = Instant::now();
         let mut rate = FecRate::new(10, 1, true);
-        rate.on_read(&mut carrier(t0, Some(2_400_000.0), None), |_| true);
+        read(&mut rate, t0, Some(2_400_000.0), None);
         // 2.4 Mbit/s: 300 packets of 1000 octets in a second.
         let mut at = t0;
         for n in 0..300u64 {
@@ -907,9 +938,8 @@ mod tests {
             rate.on_media_sent(at, 1000, true);
         }
         rate.on_fraction_lost(51);
-        let mut collapse = carrier(at, Some(300_000.0), None);
-        rate.on_read(&mut collapse, |_| true);
-        let told = target_of(&collapse).expect("the target");
+        let collapse = read(&mut rate, at, Some(300_000.0), None);
+        let told = collapse.expect("the target");
         assert!((told - 180_000.0).abs() < 5_000.0, "{told}");
     }
 
@@ -920,17 +950,15 @@ mod tests {
     fn a_released_reservation_gives_the_room_back() {
         let t0 = Instant::now();
         let mut rate = FecRate::new(10, 1, true);
-        rate.on_read(&mut carrier(t0, Some(800_000.0), None), |_| true);
+        read(&mut rate, t0, Some(800_000.0), None);
         let at = source(&mut rate, t0, 100, 10);
-        let mut report = carrier(at, None, Some(51));
-        rate.on_read(&mut report, |_| true);
-        let lowered = target_of(&report).expect("the room is asked for");
+        let report = read(&mut rate, at, None, Some(51));
+        let lowered = report.expect("the room is asked for");
         assert!(lowered < 600_000.0, "{lowered}");
         rate.set_retransmission_repairable(true);
         rate.on_round_trip_time(Duration::from_millis(20));
-        let mut later = carrier(at + Duration::from_millis(5), None, None);
-        rate.on_read(&mut later, |_| true);
-        assert_eq!(target_of(&later), Some(800_000.0), "the room given back");
+        let later = read(&mut rate, at + Duration::from_millis(5), None, None);
+        assert_eq!(later, Some(800_000.0), "the room given back");
     }
 
     /// RFC 8854 section 8 before the first receiver report: nothing is observed, so a stream
@@ -947,8 +975,7 @@ mod tests {
         assert_eq!(rate.fec_packets_with(true), 0);
         assert_eq!(rate.fec_packets_for(3, true), 0);
         assert_eq!(rate.fec_packets_with(false), 2, "no retransmission: FEC");
-        let mut start = carrier(t0, Some(300_000.0), None);
-        rate.on_read(&mut start, |_| true);
+        read(&mut rate, t0, Some(300_000.0), None);
         let at = source(&mut rate, t0, 50, 10);
         assert_eq!(
             rate.media_target(at, 300_000.0),
@@ -974,16 +1001,10 @@ mod tests {
         let t0 = Instant::now();
         let mut rate = FecRate::new(5, 2, true);
         rate.on_repair_sent(t0, 2472);
-        let mut at_max = carrier(t0, Some(2_500_000.0), None);
-        rate.on_read(&mut at_max, |_| true);
-        assert_eq!(target_of(&at_max), Some(2_500_000.0 - 19_776.0));
-        let mut later = carrier(t0 + Duration::from_millis(1_500), None, None);
-        rate.on_read(&mut later, |_| true);
-        assert_eq!(
-            target_of(&later),
-            Some(2_500_000.0),
-            "the whole target again"
-        );
+        let at_max = read(&mut rate, t0, Some(2_500_000.0), None);
+        assert_eq!(at_max, Some(2_500_000.0 - 19_776.0));
+        let later = read(&mut rate, t0 + Duration::from_millis(1_500), None, None);
+        assert_eq!(later, Some(2_500_000.0), "the whole target again");
     }
 
     /// Without a congestion controller's target, or with the rule off, the amount follows the
@@ -997,7 +1018,7 @@ mod tests {
         assert_eq!(rate.fec_packets(), 4);
         let mut rate = FecRate::new(10, 1, true).with_source_rate_first(false);
         assert!(!rate.source_rate_first());
-        rate.on_read(&mut carrier(t0, Some(800_000.0), None), |_| true);
+        read(&mut rate, t0, Some(800_000.0), None);
         source(&mut rate, t0, 100, 10);
         rate.on_fraction_lost(51);
         assert_eq!(rate.fec_packets(), 4);
@@ -1070,13 +1091,11 @@ mod tests {
         assert_eq!(rate.fec_packets_for(2, false), 2);
     }
 
-    fn session_round_trip(ssrc: u32, rtt: Duration) -> TaggedPacket {
-        TaggedPacket {
-            now: Instant::now(),
-            transport: shared::TransportContext::default(),
-            message: crate::AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with_custom(crate::RtcpSessionEvent::RoundTripTime { ssrc, rtt }),
-        }
+    fn session_round_trip(ssrc: u32, rtt: Duration) -> ControlMsg {
+        ControlMsg::new(
+            Instant::now(),
+            crate::RtcpSessionEvent::RoundTripTime { ssrc, rtt },
+        )
     }
 
     /// The round trip the RTCP session measured to the receiver of a protected stream is the
@@ -1084,12 +1103,12 @@ mod tests {
     #[test]
     fn the_round_trip_the_rtcp_session_measured_to_a_protected_stream_is_read() {
         let mut rate = FecRate::new(10, 1, true);
-        rate.on_read(
+        rate.on_control(
             &mut session_round_trip(7, Duration::from_millis(40)),
             |ssrc| ssrc == 9,
         );
         assert_eq!(rate.round_trip_time(), None, "not a protected stream");
-        rate.on_read(
+        rate.on_control(
             &mut session_round_trip(9, Duration::from_millis(40)),
             |ssrc| ssrc == 9,
         );
@@ -1213,12 +1232,12 @@ mod tests {
                 ],
                 ..Default::default()
             };
-            let mut msg = TaggedPacket {
+            let msg = TaggedPacket {
                 now: Instant::now(),
                 transport: shared::TransportContext::default(),
                 message: crate::AttributedPacket::new(Packet::Rtcp(vec![Box::new(feedback)])),
             };
-            rate.on_read(&mut msg, |_| true);
+            rate.on_read(&msg, |_| true);
             base = base.wrapping_add(5);
         }
         assert_eq!(rate.loss_pattern(), Some(LossPattern::Bursty));

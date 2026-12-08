@@ -490,6 +490,26 @@ impl Interceptor for Rfc8888Interceptor {
         }
     }
 
+    /// What the RTCP session is told about its bandwidth and packet form (write leg), and
+    /// what it and the congestion controller say application-ward (read leg): the cadence's.
+    fn handle_control(
+        &mut self,
+        leg: crate::Leg,
+        msg: crate::ControlMsg,
+    ) -> Option<crate::ControlMsg> {
+        self.cadence.on_control(&msg);
+        // A report scheduled with a stretched interval is due sooner once the path stops
+        // reading stable (RFC 8836 section 2, requirement 8c).
+        if leg == crate::Leg::Read
+            && let (Some(due), Some(next)) =
+                (self.cadence.stretched_deadline(msg.now), self.next_timeout)
+            && due < next
+        {
+            self.next_timeout = Some(due.max(msg.now));
+        }
+        Some(msg)
+    }
+
     fn unbind_remote_stream(&mut self, info: &StreamInfo) {
         for ssrc in flow_ssrcs(info) {
             self.streams.remove(&ssrc);

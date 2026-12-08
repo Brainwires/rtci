@@ -99,7 +99,7 @@ pub enum CircuitBreakerReason {
 
 /// The circuit breaker ceased or restarted a flow (RFC 8083 section 4.5).
 ///
-/// The breaker sends it application-ward, on an empty RTCP carrier on its read leg, at the
+/// The breaker sends it application-ward, a control message on its read leg, at the
 /// instant a flow ceases and when a restart takes effect: one the application asked for
 /// ([`CircuitBreakerHandle::restart`]) or one the breaker made on the receiver's reports
 /// ([`CircuitBreakerBuilder::with_automatic_restart`]). A ceased flow's RTP is dropped at the
@@ -110,7 +110,7 @@ pub enum CircuitBreakerReason {
 /// application can restart the flow, so it has to hear of it: the peer connection hands this
 /// to the application as `RTCPeerConnectionEvent::OnCircuitBreaker`. The pacer reads it on
 /// its way past and stops charging the flow's packets to its budget (they do not leave).
-/// Read with [`AttributedPacket::custom`](crate::AttributedPacket::custom).
+/// Read with [`ControlMsg::get`](crate::ControlMsg::get).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CircuitBreakerNotice {
     /// The flow (a media, RTX or FEC SSRC this endpoint sends).
@@ -348,7 +348,7 @@ impl CircuitBreakerBuilder {
             awaiting_rtcp_since: None,
             calculated_interval: None,
             shared: handle.shared.clone(),
-            read_queue: VecDeque::new(),
+            read_queue: crate::control::Outbox::new(),
             write_queue: VecDeque::new(),
         }
     }
@@ -805,7 +805,8 @@ pub struct CircuitBreakerInterceptor {
     /// (RFC 3550 section 6.3.1), `None` when no RTCP session says.
     calculated_interval: Option<crate::RtcpReportingInterval>,
     shared: Arc<Mutex<Shared>>,
-    read_queue: VecDeque<TaggedPacket>,
+    /// Packets and the breaker's notices, in order.
+    read_queue: crate::control::Outbox,
     write_queue: VecDeque<TaggedPacket>,
 }
 
@@ -954,17 +955,14 @@ impl CircuitBreakerInterceptor {
         ceased: Option<CircuitBreakerReason>,
         restart_after: Duration,
     ) {
-        self.read_queue.push_back(TaggedPacket {
+        self.read_queue.push_control(crate::ControlMsg::new(
             now,
-            transport: shared::TransportContext::default(),
-            message: crate::AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(
-                CircuitBreakerNotice {
-                    ssrc,
-                    ceased,
-                    restart_after,
-                },
-            ),
-        });
+            CircuitBreakerNotice {
+                ssrc,
+                ceased,
+                restart_after,
+            },
+        ));
     }
 
     /// Cease transmission of `ssrc`, or, when flows are grouped, of every flow of its group:
@@ -1524,14 +1522,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for CircuitBreakerInterceptor {
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         self.apply_restarts(msg.now);
-        if let Some(interval) = msg.message.custom::<crate::RtcpReportingInterval>() {
-            self.calculated_interval = Some(*interval);
-        }
         if let Packet::Rtcp(packets) = &msg.message.packet {
             let packets: Vec<_> = packets.to_vec();
             self.on_rtcp(msg.now, &packets);
         }
-        crate::enqueue(&mut self.read_queue, msg);
+        self.read_queue.push_back(msg);
         Ok(())
     }
 
@@ -1541,10 +1536,6 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for CircuitBreakerInterceptor {
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         self.apply_restarts(msg.now);
-        // The streams' codepoints (the carrier goes on, to the congestion controller).
-        if let Some(codepoints) = msg.message.custom::<crate::cc::estimator::FlowCodepoints>() {
-            self.codepoints = codepoints.codepoints.iter().copied().collect();
-        }
         match &msg.message.packet {
             Packet::Rtp(rtp_packet) => {
                 let frames_kept = 4 * self.config.frame_group_size as usize;
@@ -1652,6 +1643,39 @@ impl Interceptor for CircuitBreakerInterceptor {
 
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+
+    /// Read leg: the RTCP session's reporting interval (RFC 8083 section 3, Tdr). Write leg:
+    /// the streams' codepoints. Each goes on, behind the notices made meanwhile.
+    fn handle_control(
+        &mut self,
+        leg: crate::Leg,
+        msg: crate::ControlMsg,
+    ) -> Option<crate::ControlMsg> {
+        self.apply_restarts(msg.now);
+        match &msg.body {
+            crate::Control::RtcpReportingInterval(interval) => {
+                self.calculated_interval = Some(*interval);
+            }
+            crate::Control::FlowCodepoints(codepoints) => {
+                self.codepoints = codepoints.codepoints.iter().copied().collect();
+            }
+            _ => {}
+        }
+        match leg {
+            crate::Leg::Read => {
+                self.read_queue.push_control(msg);
+                None
+            }
+            crate::Leg::Write => Some(msg),
+        }
+    }
+
+    fn poll_control(&mut self, leg: crate::Leg) -> Option<crate::ControlMsg> {
+        match leg {
+            crate::Leg::Read => self.read_queue.pop_control(),
+            crate::Leg::Write => None,
+        }
+    }
 }
 
 #[cfg(test)]

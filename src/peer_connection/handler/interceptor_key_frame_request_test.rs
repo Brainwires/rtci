@@ -300,13 +300,10 @@ fn the_pacers_flush_requests_are_told_as_local() {
             ..Default::default()
         });
     }
-    let target = |now: Instant, bits_per_second: f64| TaggedPacket {
-        now,
-        transport: TransportContext::default(),
-        message: AttributedPacket::new(Packet::Rtcp(vec![]))
-            .with_custom(TargetBitrateChanged { bits_per_second }),
+    let target = |now: Instant, bits_per_second: f64| {
+        interceptor::ControlMsg::new(now, TargetBitrateChanged { bits_per_second })
     };
-    pacer.handle_read(target(epoch, 1_200_000.0)).unwrap();
+    pacer.handle_control(interceptor::Leg::Read, target(epoch, 1_200_000.0));
     for sequence_number in 0..40u16 {
         pacer
             .handle_write(TaggedPacket {
@@ -328,19 +325,24 @@ fn the_pacers_flush_requests_are_told_as_local() {
     }
     while pacer.poll_write().is_some() {}
     while pacer.poll_read().is_some() {}
+    while pacer.poll_control(interceptor::Leg::Read).is_some() {}
     let fall = epoch + Duration::from_millis(10);
-    pacer.handle_read(target(fall, 100_000.0)).unwrap();
+    pacer.handle_control(interceptor::Leg::Read, target(fall, 100_000.0));
     pacer.handle_timeout(fall).unwrap();
     let mut reads = Vec::new();
-    while let Some(read) = pacer.poll_read() {
+    let mut flushed = false;
+    loop {
+        // Control messages and packets in turn, as the chain takes them.
+        if let Some(control) = pacer.poll_control(interceptor::Leg::Read) {
+            flushed |= control.contains::<interceptor::PacerFlush>();
+            continue;
+        }
+        let Some(read) = pacer.poll_read() else {
+            break;
+        };
         reads.push(read.message);
     }
-    assert!(
-        reads
-            .iter()
-            .any(|read| read.custom::<interceptor::PacerFlush>().is_some()),
-        "the pacer flushed: {reads:?}"
-    );
+    assert!(flushed, "the pacer flushed: {reads:?}");
 
     let mut expected = told(
         video,

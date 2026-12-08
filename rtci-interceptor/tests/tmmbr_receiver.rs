@@ -3,7 +3,7 @@
 //! answers with a TMMBN, and the receiver goes quiet once acknowledged.
 
 use rtci_interceptor::{
-    CongestionControlBuilder, CongestionControlHandle, ConstantBitrate, Interceptor, Packet,
+    CongestionControlBuilder, CongestionControlHandle, ConstantBitrate, Interceptor, Leg, Packet,
     RTCPFeedback, Registry, Slot, StreamInfo, TMMBR_REPEAT_INTERVAL, TaggedPacket, TmmbrControl,
 };
 use rtcp::transport_feedbacks::tmmb::{
@@ -125,15 +125,14 @@ fn a_receiver_limits_the_remote_sender_with_tmmbr_until_a_tmmbn_acknowledges_it(
     receive_media(&mut receiver, now, 50);
     written(&mut receiver);
 
-    receiver
-        .handle_write(
-            TmmbrControl::Limit {
-                media_ssrc: MEDIA,
-                bitrate: 400_000,
-            }
-            .into_packet(now),
-        )
-        .unwrap();
+    receiver.handle_control(
+        Leg::Write,
+        TmmbrControl::Limit {
+            media_ssrc: MEDIA,
+            bitrate: 400_000,
+        }
+        .into_control(now),
+    );
     let out = written(&mut receiver);
     let tmmbr = requests(&out);
     assert_eq!(tmmbr.len(), 1, "sent at once");
@@ -173,28 +172,25 @@ fn a_receiver_limits_the_remote_sender_with_tmmbr_until_a_tmmbn_acknowledges_it(
     );
 
     // The same limit again changes nothing; lifting it is reported.
-    receiver
-        .handle_write(
-            TmmbrControl::Limit {
-                media_ssrc: MEDIA,
-                bitrate: 400_000,
-            }
-            .into_packet(now + TMMBR_REPEAT_INTERVAL * 3),
-        )
-        .unwrap();
+    receiver.handle_control(
+        Leg::Write,
+        TmmbrControl::Limit {
+            media_ssrc: MEDIA,
+            bitrate: 400_000,
+        }
+        .into_control(now + TMMBR_REPEAT_INTERVAL * 3),
+    );
     assert!(requests(&written(&mut receiver)).is_empty());
-    receiver
-        .handle_write(
-            TmmbrControl::NegotiatedMaximum(Some(1_500_000))
-                .into_packet(now + TMMBR_REPEAT_INTERVAL * 3),
-        )
-        .unwrap();
+    receiver.handle_control(
+        Leg::Write,
+        TmmbrControl::NegotiatedMaximum(Some(1_500_000))
+            .into_control(now + TMMBR_REPEAT_INTERVAL * 3),
+    );
     written(&mut receiver);
-    receiver
-        .handle_write(
-            TmmbrControl::Clear { media_ssrc: MEDIA }.into_packet(now + TMMBR_REPEAT_INTERVAL * 3),
-        )
-        .unwrap();
+    receiver.handle_control(
+        Leg::Write,
+        TmmbrControl::Clear { media_ssrc: MEDIA }.into_control(now + TMMBR_REPEAT_INTERVAL * 3),
+    );
     let lifted = requests(&written(&mut receiver));
     assert_eq!(lifted.len(), 1);
     assert_eq!(
@@ -211,15 +207,14 @@ fn an_unacknowledged_tmmbr_is_repeated_once_a_reporting_interval() {
     let now = Instant::now();
     let (mut receiver, _) = chain();
     receiver.bind_remote_stream(&stream(true));
-    receiver
-        .handle_write(
-            TmmbrControl::Limit {
-                media_ssrc: MEDIA,
-                bitrate: 250_000,
-            }
-            .into_packet(now),
-        )
-        .unwrap();
+    receiver.handle_control(
+        Leg::Write,
+        TmmbrControl::Limit {
+            media_ssrc: MEDIA,
+            bitrate: 250_000,
+        }
+        .into_control(now),
+    );
     assert_eq!(requests(&written(&mut receiver)).len(), 1);
     assert_eq!(receiver.poll_timeout(), Some(now + TMMBR_REPEAT_INTERVAL));
     receiver
@@ -239,15 +234,14 @@ fn a_remote_stream_without_ccm_tmmbr_is_never_sent_a_tmmbr() {
     let now = Instant::now();
     let (mut receiver, _) = chain();
     receiver.bind_remote_stream(&stream(false));
-    receiver
-        .handle_write(
-            TmmbrControl::Limit {
-                media_ssrc: MEDIA,
-                bitrate: 250_000,
-            }
-            .into_packet(now),
-        )
-        .unwrap();
+    receiver.handle_control(
+        Leg::Write,
+        TmmbrControl::Limit {
+            media_ssrc: MEDIA,
+            bitrate: 250_000,
+        }
+        .into_control(now),
+    );
     receiver
         .handle_timeout(now + Duration::from_secs(5))
         .unwrap();
@@ -270,15 +264,14 @@ fn a_limit_is_lifted_from_the_ssrc_that_set_it_after_the_endpoint_starts_sending
     receive_media(&mut receiver, now, 50);
     written(&mut receiver);
 
-    receiver
-        .handle_write(
-            TmmbrControl::Limit {
-                media_ssrc: MEDIA,
-                bitrate: 400_000,
-            }
-            .into_packet(now),
-        )
-        .unwrap();
+    receiver.handle_control(
+        Leg::Write,
+        TmmbrControl::Limit {
+            media_ssrc: MEDIA,
+            bitrate: 400_000,
+        }
+        .into_control(now),
+    );
     let out = written(&mut receiver);
     let set = requests(&out);
     assert_eq!(set.len(), 1);
@@ -298,9 +291,10 @@ fn a_limit_is_lifted_from_the_ssrc_that_set_it_after_the_endpoint_starts_sending
         ..stream(true)
     });
     let later = now + TMMBR_REPEAT_INTERVAL * 3;
-    receiver
-        .handle_write(TmmbrControl::Clear { media_ssrc: MEDIA }.into_packet(later))
-        .unwrap();
+    receiver.handle_control(
+        Leg::Write,
+        TmmbrControl::Clear { media_ssrc: MEDIA }.into_control(later),
+    );
     let out = written(&mut receiver);
     let lifted = requests(&out);
     assert_eq!(lifted.len(), 1, "the limit is lifted");

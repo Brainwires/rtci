@@ -3,8 +3,8 @@
 #![allow(dead_code)]
 
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, Packet, RTCPFeedback, Registry, RtcpRandom, RtcpSessionBuilder,
-    RtcpSessionControl, RtcpSessionEvent, Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, Interceptor, Leg, Packet, RTCPFeedback, Registry, RtcpRandom,
+    RtcpSessionBuilder, RtcpSessionControl, RtcpSessionEvent, Slot, StreamInfo, TaggedPacket,
 };
 use rtcp::goodbye::Goodbye;
 use rtcp::receiver_report::ReceiverReport;
@@ -103,7 +103,7 @@ pub fn rtcp(now: Instant, packets: Vec<Box<dyn rtcp::Packet>>) -> TaggedPacket {
 }
 
 pub fn control(chain: &mut impl Interceptor, now: Instant, control: RtcpSessionControl) {
-    chain.handle_write(control.into_packet(now)).unwrap();
+    chain.handle_control(Leg::Write, control.into_control(now));
 }
 
 /// One RTCP datagram the session wrote, and when.
@@ -218,12 +218,20 @@ pub fn read(chain: &mut impl Interceptor) -> (Vec<TaggedPacket>, Vec<RtcpSession
 pub fn read_all(chain: &mut impl Interceptor) -> (Vec<TaggedPacket>, Vec<RtcpSessionEvent>) {
     let mut packets = vec![];
     let mut events = vec![];
-    while let Some(tagged) = chain.poll_read() {
-        for event in tagged.message.meta.extras.all::<RtcpSessionEvent>() {
-            events.push(event.clone());
+    loop {
+        while let Some(event) = chain.poll_chain_event() {
+            if let Some(event) = event.control().get::<RtcpSessionEvent>() {
+                events.push(event.clone());
+            }
         }
-        if !matches!(&tagged.message.packet, Packet::Rtcp(packets) if packets.is_empty()) {
-            packets.push(tagged);
+        match chain.poll_read() {
+            Some(tagged) => packets.push(tagged),
+            None => break,
+        }
+    }
+    while let Some(event) = chain.poll_chain_event() {
+        if let Some(event) = event.control().get::<RtcpSessionEvent>() {
+            events.push(event.clone());
         }
     }
     (packets, events)

@@ -29,8 +29,6 @@
 //! be permanent, is the application's: only it knows whether a limit is.
 
 use super::tmmbr::{TmmbEntry, bounding_set};
-use crate::{AttributedPacket, Packet, TaggedPacket};
-use shared::TransportContext;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -50,7 +48,7 @@ const OVERHEAD_CHANGE: u16 = 4;
 const UNLIMITED: u64 = 0x1_FFFF << 46;
 
 /// What an application tells the TMMBR requester (the congestion control interceptor), written
-/// into the chain with [`into_packet`](Self::into_packet).
+/// into the chain with [`into_control`](Self::into_control).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TmmbrControl {
@@ -75,13 +73,9 @@ pub enum TmmbrControl {
 }
 
 impl TmmbrControl {
-    /// The packet that carries this to the interceptor when written into the chain at `now`.
-    pub fn into_packet(self, now: Instant) -> TaggedPacket {
-        TaggedPacket {
-            now,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
-        }
+    /// The control message that carries this to the interceptor when written into the chain at `now`.
+    pub fn into_control(self, now: Instant) -> crate::ControlMsg {
+        crate::ControlMsg::new(now, self)
     }
 }
 

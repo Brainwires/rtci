@@ -867,11 +867,6 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for XrReportInterceptor {
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        if let Some(RtcpSessionEvent::RoundTripTime { rtt, .. }) =
-            msg.message.custom::<RtcpSessionEvent>()
-        {
-            self.round_trip = Some(*rtt);
-        }
         if let Packet::Rtp(packet) = &msg.message.packet
             && let Some(stream) = self.streams.get_mut(&packet.header.ssrc)
         {
@@ -975,6 +970,20 @@ impl Interceptor for XrReportInterceptor {
         if self.streams.is_empty() {
             self.next_timeout = None;
         }
+    }
+
+    /// The round trip the RTCP session measured (read leg).
+    fn handle_control(
+        &mut self,
+        _leg: crate::Leg,
+        msg: crate::ControlMsg,
+    ) -> Option<crate::ControlMsg> {
+        if let crate::Control::RtcpSessionEvent(RtcpSessionEvent::RoundTripTime { rtt, .. }) =
+            &msg.body
+        {
+            self.round_trip = Some(*rtt);
+        }
+        Some(msg)
     }
 
     fn bind_local_stream(&mut self, info: &StreamInfo) {

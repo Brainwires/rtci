@@ -4,8 +4,8 @@
 //! this endpoint announced.
 
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, NackControl, NackGeneratorBuilder, NackResponderBuilder, Packet,
-    RTCPFeedback, Registry, Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, Interceptor, Leg, NackControl, NackGeneratorBuilder, NackResponderBuilder,
+    Packet, RTCPFeedback, Registry, Slot, StreamInfo, TaggedPacket,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
 use sansio::Protocol;
@@ -91,17 +91,17 @@ fn generator(payload_type_rtx: Option<u8>, max_packet_age: Option<Duration>) -> 
 }
 
 fn remote_rtx_time(chain: &mut impl Interceptor, now: Instant, payload_type_rtx: u8, ms: u64) {
-    chain
-        .handle_write(
-            NackControl::RemoteRtxTime {
-                payload_type_rtx,
-                rtx_time: Some(Duration::from_millis(ms)),
-            }
-            .into_packet(now),
-        )
-        .unwrap();
-    // The carrier goes on down the chain; nothing is sent for it here.
+    chain.handle_control(
+        Leg::Write,
+        NackControl::RemoteRtxTime {
+            payload_type_rtx,
+            rtx_time: Some(Duration::from_millis(ms)),
+        }
+        .into_control(now),
+    );
+    // The control message goes on down the chain; nothing is sent for it here.
     while chain.poll_write().is_some() {}
+    while chain.poll_control(Leg::Write).is_some() {}
 }
 
 #[test]
@@ -144,15 +144,14 @@ fn a_remote_rtx_time_is_for_the_streams_of_its_retransmission_format() {
     // Withdrawn (a renegotiation without the parameter): the configured age again.
     let mut chain = generator(Some(RTX_PAYLOAD_TYPE), None);
     remote_rtx_time(&mut chain, base, RTX_PAYLOAD_TYPE, 500);
-    chain
-        .handle_write(
-            NackControl::RemoteRtxTime {
-                payload_type_rtx: RTX_PAYLOAD_TYPE,
-                rtx_time: None,
-            }
-            .into_packet(base),
-        )
-        .unwrap();
+    chain.handle_control(
+        Leg::Write,
+        NackControl::RemoteRtxTime {
+            payload_type_rtx: RTX_PAYLOAD_TYPE,
+            rtx_time: None,
+        }
+        .into_control(base),
+    );
     while chain.poll_write().is_some() {}
     assert_eq!(51, times_asked(&mut chain, base));
 }
@@ -185,15 +184,14 @@ fn answered(
     chain.bind_local_stream(&stream_info(Some(RTX_PAYLOAD_TYPE)));
     let base = Instant::now();
     if let Some((payload_type_rtx, rtx_time)) = announced {
-        chain
-            .handle_write(
-                NackControl::LocalRtxTime {
-                    payload_type_rtx,
-                    rtx_time: Some(rtx_time),
-                }
-                .into_packet(base),
-            )
-            .unwrap();
+        chain.handle_control(
+            Leg::Write,
+            NackControl::LocalRtxTime {
+                payload_type_rtx,
+                rtx_time: Some(rtx_time),
+            }
+            .into_control(base),
+        );
     }
     chain.handle_write(rtp(base, 5)).unwrap();
     while chain.poll_write().is_some() {}

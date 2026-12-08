@@ -2790,7 +2790,7 @@ impl RTCPeerConnection {
                     session: *session,
                     ssrcs: ssrcs.clone(),
                 }
-                .into_packet(now),
+                .into_control(now),
             );
         }
         // Reduced-size RTCP and the bandwidth are each RTCP session's: those of the sections
@@ -2841,15 +2841,12 @@ impl RTCPeerConnection {
                 .collect()
         };
         for (session, reduced_size, bandwidth) in per_session {
-            let tag = |mut packet: interceptor::TaggedPacket| {
-                packet.message.meta.set_session(Some(session));
-                packet
-            };
+            let tag = |control: interceptor::ControlMsg| control.with_session(Some(session));
             controls.push(tag(
-                RtcpSessionControl::ReducedSize(reduced_size).into_packet(now)
+                RtcpSessionControl::ReducedSize(reduced_size).into_control(now)
             ));
             controls.push(tag(
-                RtcpSessionControl::Bandwidth(bandwidth).into_packet(now)
+                RtcpSessionControl::Bandwidth(bandwidth).into_control(now)
             ));
         }
         // A `trr-int` an earlier negotiation set and this one does not have is undone.
@@ -2858,9 +2855,9 @@ impl RTCPeerConnection {
                 Some(trr_int) => RtcpSessionControl::TrrInt(Duration::from_millis(trr_int)),
                 None => RtcpSessionControl::TrrIntCleared,
             }
-            .into_packet(now),
+            .into_control(now),
         );
-        controls.push(RemoteBitrateLimit(send_limit.map(|limit| limit as f64)).into_packet(now));
+        controls.push(RemoteBitrateLimit(send_limit.map(|limit| limit as f64)).into_control(now));
         // RFC 5104 section 4.2.1.2: a TMMBR "MUST NOT exceed the negotiated value": what this
         // endpoint's own description says it receives (`b=TIAS`, else `b=AS`).
         let receiving: HashSet<String> = self
@@ -2874,7 +2871,7 @@ impl RTCPeerConnection {
             interceptor::TmmbrControl::NegotiatedMaximum(negotiated_receive_maximum(
                 local, &receiving,
             ))
-            .into_packet(now),
+            .into_control(now),
         );
         for (payload_type_rtx, rtx_time) in rtx_times(&local_sections) {
             controls.push(
@@ -2882,7 +2879,7 @@ impl RTCPeerConnection {
                     payload_type_rtx,
                     rtx_time,
                 }
-                .into_packet(now),
+                .into_control(now),
             );
         }
         for (payload_type_rtx, rtx_time) in rtx_times(&remote_sections) {
@@ -2891,7 +2888,7 @@ impl RTCPeerConnection {
                     payload_type_rtx,
                     rtx_time,
                 }
-                .into_packet(now),
+                .into_control(now),
             );
         }
         for transceiver in self.rtp_transceivers.iter().filter(live) {
@@ -2905,7 +2902,7 @@ impl RTCPeerConnection {
                 controls.extend(
                     stream_identifiers(mid, &encoding.rtp_coding_parameters)
                         .into_iter()
-                        .map(|control| control.into_packet(now)),
+                        .map(|control| control.into_control(now)),
                 );
             }
         }
@@ -2931,20 +2928,21 @@ impl RTCPeerConnection {
                 not_sending.extend(coding.fec.as_ref().map(|fec| fec.ssrc));
             }
         }
-        controls.push(interceptor::StreamsNotSending { ssrcs: not_sending }.into_packet(now));
+        controls.push(interceptor::StreamsNotSending { ssrcs: not_sending }.into_control(now));
         // The encodings' priorities, for the pacer's share among the streams waiting in it
         // (RFC 8835 section 4.1): the SSRCs are known from here on.
         controls.push(
             interceptor::PacerPriorities::new(crate::peer_connection::priority::pacer_priorities(
                 &self.rtp_transceivers,
             ))
-            .into_packet(now),
+            .into_control(now),
         );
         // The codepoints of the streams, for the congestion controller's delay signal of each
         // (RFC 8836 section 2, requirement 9).
-        controls.push(interceptor::FlowCodepoints::new(self.flow_codepoints()).into_packet(now));
+        controls.push(interceptor::FlowCodepoints::new(self.flow_codepoints()).into_control(now));
         for control in controls {
-            self.interceptor.handle_write(control)?;
+            self.interceptor
+                .handle_control(interceptor::Leg::Write, control);
         }
         Ok(())
     }
@@ -3964,7 +3962,7 @@ impl RTCPeerConnection {
                     session,
                     ssrcs: std::iter::once(new).chain(repair).collect(),
                 }
-                .into_packet(now),
+                .into_control(now),
             );
         }
         let rid = (!rid.is_empty()).then_some(rid);
@@ -3975,7 +3973,7 @@ impl RTCPeerConnection {
                 rid: rid.clone(),
                 repaired_rid: None,
             }
-            .into_packet(now),
+            .into_control(now),
         );
         if let Some(repair) = repair {
             controls.push(
@@ -3985,7 +3983,7 @@ impl RTCPeerConnection {
                     rid: None,
                     repaired_rid: rid,
                 }
-                .into_packet(now),
+                .into_control(now),
             );
         }
         controls.push(
@@ -3993,12 +3991,11 @@ impl RTCPeerConnection {
                 current: new,
                 previous,
             }
-            .into_packet(now),
+            .into_control(now),
         );
         for control in controls {
-            if let Err(err) = self.interceptor.handle_write(control) {
-                log::warn!("rtcp session control after a clock rate switch: {err}");
-            }
+            self.interceptor
+                .handle_control(interceptor::Leg::Write, control);
         }
         Some(new)
     }

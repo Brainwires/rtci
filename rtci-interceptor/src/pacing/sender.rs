@@ -345,7 +345,8 @@ impl PacerBuilder {
 /// application to **stop producing**: every [`TargetBitrateChanged`](crate::TargetBitrateChanged) it passes
 /// application-ward carries **zero** (so `RTCRtpSender::target_bitrates` and the stats read
 /// zero), with [`PacerPause`] carrying the congestion controller's target for the interceptors
-/// that need the path's rate, and it announces the change at once on a carrier of its own. When
+/// that need the path's rate, and it announces the change at once in a control message of its
+/// own. When
 /// the queue is back under a twentieth of the bound (100 ms), it announces the real target
 /// again. libwebrtc does the same: its control handler gives the encoder a target of zero while
 /// the pacer's expected queue time exceeds 2 s
@@ -450,7 +451,7 @@ impl PacerBuilder {
 /// padding is sent late).
 ///
 /// For every discard the pacer emits on its **read** leg (the application-ward direction, the
-/// only one that reaches the NACK responder application-ward of it) an empty RTCP carrier with
+/// only one that reaches the NACK responder application-ward of it) a control message,
 /// [`PacerDiscard`]: the NACK responder removes those packets from its retransmission buffer, so
 /// a NACK for them is answered by nothing (RFC 4588 section 7: the sender "MAY selectively
 /// retransmit only the packets that it deems important"), and the peer connection hands the
@@ -558,8 +559,9 @@ pub struct PacerInterceptor {
     retransmissions_dropped: Vec<(u32, u16)>,
     /// Packets the budget has released, waiting to join the belt.
     released: VecDeque<TaggedPacket>,
-    /// Inbound packets ready for the next interceptor.
-    read_queue: VecDeque<TaggedPacket>,
+    /// Inbound packets ready for the next interceptor, and the control messages made among
+    /// them (targets, discards, flushes), in order.
+    read_queue: crate::control::Outbox,
     /// Outbound packets ready for the next interceptor: what passed through, plus
     /// anything this one generated.
     write_queue: VecDeque<TaggedPacket>,
@@ -568,7 +570,7 @@ pub struct PacerInterceptor {
 impl PacerInterceptor {
     fn new(pacer: LeakyBucket, queue_limit: usize) -> Self {
         Self {
-            read_queue: VecDeque::new(),
+            read_queue: crate::control::Outbox::new(),
             write_queue: VecDeque::new(),
             released: VecDeque::new(),
             raised_from: None,
@@ -1382,11 +1384,8 @@ impl PacerInterceptor {
                 .with_custom(LocalKeyFrameRequest::PacerFlush),
             });
         }
-        self.read_queue.push_back(TaggedPacket {
-            now,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(PacerFlush { ssrcs }),
-        });
+        self.read_queue
+            .push_control(crate::ControlMsg::new(now, PacerFlush { ssrcs }));
         // What is written from here on is written for the target now: no earlier target
         // counts again, so the key frame that answers this flush, however long it takes to
         // leave, is a pause and not another collapse.
@@ -1412,21 +1411,18 @@ impl PacerInterceptor {
     }
 
     /// The target as the application is to read it: zero while paused, with [`PacerPause`]
-    /// carrying the congestion controller's.
-    fn tag_target(&self, message: &mut AttributedPacket) {
+    /// carrying the congestion controller's as a companion.
+    fn tag_target(&self, message: &mut crate::ControlMsg) {
         if !self.paused {
             return;
         }
         let mut target = None;
-        message
-            .meta
-            .extras
-            .update::<TargetBitrateChanged>(|announced| {
-                target = Some(announced.bits_per_second);
-                announced.bits_per_second = 0.0;
-            });
+        message.update::<TargetBitrateChanged>(|announced| {
+            target = Some(announced.bits_per_second);
+            announced.bits_per_second = 0.0;
+        });
         if let Some(target_bits_per_second) = target {
-            message.add_custom(PacerPause {
+            message.add(PacerPause {
                 target_bits_per_second,
             });
         }
@@ -1436,54 +1432,44 @@ impl PacerInterceptor {
     /// target, and the retransmissions that left or were dropped as [`RetransmissionsLeft`].
     fn tell_application_ward(&mut self, now: Instant) {
         if self.update_pause(now) {
-            let mut message =
-                AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(TargetBitrateChanged {
+            let mut message = crate::ControlMsg::new(
+                now,
+                TargetBitrateChanged {
                     bits_per_second: self.target(),
-                });
+                },
+            );
             // The controller's target said again, so with the minimum the controller gave it:
             // a reader that takes the minimum from each target (the NACK responder, which never
             // tells the original media less than it) would otherwise read "no minimum" here,
             // and lower the target by its whole retransmission reserve when a pause ends.
             if let Some(minimum) = self.minimum {
-                message.add_custom(minimum);
+                message.add(minimum);
             }
             self.tag_target(&mut message);
-            self.read_queue.push_back(TaggedPacket {
-                now,
-                transport: TransportContext::default(),
-                message,
-            });
+            self.read_queue.push_control(message);
         }
         if !self.departed.is_empty() || !self.retransmissions_dropped.is_empty() {
             let notice = RetransmissionsLeft {
                 departed: std::mem::take(&mut self.departed),
                 dropped: std::mem::take(&mut self.retransmissions_dropped),
             };
-            self.read_queue.push_back(TaggedPacket {
-                now,
-                transport: TransportContext::default(),
-                message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(notice),
-            });
+            self.read_queue
+                .push_control(crate::ControlMsg::new(now, notice));
         }
     }
 
-    /// Applies the [`StreamsNotSending`] notice `packet` carries, if any (see
-    /// [`Self::stop_streams`]); whether it did. Out of line: the search calls through each
-    /// custom attribute's vtable, and inlined in `enqueue` it kept registers spilled on the
-    /// path of every packet.
+    /// Applies the streams' priorities or the [`StreamsNotSending`] notice `msg` carries, if
+    /// any (see [`Self::stop_streams`]); whether it was a notice.
     #[cold]
     #[inline(never)]
-    fn apply_notice(&mut self, packet: &TaggedPacket) -> bool {
-        // The streams' priorities (the peer connection's, on an RTCP carrier: an RTP packet
-        // with attributes is not searched for them): they weigh in the shares from now on.
-        if matches!(packet.message.packet, Packet::Rtcp(_))
-            && let Some(priorities) = packet.message.custom::<PacerPriorities>()
-        {
+    fn apply_notice(&mut self, msg: &crate::ControlMsg) -> bool {
+        // The streams' priorities (the peer connection's): they weigh in the shares from now on.
+        if let Some(priorities) = msg.get::<PacerPriorities>() {
             self.set_priorities(&priorities.weights);
         }
-        match packet.message.custom::<StreamsNotSending>() {
+        match msg.get::<StreamsNotSending>() {
             Some(notice) => {
-                self.stop_streams(packet.now, &notice.ssrcs);
+                self.stop_streams(msg.now, &notice.ssrcs);
                 true
             }
             None => false,
@@ -1664,17 +1650,16 @@ impl PacerInterceptor {
         self.dropped += sequence_numbers.len() as u64;
         self.discarded_frames += u64::from(frames);
         let target_bitrate = self.target();
-        self.read_queue.push_back(TaggedPacket {
+        self.read_queue.push_control(crate::ControlMsg::new(
             now,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(PacerDiscard {
+            PacerDiscard {
                 ssrc,
                 sequence_numbers,
                 frames,
                 octets,
                 target_bitrate,
-            }),
-        });
+            },
+        ));
         // A new frame lost (not only the rest of one already discarded): the stream needs a
         // key frame, asked for the way a receiver asks, so the application's PLI handling
         // answers it.
@@ -1698,14 +1683,14 @@ impl PacerInterceptor {
 /// Media the pacer discarded for want of room in the target ([`QueueOverflow::Drop`]): whole
 /// frames of one stream (see "Discarding media" on [`PacerInterceptor`]).
 ///
-/// The pacer sends it application-ward, on an empty RTCP carrier on its read leg, at the
+/// The pacer sends it application-ward, a control message on its read leg, at the
 /// instant of the discard. The NACK responder removes the packets named here from its
 /// retransmission buffer (a NACK for them is answered by nothing) and from the original
 /// packets it counts against the target (they never used the link); the peer connection
 /// hands it to the application as `RTCPeerConnectionEvent::OnPacerDiscard`. It means **the
 /// source is above the target**: what the application writes has to come down to the target
 /// it is given (`TargetBitrateChanged`, `RTCRtpSender::target_bitrates`). Read with
-/// [`AttributedPacket::custom`](crate::AttributedPacket::custom).
+/// [`ControlMsg::get`](crate::ControlMsg::get).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PacerDiscard {
     /// The stream the packets were of.
@@ -1722,12 +1707,12 @@ pub struct PacerDiscard {
 }
 
 /// The pacer gave its queue up at a collapse of the target ([`Backlog::Flush`], see "A capacity
-/// collapse" on [`PacerInterceptor`]): sent application-ward on an empty RTCP carrier, after
+/// collapse" on [`PacerInterceptor`]): sent application-ward in a control message, after
 /// the [`PacerDiscard`] of each stream that had media queued. The NACK responder forgets
 /// everything sent before it on the streams named (their retransmission buffers, the requests
 /// waiting): a NACK for any of it is answered by nothing, and the stream goes on from the key
 /// frame the application is asked for. Read with
-/// [`AttributedPacket::custom`](crate::AttributedPacket::custom).
+/// [`ControlMsg::get`](crate::ControlMsg::get).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PacerFlush {
     /// The media SSRCs of the video streams flushed (every bound stream that is not audio).
@@ -1742,12 +1727,12 @@ pub struct PacerFlush {
 /// "sendonly". RTCP is not affected (RFC 8866 section 6.7: it "MUST still" be sent).
 ///
 /// The peer connection writes it into the chain each time an answer is applied, as
-/// an extra ([`Extras`](crate::Extras)) of an empty RTCP packet ([`StreamsNotSending::into_packet`]); each
+/// a control message ([`StreamsNotSending::into_control`]); each
 /// replaces the one before. The [`PacerInterceptor`] drops what it holds of those streams at
 /// that instant (media, retransmissions, padding) and every packet of them written later; the
 /// [`NackResponderInterceptor`](crate::NackResponderInterceptor) forgets what it sent of them,
 /// answers no NACK for them and pads no probe on their RTX streams. Read with
-/// [`AttributedPacket::custom`](crate::AttributedPacket::custom).
+/// [`ControlMsg::get`](crate::ControlMsg::get).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StreamsNotSending {
     /// The SSRCs of the streams, their RTX and FEC streams included.
@@ -1755,13 +1740,9 @@ pub struct StreamsNotSending {
 }
 
 impl StreamsNotSending {
-    /// The packet that carries this into the chain when written at `now`.
-    pub fn into_packet(self, now: Instant) -> TaggedPacket {
-        TaggedPacket {
-            now,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
-        }
+    /// The control message that carries this into the chain when written at `now`.
+    pub fn into_control(self, now: Instant) -> crate::ControlMsg {
+        crate::ControlMsg::new(now, self)
     }
 }
 
@@ -1794,7 +1775,7 @@ const PAUSE_GRACE: Duration = Duration::from_millis(250);
 /// application-ward while it tells the source to pause (see "Pausing the source" on
 /// [`PacerInterceptor`]): the congestion controller's target, for what application-ward of the
 /// pacer needs the rate the path carries (the NACK responder's retransmission rate limit). Read
-/// with [`AttributedPacket::custom`](crate::AttributedPacket::custom).
+/// with [`ControlMsg::get`](crate::ControlMsg::get).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PacerPause {
     /// The congestion controller's target, bits per second.
@@ -1832,11 +1813,11 @@ impl FairFlow {
 /// low 2, medium 4, high 8). A bound stream's RTX and FEC streams weigh with it; a stream not
 /// named weighs 2 (`low`, the W3C default). Each replaces the weights given before.
 ///
-/// The peer connection writes it into the chain, in the [`Extras`](crate::Extras) of an empty RTCP
-/// packet ([`PacerPriorities::into_packet`]), each time a description is applied and after
-/// `setParameters`. The pacer takes the weights and passes the carrier on, which reaches the
+/// The peer connection writes it into the chain, a control message
+/// ([`PacerPriorities::into_control`]), each time a description is applied and after
+/// `setParameters`. The pacer takes the weights and passes the message on, which reaches the
 /// end of the chain and is dropped there. Read with
-/// [`AttributedPacket::custom`](crate::AttributedPacket::custom).
+/// [`ControlMsg::get`](crate::ControlMsg::get).
 #[derive(Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
 pub struct PacerPriorities {
@@ -1850,24 +1831,20 @@ impl PacerPriorities {
         Self { weights }
     }
 
-    /// The packet that carries this into the chain when written at `now`.
-    pub fn into_packet(self, now: Instant) -> TaggedPacket {
-        TaggedPacket {
-            now,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
-        }
+    /// The control message that carries this into the chain when written at `now`.
+    pub fn into_control(self, now: Instant) -> crate::ControlMsg {
+        crate::ControlMsg::new(now, self)
     }
 }
 
 /// The retransmissions that left the pacer, or were dropped there, since the last notice: each
 /// as (SSRC on the wire, sequence number of the packet it repairs; the original sequence
-/// number on an RTX stream). The pacer sends it application-ward on an empty RTCP carrier; the
+/// number on an RTX stream). The pacer sends it application-ward in a control message; the
 /// NACK responder treats a packet as on its way while its retransmission waits in the pacer
 /// and counts the resend interval from when it left, as libwebrtc's packet history does
 /// (`modules/rtp_rtcp/source/rtp_packet_history.cc`: a request for a packet "already in pacer
 /// queue" is ignored; the send time is set when it is sent). Read with
-/// [`AttributedPacket::custom`](crate::AttributedPacket::custom).
+/// [`ControlMsg::get`](crate::ControlMsg::get).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RetransmissionsLeft {
     /// Released toward the wire.
@@ -1896,68 +1873,8 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
     type Error = Error;
     type Time = Instant;
 
-    fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
-        // Follow the congestion controller's estimate.
-        //
-        // It arrives on the **read** leg because that is the only one it can cross on. The
-        // controller is wire-most, so on the write leg it is the last interceptor to see a packet
-        // and anything it attached would already have gone past here. On the read leg it is the
-        // first, and this is downstream of it — so the feedback packet that produced the estimate
-        // carries it here on its way to the application.
-        //
-        // Observed, not consumed: the packet carries on with the attribute attached, so anything
-        // further along reads the same number.
-        if let Some(&TargetBitrateChanged { bits_per_second }) =
-            msg.message.custom::<TargetBitrateChanged>()
-        {
-            match self.raised_from.as_mut() {
-                // Raised to drain the queue: the new target is what it comes back to.
-                Some(target) => *target = bits_per_second,
-                None => self.pacer.set_target_bitrate(bits_per_second),
-            }
-            self.minimum = msg.message.custom::<crate::MinimumTarget>().copied();
-            let target = bits_per_second;
-            self.note_target(msg.now, target);
-            // A new rate changes how long the queue takes to leave: the pause may begin or
-            // end, and the application reads it on this packet.
-            self.update_pause(msg.now);
-            self.tag_target(&mut msg.message);
-        }
-
-        // A flow the circuit breaker ceased or restarted (it sits wire-ward of here).
-        if let Some(notice) = msg.message.custom::<crate::CircuitBreakerNotice>() {
-            if notice.ceased.is_some() {
-                self.ceased.insert(notice.ssrc);
-            } else {
-                self.ceased.remove(&notice.ssrc);
-            }
-        }
-
-        // A probe cluster the congestion controller asks for: the next packets leave at its
-        // rate, on top of the target's budget, and carry its mark. Observed, not consumed:
-        // the NACK responder above reads the same request and fills the cluster.
-        if let Some(request) = msg.message.custom::<ProbeRequest>().copied() {
-            // A cluster still being sent is over: the new one takes its place.
-            self.end_probe();
-            let mut bucket = LeakyBucket::new(request.bits_per_second)
-                .with_burst_bits(crate::pacing::pacer::MIN_BURST_BITS);
-            bucket.refill(msg.now);
-            self.probe = Some(ActiveProbe {
-                cluster: request.cluster,
-                bucket,
-                remaining_bits: request.octets as f64 * 8.0,
-                started: msg.now,
-            });
-            // What waits in the media queue leaves first and fills the cluster: the
-            // responder is asked for the rest only.
-            let queued_octets = (self.queued_bits.max(0.0) / 8.0) as usize;
-            msg.message.add_custom(ProbeFill {
-                cluster: request.cluster,
-                octets: request.octets.saturating_sub(queued_octets),
-            });
-        }
-
-        crate::enqueue(&mut self.read_queue, msg);
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        self.read_queue.push_back(msg);
         Ok(())
     }
 
@@ -1968,12 +1885,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         let now = msg.now;
         let rtp = matches!(msg.message.packet, Packet::Rtp(_));
-        // Nothing here borrows `msg` before it moves into `enqueue`: a borrow (the search for
-        // the `StreamsNotSending` notice was one) makes the move a copy of every packet
-        // written (224 bytes on x86-64). `enqueue` looks for the notice and says whether it
-        // applied one.
-        let not_sending = self.enqueue(msg)?;
-        if rtp || not_sending {
+        // Nothing here borrows `msg` before it moves into `enqueue`: a borrow makes the move a
+        // copy of every packet written (248 bytes on x86-64).
+        self.enqueue(msg)?;
+        if rtp {
             self.tell_application_ward(now);
         }
         Ok(())
@@ -1999,29 +1914,25 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
 }
 
 impl PacerInterceptor {
-    /// A packet written: released, queued, or discarded; whether it carried a
-    /// [`StreamsNotSending`] notice (applied first, see [`Self::stop_streams`]).
-    fn enqueue(&mut self, msg: TaggedPacket) -> Result<bool, Error> {
+    /// A packet written: released, queued, or discarded.
+    fn enqueue(&mut self, msg: TaggedPacket) -> Result<(), Error> {
         // No estimate is read here. It was, once — but the congestion controller sits wire-*ward*
         // of the pacer, so on the write leg it never sees a packet before this interceptor does and
         // the branch had no possible producer. If an application-set target is ever wanted it comes
         // back with its own `RTCEvent` variant, and a test.
 
-        // The streams that may not send from now on: what waits of them goes.
-        let not_sending = !msg.message.meta.extras.is_empty() && self.apply_notice(&msg);
-
         // RTCP is control traffic and mostly time-sensitive — feedback is only useful while it is
         // fresh — so it is not paced.
         if matches!(msg.message.packet, Packet::Rtcp(_)) {
             crate::enqueue(&mut self.write_queue, msg);
-            return Ok(not_sending);
+            return Ok(());
         }
 
         // A stream that may not send (`StreamsNotSending`): written after its direction
         // changed (a retransmission, padding, FEC), it does not leave.
         if self.is_not_sending(&msg) {
             self.drop_not_sending(&msg);
-            return Ok(not_sending);
+            return Ok(());
         }
 
         // A flow the circuit breaker ceased (RFC 8083 section 4.5): its packets are dropped
@@ -2032,7 +1943,7 @@ impl PacerInterceptor {
         if matches!(&msg.message.packet, Packet::Rtp(rtp) if self.ceased.contains(&rtp.header.ssrc))
         {
             self.released.push_back(msg);
-            return Ok(not_sending);
+            return Ok(());
         }
 
         // Keeping the budget current at enqueue time is what lets `poll_timeout` compute a
@@ -2049,7 +1960,7 @@ impl PacerInterceptor {
             if self.audio_in_share {
                 if self.audio_waits(&msg) {
                     self.hold_audio(msg);
-                    return Ok(not_sending);
+                    return Ok(());
                 }
                 self.charge_audio(&msg, false);
             }
@@ -2058,7 +1969,7 @@ impl PacerInterceptor {
                 self.pacer.consume(bits);
             }
             self.release(msg, bits);
-            return Ok(not_sending);
+            return Ok(());
         }
 
         // Padding waits behind every other packet, and nothing waits behind it.
@@ -2067,7 +1978,7 @@ impl PacerInterceptor {
         // was asked for): it would only leave late.
         if padding && self.probe.is_none() && self.ended_cluster_asked == Some(msg.now) {
             self.padding_discarded += 1;
-            return Ok(not_sending);
+            return Ok(());
         }
 
         // The rest of a frame already discarded is worth nothing either.
@@ -2079,7 +1990,7 @@ impl PacerInterceptor {
                 std::slice::from_ref(&msg),
                 LocalKeyFrameRequest::PacerDiscard,
             );
-            return Ok(not_sending);
+            return Ok(());
         }
 
         // Inside the budget and first in line: it leaves now. The budget is the bound on what
@@ -2093,7 +2004,7 @@ impl PacerInterceptor {
             let bits = Self::bits_of(&msg);
             if self.try_spend(bits) {
                 self.release(msg, bits);
-                return Ok(not_sending);
+                return Ok(());
             }
         }
 
@@ -2106,7 +2017,7 @@ impl PacerInterceptor {
                 let cluster = self.probe.as_ref().map(|probe| probe.cluster);
                 self.padding.push_back((cluster, msg));
             }
-            return Ok(not_sending);
+            return Ok(());
         }
 
         // A retransmission of a packet whose retransmission already waits adds nothing but a
@@ -2114,7 +2025,7 @@ impl PacerInterceptor {
         // pacer queue", `rtp_packet_history.cc`).
         if !new_media && self.retransmission_waits(&msg) {
             self.duplicate_retransmissions += 1;
-            return Ok(not_sending);
+            return Ok(());
         }
 
         if self.queue.len() >= self.queue_limit {
@@ -2135,7 +2046,7 @@ impl PacerInterceptor {
                             std::slice::from_ref(&msg),
                             LocalKeyFrameRequest::PacerDiscard,
                         );
-                        return Ok(not_sending);
+                        return Ok(());
                     }
                 }
                 _ => {
@@ -2198,12 +2109,12 @@ impl PacerInterceptor {
                 self.release_due(now);
             }
             self.follow_queue(now);
-            return Ok(not_sending);
+            return Ok(());
         }
         self.count_queued(&msg);
         self.queue.push_back(msg);
         self.follow_queue(now);
-        Ok(not_sending)
+        Ok(())
     }
 
     /// Releases what the budget allows at `now`, and drops what waited the bound.
@@ -2349,4 +2260,92 @@ impl Interceptor for PacerInterceptor {
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
 
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+
+    /// Read leg: the congestion controller's target (zero while the source is paused, with
+    /// [`PacerPause`]), a circuit breaker's notice and a probe request (with [`ProbeFill`]
+    /// attached). Write leg: the streams' priorities and the streams that may not send.
+    fn handle_control(
+        &mut self,
+        leg: crate::Leg,
+        mut msg: crate::ControlMsg,
+    ) -> Option<crate::ControlMsg> {
+        match leg {
+            crate::Leg::Read => {
+                // Follow the congestion controller's estimate.
+                //
+                // It arrives on the **read** leg because that is the only one it can cross on. The
+                // controller is wire-most, so on the write leg it is the last interceptor to see a packet
+                // and anything it attached would already have gone past here. On the read leg it is the
+                // first, and this is downstream of it — so the estimate passes here on its way to the
+                // application.
+                //
+                // Observed, not consumed: the message goes on, so anything further along reads the
+                // same number.
+                if let Some(&TargetBitrateChanged { bits_per_second }) =
+                    msg.get::<TargetBitrateChanged>()
+                {
+                    match self.raised_from.as_mut() {
+                        // Raised to drain the queue: the new target is what it comes back to.
+                        Some(target) => *target = bits_per_second,
+                        None => self.pacer.set_target_bitrate(bits_per_second),
+                    }
+                    self.minimum = msg.get::<crate::MinimumTarget>().copied();
+                    let target = bits_per_second;
+                    self.note_target(msg.now, target);
+                    // A new rate changes how long the queue takes to leave: the pause may begin or
+                    // end, and the application reads it on this message.
+                    self.update_pause(msg.now);
+                    self.tag_target(&mut msg);
+                }
+
+                // A flow the circuit breaker ceased or restarted (it sits wire-ward of here).
+                if let Some(notice) = msg.get::<crate::CircuitBreakerNotice>() {
+                    if notice.ceased.is_some() {
+                        self.ceased.insert(notice.ssrc);
+                    } else {
+                        self.ceased.remove(&notice.ssrc);
+                    }
+                }
+
+                // A probe cluster the congestion controller asks for: the next packets leave at its
+                // rate, on top of the target's budget, and carry its mark. Observed, not consumed:
+                // the NACK responder above reads the same request and fills the cluster.
+                if let Some(request) = msg.get::<ProbeRequest>().copied() {
+                    // A cluster still being sent is over: the new one takes its place.
+                    self.end_probe();
+                    let mut bucket = LeakyBucket::new(request.bits_per_second)
+                        .with_burst_bits(crate::pacing::pacer::MIN_BURST_BITS);
+                    bucket.refill(msg.now);
+                    self.probe = Some(ActiveProbe {
+                        cluster: request.cluster,
+                        bucket,
+                        remaining_bits: request.octets as f64 * 8.0,
+                        started: msg.now,
+                    });
+                    // What waits in the media queue leaves first and fills the cluster: the
+                    // responder is asked for the rest only.
+                    let queued_octets = (self.queued_bits.max(0.0) / 8.0) as usize;
+                    msg.add(ProbeFill {
+                        cluster: request.cluster,
+                        octets: request.octets.saturating_sub(queued_octets),
+                    });
+                }
+                Some(msg)
+            }
+            crate::Leg::Write => {
+                // The streams that may not send from now on: what waits of them goes.
+                if self.apply_notice(&msg) {
+                    self.tell_application_ward(msg.now);
+                }
+                Some(msg)
+            }
+        }
+    }
+
+    fn poll_control(&mut self, leg: crate::Leg) -> Option<crate::ControlMsg> {
+        match leg {
+            crate::Leg::Read => self.read_queue.pop_control(),
+            crate::Leg::Write => None,
+        }
+    }
 }

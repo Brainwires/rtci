@@ -12,7 +12,7 @@
 //! Run with `--nocapture` to read the table.
 
 use rtci_interceptor::{
-    AttributedPacket, CongestionFeedbackFormat, Interceptor, Packet, RTCPFeedback,
+    AttributedPacket, CongestionFeedbackFormat, Interceptor, Leg, Packet, RTCPFeedback,
     RTPHeaderExtension, Registry, Rfc8888Builder, RtcpRandom, RtcpSessionBuilder,
     RtcpSessionControl, Slot, StreamInfo, TaggedPacket, TwccReceiverBuilder, TwccSenderBuilder,
     convert_ccfb, convert_twcc,
@@ -185,12 +185,11 @@ fn measure_layers(
     let mut sender = endpoint(1, generators, reduced_size);
     let mut receiver = endpoint(2, generators, reduced_size);
     for (chain, cname) in [(&mut sender, "sender"), (&mut receiver, "receiver")] {
-        chain
-            .handle_write(RtcpSessionControl::Cname(cname.to_owned()).into_packet(epoch))
-            .unwrap();
-        chain
-            .handle_write(RtcpSessionControl::Start.into_packet(epoch))
-            .unwrap();
+        chain.handle_control(
+            Leg::Write,
+            RtcpSessionControl::Cname(cname.to_owned()).into_control(epoch),
+        );
+        chain.handle_control(Leg::Write, RtcpSessionControl::Start.into_control(epoch));
     }
     for index in 0..layers {
         let info = layer(format, index);
@@ -718,12 +717,11 @@ fn ramp(generators: Generators) -> Option<Duration> {
     );
     let mut receiver = endpoint(2, generators, false);
     for (chain, cname) in [(&mut sender, "sender"), (&mut receiver, "receiver")] {
-        chain
-            .handle_write(RtcpSessionControl::Cname(cname.to_owned()).into_packet(epoch))
-            .unwrap();
-        chain
-            .handle_write(RtcpSessionControl::Start.into_packet(epoch))
-            .unwrap();
+        chain.handle_control(
+            Leg::Write,
+            RtcpSessionControl::Cname(cname.to_owned()).into_control(epoch),
+        );
+        chain.handle_control(Leg::Write, RtcpSessionControl::Start.into_control(epoch));
     }
     let shares = [1.0 / 7.0, 2.0 / 7.0, 4.0 / 7.0];
     for index in 0..3u32 {

@@ -8,15 +8,16 @@ use crate::rtp_transceiver::rtp_sender::{
     RTCRtpCodingParameters, RTCRtpEncodingParameters, RTCRtpRtxParameters, RtpCodecKind,
 };
 use crate::rtp_transceiver::{RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
-use interceptor::{AttributedPacket, CircuitBreakerNotice, CircuitBreakerReason, StreamInfo};
+use interceptor::{CircuitBreakerNotice, CircuitBreakerReason, ControlMsg, Leg, StreamInfo};
 use sansio::Protocol;
-use shared::TransportContext;
 use std::time::Duration;
 
-/// Hands out on `poll_read` what was queued: the chain application-ward of the breaker.
+/// Hands out on `poll_read` and as events what was queued: the chain application-ward of the
+/// breaker.
 #[derive(Default)]
 struct ReadChain {
     reads: VecDeque<TaggedPacket>,
+    events: VecDeque<ControlMsg>,
 }
 
 impl Protocol<TaggedPacket, TaggedPacket, ()> for ReadChain {
@@ -60,6 +61,12 @@ impl Interceptor for ReadChain {
     fn unbind_local_stream(&mut self, _: &StreamInfo) {}
     fn bind_remote_stream(&mut self, _: &StreamInfo) {}
     fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
+    fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
+        match leg {
+            Leg::Read => self.events.pop_front(),
+            Leg::Write => None,
+        }
+    }
 }
 
 /// What `OnCircuitBreaker` carried.
@@ -78,24 +85,15 @@ fn announce(
     pc: &mut crate::peer_connection::RTCPeerConnection,
     notice: CircuitBreakerNotice,
 ) -> Vec<Told> {
-    hand(
-        pc,
-        AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(notice),
-    )
+    hand(pc, ControlMsg::new(Instant::now(), notice))
 }
 
-/// Hands `message` to the connection's interceptor handler as its chain would on the read
-/// leg, and returns the `OnCircuitBreaker` events the application is given for it.
-fn hand(
-    pc: &mut crate::peer_connection::RTCPeerConnection,
-    message: AttributedPacket,
-) -> Vec<Told> {
+/// Hands the control message `message` to the connection's interceptor handler as its chain
+/// would at the end of the read leg (an event), and returns the `OnCircuitBreaker` events the
+/// application is given for it.
+fn hand(pc: &mut crate::peer_connection::RTCPeerConnection, message: ControlMsg) -> Vec<Told> {
     let mut chain = ReadChain::default();
-    chain.reads.push_back(TaggedPacket {
-        now: Instant::now(),
-        transport: TransportContext::default(),
-        message,
-    });
+    chain.events.push_back(message);
     let media_engine = MediaEngine::default();
     let context = &mut pc.pipeline_context;
     context
@@ -351,13 +349,15 @@ fn a_flow_ceasing_while_the_source_is_paused_leaves_the_estimate_alone() {
     // The pacer's pause as the chain hands it over: a target of zero, the estimate with it.
     hand(
         &mut pc,
-        AttributedPacket::new(Packet::Rtcp(vec![]))
-            .with_custom(TargetBitrateChanged {
+        ControlMsg::new(
+            Instant::now(),
+            TargetBitrateChanged {
                 bits_per_second: 0.0,
-            })
-            .with_custom(interceptor::PacerPause {
-                target_bits_per_second: 250_000.0,
-            }),
+            },
+        )
+        .with(interceptor::PacerPause {
+            target_bits_per_second: 250_000.0,
+        }),
     );
     assert_eq!(
         Some(&0.0),
@@ -397,13 +397,15 @@ fn dividing_the_target_again_while_the_source_is_paused_leaves_the_estimate_alon
     let (mut pc, _video, _voice) = connection();
     hand(
         &mut pc,
-        AttributedPacket::new(Packet::Rtcp(vec![]))
-            .with_custom(TargetBitrateChanged {
+        ControlMsg::new(
+            Instant::now(),
+            TargetBitrateChanged {
                 bits_per_second: 0.0,
-            })
-            .with_custom(interceptor::PacerPause {
-                target_bits_per_second: 250_000.0,
-            }),
+            },
+        )
+        .with(interceptor::PacerPause {
+            target_bits_per_second: 250_000.0,
+        }),
     );
     pc.reallocate_target_bitrate();
     assert_eq!(

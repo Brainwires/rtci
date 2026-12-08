@@ -7,7 +7,7 @@ use super::probe::{
     probe_estimate,
 };
 use super::tmmbr::{self, TmmbrState};
-use super::tmmbr_request::{TmmbrControl, TmmbrRequester};
+use super::tmmbr_request::TmmbrRequester;
 use crate::Interceptor;
 use crate::circuit_breaker::CircuitBreakerHandle;
 use crate::never_sent::NeverSent;
@@ -48,7 +48,7 @@ pub const REMB_TIMEOUT: Duration = Duration::from_secs(3);
 /// beside it is lowered on its way up (the NACK responder takes its retransmission reserve
 /// off, the pacer writes zero for a pause); this is not. The congestion control feedback
 /// generators size [`CongestionFeedbackCadence::SendEstimate`](crate::CongestionFeedbackCadence)
-/// by it. Read with [`AttributedPacket::custom`](crate::AttributedPacket::custom).
+/// by it. Read with [`ControlMsg::get`](crate::ControlMsg::get).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SendEstimate {
     /// The estimate, bits per second.
@@ -348,8 +348,8 @@ impl<E: BandwidthEstimator> CongestionControlBuilder<E> {
                 unnegotiated_tmmbr: self.unnegotiated_tmmbr,
                 circuit_breaker: self.circuit_breaker,
                 shared: shared.clone(),
-                read_queue: VecDeque::new(),
-                write_queue: VecDeque::new(),
+                read_queue: crate::control::Outbox::new(),
+                write_queue: crate::control::Outbox::new(),
             },
             CongestionControlHandle { shared },
         )
@@ -486,10 +486,11 @@ impl CongestionControlHandle {
 ///
 /// # How the estimate gets out
 ///
-/// On the read leg, as [`TargetBitrateChanged`](crate::TargetBitrateChanged): attached to the feedback packet that
-/// produced it, or, when the estimate moved on a timer with no packet to ride on, on an empty
-/// RTCP packet, the chain's attribute carrier. The pacer sits application-ward of this
-/// interceptor and reads the attribute on its way past. An application pulls the same number
+/// On the read leg, as a [`TargetBitrateChanged`](crate::TargetBitrateChanged) control message
+/// (with the [`SendEstimate`] and the estimator's [`MinimumTarget`](crate::MinimumTarget) as
+/// companions): right ahead of the feedback packet that produced it, or, when the estimate moved
+/// on a timer, on its own. The pacer sits application-ward of this interceptor and reads it on
+/// its way past. An application pulls the same number
 /// from [`CongestionControlHandle`].
 ///
 /// # Limits from outside the algorithm
@@ -587,8 +588,9 @@ pub struct CongestionControlInterceptor<E: BandwidthEstimator> {
     /// [`CongestionControlBuilder::with_leap_second_window`] and its clock.
     leap_second_window: bool,
     wall_clock: Option<shared::time::SystemInstant>,
-    read_queue: VecDeque<TaggedPacket>,
-    write_queue: VecDeque<TaggedPacket>,
+    /// Packets and control messages in the order made, per leg.
+    read_queue: crate::control::Outbox,
+    write_queue: crate::control::Outbox,
 }
 
 /// The most departures [`SentWindow`] keeps.
@@ -1301,7 +1303,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
         if let Some(request) = probing.poll(now, target, sending, media_flowing) {
             self.probe_asked = Some((request.cluster, now));
             self.probe_chain_changed = false;
-            self.read_queue.push_back(request.into_packet(now));
+            self.read_queue.push_control(request.into_control(now));
         }
     }
 
@@ -1340,8 +1342,8 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
             return;
         }
         self.told_rate = Some(target);
-        self.write_queue.push_back(
-            crate::RtcpSessionControl::SendRate(target.max(0.0) as u64).into_packet(now),
+        self.write_queue.push_control(
+            crate::RtcpSessionControl::SendRate(target.max(0.0) as u64).into_control(now),
         );
     }
 
@@ -1351,6 +1353,18 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
     fn send_estimate(&self) -> SendEstimate {
         SendEstimate {
             bits_per_second: self.estimator.target_bitrate(),
+        }
+    }
+
+    /// Announces the target application-ward when it moved, with the estimate as it is and
+    /// the estimator's floor as companions.
+    fn announce(&mut self, now: Instant) {
+        if let Some(target) = self.publish() {
+            let mut announcement = crate::ControlMsg::new(now, target).with(self.send_estimate());
+            if let Some(minimum) = self.minimum_target() {
+                announcement.add(minimum);
+            }
+            self.read_queue.push_control(announcement);
         }
     }
 
@@ -1382,18 +1396,8 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
     type Time = Instant;
 
     fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
-        if msg.message.custom::<crate::PathChanged>().is_some() {
-            // The peer connection selected another candidate pair. The next inbound packet's
-            // addresses are the new path's, whatever they are: the address-based detection
-            // starts from them and does not count the same change a second time.
-            self.path = None;
-            self.path_candidate = None;
-            self.on_new_path(msg.now);
-        } else if !matches!(&msg.message.packet, Packet::Rtcp(packets) if packets.is_empty()) {
-            // A packet from the wire, not one of the chain's attribute carriers (an empty
-            // RTCP packet, which never had an address).
-            self.observe_path(msg.now, &msg.transport);
-        }
+        // A packet from the wire (a control message never had an address).
+        self.observe_path(msg.now, &msg.transport);
         if let Packet::Rtp(ref rtp_packet) = msg.message.packet {
             self.tmmbr_requests.on_rtp(
                 rtp_packet.header.ssrc,
@@ -1435,18 +1439,13 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
         // estimate first moved, which with no feedback yet is exactly when the estimator's
         // cautious starting rate matters.
         //
-        // Onto *this* packet: the pacer is application-ward of here, so it sees this packet
-        // after this interceptor does and reads the attribute on its way past.
+        // Right ahead of *this* packet: the pacer is application-ward of here and reads the
+        // target on its way past; an interceptor that reads both (the NACK responder, the FEC
+        // encoders) takes the target with the packet right behind it, as when the target rode
+        // on the packet.
         self.tell_rtcp(msg.now);
-        if let Some(target) = self.publish() {
-            msg.message.add_custom(target);
-            msg.message.add_custom(self.send_estimate());
-            if let Some(minimum) = self.minimum_target() {
-                msg.message.add_custom(minimum);
-            }
-        }
-
-        crate::enqueue(&mut self.read_queue, msg);
+        self.announce(msg.now);
+        self.read_queue.push_back(msg);
         Ok(())
     }
 
@@ -1455,23 +1454,6 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        // The NACK responder had nothing to pad a cluster with, and no pacer sent it: the
-        // cluster was never sent. Taken out of the chain here, where it was asked for.
-        if let Some(unsent) = msg.message.custom::<ProbeUnsent>().copied() {
-            self.on_probe_unsent(unsent.cluster);
-            return Ok(());
-        }
-        // The codepoints of the streams sent (RFC 8836 section 2, requirement 9): for the
-        // estimator. The carrier goes on.
-        if let Some(codepoints) = msg.message.custom::<super::estimator::FlowCodepoints>() {
-            self.estimator.on_flow_codepoints(&codepoints.codepoints);
-        }
-        if let Some(control) = msg.message.custom::<TmmbrControl>().copied() {
-            let own_ssrc = self.own_ssrc();
-            self.tmmbr_requests.on_control(control, own_ssrc);
-            // The first TMMBR goes at once (RFC 5104 section 4.2.1.3).
-            self.send_tmmbr(msg.now);
-        }
         if let Packet::Rtp(ref rtp_packet) = msg.message.packet {
             let twcc_sequence_number = self.twcc_sequence_number(rtp_packet);
             // Only a stream this endpoint is sending is tracked; anything else has no sequence
@@ -1556,7 +1538,7 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
             self.poll_probe(msg.now);
         }
 
-        crate::enqueue(&mut self.write_queue, msg);
+        self.write_queue.push_back(msg);
         Ok(())
     }
 
@@ -1587,20 +1569,9 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
         self.apply_bounds(now);
         self.poll_probe(now);
 
-        // No packet to ride on: the estimate leaves on the chain's attribute carrier.
+        // No packet behind which: the estimate leaves on its own.
         self.tell_rtcp(now);
-        if let Some(target) = self.publish() {
-            let mut message = AttributedPacket::new(Packet::Rtcp(Vec::new())).with_custom(target);
-            message.add_custom(self.send_estimate());
-            if let Some(minimum) = self.minimum_target() {
-                message.add_custom(minimum);
-            }
-            self.read_queue.push_back(TaggedPacket {
-                now,
-                transport: shared::TransportContext::default(),
-                message,
-            });
-        }
+        self.announce(now);
         Ok(())
     }
 
@@ -1678,7 +1649,7 @@ impl<E: BandwidthEstimator> Interceptor for CongestionControlInterceptor<E> {
     }
 
     /// A remote stream that negotiated `ccm tmmbr` can be asked for a limit
-    /// ([`TmmbrControl`]); one that did not is never sent a TMMBR (RFC 5104 section 7.2).
+    /// ([`TmmbrControl`](crate::TmmbrControl)); one that did not is never sent a TMMBR (RFC 5104 section 7.2).
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         self.tmmbr_requests
             .bind(info.ssrc, stream_negotiated_tmmbr(info));
@@ -1686,6 +1657,67 @@ impl<E: BandwidthEstimator> Interceptor for CongestionControlInterceptor<E> {
 
     fn unbind_remote_stream(&mut self, info: &StreamInfo) {
         self.tmmbr_requests.unbind(info.ssrc);
+    }
+
+    /// The path changed (read leg); on the write leg, a cluster nothing could carry (taken
+    /// out here, where it was asked for), the streams' codepoints and a TMMBR request.
+    fn handle_control(
+        &mut self,
+        leg: crate::Leg,
+        msg: crate::ControlMsg,
+    ) -> Option<crate::ControlMsg> {
+        match (&msg.body, leg) {
+            (crate::Control::PathChanged(_), crate::Leg::Read) => {
+                // The peer connection selected another candidate pair. The next inbound
+                // packet's addresses are the new path's, whatever they are: the address-based
+                // detection starts from them and does not count the same change a second time.
+                self.path = None;
+                self.path_candidate = None;
+                let now = msg.now;
+                self.on_new_path(now);
+                // As for a packet read (`handle_read`), and the target the new start makes
+                // goes right behind the message.
+                let named = std::mem::take(&mut self.tmmbn_from);
+                if std::mem::take(&mut self.tmmbn_owed) {
+                    self.send_tmmbn(now, named);
+                }
+                self.send_tmmbr(now);
+                self.apply_bounds(now);
+                self.tell_rtcp(now);
+                self.read_queue.push_control(msg);
+                self.announce(now);
+                return None;
+            }
+            // The codepoints of the streams sent (RFC 8836 section 2, requirement 9): for the
+            // estimator. The message goes on.
+            (crate::Control::FlowCodepoints(codepoints), crate::Leg::Write) => {
+                self.estimator.on_flow_codepoints(&codepoints.codepoints);
+            }
+            (crate::Control::Tmmbr(control), crate::Leg::Write) => {
+                let control = *control;
+                let own_ssrc = self.own_ssrc();
+                self.tmmbr_requests.on_control(control, own_ssrc);
+                // The first TMMBR goes at once (RFC 5104 section 4.2.1.3).
+                self.send_tmmbr(msg.now);
+            }
+            (_, crate::Leg::Write) => {
+                // The NACK responder had nothing to pad a cluster with, and no pacer sent it:
+                // the cluster was never sent.
+                if let Some(unsent) = msg.get::<ProbeUnsent>().copied() {
+                    self.on_probe_unsent(unsent.cluster);
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        Some(msg)
+    }
+
+    fn poll_control(&mut self, leg: crate::Leg) -> Option<crate::ControlMsg> {
+        match leg {
+            crate::Leg::Read => self.read_queue.pop_control(),
+            crate::Leg::Write => self.write_queue.pop_control(),
+        }
     }
 }
 

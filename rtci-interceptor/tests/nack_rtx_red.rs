@@ -9,9 +9,9 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, NackControl, NackResponderBuilder, Packet, PacketFlags,
-    RTCPFeedback, RedPlacement, Registry, RetransmissionRateLimit, Slot, StreamInfo, TaggedPacket,
-    TargetBitrateChanged, UlpfecReceiveBuilder, UlpfecSendBuilder,
+    AttributedPacket, ControlMsg, Interceptor, Leg, NackControl, NackResponderBuilder, Packet,
+    PacketFlags, RTCPFeedback, RedPlacement, Registry, RetransmissionRateLimit, Slot, StreamInfo,
+    TaggedPacket, TargetBitrateChanged, UlpfecReceiveBuilder, UlpfecSendBuilder,
 };
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtcp::transport_feedbacks::transport_layer_nack::{
@@ -490,15 +490,14 @@ fn fec_in_red(sequence_number: u16) -> rtp::Packet {
 /// The `rtx-time` this endpoint announced for `payload_type_rtx`, as the peer connection
 /// passes it (`NackControl::LocalRtxTime`).
 fn announce(chain: &mut impl Interceptor, now: Instant, payload_type_rtx: u8, rtx_time: Duration) {
-    chain
-        .handle_write(
-            NackControl::LocalRtxTime {
-                payload_type_rtx,
-                rtx_time: Some(rtx_time),
-            }
-            .into_packet(now),
-        )
-        .unwrap();
+    chain.handle_control(
+        Leg::Write,
+        NackControl::LocalRtxTime {
+            payload_type_rtx,
+            rtx_time: Some(rtx_time),
+        }
+        .into_control(now),
+    );
 }
 
 /// The receiver asks for `sequence_numbers` at `now`.
@@ -514,13 +513,8 @@ fn nack_all(now: Instant, sequence_numbers: &[u16]) -> TaggedPacket {
 }
 
 /// The congestion controller's target passes application-ward at `now`.
-fn target(now: Instant, bits_per_second: f64) -> TaggedPacket {
-    TaggedPacket {
-        now,
-        transport: TransportContext::default(),
-        message: AttributedPacket::new(Packet::Rtcp(vec![]))
-            .with_custom(TargetBitrateChanged { bits_per_second }),
-    }
+fn target(now: Instant, bits_per_second: f64) -> ControlMsg {
+    ControlMsg::new(now, TargetBitrateChanged { bits_per_second })
 }
 
 /// What a request led to.
@@ -762,7 +756,7 @@ fn the_backlog_counts_red_packets_at_the_size_of_their_answers() {
             .build();
         chain.bind_local_stream(&stream());
         let epoch = Instant::now();
-        chain.handle_read(target(epoch, 2_500_000.0)).unwrap();
+        chain.handle_control(Leg::Read, target(epoch, 2_500_000.0));
         for index in 0..150u16 {
             let first_octet = if fec { ULPFEC } else { VP8 };
             chain
@@ -775,7 +769,7 @@ fn the_backlog_counts_red_packets_at_the_size_of_their_answers() {
         let at = epoch + ms(300);
         let mut answer = Answer::default();
         take(&mut chain, &mut answer);
-        chain.handle_read(target(at, 100_000.0)).unwrap();
+        chain.handle_control(Leg::Read, target(at, 100_000.0));
         chain
             .handle_read(nack_all(at + ms(10), &(0..60).collect::<Vec<_>>()))
             .unwrap();

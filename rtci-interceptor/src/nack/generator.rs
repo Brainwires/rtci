@@ -530,13 +530,6 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
             }
         }
 
-        // The round-trip time the RTCP session measured, for the pace of repeated requests.
-        if let Some(crate::RtcpSessionEvent::RoundTripTime { rtt, .. }) =
-            msg.message.custom::<crate::RtcpSessionEvent>()
-        {
-            self.round_trip_time = Some(*rtt);
-        }
-
         // Track incoming RTP packets
         let mut gap_found = None;
         if let Packet::Rtp(ref rtp_packet) = msg.message.packet
@@ -598,26 +591,6 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        if let Some(super::NackControl::RemoteRtxTime {
-            payload_type_rtx,
-            rtx_time,
-        }) = msg.message.custom::<super::NackControl>()
-        {
-            match rtx_time {
-                Some(rtx_time) => self.remote_rtx_times.insert(*payload_type_rtx, *rtx_time),
-                None => self.remote_rtx_times.remove(payload_type_rtx),
-            };
-        }
-        if let Some(super::NackControl::Horizon {
-            media_ssrc,
-            oldest_useful,
-        }) = msg.message.custom::<super::NackControl>()
-        {
-            match oldest_useful {
-                Some(oldest_useful) => self.horizons.insert(*media_ssrc, *oldest_useful),
-                None => self.horizons.remove(media_ssrc),
-            };
-        }
         crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
@@ -691,4 +664,41 @@ impl Interceptor for NackGeneratorInterceptor {
     fn bind_local_stream(&mut self, _info: &StreamInfo) {}
 
     fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
+
+    /// The round-trip time the RTCP session measured (read leg), for the pace of repeated
+    /// requests; the remote `rtx-time` and a horizon (write leg). Each goes on.
+    fn handle_control(
+        &mut self,
+        _leg: crate::Leg,
+        msg: crate::ControlMsg,
+    ) -> Option<crate::ControlMsg> {
+        match &msg.body {
+            crate::Control::RtcpSessionEvent(crate::RtcpSessionEvent::RoundTripTime {
+                rtt,
+                ..
+            }) => {
+                self.round_trip_time = Some(*rtt);
+            }
+            crate::Control::Nack(super::NackControl::RemoteRtxTime {
+                payload_type_rtx,
+                rtx_time,
+            }) => {
+                match rtx_time {
+                    Some(rtx_time) => self.remote_rtx_times.insert(*payload_type_rtx, *rtx_time),
+                    None => self.remote_rtx_times.remove(payload_type_rtx),
+                };
+            }
+            crate::Control::Nack(super::NackControl::Horizon {
+                media_ssrc,
+                oldest_useful,
+            }) => {
+                match oldest_useful {
+                    Some(oldest_useful) => self.horizons.insert(*media_ssrc, *oldest_useful),
+                    None => self.horizons.remove(media_ssrc),
+                };
+            }
+            _ => {}
+        }
+        Some(msg)
+    }
 }

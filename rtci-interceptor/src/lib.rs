@@ -236,6 +236,7 @@ pub(crate) fn enqueue<T>(queue: &mut std::collections::VecDeque<T>, item: T) {
 }
 
 pub(crate) mod chain;
+pub(crate) mod control;
 pub(crate) mod noop;
 pub(crate) mod pass_through;
 pub(crate) mod registry;
@@ -311,6 +312,7 @@ pub use circuit_breaker::{
     DEFAULT_RTCP_INTERVAL as CIRCUIT_BREAKER_RTCP_INTERVAL, MediaUsability,
     PacketSize as CircuitBreakerPacketSize,
 };
+pub use control::{ChainEvent, Control, ControlMsg, Leg, SessionId};
 pub use fec_sent::FecSent;
 pub use fec_session::FecSessionSsrcMap;
 pub use flexfec::bit_array::BitArray;
@@ -509,6 +511,15 @@ pub use xr::{
 /// | drop or delay it | queue nothing; a delayed one is queued later, from `handle_timeout` |
 /// | generate one | queue it whenever you like; it joins the walk from `poll_*` |
 /// | act on a timer | `handle_timeout`, and report the deadline from `poll_timeout` |
+/// | read a control message | [`handle_control`](Self::handle_control); it goes on by default |
+/// | send a control message | queue it, hand it out from [`poll_control`](Self::poll_control) |
+///
+/// # Control messages
+///
+/// What is not about a packet (a bandwidth estimate, a probe request, a setting) travels the
+/// control lane as a [`ControlMsg`], beside the packets and in its place among them: see
+/// [`Control`]. A chain hands the application what passed every interceptor of its read leg as
+/// a [`ChainEvent`] ([`poll_chain_event`](Self::poll_chain_event)).
 ///
 /// # What you emit continues
 ///
@@ -574,11 +585,45 @@ pub trait Interceptor:
     /// unbind_remote_stream is called when the Stream is removed. It can be used to clean up any data related to that track.
     fn unbind_remote_stream(&mut self, info: &StreamInfo);
 
-    /// Whether everything `poll_read` and `poll_write` hand out was queued by a call the chain
-    /// made (`handle_read`, `handle_write`, `handle_timeout`, `close`, a stream bound or
-    /// unbound), into this interceptor or into another of the same chain it shares state with
-    /// (as a FEC encoder reads the packets the wire-image tap saw leave): once both return
-    /// `None` on a pass that moved nothing through the chain, they keep returning `None` until
+    /// A control message travelling `leg` reaches this interceptor ([`ControlMsg`], see the
+    /// control lane in [`Control`]). What it returns goes on along `leg`, to the next
+    /// interceptor: the message as it came (the default), changed, or `None` to keep it here.
+    ///
+    /// The chain hands it on after what this interceptor had ready on `leg` when it arrived,
+    /// so it keeps its place among the packets. Packets or control messages made in answer
+    /// are queued for `poll_*` and [`poll_control`](Self::poll_control) as any others.
+    fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
+        let _ = leg;
+        Some(msg)
+    }
+
+    /// A control message this interceptor made for `leg`, if it has one ready; `None` by
+    /// default. The chain asks before each `poll_read` / `poll_write`, and takes both in turn
+    /// until neither has anything: an interceptor that queues packets and control messages in
+    /// one queue hands out a control message only while no packet queued before it waits (and
+    /// a packet from `poll_*` whatever waits before it), and they leave in the order queued.
+    fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
+        let _ = leg;
+        None
+    }
+
+    /// What the chain hands the application: each control message that passed every
+    /// interceptor of the read leg, as a [`ChainEvent`]. The peer connection reads it after
+    /// `poll_read`; an application driving a chain itself does the same.
+    ///
+    /// By default the control messages [`poll_control`](Self::poll_control) hands out for the
+    /// read leg: for a chain, the ones that left its application end (the chain drops those
+    /// that leave its wire end, which were for its interceptors, unless a chain around it
+    /// polls them). An interceptor inside a chain is not asked.
+    fn poll_chain_event(&mut self) -> Option<ChainEvent> {
+        self.poll_control(Leg::Read).map(ChainEvent::Control)
+    }
+
+    /// Whether everything `poll_read`, `poll_write` and `poll_control` hand out was queued by a
+    /// call the chain made (`handle_read`, `handle_write`, `handle_control`, `handle_timeout`,
+    /// `close`, a stream bound or unbound), into this interceptor or into another of the same
+    /// chain it shares state with (as a FEC encoder reads the packets the wire-image tap saw
+    /// leave): once they return `None` on a pass that moved nothing through the chain, they keep returning `None` until
     /// the chain is next handed something. `false` by default: an interceptor whose output can
     /// appear from outside the chain (a channel or a handle the application feeds) is polled on
     /// every pass.
@@ -631,6 +676,18 @@ impl<P: Interceptor + ?Sized> Interceptor for Box<P> {
         (**self).unbind_remote_stream(info)
     }
 
+    fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
+        (**self).handle_control(leg, msg)
+    }
+
+    fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
+        (**self).poll_control(leg)
+    }
+
+    fn poll_chain_event(&mut self) -> Option<ChainEvent> {
+        (**self).poll_chain_event()
+    }
+
     fn idle_until_called(&self) -> bool {
         (**self).idle_until_called()
     }
@@ -675,6 +732,18 @@ impl<P: Interceptor + ?Sized> Interceptor for &mut P {
         (**self).unbind_remote_stream(info)
     }
 
+    fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
+        (**self).handle_control(leg, msg)
+    }
+
+    fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
+        (**self).poll_control(leg)
+    }
+
+    fn poll_chain_event(&mut self) -> Option<ChainEvent> {
+        (**self).poll_chain_event()
+    }
+
     fn idle_until_called(&self) -> bool {
         (**self).idle_until_called()
     }
@@ -697,6 +766,10 @@ mod forward_test {
     struct Calls {
         moved: usize,
         unbound: usize,
+        /// Control messages taken, by leg.
+        controls: Vec<Leg>,
+        /// Control messages to hand out, with their leg.
+        made: std::collections::VecDeque<(Leg, ControlMsg)>,
     }
 
     impl sansio::Protocol<TaggedPacket, TaggedPacket, ()> for Calls {
@@ -729,6 +802,66 @@ mod forward_test {
         }
         fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
         fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+        /// Keeps every control message: one that came back out was not forwarded to here.
+        fn handle_control(&mut self, leg: Leg, _msg: ControlMsg) -> Option<ControlMsg> {
+            self.controls.push(leg);
+            None
+        }
+        fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
+            match self.made.front() {
+                Some((made, _)) if *made == leg => self.made.pop_front().map(|(_, msg)| msg),
+                _ => None,
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Mark(u8);
+
+    /// The control lane's methods reach the interceptor through a `Box` and a `&mut`: a
+    /// wrapper that left one to its default would hand every control message past the
+    /// interceptor and never ask it for its own.
+    #[test]
+    fn the_control_lane_reaches_the_interceptor_through_box_and_reference() {
+        let now = std::time::Instant::now();
+        let mark = |n| ControlMsg::custom(now, Mark(n));
+        let check = |interceptor: &mut dyn Interceptor| {
+            assert!(interceptor.handle_control(Leg::Read, mark(0)).is_none());
+            assert!(interceptor.handle_control(Leg::Write, mark(1)).is_none());
+            assert!(interceptor.poll_control(Leg::Write).is_none());
+            let made = interceptor.poll_control(Leg::Read).expect("forwarded");
+            assert_eq!(made.get::<Mark>(), Some(&Mark(2)));
+            let event = interceptor.poll_chain_event().expect("forwarded");
+            assert_eq!(event.control().get::<Mark>(), Some(&Mark(3)));
+            assert_eq!(
+                interceptor
+                    .poll_control(Leg::Write)
+                    .and_then(|msg| msg.get::<Mark>().map(|m| m.0)),
+                Some(4)
+            );
+        };
+        let made = || {
+            std::collections::VecDeque::from([
+                (Leg::Read, mark(2)),
+                (Leg::Read, mark(3)),
+                (Leg::Write, mark(4)),
+            ])
+        };
+
+        let mut boxed: Box<Calls> = Box::default();
+        boxed.made = made();
+        let mut erased: Box<dyn Interceptor> = boxed;
+        check(&mut erased);
+
+        let mut inner = Calls {
+            made: made(),
+            ..Calls::default()
+        };
+        {
+            let mut by_ref = &mut inner;
+            check(&mut by_ref);
+        }
+        assert_eq!(inner.controls, [Leg::Read, Leg::Write]);
     }
 
     /// A stream moving out reaches the interceptor as a move through a `Box` and a `&mut`, not

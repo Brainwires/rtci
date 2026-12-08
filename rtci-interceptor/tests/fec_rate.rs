@@ -5,9 +5,9 @@
 //! stay at the target.
 
 use rtci_interceptor::{
-    AttributedPacket, FlexFec03SendBuilder, FlexFecHeader, FlexFecProtection, FlexFecSendBuilder,
-    Interceptor, Packet, RTCPFeedback, Registry, RtcpSessionEvent, Slot, StreamInfo, TaggedPacket,
-    TargetBitrateChanged, UlpfecPacket, UlpfecSendBuilder,
+    AttributedPacket, ControlMsg, FlexFec03SendBuilder, FlexFecHeader, FlexFecProtection,
+    FlexFecSendBuilder, Interceptor, Leg, Packet, RTCPFeedback, Registry, RtcpSessionEvent, Slot,
+    StreamInfo, TaggedPacket, TargetBitrateChanged, UlpfecPacket, UlpfecSendBuilder,
 };
 use rtcp::receiver_report::ReceiverReport;
 use rtcp::reception_report::ReceptionReport;
@@ -180,18 +180,16 @@ impl Harness {
 
     /// The RTCP session's round trip measurement to the receiver of the media stream.
     fn round_trip(&mut self, at_ms: u64, rtt: Duration) {
-        self.chain
-            .handle_read(TaggedPacket {
-                now: self.epoch + Duration::from_millis(at_ms),
-                transport: TransportContext::default(),
-                message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(
-                    RtcpSessionEvent::RoundTripTime {
-                        ssrc: MEDIA_SSRC,
-                        rtt,
-                    },
-                ),
-            })
-            .unwrap();
+        self.chain.handle_control(
+            Leg::Read,
+            ControlMsg::new(
+                self.epoch + Duration::from_millis(at_ms),
+                RtcpSessionEvent::RoundTripTime {
+                    ssrc: MEDIA_SSRC,
+                    rtt,
+                },
+            ),
+        );
         while self.chain.poll_read().is_some() {}
     }
 
@@ -261,18 +259,18 @@ impl Harness {
     /// The target the application is told when the congestion controller announces
     /// `bits_per_second` at `at_ms`.
     fn target_seen(&mut self, at_ms: u64, bits_per_second: f64) -> f64 {
-        self.chain
-            .handle_read(TaggedPacket {
-                now: self.epoch + Duration::from_millis(at_ms),
-                transport: TransportContext::default(),
-                message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                    .with_custom(TargetBitrateChanged { bits_per_second }),
-            })
-            .unwrap();
+        self.chain.handle_control(
+            Leg::Read,
+            ControlMsg::new(
+                self.epoch + Duration::from_millis(at_ms),
+                TargetBitrateChanged { bits_per_second },
+            ),
+        );
         let mut seen = None;
-        while let Some(msg) = self.chain.poll_read() {
-            for TargetBitrateChanged { bits_per_second } in
-                msg.message.meta.extras.all::<TargetBitrateChanged>()
+        while self.chain.poll_read().is_some() {}
+        while let Some(event) = self.chain.poll_chain_event() {
+            if let Some(TargetBitrateChanged { bits_per_second }) =
+                event.control().get::<TargetBitrateChanged>()
             {
                 seen = Some(*bits_per_second);
             }

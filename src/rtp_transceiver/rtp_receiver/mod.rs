@@ -359,9 +359,10 @@ impl RTCRtpReceiver<'_> {
                 .map(|receiver| receiver.track().ssrcs().collect())
                 .unwrap_or_default();
             if !ssrcs.is_empty() {
-                self.peer_connection.interceptor.handle_write(
-                    interceptor::JitterBufferControl { ssrcs, target }.into_packet(now),
-                )?;
+                self.peer_connection.interceptor.handle_control(
+                    interceptor::Leg::Write,
+                    interceptor::JitterBufferControl { ssrcs, target }.into_control(now),
+                );
             }
         }
         Ok(())
@@ -848,7 +849,7 @@ impl RTCRtpReceiver<'_> {
             };
             self.peer_connection
                 .interceptor
-                .handle_write(control.into_packet(now))?;
+                .handle_control(interceptor::Leg::Write, control.into_control(now));
         }
         Ok(())
     }
@@ -879,13 +880,15 @@ impl RTCRtpReceiver<'_> {
         if !received {
             return Ok(());
         }
-        self.peer_connection.interceptor.handle_write(
+        self.peer_connection.interceptor.handle_control(
+            interceptor::Leg::Write,
             interceptor::NackControl::Horizon {
                 media_ssrc: ssrc,
                 oldest_useful,
             }
-            .into_packet(now),
-        )
+            .into_control(now),
+        );
+        Ok(())
     }
 }
 

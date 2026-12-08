@@ -2,7 +2,7 @@
 
 use crate::rtcp_session::{RtcpBandwidth, RtcpBandwidthShare, RtcpSessionControl};
 use crate::stream_info::StreamInfo;
-use crate::{Packet, TaggedPacket};
+use crate::{Control, ControlMsg, Packet, TaggedPacket};
 use shared::marshal::MarshalSize;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -308,18 +308,11 @@ impl FeedbackCadence {
         self.floor.is_zero()
     }
 
-    /// Something arrived. An RTP packet is the media the feedback reports on; what the RTCP
-    /// session and the congestion controller say on their way application-ward is read off
-    /// any packet. Returns whether a report is due now: with
-    /// [`CongestionFeedbackCadence::PerFrame`], the packet ended a frame of a session's only
-    /// video stream and the last report is at least the stretched interval ago.
+    /// Something arrived. An RTP packet is the media the feedback reports on. Returns whether
+    /// a report is due now: with [`CongestionFeedbackCadence::PerFrame`], the packet ended a
+    /// frame of a session's only video stream and the last report is at least the stretched
+    /// interval ago.
     pub(crate) fn on_packet(&mut self, message: &TaggedPacket) -> bool {
-        if let Some(share) = message.message.custom::<RtcpBandwidthShare>() {
-            self.rtcp_share = Some(share.bits_per_second);
-        }
-        if let Some(estimate) = message.message.custom::<crate::SendEstimate>() {
-            self.send_estimate = Some(estimate.bits_per_second);
-        }
         let Packet::Rtp(packet) = &message.message.packet else {
             return false;
         };
@@ -392,15 +385,30 @@ impl FeedbackCadence {
         ))
     }
 
-    /// Something written towards the wire: what the session is told about its bandwidth and
-    /// packet form is read on its way past.
-    pub(crate) fn on_write(&mut self, message: &TaggedPacket) {
-        match message.message.custom::<RtcpSessionControl>() {
-            Some(RtcpSessionControl::Bandwidth(bandwidth)) => self.negotiated = *bandwidth,
-            Some(RtcpSessionControl::ReducedSize(reduced_size)) => {
+    /// Something written towards the wire: nothing the feedback reports on (it reports on
+    /// what arrives), and since 0.7 no longer the way the RTCP session's settings arrive
+    /// ([`Self::on_control`]).
+    pub(crate) fn on_write(&mut self, _message: &TaggedPacket) {}
+
+    /// A control message on its way past: what the RTCP session is told about its bandwidth
+    /// and packet form (write leg), and what the RTCP session and the congestion controller
+    /// say application-ward (read leg: the session's bandwidth share, the controller's
+    /// estimate).
+    pub(crate) fn on_control(&mut self, message: &ControlMsg) {
+        match &message.body {
+            Control::RtcpSession(RtcpSessionControl::Bandwidth(bandwidth)) => {
+                self.negotiated = *bandwidth;
+            }
+            Control::RtcpSession(RtcpSessionControl::ReducedSize(reduced_size)) => {
                 self.reduced_size = *reduced_size;
             }
             _ => {}
+        }
+        if let Some(share) = message.get::<RtcpBandwidthShare>() {
+            self.rtcp_share = Some(share.bits_per_second);
+        }
+        if let Some(estimate) = message.get::<crate::SendEstimate>() {
+            self.send_estimate = Some(estimate.bits_per_second);
         }
     }
 
@@ -575,7 +583,7 @@ mod tests {
         let now = after_media(&mut compound, 100_000.0);
         let mut reduced = received_media(Duration::from_millis(50), true);
         let then = after_media(&mut reduced, 100_000.0);
-        reduced.on_write(&RtcpSessionControl::ReducedSize(true).into_packet(then));
+        reduced.on_control(&RtcpSessionControl::ReducedSize(true).into_control(then));
         assert!(reduced.interval(then) < compound.interval(now).mul_f64(0.8));
     }
 
@@ -585,13 +593,13 @@ mod tests {
         let mut cadence = received_media(Duration::from_millis(50), true);
         let now = after_media(&mut cadence, 64_000.0);
         let before = cadence.interval(now);
-        cadence.on_write(
+        cadence.on_control(
             &RtcpSessionControl::Bandwidth(RtcpBandwidth {
                 session: None,
                 rs: Some(8_000),
                 rr: Some(24_000),
             })
-            .into_packet(now),
+            .into_control(now),
         );
         let after = cadence.interval(now);
         assert!(after < before.mul_f64(0.5), "{before:?} -> {after:?}");
@@ -619,7 +627,7 @@ mod tests {
         let mut cadence = received_media(Duration::from_millis(100), true)
             .with_limits(0.025, Duration::from_millis(500));
         let now = after_media(&mut cadence, 32_000.0);
-        cadence.on_write(&RtcpSessionControl::ReducedSize(true).into_packet(now));
+        cadence.on_control(&RtcpSessionControl::ReducedSize(true).into_control(now));
         assert_eq!(Duration::from_millis(500), cadence.interval(now));
         let mut default = received_media(Duration::from_millis(100), true);
         let then = after_media(&mut default, 32_000.0);
@@ -628,7 +636,7 @@ mod tests {
         let mut faster = received_media(Duration::from_millis(100), true)
             .with_limits(0.025, Duration::from_millis(500));
         let now = after_media(&mut faster, 300_000.0);
-        faster.on_write(&RtcpSessionControl::ReducedSize(true).into_packet(now));
+        faster.on_control(&RtcpSessionControl::ReducedSize(true).into_control(now));
         let interval = faster.interval(now).as_secs_f64();
         assert!((0.065..=0.08).contains(&interval), "{interval}");
     }
@@ -657,13 +665,9 @@ mod tests {
         }
     }
 
-    /// What the RTCP session and the congestion controller attach on the way up.
-    fn carrier<T: Send + Sync + 'static>(now: Instant, value: T) -> TaggedPacket {
-        TaggedPacket {
-            now,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(value),
-        }
+    /// What the RTCP session and the congestion controller say on the way up.
+    fn control(now: Instant, value: impl Into<Control>) -> ControlMsg {
+        ControlMsg::new(now, value)
     }
 
     /// draft-ietf-rmcat-gcc-02 section 3: "once per received video frame". A session of one
@@ -714,24 +718,24 @@ mod tests {
         let now = Instant::now();
         let mut cadence = per_frame();
         cadence.bind_remote(&stream(1, "audio/opus"));
-        let share = |bits_per_second: f64| carrier(now, RtcpBandwidthShare { bits_per_second });
+        let share = |bits_per_second: f64| control(now, RtcpBandwidthShare { bits_per_second });
         // 96 octets every 30 ms are 25.6 kbit/s: a share of 100 kbit/s holds them.
-        cadence.on_packet(&share(100_000.0));
+        cadence.on_control(&share(100_000.0));
         assert_eq!(PER_FRAME_INTERVAL, cadence.interval(now));
         // 15.36 kbit/s hold one every 50 ms.
-        cadence.on_packet(&share(15_360.0));
+        cadence.on_control(&share(15_360.0));
         assert_eq!(Duration::from_millis(50), cadence.interval(now));
         // 3.8 kbit/s (an audio call's) would hold one every 202 ms: 100 ms, the draft's most.
-        cadence.on_packet(&share(3_800.0));
+        cadence.on_control(&share(3_800.0));
         assert_eq!(PER_FRAME_MAX_INTERVAL, cadence.interval(now));
-        cadence.on_packet(&share(0.0));
+        cadence.on_control(&share(0.0));
         assert_eq!(PER_FRAME_MAX_INTERVAL, cadence.interval(now));
 
         // One video stream: a frame that ends sooner after the last report than the share
         // holds is left to the next one.
         let mut video = per_frame();
         video.bind_remote(&stream(1, "video/VP8"));
-        video.on_packet(&share(15_360.0));
+        video.on_control(&share(15_360.0));
         video.reported(now);
         let at = |ms: u64| now + Duration::from_millis(ms);
         assert!(!video.on_packet(&packet(at(33), 1, true)));
@@ -751,13 +755,13 @@ mod tests {
             !cadence.on_packet(&packet(now, 1, true)),
             "no per-frame report"
         );
-        let estimate = |bits_per_second: f64| carrier(now, crate::SendEstimate { bits_per_second });
-        cadence.on_packet(&estimate(1_000_000.0));
+        let estimate = |bits_per_second: f64| control(now, crate::SendEstimate { bits_per_second });
+        cadence.on_control(&estimate(1_000_000.0));
         assert_eq!(MIN_ADAPTIVE_INTERVAL, cadence.interval(now));
         // 68 * 8 / (0.05 * 100 000) = 108.8 ms.
-        cadence.on_packet(&estimate(100_000.0));
+        cadence.on_control(&estimate(100_000.0));
         assert_eq!(Duration::from_micros(108_800), cadence.interval(now));
-        cadence.on_packet(&estimate(20_000.0));
+        cadence.on_control(&estimate(20_000.0));
         assert_eq!(MAX_ADAPTIVE_INTERVAL, cadence.interval(now));
         // The media received does not move it.
         let now = after_media(&mut cadence, 5_000_000.0);

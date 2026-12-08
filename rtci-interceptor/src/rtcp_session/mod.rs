@@ -151,8 +151,8 @@ pub struct RtcpBandwidth {
 
 /// What an application (or the peer connection) tells the session while it runs.
 ///
-/// It travels in the [`Extras`](crate::Extras) of an empty RTCP packet written into the chain
-/// ([`RtcpSessionControl::into_packet`]); the session takes it off the belt.
+/// It is a control message written into the chain ([`RtcpSessionControl::into_control`]); the
+/// session takes it off the control lane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RtcpSessionControl {
@@ -265,20 +265,16 @@ struct Repeat {
 }
 
 impl RtcpSessionControl {
-    /// The packet that carries this to the session when written into the chain at `now`.
-    pub fn into_packet(self, now: Instant) -> TaggedPacket {
-        TaggedPacket {
-            now,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
-        }
+    /// The control message that carries this to the session when written into the chain at `now`.
+    pub fn into_control(self, now: Instant) -> crate::ControlMsg {
+        crate::ControlMsg::new(now, self)
     }
 }
 
 /// What the session tells the rest of the chain and the peer connection.
 ///
-/// It travels application-ward in the [`Extras`](crate::Extras) of an empty RTCP packet; read it
-/// with [`AttributedPacket::custom`].
+/// It travels application-ward in a control message; read it with
+/// [`ControlMsg::get`](crate::ControlMsg::get).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RtcpSessionEvent {
@@ -326,14 +322,15 @@ pub enum RtcpSessionEvent {
 /// interval without its random variation) as this session calculates it now, for a member
 /// that sends RTP and for one that does not.
 ///
-/// The session attaches it to every RTCP packet it hands application-ward. It is what RFC
+/// The session hands it application-ward, a control message ahead of every RTCP packet it
+/// passes on. It is what RFC
 /// 8083 section 3 has a sender estimate its receiver's interval by ("Tdr ... can be estimated
 /// by executing the algorithm in Section 6.2 of \[RFC3550\] using the average RTCP packet size
 /// seen at the sender, the number of members ... and whether the receiver is sending SR or RR
 /// packets"): the RTP circuit breaker application-ward of the session reads it. Both values
 /// are computed with the session's own bandwidth, membership, average packet size and
 /// minimum interval (none under RTP/AVPF); a `T_rr_interval` is not in them. Read with
-/// [`AttributedPacket::custom`](crate::AttributedPacket::custom).
+/// [`ControlMsg::get`](crate::ControlMsg::get).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RtcpReportingInterval {
     /// Td of a member that has sent RTP lately (it reports with sender reports).
@@ -347,14 +344,14 @@ pub struct RtcpReportingInterval {
 /// give) divided equally among the members (section 6.3.1), times the number of this
 /// endpoint's SSRCs that take part (RFC 8108 section 5: each is a member).
 ///
-/// The session attaches it to every RTCP packet it hands application-ward, beside
-/// [`RtcpReportingInterval`]. The congestion control feedback generators read it: with
+/// The session hands it application-ward, a control message ahead of every RTCP packet it
+/// passes on, beside [`RtcpReportingInterval`]. The congestion control feedback generators read it: with
 /// [`CongestionFeedbackCadence::PerFrame`](crate::CongestionFeedbackCadence) their interval
 /// grows towards 100 ms where this share does not hold a feedback packet per interval (RFC
 /// 4585 section 3.2: feedback is "subject to the RTCP bandwidth constraints";
 /// draft-ietf-rmcat-gcc-02 section 3: "If the feedback overhead needs to be limited this
 /// interval can be increased to 100 ms"). Read with
-/// [`AttributedPacket::custom`](crate::AttributedPacket::custom).
+/// [`ControlMsg::get`](crate::ControlMsg::get).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RtcpBandwidthShare {
     /// The share, bits per second.
@@ -785,7 +782,7 @@ impl RtcpSessionBuilder {
             said_bye: BTreeMap::new(),
             identifiers: BTreeMap::new(),
             bye: None,
-            read_queue: VecDeque::new(),
+            read_queue: crate::control::Outbox::new(),
             write_queue: VecDeque::new(),
         }
     }
@@ -1118,7 +1115,8 @@ pub struct RtcpSessionInterceptor {
     said_bye: BTreeMap<u32, Instant>,
     bye: Option<ByeBackoff>,
 
-    read_queue: VecDeque<TaggedPacket>,
+    /// Packets and the session's events, in order.
+    read_queue: crate::control::Outbox,
     write_queue: VecDeque<TaggedPacket>,
 }
 
@@ -1297,11 +1295,8 @@ impl RtcpSessionInterceptor {
     }
 
     fn emit(&mut self, now: Instant, event: RtcpSessionEvent) {
-        self.read_queue.push_back(TaggedPacket {
-            now,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(event),
-        });
+        self.read_queue
+            .push_control(crate::ControlMsg::new(now, event));
     }
 
     fn send(&mut self, now: Instant, packets: Vec<Box<dyn rtcp::Packet>>) {
@@ -3522,7 +3517,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
     type Error = Error;
     type Time = Instant;
 
-    fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         let now = msg.now;
         self.sync(now);
         let pass = match &msg.message.packet {
@@ -3537,16 +3532,18 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
             && matches!(&msg.message.packet, Packet::Rtcp(packets) if !packets.is_empty())
         {
             // What this session calculates as the reporting interval, for the circuit breaker
-            // application-ward (RFC 8083 section 3, Tdr).
+            // application-ward (RFC 8083 section 3, Tdr), ahead of the packet it reads it with.
             let interval = self.reporting_interval(now);
-            msg.message.add_custom(interval);
+            self.read_queue
+                .push_control(crate::ControlMsg::new(now, interval));
             // And what the RTCP bandwidth gives this endpoint, for the congestion control
             // feedback generators' cadence.
             let share = self.bandwidth_share(now);
-            msg.message.add_custom(share);
+            self.read_queue
+                .push_control(crate::ControlMsg::new(now, share));
         }
         if pass {
-            crate::enqueue(&mut self.read_queue, msg);
+            self.read_queue.push_back(msg);
         }
         Ok(())
     }
@@ -3555,28 +3552,8 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
         self.read_queue.pop_front()
     }
 
-    fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
+    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         let now = msg.now;
-
-        // The NACK horizon on its way down from the generator: what it passed is of no use
-        // any more, in a NACK held here as well. (The carrier goes on as any other.)
-        if let Some(NackControl::Horizon {
-            media_ssrc,
-            oldest_useful: Some(oldest_useful),
-        }) = msg.message.custom::<NackControl>().copied()
-        {
-            self.forget_nacks_behind(media_ssrc, oldest_useful);
-        }
-
-        if let Some(control) = msg.message.custom::<RtcpSessionControl>().cloned() {
-            self.control(now, &control);
-            msg.message.meta.extras.remove::<RtcpSessionControl>();
-            if msg.message.meta.is_empty()
-                && matches!(&msg.message.packet, Packet::Rtcp(packets) if packets.is_empty())
-            {
-                return Ok(());
-            }
-        }
         if self.left || !self.may_join() {
             // After the BYE nothing more is said (RFC 3550 6.1: BYE is the last packet), and
             // before the session joins there is no RTP session to say it in.
@@ -3606,10 +3583,6 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
                     // A repair SSRC joins with its first packet.
                     self.sync(now);
                 }
-                crate::enqueue(&mut self.write_queue, msg);
-            }
-            // An attribute carrier (see `Packet::Rtcp`): not the session's.
-            Packet::Rtcp(ref packets) if packets.is_empty() => {
                 crate::enqueue(&mut self.write_queue, msg);
             }
             Packet::Rtcp(packets) => {
@@ -3672,6 +3645,47 @@ impl Interceptor for RtcpSessionInterceptor {
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true
+    }
+
+    /// Write leg: a setting for the session ([`RtcpSessionControl`]) is taken here, and the
+    /// NACK horizon on its way down from the generator drops what it passed from a NACK held
+    /// here as well; another message goes on while the session is joined. Read leg: the
+    /// message goes on.
+    fn handle_control(
+        &mut self,
+        leg: crate::Leg,
+        msg: crate::ControlMsg,
+    ) -> Option<crate::ControlMsg> {
+        let now = msg.now;
+        if leg == crate::Leg::Read {
+            self.sync(now);
+            return Some(msg);
+        }
+        if let crate::Control::Nack(NackControl::Horizon {
+            media_ssrc,
+            oldest_useful: Some(oldest_useful),
+        }) = msg.body
+        {
+            self.forget_nacks_behind(media_ssrc, oldest_useful);
+        }
+        if let crate::Control::RtcpSession(control) = &msg.body {
+            self.control(now, control);
+            return None;
+        }
+        if self.left || !self.may_join() {
+            // After the BYE nothing more is said (RFC 3550 6.1), and before the session joins
+            // there is no RTP session to say it in.
+            return None;
+        }
+        self.sync(now);
+        Some(msg)
+    }
+
+    fn poll_control(&mut self, leg: crate::Leg) -> Option<crate::ControlMsg> {
+        match leg {
+            crate::Leg::Read => self.read_queue.pop_control(),
+            crate::Leg::Write => None,
+        }
     }
 
     /// A stream this endpoint sends: its SSRC reports from now on, and its RTX and FEC SSRCs
@@ -3844,12 +3858,12 @@ mod tests {
 
     /// RFC 8083 section 3 has a sender estimate its receiver's reporting interval "by
     /// executing the algorithm in Section 6.2 of \[RFC3550\]". The session executes it and
-    /// attaches what it gives to the RTCP it hands application-ward: Td for a member that
+    /// hands what it gives application-ward ahead of the RTCP it reads: Td for a member that
     /// sends and for one that does not, from the session's bandwidth, members and average
     /// packet size, with the profile's minimum (five seconds under RTP/AVP, none under
     /// RTP/AVPF).
     #[test]
-    fn the_calculated_reporting_interval_rides_on_the_rtcp_handed_application_ward() {
+    fn the_calculated_reporting_interval_goes_with_the_rtcp_handed_application_ward() {
         let now = Instant::now();
         let read = |profile: RtcpProfile| {
             let mut session = RtcpSessionBuilder::new()
@@ -3868,14 +3882,25 @@ mod tests {
                     message: AttributedPacket::new(Packet::Rtcp(vec![rr(7)])),
                 })
                 .unwrap();
-            // What the session says of itself application-ward comes first; then the packet.
-            let packet = std::iter::from_fn(|| session.poll_read())
-                .find(|packet| matches!(&packet.message.packet, Packet::Rtcp(p) if !p.is_empty()))
-                .expect("the packet is passed on");
-            let interval = *packet
-                .message
-                .custom::<RtcpReportingInterval>()
-                .expect("the calculated interval rides on it");
+            // What the session says of itself application-ward comes first: the interval,
+            // ahead of the packet it is read with; then the packet.
+            let mut interval = None;
+            let mut passed = false;
+            loop {
+                if let Some(packet) = session.poll_read() {
+                    passed |= matches!(&packet.message.packet, Packet::Rtcp(p) if !p.is_empty());
+                    continue;
+                }
+                let Some(msg) = session.poll_control(crate::Leg::Read) else {
+                    break;
+                };
+                if let Some(calculated) = msg.get::<RtcpReportingInterval>() {
+                    assert!(!passed, "the interval goes ahead of the packet");
+                    interval = Some(*calculated);
+                }
+            }
+            assert!(passed, "the packet is passed on");
+            let interval = interval.expect("the calculated interval goes with it");
             // The remote reporter is a member now; nobody has sent RTP.
             let input = session.interval_input(now, false, false, 0, false);
             (interval, input)

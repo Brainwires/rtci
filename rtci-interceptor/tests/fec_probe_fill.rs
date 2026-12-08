@@ -16,7 +16,7 @@
 use bytes::Bytes;
 use rtci_interceptor::{
     AttributedPacket, FecSessionStream, FlexFec03SendBuilder, FlexFecHeader, FlexFecSendBuilder,
-    Interceptor, NackResponderBuilder, PROBE_MIN_PACKETS, Packet, ProbeFill, ProbeRequest,
+    Interceptor, Leg, NackResponderBuilder, PROBE_MIN_PACKETS, Packet, ProbeFill, ProbeRequest,
     RTCPFeedback, RedPlacement, Registry, Slot, StreamInfo, TaggedPacket, UlpfecSendBuilder,
 };
 use sansio::Protocol;
@@ -107,14 +107,14 @@ fn probe(chain: &mut impl Interceptor, at: Instant, paced: bool) -> (usize, usiz
         bits_per_second: 1_000_000.0,
         octets: 6000,
     }
-    .into_packet(at);
+    .into_control(at);
     if paced {
-        request.message.add_custom(ProbeFill {
+        request.add(ProbeFill {
             cluster: 1,
             octets: 6000,
         });
     }
-    chain.handle_read(request).unwrap();
+    chain.handle_control(Leg::Read, request);
     while chain.poll_read().is_some() {}
     let (mut fec, mut padding, mut protected) = (0, 0, BTreeSet::new());
     while let Some(out) = chain.poll_write() {
@@ -178,8 +178,8 @@ fn without_a_pacer_the_cluster_is_filled_with_fec_marked_as_its_probe() {
         bits_per_second: 1_000_000.0,
         octets: 6000,
     }
-    .into_packet(epoch + Duration::from_millis(100));
-    chain.handle_read(request).unwrap();
+    .into_control(epoch + Duration::from_millis(100));
+    chain.handle_control(Leg::Read, request);
     while chain.poll_read().is_some() {}
     let (mut fec, mut marked, mut padding) = (0, 0, 0);
     while let Some(out) = chain.poll_write() {
@@ -306,9 +306,9 @@ fn paced_probe(chain: &mut impl Interceptor, at: Instant, octets: usize) -> Clus
         bits_per_second: 3_000_000.0,
         octets,
     }
-    .into_packet(at);
-    request.message.add_custom(ProbeFill { cluster: 7, octets });
-    chain.handle_read(request).unwrap();
+    .into_control(at);
+    request.add(ProbeFill { cluster: 7, octets });
+    chain.handle_control(Leg::Read, request);
     while chain.poll_read().is_some() {}
     let mut cluster = Cluster::default();
     while let Some(out) = chain.poll_write() {
@@ -444,12 +444,12 @@ fn ulpfec_probe(chain: &mut impl Interceptor, at: Instant) -> (usize, usize, Vec
         bits_per_second: 1_000_000.0,
         octets: 6000,
     }
-    .into_packet(at);
-    request.message.add_custom(ProbeFill {
+    .into_control(at);
+    request.add(ProbeFill {
         cluster: 1,
         octets: 6000,
     });
-    chain.handle_read(request).unwrap();
+    chain.handle_control(Leg::Read, request);
     while chain.poll_read().is_some() {}
     let (mut stream_fec, mut padding, mut red_fec) = (0, 0, Vec::new());
     while let Some(out) = chain.poll_write() {

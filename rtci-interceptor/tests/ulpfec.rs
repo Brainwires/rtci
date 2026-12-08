@@ -110,40 +110,47 @@ fn receive(
     wire: &[rtp::Packet],
 ) -> Vec<AttributedPacket> {
     receive_with_reports(chain, now, wire)
+        .0
         .into_iter()
         .filter(|message| matches!(message.packet, Packet::Rtp(_)))
         .collect()
 }
 
-/// [`receive`], the carriers of [`UlpfecReceiveStats`] included.
+/// What a receive chain passed on: the packets, and the [`UlpfecReceiveStats`] it handed out.
+type Received = (Vec<AttributedPacket>, Vec<UlpfecReceiveStats>);
+
+/// [`receive`], the [`UlpfecReceiveStats`] the chain handed out (control messages) included.
 fn receive_with_reports(
     chain: &mut impl Interceptor,
     now: Instant,
     wire: &[rtp::Packet],
-) -> Vec<AttributedPacket> {
+) -> Received {
     let mut delivered = Vec::new();
+    let mut reports = Vec::new();
+    let mut events = |chain: &mut dyn FnMut() -> Option<rtci_interceptor::ChainEvent>| {
+        while let Some(event) = chain() {
+            if let Some(report) = event.control().get::<UlpfecReceiveStats>() {
+                reports.push(*report);
+            }
+        }
+    };
     for packet in wire {
         chain.handle_read(tagged(now, packet.clone())).unwrap();
         while let Some(out) = chain.poll_read() {
             delivered.push(out.message);
         }
+        events(&mut || chain.poll_chain_event());
     }
-    delivered
+    (delivered, reports)
 }
 
 /// The last [`UlpfecReceiveStats`] a receive chain passed on.
-fn last_report(delivered: &[AttributedPacket]) -> UlpfecReceiveStats {
-    let reports: Vec<UlpfecReceiveStats> = delivered
-        .iter()
-        .filter_map(|message| message.custom::<UlpfecReceiveStats>().copied())
-        .collect();
+fn last_report((delivered, reports): &Received) -> UlpfecReceiveStats {
     for message in delivered {
-        if message.custom::<UlpfecReceiveStats>().is_some() {
-            assert!(
-                matches!(&message.packet, Packet::Rtcp(packets) if packets.is_empty()),
-                "a report travels on an empty carrier, never on media"
-            );
-        }
+        assert!(
+            message.custom::<UlpfecReceiveStats>().is_none(),
+            "a report is a control message, never on media"
+        );
     }
     *reports.last().expect("the receiver reported its FEC")
 }

@@ -249,9 +249,10 @@ fn requests_for_a_lost_packet_with(options: DefaultInterceptorOptions) -> usize 
     let start = Instant::now();
     // The default RTCP session sends nothing until it is told to join, as the peer connection
     // does when the transport has its keys.
-    let mut join = RtcpSessionControl::Start.into_packet(start);
-    join.message.meta.set_session(Some(0));
-    chain.handle_write(join).expect("join");
+    let join = RtcpSessionControl::Start
+        .into_control(start)
+        .with_session(Some(0));
+    chain.handle_control(rtci::interceptor::Leg::Write, join);
 
     let mut now = start;
     let mut requests = 0usize;

@@ -148,8 +148,9 @@ fn requests(
             }
         }
         while chain.poll_write().is_some() {}
-        while let Some(read) = chain.poll_read() {
-            if let Some(request) = read.message.custom::<ProbeRequest>() {
+        while chain.poll_read().is_some() {}
+        while let Some(read) = chain.poll_chain_event() {
+            if let Some(request) = read.control().get::<ProbeRequest>() {
                 seen.push((elapsed, request.bits_per_second));
             }
         }

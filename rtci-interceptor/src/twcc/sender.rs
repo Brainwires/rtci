@@ -4,10 +4,9 @@ use super::{flow_ssrcs, stream_supports_twcc};
 use crate::Interceptor;
 use crate::cc::feedback::{CongestionFeedbackFormat, negotiated_congestion_feedback};
 use crate::stream_info::StreamInfo;
-use crate::{AttributedPacket, Packet, PacketFlags, TaggedPacket};
+use crate::{Packet, PacketFlags, TaggedPacket};
 use rtcp::transport_feedbacks::transport_layer_cc::TransportLayerCc;
 use sansio::Protocol;
-use shared::TransportContext;
 use shared::error::Error;
 use shared::marshal::Marshal;
 use std::collections::VecDeque;
@@ -107,11 +106,11 @@ pub struct ReportedRetransmission {
 }
 
 /// What transport-wide feedback reported on the retransmissions this interceptor numbered,
-/// since the last notice. The TWCC sender sends it application-ward on an empty RTCP carrier
+/// since the last notice. The TWCC sender sends it application-ward in a control message
 /// when a feedback packet reports on one; the NACK responder does not repair again a packet
 /// whose repair arrived, and answers at once a request for one whose repair was lost. Probe
 /// padding (no payload) is not reported. Read with
-/// [`AttributedPacket::custom`](crate::AttributedPacket::custom).
+/// [`ControlMsg::get`](crate::ControlMsg::get).
 ///
 /// A transport-wide number is a retransmission's only until it is handed out again
 /// (65536 packets later), until the numbering is half a cycle past it, and for
@@ -158,8 +157,9 @@ pub struct TwccSenderInterceptor {
     /// Transport-wide sequence number counter, shared across all streams.
     next_sequence_number: u16,
     streams: BTreeMap<u32, LocalStream>,
-    /// Inbound packets ready for the next interceptor.
-    read_queue: VecDeque<TaggedPacket>,
+    /// Inbound packets ready for the next interceptor, each followed by the
+    /// [`RetransmissionsReported`] it produced.
+    read_queue: crate::control::Outbox,
     /// Outbound packets ready for the next interceptor: what passed through, plus
     /// anything this one generated.
     write_queue: VecDeque<TaggedPacket>,
@@ -225,7 +225,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
     type Time = Instant;
 
     /// Transport-wide feedback passes on to the congestion controller's readers as it is; what
-    /// it reports on the retransmissions numbered here follows it on a carrier of its own
+    /// it reports on the retransmissions numbered here follows it in a control message
     /// ([`RetransmissionsReported`]).
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         let now = msg.now;
@@ -252,7 +252,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
                 }
             }
         }
-        crate::enqueue(&mut self.read_queue, msg);
+        self.read_queue.push_back(msg);
         if !report.received.is_empty() || !report.lost.is_empty() {
             let retransmissions = &self.retransmissions;
             self.retransmission_order.retain(|(number, sent)| {
@@ -260,11 +260,8 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
                     .get(number)
                     .is_some_and(|entry| entry.sent == *sent)
             });
-            self.read_queue.push_back(TaggedPacket {
-                now,
-                transport: TransportContext::default(),
-                message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(report),
-            });
+            self.read_queue
+                .push_control(crate::ControlMsg::new(now, report));
         }
         Ok(())
     }
@@ -418,6 +415,13 @@ impl Interceptor for TwccSenderInterceptor {
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
 
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+
+    fn poll_control(&mut self, leg: crate::Leg) -> Option<crate::ControlMsg> {
+        match leg {
+            crate::Leg::Read => self.read_queue.pop_control(),
+            crate::Leg::Write => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -626,8 +630,14 @@ mod tests {
     ) -> Vec<RetransmissionsReported> {
         sender.handle_read(feedback).unwrap();
         let mut reports = Vec::new();
-        while let Some(read) = sender.poll_read() {
-            if let Some(report) = read.message.custom::<RetransmissionsReported>() {
+        loop {
+            if sender.poll_read().is_some() {
+                continue;
+            }
+            let Some(msg) = sender.poll_control(crate::Leg::Read) else {
+                break;
+            };
+            if let Some(report) = msg.get::<RetransmissionsReported>() {
                 reports.push(report.clone());
             }
         }

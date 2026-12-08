@@ -10,11 +10,14 @@
 //!
 //! One media packet here is 1500 octets on the wire: 12 000 bits.
 
+mod alone;
+use alone::Alone;
+
 use bytes::Bytes;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, LocalKeyFrameRequest, NackResponderBuilder, PacerBacklog,
-    PacerBuilder, PacerDiscard, PacerFlush, PacerPause, Packet, PacketFlags, RTCPFeedback,
-    RetransmissionsLeft, StreamInfo, TaggedPacket, TargetBitrateChanged,
+    AttributedPacket, ControlMsg, Interceptor, Leg, LocalKeyFrameRequest, NackResponderBuilder,
+    PacerBacklog, PacerBuilder, PacerDiscard, PacerFlush, PacerPause, Packet, PacketFlags,
+    RTCPFeedback, RetransmissionsLeft, StreamInfo, TaggedPacket, TargetBitrateChanged,
 };
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
@@ -88,22 +91,19 @@ fn retransmission(now: Instant, sequence_number: u16, repaired: u16) -> TaggedPa
 }
 
 /// The congestion controller's target, as it reaches the pacer on the read leg.
-fn target(now: Instant, bits_per_second: f64) -> TaggedPacket {
-    TaggedPacket {
-        now,
-        transport: TransportContext::default(),
-        message: AttributedPacket::new(Packet::Rtcp(vec![]))
-            .with_custom(TargetBitrateChanged { bits_per_second }),
-    }
+fn target(now: Instant, bits_per_second: f64) -> ControlMsg {
+    ControlMsg::new(now, TargetBitrateChanged { bits_per_second })
 }
 
+/// The pacer, driven alone as a chain drives it (the targets it hands on are kept for
+/// `poll_control` beside the notices it makes).
 fn pacer(backlog: PacerBacklog) -> impl Interceptor {
     let mut pacer = PacerBuilder::new()
         .with_target_bitrate(HIGH)
         .with_backlog(backlog)
         .build();
     pacer.bind_local_stream(&stream_info());
-    pacer
+    Alone::new(pacer)
 }
 
 /// What the pacer handed application-ward.
@@ -124,27 +124,33 @@ struct Reads {
 }
 
 fn reads(chain: &mut impl Interceptor, into: &mut Reads) {
-    while let Some(read) = chain.poll_read() {
-        for TargetBitrateChanged { bits_per_second } in
-            read.message.meta.extras.all::<TargetBitrateChanged>()
-        {
-            into.targets.push((
-                *bits_per_second,
-                read.message
-                    .custom::<PacerPause>()
-                    .map(|pause| pause.target_bits_per_second),
-            ));
+    loop {
+        // Control messages and packets in turn, as a chain takes them.
+        if let Some(read) = chain.poll_control(Leg::Read) {
+            if let Some(TargetBitrateChanged { bits_per_second }) =
+                read.get::<TargetBitrateChanged>()
+            {
+                into.targets.push((
+                    *bits_per_second,
+                    read.get::<PacerPause>()
+                        .map(|pause| pause.target_bits_per_second),
+                ));
+            }
+            if let Some(discard) = read.get::<PacerDiscard>() {
+                into.discards
+                    .push((discard.ssrc, discard.sequence_numbers.clone()));
+            }
+            if let Some(flush) = read.get::<PacerFlush>() {
+                into.flushes.push(flush.ssrcs.clone());
+            }
+            if let Some(left) = read.get::<RetransmissionsLeft>() {
+                into.dropped.extend(left.dropped.iter().copied());
+            }
+            continue;
         }
-        if let Some(discard) = read.message.custom::<PacerDiscard>() {
-            into.discards
-                .push((discard.ssrc, discard.sequence_numbers.clone()));
-        }
-        if let Some(flush) = read.message.custom::<PacerFlush>() {
-            into.flushes.push(flush.ssrcs.clone());
-        }
-        if let Some(left) = read.message.custom::<RetransmissionsLeft>() {
-            into.dropped.extend(left.dropped.iter().copied());
-        }
+        let Some(read) = chain.poll_read() else {
+            break;
+        };
         if read.message.has_flags(PacketFlags::DELIVER_TO_APPLICATION)
             && let Packet::Rtcp(packets) = &read.message.packet
         {
@@ -197,7 +203,7 @@ fn run_until(chain: &mut impl Interceptor, until: Instant) -> (Vec<u16>, Vec<u16
 /// Forty packets (ten frames) written at 1.2 Mbit/s and two retransmissions. Returns the
 /// sequence numbers of the video still queued once what the budget allowed has left.
 fn backlog_at_the_high_rate(chain: &mut impl Interceptor, epoch: Instant) -> Vec<u16> {
-    chain.handle_read(target(epoch, HIGH)).unwrap();
+    chain.handle_control(Leg::Read, target(epoch, HIGH));
     for sequence_number in 0..40u16 {
         chain
             .handle_write(media(
@@ -229,7 +235,7 @@ fn a_collapse_of_the_target_flushes_the_queue_and_asks_for_a_key_frame() {
     assert!(seen.flushes.is_empty() && seen.discards.is_empty());
 
     let fall = epoch + ms(10);
-    chain.handle_read(target(fall, LOW)).unwrap();
+    chain.handle_control(Leg::Read, target(fall, LOW));
     chain.handle_timeout(fall).unwrap();
     let mut seen = Reads::default();
     reads(&mut chain, &mut seen);
@@ -295,7 +301,7 @@ fn the_key_frame_that_answers_a_flush_is_delivered_not_flushed() {
     let mut chain = pacer(PacerBacklog::Flush);
     backlog_at_the_high_rate(&mut chain, epoch);
     let fall = epoch + ms(10);
-    chain.handle_read(target(fall, LOW)).unwrap();
+    chain.handle_control(Leg::Read, target(fall, LOW));
     chain.handle_timeout(fall).unwrap();
     let mut flushed = Reads::default();
     reads(&mut chain, &mut flushed);
@@ -331,14 +337,14 @@ fn a_long_queue_without_a_collapse_is_paused_not_flushed() {
     for fallen in [HIGH, 0.7 * HIGH] {
         let epoch = Instant::now();
         let mut chain = pacer(PacerBacklog::Flush);
-        chain.handle_read(target(epoch, HIGH)).unwrap();
+        chain.handle_control(Leg::Read, target(epoch, HIGH));
         // 0.9 s of the high target: under the pause mark there.
         for sequence_number in 0..90u16 {
             chain
                 .handle_write(media(epoch, sequence_number, u32::from(sequence_number)))
                 .unwrap();
         }
-        chain.handle_read(target(epoch + ms(1), fallen)).unwrap();
+        chain.handle_control(Leg::Read, target(epoch + ms(1), fallen));
         // More of it, past a second of either target.
         for sequence_number in 90..130u16 {
             chain
@@ -372,7 +378,7 @@ fn a_long_queue_without_a_collapse_is_paused_not_flushed() {
 fn a_target_that_halves_during_a_pause_flushes_the_queue_and_ends_the_pause() {
     let epoch = Instant::now();
     let mut chain = pacer(PacerBacklog::Flush);
-    chain.handle_read(target(epoch, HIGH)).unwrap();
+    chain.handle_control(Leg::Read, target(epoch, HIGH));
     for sequence_number in 0..90u16 {
         chain
             .handle_write(media(epoch, sequence_number, u32::from(sequence_number)))
@@ -380,17 +386,13 @@ fn a_target_that_halves_during_a_pause_flushes_the_queue_and_ends_the_pause() {
     }
     let (left, _) = run_until(&mut chain, epoch);
     reads(&mut chain, &mut Reads::default());
-    chain
-        .handle_read(target(epoch + ms(1), 0.7 * HIGH))
-        .unwrap();
+    chain.handle_control(Leg::Read, target(epoch + ms(1), 0.7 * HIGH));
     let mut seen = Reads::default();
     reads(&mut chain, &mut seen);
     assert_eq!(vec![(0.0, Some(0.7 * HIGH))], seen.targets, "paused");
     assert!(seen.flushes.is_empty() && seen.discards.is_empty());
 
-    chain
-        .handle_read(target(epoch + ms(2), 0.4 * HIGH))
-        .unwrap();
+    chain.handle_control(Leg::Read, target(epoch + ms(2), 0.4 * HIGH));
     let mut seen = Reads::default();
     reads(&mut chain, &mut seen);
     assert_eq!(vec![vec![VIDEO]], seen.flushes, "{seen:?}");
@@ -456,7 +458,7 @@ fn a_flush_leaves_the_audio_stream_alone() {
     chain.handle_write(voice(epoch + ms(5), 1)).unwrap();
     assert_eq!(vec![1], audio_left(&mut chain), "behind a video backlog");
     let fall = epoch + ms(10);
-    chain.handle_read(target(fall, LOW)).unwrap();
+    chain.handle_control(Leg::Read, target(fall, LOW));
     chain.handle_timeout(fall).unwrap();
     let mut seen = Reads::default();
     reads(&mut chain, &mut seen);
@@ -495,7 +497,7 @@ fn every_request_of_a_flush_says_it_is_the_flushs() {
     backlog_at_the_high_rate(&mut chain, epoch);
     reads(&mut chain, &mut Reads::default());
     let fall = epoch + ms(10);
-    chain.handle_read(target(fall, LOW)).unwrap();
+    chain.handle_control(Leg::Read, target(fall, LOW));
     chain.handle_timeout(fall).unwrap();
     let mut seen = Reads::default();
     reads(&mut chain, &mut seen);
@@ -539,8 +541,8 @@ fn ten_repairs(chain: &mut impl Interceptor, at: Instant) -> (Reads, Vec<u16>) {
 fn repairs_queued_within_the_queue_time_bound_of_a_collapse_are_flushed() {
     let epoch = Instant::now();
     let mut chain = pacer(PacerBacklog::Flush);
-    chain.handle_read(target(epoch, HIGH)).unwrap();
-    chain.handle_read(target(epoch + ms(10), LOW)).unwrap();
+    chain.handle_control(Leg::Read, target(epoch, HIGH));
+    chain.handle_control(Leg::Read, target(epoch + ms(10), LOW));
     let mut seen = Reads::default();
     reads(&mut chain, &mut seen);
     assert!(
@@ -566,8 +568,8 @@ fn repairs_queued_within_the_queue_time_bound_of_a_collapse_are_flushed() {
 fn repairs_queued_later_than_the_queue_time_bound_after_a_fall_are_paused_and_delivered() {
     let epoch = Instant::now();
     let mut chain = pacer(PacerBacklog::Flush);
-    chain.handle_read(target(epoch, HIGH)).unwrap();
-    chain.handle_read(target(epoch + ms(10), LOW)).unwrap();
+    chain.handle_control(Leg::Read, target(epoch, HIGH));
+    chain.handle_control(Leg::Read, target(epoch + ms(10), LOW));
     reads(&mut chain, &mut Reads::default());
     let (seen, rtx) = ten_repairs(&mut chain, epoch + ms(2_100));
     assert!(
@@ -590,7 +592,7 @@ fn with_keep_a_collapse_pauses_the_source_and_delivers_the_queue() {
     let queued = backlog_at_the_high_rate(&mut chain, epoch);
     reads(&mut chain, &mut Reads::default());
     let fall = epoch + ms(10);
-    chain.handle_read(target(fall, LOW)).unwrap();
+    chain.handle_control(Leg::Read, target(fall, LOW));
     chain.handle_timeout(fall).unwrap();
     let mut seen = Reads::default();
     reads(&mut chain, &mut seen);
@@ -662,14 +664,10 @@ fn after_a_flush_the_responder_repairs_only_what_was_written_since() {
     assert_eq!(vec![2], repaired(&mut responder, first));
 
     let flush = epoch + ms(200);
-    responder
-        .handle_read(TaggedPacket {
-            now: flush,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with_custom(PacerFlush { ssrcs: vec![VIDEO] }),
-        })
-        .unwrap();
+    responder.handle_control(
+        Leg::Read,
+        ControlMsg::new(flush, PacerFlush { ssrcs: vec![VIDEO] }),
+    );
     while responder.poll_read().is_some() {}
     responder.handle_write(media(flush, 6, 2)).unwrap();
     while responder.poll_write().is_some() {}

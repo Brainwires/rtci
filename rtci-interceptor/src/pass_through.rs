@@ -2,13 +2,14 @@
 
 use crate::Interceptor;
 use crate::TaggedPacket;
+use crate::control::{ControlMsg, Leg, Outbox};
 use crate::stream_info::StreamInfo;
 use sansio::Protocol;
 use shared::error::Error;
-use std::collections::VecDeque;
 use std::time::Instant;
 
-/// Hands every packet on unchanged, in both directions: the inner end of a nested interceptor
+/// Hands every packet and control message on unchanged, in both directions, in the order it
+/// was given them: the inner end of a nested interceptor
 /// (one written with the [`Interceptor`](derive@crate::Interceptor) derive, such as
 /// [`GccInterceptor`](crate::GccInterceptor)) placed in a [`Registry`](crate::Registry) slot.
 ///
@@ -41,8 +42,8 @@ use std::time::Instant;
 /// ```
 #[derive(Default)]
 pub struct PassThroughInterceptor {
-    read_queue: VecDeque<TaggedPacket>,
-    write_queue: VecDeque<TaggedPacket>,
+    read_queue: Outbox,
+    write_queue: Outbox,
 }
 
 impl PassThroughInterceptor {
@@ -60,7 +61,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PassThroughInterceptor {
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        crate::enqueue(&mut self.read_queue, msg);
+        self.read_queue.push_back(msg);
         Ok(())
     }
 
@@ -69,7 +70,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PassThroughInterceptor {
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        crate::enqueue(&mut self.write_queue, msg);
+        self.write_queue.push_back(msg);
         Ok(())
     }
 
@@ -88,4 +89,21 @@ impl Interceptor for PassThroughInterceptor {
     fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+
+    /// Queued behind the packets it was given before, so that the interceptor wrapped around
+    /// it (which hands it what passed through itself) keeps them in order.
+    fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
+        match leg {
+            Leg::Read => self.read_queue.push_control(msg),
+            Leg::Write => self.write_queue.push_control(msg),
+        }
+        None
+    }
+
+    fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
+        match leg {
+            Leg::Read => self.read_queue.pop_control(),
+            Leg::Write => self.write_queue.pop_control(),
+        }
+    }
 }

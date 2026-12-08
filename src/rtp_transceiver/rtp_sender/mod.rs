@@ -437,7 +437,7 @@ impl RTCRtpSender<'_> {
                 };
                 self.peer_connection
                     .interceptor
-                    .handle_write(control.into_packet(now))?;
+                    .handle_control(interceptor::Leg::Write, control.into_control(now));
             }
         }
         // The encodings' priority, maxBitrate or active flag may have changed: the target is

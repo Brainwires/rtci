@@ -343,8 +343,9 @@ impl UlpfecSendBuilder {
             streams: BTreeMap::new(),
             sequence_offsets: BTreeMap::new(),
             wire: None,
-            read_queue: VecDeque::new(),
-            write_queue: VecDeque::new(),
+            read_queue: crate::control::Outbox::new(),
+            pending_target: None,
+            write_queue: crate::control::Outbox::new(),
         }
     }
 }
@@ -485,8 +486,12 @@ pub struct UlpfecSendInterceptor {
     /// Where the media packets are read from once [`wire_tap`](Self::wire_tap) was called: as
     /// they left, below everything that edits them.
     wire: Option<WireImages>,
-    read_queue: VecDeque<TaggedPacket>,
-    write_queue: VecDeque<TaggedPacket>,
+    /// Packets and control messages in the order made, per leg.
+    read_queue: crate::control::Outbox,
+    /// A target read, to be lowered with the packet right behind it
+    /// ([`Interceptor::handle_control`]).
+    pending_target: Option<crate::ControlMsg>,
+    write_queue: crate::control::Outbox,
 }
 
 impl UlpfecSendInterceptor {
@@ -604,12 +609,12 @@ impl UlpfecSendInterceptor {
     /// note what its block's FEC will need. `msg` already has its wire sequence number.
     fn pass_to_the_wire(&mut self, mut msg: TaggedPacket) {
         let Packet::Rtp(rtp_packet) = &mut msg.message.packet else {
-            crate::enqueue(&mut self.write_queue, msg);
+            self.write_queue.push_back(msg);
             return;
         };
         let ssrc = rtp_packet.header.ssrc;
         let Some(stream) = self.streams.get_mut(&ssrc) else {
-            crate::enqueue(&mut self.write_queue, msg);
+            self.write_queue.push_back(msg);
             return;
         };
         let sequence_number = rtp_packet.header.sequence_number;
@@ -694,7 +699,7 @@ impl UlpfecSendInterceptor {
             sends,
             enhancement,
         });
-        crate::enqueue(&mut self.write_queue, msg);
+        self.write_queue.push_back(msg);
     }
 
     /// With a wire tap: take the media packets that left since the last call into their blocks,
@@ -953,7 +958,7 @@ impl UlpfecSendInterceptor {
     /// Marks `msg`, a media packet of a stream whose clusters this encoder fills, with
     /// [`FecProbeFiller`](crate::cc::probe::FecProbeFiller) for the NACK responder: on the
     /// stream's first packet, then once a second.
-    fn announce_probe_filler(&mut self, msg: &mut TaggedPacket) {
+    fn announce_probe_filler(&mut self, msg: &TaggedPacket) {
         let Packet::Rtp(rtp_packet) = &msg.message.packet else {
             return;
         };
@@ -970,8 +975,11 @@ impl UlpfecSendInterceptor {
             return;
         }
         stream.announced = Some(msg.now);
-        msg.message
-            .add_custom(crate::cc::probe::FecProbeFiller { ssrc });
+        // Ahead of the packet, as when it rode on it: the responder knows before the packet.
+        self.write_queue.push_control(crate::ControlMsg::custom(
+            msg.now,
+            crate::cc::probe::FecProbeFiller { ssrc },
+        ));
     }
 
     /// Fills a probe cluster with `octets` of FEC (RFC 8854 section 8): FEC packets over the
@@ -1168,6 +1176,23 @@ fn fec_riding_along(media_ssrc: u32, blocks: &[Bytes]) -> Option<FecSent> {
     })
 }
 
+impl UlpfecSendInterceptor {
+    /// A target read and not yet lowered with a packet: lowered on its own now.
+    fn flush_pending_target(&mut self) {
+        if let Some(mut target) = self.pending_target.take() {
+            let streams = &self.streams;
+            let announced = self
+                .rate
+                .on_control(&mut target, |ssrc| streams.contains_key(&ssrc));
+            debug_assert!(
+                announced.is_none(),
+                "a target read is lowered, not announced"
+            );
+            self.read_queue.push_control(target);
+        }
+    }
+}
+
 impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;
@@ -1175,61 +1200,56 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
     type Error = Error;
     type Time = Instant;
 
-    fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         let streams = &self.streams;
-        self.rate
-            .on_read(&mut msg, |ssrc| streams.contains_key(&ssrc));
-        // A probe cluster (RFC 8854 section 8): what its media leaves to fill (the pacer's
-        // `ProbeFill`; without a pacer, the whole cluster) is filled with FEC where this
-        // stream's carriage lets FEC go alone, and what it cannot fill the NACK responder pads.
-        if self.probe_fill
-            && self.fills_any_probe()
-            && let Some(request) = msg.message.custom::<crate::ProbeRequest>().copied()
-        {
-            let paced = msg
-                .message
-                .custom::<crate::ProbeFill>()
-                .filter(|fill| fill.cluster == request.cluster)
-                .map(|fill| fill.octets.min(request.octets));
-            let fill = paced.unwrap_or(request.octets);
-            let mark = paced.is_none().then_some(request.cluster);
-            self.protect_wire_images();
-            let filled = self.fill_probe(msg.now, msg.transport, fill, mark);
-            // After the FEC packets, wire-ward: the NACK responder pads what they left.
-            self.write_queue.push_back(
-                crate::cc::probe::FecProbeFilled {
-                    cluster: request.cluster,
-                    octets: filled,
-                }
-                .into_packet(msg.now, msg.transport),
-            );
+        // A target read right ahead of this packet is lowered with it, after what the packet
+        // reports (as when the target rode on the packet).
+        let announced = match self.pending_target.take() {
+            Some(mut target) => {
+                self.rate
+                    .on_packet(&msg, |ssrc| streams.contains_key(&ssrc));
+                let announced = self
+                    .rate
+                    .on_control(&mut target, |ssrc| streams.contains_key(&ssrc));
+                self.read_queue.push_control(target);
+                announced
+            }
+            None => self.rate.on_read(&msg, |ssrc| streams.contains_key(&ssrc)),
+        };
+        let (now, session) = (msg.now, msg.message.meta.session());
+        self.read_queue.push_back(msg);
+        // The target the FEC reservation moved, behind the packet that moved it.
+        if let Some(target) = announced {
+            self.read_queue
+                .push_control(crate::ControlMsg::new(now, target).with_session(session));
         }
-        crate::enqueue(&mut self.read_queue, msg);
         Ok(())
     }
 
     fn poll_read(&mut self) -> Option<Self::Rout> {
+        self.flush_pending_target();
         self.read_queue.pop_front()
     }
 
     fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
+        self.flush_pending_target();
         // The source's rate, which stronger FEC waits on (RFC 8627 section 8).
         let streams = &self.streams;
         self.rate.on_write(&msg, |ssrc| streams.contains_key(&ssrc));
         // The NACK responder learns that this encoder fills the stream's probe clusters.
         if self.probe_fill {
-            self.announce_probe_filler(&mut msg);
+            self.announce_probe_filler(&msg);
         }
         // FEC for what has left goes ahead of what is passing now.
         self.protect_wire_images();
         let Packet::Rtp(rtp_packet) = &mut msg.message.packet else {
-            crate::enqueue(&mut self.write_queue, msg);
+            self.write_queue.push_back(msg);
             return Ok(());
         };
         let ssrc = rtp_packet.header.ssrc;
         let Some(retransmission) = self.streams.get(&ssrc).map(|stream| stream.retransmission)
         else {
-            crate::enqueue(&mut self.write_queue, msg);
+            self.write_queue.push_back(msg);
             return Ok(());
         };
         // The amount of FEC for the blocks of this stream that close from here on (the loss
@@ -1259,7 +1279,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
             if let Some(stream) = self.streams.get_mut(&ssrc) {
                 stream.last_wire_sequence = rtp_packet.header.sequence_number;
             }
-            crate::enqueue(&mut self.write_queue, msg);
+            self.write_queue.push_back(msg);
             return Ok(());
         }
         if self.wire.is_some() {
@@ -1269,7 +1289,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
 
         // A packet that cannot be protected (it does not serialise) still leaves.
         let Ok(image) = wire_image(rtp_packet) else {
-            crate::enqueue(&mut self.write_queue, msg);
+            self.write_queue.push_back(msg);
             return Ok(());
         };
 
@@ -1278,7 +1298,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
         let marker = rtp_packet.header.marker;
 
         let Some(stream) = self.streams.get_mut(&ssrc) else {
-            crate::enqueue(&mut self.write_queue, msg);
+            self.write_queue.push_back(msg);
             return Ok(());
         };
         // RFC 8854 section 8: a packet of a temporal layer above the base is not protected.
@@ -1333,7 +1353,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
             && matches!(stream.carriage, Carriage::Red { .. });
 
         // The media packet goes first; the FEC protects what has already left.
-        crate::enqueue(&mut self.write_queue, msg);
+        self.write_queue.push_back(msg);
 
         let one_level_only = self
             .streams
@@ -1416,15 +1436,18 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
     }
 
     fn poll_write(&mut self) -> Option<TaggedPacket> {
+        self.flush_pending_target();
         self.protect_wire_images();
         self.write_queue.pop_front()
     }
 
     fn handle_timeout(&mut self, _now: Instant) -> Result<(), Self::Error> {
+        self.flush_pending_target();
         Ok(())
     }
 
     fn poll_timeout(&mut self) -> Option<Self::Time> {
+        self.flush_pending_target();
         None
     }
 }
@@ -1526,4 +1549,63 @@ impl Interceptor for UlpfecSendInterceptor {
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
 
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+
+    /// Read leg: the round trip and a target, which the FEC reservation lowers, and a probe
+    /// cluster to fill with FEC.
+    fn handle_control(
+        &mut self,
+        leg: crate::Leg,
+        mut msg: crate::ControlMsg,
+    ) -> Option<crate::ControlMsg> {
+        self.flush_pending_target();
+        if leg == crate::Leg::Write {
+            return Some(msg);
+        }
+        if matches!(msg.body, crate::Control::TargetBitrate(_)) {
+            // Lowered with the packet right behind it, or on its own by what comes first.
+            self.pending_target = Some(msg);
+            return None;
+        }
+        let streams = &self.streams;
+        let announced = self
+            .rate
+            .on_control(&mut msg, |ssrc| streams.contains_key(&ssrc));
+        // A probe cluster (RFC 8854 section 8): what its media leaves to fill (the pacer's
+        // `ProbeFill`; without a pacer, the whole cluster) is filled with FEC where this
+        // stream's carriage lets FEC go alone, and what it cannot fill the NACK responder pads.
+        if self.probe_fill
+            && self.fills_any_probe()
+            && let Some(request) = msg.get::<crate::ProbeRequest>().copied()
+        {
+            let paced = msg
+                .get::<crate::ProbeFill>()
+                .filter(|fill| fill.cluster == request.cluster)
+                .map(|fill| fill.octets.min(request.octets));
+            let fill = paced.unwrap_or(request.octets);
+            let mark = paced.is_none().then_some(request.cluster);
+            self.protect_wire_images();
+            let filled = self.fill_probe(msg.now, shared::TransportContext::default(), fill, mark);
+            // After the FEC packets, wire-ward: the NACK responder pads what they left.
+            self.write_queue.push_control(
+                crate::cc::probe::FecProbeFilled {
+                    cluster: request.cluster,
+                    octets: filled,
+                }
+                .into_control(msg.now),
+            );
+        }
+        if let Some(target) = announced {
+            self.read_queue
+                .push_control(crate::ControlMsg::new(msg.now, target).with_session(msg.session));
+        }
+        Some(msg)
+    }
+
+    fn poll_control(&mut self, leg: crate::Leg) -> Option<crate::ControlMsg> {
+        self.flush_pending_target();
+        match leg {
+            crate::Leg::Read => self.read_queue.pop_control(),
+            crate::Leg::Write => self.write_queue.pop_control(),
+        }
+    }
 }

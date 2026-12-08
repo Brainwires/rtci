@@ -106,8 +106,9 @@ impl<I: Interceptor> Sender<I> {
     }
 
     fn read(&mut self, epoch: Instant, now: Instant) {
-        while let Some(read) = self.chain.poll_read() {
-            if let Some(request) = read.message.custom::<ProbeRequest>() {
+        while self.chain.poll_read().is_some() {}
+        while let Some(read) = self.chain.poll_chain_event() {
+            if let Some(request) = read.control().get::<ProbeRequest>() {
                 self.requests
                     .push((now.duration_since(epoch), request.bits_per_second));
                 self.marking = Some((request.cluster, 5));

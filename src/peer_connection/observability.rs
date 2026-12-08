@@ -370,7 +370,7 @@ mod tests {
             message(RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtcp(
                 rtcp,
             )))),
-            // The attribute carrier is no packet.
+            // An empty compound RTCP packet is no packet.
             message(RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtcp(
                 vec![],
             )))),
