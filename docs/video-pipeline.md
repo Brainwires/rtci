@@ -515,7 +515,7 @@ the documentation and/or other materials provided with the distribution"; no use
 name to endorse). For source, the crates satisfy it themselves (NOTICE travels in the
 `.crate`). For **binaries**, the obligation falls on whoever ships an application built with
 `vp8`: it must carry Google's notice from the crates' `NOTICE` with its other licence notices.
-`rtci-video` is not published and contains no code derived from section 20, so it carries no
+`rtci-video` (published from 0.6.12) contains no code derived from section 20, so it carries no
 notice of its own; its README says what an application must include.
 
 The patent text is a different matter and is **not** a condition to ship. RFC 6386 section

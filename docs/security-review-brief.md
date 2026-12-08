@@ -77,7 +77,7 @@ how rtci calls them, wraps their key objects and handles their outputs is in sco
 
 ### Out of scope
 
-- `rtci-video` (`publish = false`; codec back-ends that parse peer video, with their own risk
+- `rtci-video` (published from 0.6.12; codec back-ends that parse peer video, with their own risk
   write-up in `docs/video-pipeline.md` sections 4.7 and 4.8, lines 460-640).
 - The other example programs, the fuzz crates, benchmarks, the test environment and its peers.
 - A TURN server: rtci has none (`docs/conformance.md`, "Not implemented, on purpose").
