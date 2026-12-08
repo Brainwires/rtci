@@ -9,7 +9,6 @@ use rtcp::transport_feedbacks::transport_layer_cc::TransportLayerCc;
 use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
-use shared::marshal::Marshal;
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -174,6 +173,8 @@ pub struct TwccSenderInterceptor {
     /// remembered, oldest first, in `retransmission_order`.
     retransmissions: BTreeMap<u16, ReportedRetransmission>,
     retransmission_order: VecDeque<(u16, Instant)>,
+    /// Where each packet's number is written: no allocation per packet.
+    stamps: crate::extension_arena::ExtensionArena,
 }
 
 impl TwccSenderInterceptor {
@@ -336,13 +337,13 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
             let tcc_ext = rtp::extension::transport_cc_extension::TransportCcExtension {
                 transport_sequence: seq,
             };
-            if let Ok(ext_data) = tcc_ext.marshal() {
+            if let Ok(ext_data) = self.stamps.marshal(&tcc_ext) {
                 // The number goes on every packet of the stream, so when its negotiated ID
                 // needs the two-byte form (an ID above 14, RFC 8285 section 4.2) every packet
                 // is converted and the stream stays in one form (section 4.1.2).
                 let _ = rtp_packet
                     .header
-                    .set_extension_upgrading(stream.hdr_ext_id, ext_data.freeze());
+                    .set_extension_upgrading(stream.hdr_ext_id, ext_data);
             }
         }
         // Over the count, or the numbering now half a cycle on: the oldest go.

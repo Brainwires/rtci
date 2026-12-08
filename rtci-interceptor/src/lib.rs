@@ -233,6 +233,7 @@ pub(crate) mod adaptive_jitter_buffer;
 pub(crate) mod audio_red;
 pub(crate) mod cc;
 pub(crate) mod circuit_breaker;
+pub(crate) mod extension_arena;
 pub(crate) mod fec_layer;
 pub(crate) mod fec_sent;
 pub(crate) mod fec_session;

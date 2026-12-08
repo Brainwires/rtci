@@ -481,6 +481,8 @@ pub struct AbsSendTimeInterceptor {
     first: crate::first_transmission::FirstTransmissions<[u8; 3]>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
+    /// Where each packet's stamp is written: no allocation per packet.
+    stamps: crate::extension_arena::ExtensionArena,
 }
 
 impl AbsSendTimeInterceptor {
@@ -541,7 +543,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for AbsSendTimeInterceptor {
             };
             let _ = packet
                 .header
-                .set_extension_upgrading(id, bytes::Bytes::copy_from_slice(&stamp));
+                .set_extension_upgrading(id, self.stamps.copy(&stamp));
         }
         self.write_queue.push_back(msg);
         Ok(())
