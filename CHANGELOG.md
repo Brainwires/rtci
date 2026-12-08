@@ -179,6 +179,11 @@ merged"; the first definition of a label is the one that counts. -->
   default is now 1 s (`task::DEFAULT_STEP_WAIT`); the connection's timers, the driver's own,
   datagrams and commands wake it as before. `PeerTask::with_step_wait` sets another.
   Performance: driver-task-step-wait-1s
+- **rtci-stream-driver: no second flush between a task's rounds** (#121). Each round of the
+  `PeerTask` loop ends flushed (a step flushes last, a command is followed by a flush), and the
+  next step flushed again first: a pass of the connection's write pipeline and event sweep
+  that found nothing. The loop now skips it unless the round read messages from the connection.
+  Performance: driver-task-no-double-flush
 - **rtci-stream-driver: the connection's timers run when due** (#121). `PeerDriver::step`
   called the connection's `handle_timeout` after every wake, a pass over every timer of the
   pipeline for each datagram received. It now calls it when the connection's `poll_timeout` is

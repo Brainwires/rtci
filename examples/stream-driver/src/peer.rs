@@ -1065,6 +1065,12 @@ impl PeerDriver {
     /// As [`flush`](Self::flush).
     pub async fn step(&mut self, wait: Duration) -> Result<()> {
         self.flush()?;
+        self.step_flushed(wait).await
+    }
+
+    /// [`step`](Self::step) for a caller that flushed already and has not touched the
+    /// connection since (the task loop: every round of it ends with a flush).
+    pub(crate) async fn step_flushed(&mut self, wait: Duration) -> Result<()> {
         let now = self.runtime.now();
         let engine_deadline = self.pc.poll_timeout();
         let deadline = engine_deadline

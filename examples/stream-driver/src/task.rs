@@ -126,7 +126,7 @@ pub struct PeerEvents {
 /// (`poll_timeout`), the driver's own, datagrams and commands whatever this is; it bounds only
 /// how long a timer the connection did not report could wait. It was 20 ms, which woke every
 /// idle connection 50 times a second for nothing (issue #121: the comparison harness's idle
-/// connections took about 30 times the CPU of other stacks).
+/// connections, about 30 times the CPU of other stacks).
 pub const DEFAULT_STEP_WAIT: Duration = Duration::from_secs(1);
 
 /// Splits `driver` into its loop, its commands and its events (see the
@@ -176,9 +176,21 @@ impl PeerTask {
     /// driver is then shut down with no linger). For an application that drives it itself
     /// (`Runtime::block_on` on a thread of its own).
     pub async fn run(mut self) {
+        // Every round below ends with the driver flushed (a step flushes last, a command is
+        // followed by a flush), so a step after the first needs no flush of its own first: it
+        // would run the connection's write pipeline and event sweep once more for nothing.
+        let mut flushed = false;
         loop {
             let woke = {
-                let mut step = std::pin::pin!(self.driver.step(self.wait));
+                let wait = self.wait;
+                let driver = &mut self.driver;
+                let mut step = std::pin::pin!(async move {
+                    if flushed {
+                        driver.step_flushed(wait).await
+                    } else {
+                        driver.step(wait).await
+                    }
+                });
                 let mut command = std::pin::pin!(self.commands.recv());
                 std::future::poll_fn(|cx| {
                     // Commands first: a step is cancel-safe (what it waits for stays queued).
@@ -189,44 +201,59 @@ impl PeerTask {
                 })
                 .await
             };
+            // A step cancelled by a command was still waiting (it hands nothing to the
+            // connection before its wait ends); the command is followed by a flush.
             match woke {
-                Woke::Stepped(Ok(())) => {}
-                Woke::Stepped(Err(e)) => self.report(PeerTaskEvent::StepFailed(e.to_string())),
+                Woke::Stepped(Ok(())) => flushed = true,
+                Woke::Stepped(Err(e)) => {
+                    flushed = false;
+                    self.report(PeerTaskEvent::StepFailed(e.to_string()));
+                }
                 Woke::Command(Some(Command::Call(call))) => {
                     call(&mut self.driver);
+                    flushed = true;
                     if let Err(e) = self.driver.flush() {
+                        flushed = false;
                         self.report(PeerTaskEvent::StepFailed(e.to_string()));
                     }
                 }
                 Woke::Command(Some(Command::Shutdown(linger, done))) => {
                     let _ = self.driver.shutdown(linger).await;
-                    self.forward();
+                    let _ = self.forward();
                     self.report(PeerTaskEvent::Ended);
                     let _ = done.try_send(());
                     return;
                 }
                 Woke::Command(None) => {
                     let _ = self.driver.shutdown(Duration::ZERO).await;
-                    self.forward();
+                    let _ = self.forward();
                     self.report(PeerTaskEvent::Ended);
                     return;
                 }
             }
-            self.forward();
+            // Reading the connection runs its read pipeline, which may leave something to
+            // write (feedback on what was read): the next step flushes first, as a step does.
+            if self.forward() {
+                flushed = false;
+            }
         }
     }
 
-    /// Hands what the driver and the connection have to the events channel.
-    fn forward(&mut self) {
+    /// Hands what the driver and the connection have to the events channel; whether the
+    /// connection had something to read.
+    fn forward(&mut self) -> bool {
         while let Some(event) = self.driver.poll_event() {
             self.report(PeerTaskEvent::Connection(Box::new(event)));
         }
         while let Some(event) = self.driver.poll_driver_event() {
             self.report(PeerTaskEvent::Driver(event));
         }
+        let mut read = false;
         while let Some(message) = self.driver.pc_mut().poll_read() {
+            read = true;
             self.report(PeerTaskEvent::Message(message));
         }
+        read
     }
 
     fn report(&self, event: PeerTaskEvent) {
