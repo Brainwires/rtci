@@ -27,6 +27,7 @@ use crate::{Attribute, AttributedPacket, Interceptor, Packet, TaggedPacket};
 use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
+use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -159,6 +160,8 @@ pub struct PerRtpSession<T: Interceptor> {
     controls: VecDeque<TaggedPacket>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
+    /// The tag of each session an instance handed something on in ([`RtpSession`]).
+    tags: BTreeMap<usize, Attribute>,
 }
 
 impl<T: Interceptor> PerRtpSession<T> {
@@ -189,6 +192,7 @@ impl<T: Interceptor> PerRtpSession<T> {
             controls: VecDeque::new(),
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
+            tags: BTreeMap::new(),
         }
     }
 
@@ -367,19 +371,50 @@ impl<T: Interceptor> PerRtpSession<T> {
     }
 
     /// What an instance hands on, tagged with its session (or, for a broadcast control
-    /// message, as it came, once).
-    fn emit(session: usize, mut packet: TaggedPacket, queue: &mut VecDeque<TaggedPacket>) {
+    /// message, as it came, once). `tags` keeps the tag of each session, so a packet is not
+    /// given a new one each time.
+    fn emit(
+        session: usize,
+        mut packet: TaggedPacket,
+        queue: &mut VecDeque<TaggedPacket>,
+        tags: &mut BTreeMap<usize, Attribute>,
+    ) {
+        // One pass over the attributes, one type check each: the first mark (a broadcast
+        // copy's or the first session's), and whether a session tag comes before it.
+        let mut mark = None;
+        let mut tagged = false;
+        for (index, attribute) in packet.message.attributes.iter().enumerate() {
+            if let Attribute::Custom(value) = attribute {
+                // As `<dyn Any>::is` reads it: the concrete type, through the vtable.
+                let any: &dyn Any = value.as_ref();
+                let kind = any.type_id();
+                if kind == TypeId::of::<BroadcastCopy>() {
+                    mark = Some((index, true));
+                    break;
+                } else if kind == TypeId::of::<Passthrough>() {
+                    mark = Some((index, false));
+                    break;
+                } else if kind == TypeId::of::<RtpSession>() {
+                    tagged = true;
+                }
+            }
+        }
+        let Some((mark, copy)) = mark else {
+            if !tagged {
+                packet.message.attributes.push(
+                    tags.entry(session)
+                        .or_insert_with(|| RtpSession(session).attribute())
+                        .clone(),
+                );
+            }
+            queue.push_back(packet);
+            return;
+        };
         // What an instance attached to a broadcast copy (an estimate riding on a carrier
         // that every session was given) is that session's: it leaves on a carrier of its own,
         // tagged with the session, whatever becomes of the copy.
         // The mark goes on last, so what follows it was attached by the instance.
-        let mark = packet.message.attributes.iter().position(|a| {
-            matches!(a, Attribute::Custom(value)
-                if value.is::<BroadcastCopy>() || value.is::<Passthrough>())
-        });
-        if let Some(mark) = mark
-            && packet.message.attributes.len() > mark + 1
-        {
+        if packet.message.attributes.len() > mark + 1 {
             let added = packet.message.attributes.split_off(mark + 1);
             let mut carrier = AttributedPacket::new(Packet::Rtcp(vec![]));
             for attribute in added {
@@ -392,52 +427,54 @@ impl<T: Interceptor> PerRtpSession<T> {
                 message: carrier,
             });
         }
-        let tagged = RtpSession::of(&packet.message).is_some();
-        let attributes = &mut packet.message.attributes;
-        let marked = |attribute: &Attribute, copy: bool| match attribute {
-            Attribute::Custom(value) => {
-                if copy {
-                    value.downcast_ref::<BroadcastCopy>().is_some()
-                } else {
-                    value.downcast_ref::<Passthrough>().is_some()
-                }
-            }
-            _ => false,
-        };
-        if attributes.iter().any(|a| marked(a, true)) {
+        // A copy given to another session leaves no more; the first session's leaves as it
+        // came, its mark (now the last attribute, the first of either mark) taken off.
+        if copy {
             return;
         }
-        if attributes.iter().any(|a| marked(a, false)) {
-            attributes.retain(|a| !marked(a, false));
-        } else if !tagged {
-            attributes.push(RtpSession(session).attribute());
-        }
+        packet.message.attributes.truncate(mark);
         queue.push_back(packet);
     }
 
     fn drain_instance(&mut self, session: usize, instance: &mut T) {
         while let Some(packet) = instance.poll_read() {
-            Self::emit(session, packet, &mut self.read_queue);
+            Self::emit(session, packet, &mut self.read_queue, &mut self.tags);
         }
         while let Some(packet) = instance.poll_write() {
-            Self::emit(session, packet, &mut self.write_queue);
+            Self::emit(session, packet, &mut self.write_queue, &mut self.tags);
         }
     }
 
     fn drain(&mut self) {
         for (session, instance) in self.instances.iter_mut() {
             while let Some(packet) = instance.poll_read() {
-                Self::emit(*session, packet, &mut self.read_queue);
+                Self::emit(*session, packet, &mut self.read_queue, &mut self.tags);
             }
             while let Some(packet) = instance.poll_write() {
-                Self::emit(*session, packet, &mut self.write_queue);
+                Self::emit(*session, packet, &mut self.write_queue, &mut self.tags);
             }
         }
     }
 
     /// Hands `msg` to its session, or to all of them.
     fn dispatch(&mut self, msg: TaggedPacket, write: bool) -> Result<(), Error> {
-        if let Some(assignment) = msg.message.custom::<RtpSessionAssignment>() {
+        // One pass over the attributes: the session tag, and whether it is an assignment.
+        let mut tag = None;
+        let mut assignment = None;
+        for attribute in &msg.message.attributes {
+            if let Attribute::Custom(value) = attribute {
+                let value: &dyn Any = value.as_ref();
+                let kind = value.type_id();
+                if kind == TypeId::of::<RtpSession>() {
+                    if tag.is_none() {
+                        tag = value.downcast_ref::<RtpSession>().map(|session| session.0);
+                    }
+                } else if kind == TypeId::of::<RtpSessionAssignment>() && assignment.is_none() {
+                    assignment = value.downcast_ref::<RtpSessionAssignment>();
+                }
+            }
+        }
+        if let Some(assignment) = assignment {
             let assignment = assignment.clone();
             self.reassign(assignment.session, &assignment.ssrcs);
             // Every wrapper on the way takes note: it goes on as it came.
@@ -448,8 +485,7 @@ impl<T: Interceptor> PerRtpSession<T> {
             }
             return Ok(());
         }
-        let session =
-            RtpSession::of(&msg.message).or_else(|| self.session_of_packet(&msg.message.packet));
+        let session = tag.or_else(|| self.session_of_packet(&msg.message.packet));
         let handle = |instance: &mut T, msg: TaggedPacket| {
             if write {
                 instance.handle_write(msg)
@@ -462,7 +498,7 @@ impl<T: Interceptor> PerRtpSession<T> {
                 // A read names the transport it arrived on: its media SSRC belongs to that
                 // session from now on.
                 if !write
-                    && RtpSession::of(&msg.message).is_some()
+                    && tag.is_some()
                     && let Packet::Rtp(rtp) = &msg.message.packet
                     && self.sessions.get(&rtp.header.ssrc) != Some(&session)
                 {
@@ -472,7 +508,7 @@ impl<T: Interceptor> PerRtpSession<T> {
                 // The sender of a report read on a transport is in that transport's session,
                 // so a later report from it routes there without a tag.
                 if !write
-                    && RtpSession::of(&msg.message).is_some()
+                    && tag.is_some()
                     && let Packet::Rtcp(packets) = &msg.message.packet
                 {
                     for ssrc in packets.iter().filter_map(|p| rtcp_sender_ssrc(p.as_ref())) {
