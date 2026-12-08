@@ -103,6 +103,26 @@ merged"; the first definition of a label is the one that counts. -->
   the connection included) three times over in the task's future; it now holds it behind a
   pointer, once.
   Performance: idle-memory-maps-and-task
+- **Less memory per connection: about 150 KB less heap for each idle peer connection** (#121),
+  counted from the heap of an idle connection with one data channel and no media:
+  - the interceptors kept once per RTP session (congestion control, pacer, RTCP reports,
+    transport-wide feedback) sat in a map whose first node holds room for eleven of them
+    whatever the count: about 66 KB for a connection's one session. They are now held behind a
+    pointer, as are the per-stream state of the congestion controller's delay signal, the REMB
+    estimates, the circuit breaker's flows and the NACK responder's send buffers (nodes of 6 to
+    17 KB each, from the first stream);
+  - the interceptors' queues, the per-session wrapper's and the connection's internal event
+    queues hand on one packet or event at a time but grew to four places on first use (about
+    900 bytes of packets, 2.9 KB of events) and kept them; they now start with one. The
+    wrapper keeps the control messages it replays to a session made later at half the size;
+  - the internal event of a completed DTLS handshake holds its SRTP contexts behind a pointer,
+    which makes every place of those event queues 424 bytes instead of 720;
+  - the data channels and the TCP connections of a connection are held behind a pointer in
+    their maps (nodes of about 3.5 KB each);
+  - `rtci-stream-driver`: a TCP connection's read buffer starts at 4 KiB and doubles when a
+    read fills it, up to the 64 KiB it always had; `PeerDriver` lets go of its event queue's
+    places once a burst of events (a connection's start) is handed out.
+  Performance: interceptor-state-boxed, interceptor-queues-one-place, idle-memory-events-and-buffers
 
 ## [0.6.12] - 2026-12-08
 
