@@ -714,6 +714,10 @@ pub struct Association {
     slow_start_growth_limit: u32,
     /// Max.Burst (RFC 9260 6.1 D), when applied.
     pub(crate) max_burst: Option<u32>,
+    /// SACKs taken since new DATA was last sent: each is a time to transmit that Max.Burst
+    /// limits, so a sending pass after several (an owner that reads a burst of datagrams
+    /// before it writes) may release Max.Burst packets for each.
+    sacks_since_send: u32,
     /// A bound from outside the association on the rate new DATA is sent at
     /// ([`Association::set_max_send_rate`]), when set.
     send_rate: Option<SendRateLimit>,
@@ -979,6 +983,7 @@ impl Default for Association {
             pmdcs: 0,
             slow_start_growth_limit: 1,
             max_burst: None,
+            sacks_since_send: 0,
             last_data_sent: None,
             t3_single_packet: false,
             fast_retransmit_marked: vec![],
@@ -1222,6 +1227,29 @@ impl Association {
     /// The window DATA is sent in: the congestion window.
     fn send_window(&self) -> u32 {
         self.cwnd
+    }
+
+    /// The window new DATA is sent in by this sending pass: cwnd, held to what is outstanding
+    /// plus Max.Burst packets for each of the `sacks` SACKs taken since the last pass (one
+    /// when none was).
+    ///
+    /// RFC 9260 6.1 D: "the protocol parameter 'Max.Burst' SHOULD be used to limit the number
+    /// of packets sent. The limit MAY be applied by adjusting cwnd temporarily ... When
+    /// calculating the number of packets to transmit, and particularly when using the formula
+    /// above, cwnd SHOULD NOT be changed permanently." The limit is this pass's alone; cwnd is
+    /// left as it is. Each SACK is a time to transmit: an owner that takes several before it
+    /// asks for packets (it reads a burst of datagrams, then writes) gets what a sender
+    /// answering each at once would have sent, no more. Cutting cwnd itself to one burst
+    /// above what was outstanding after such a batch held a bulk transfer to a few packets a
+    /// round of reads.
+    fn burst_window(&self, sacks: u32) -> u32 {
+        let sacks = sacks.max(1);
+        let Some(max_burst) = self.max_burst else {
+            return self.cwnd;
+        };
+        let flight = u32::try_from(self.inflight_queue.get_num_wire_bytes()).unwrap_or(u32::MAX);
+        let burst = max_burst.saturating_mul(sacks).saturating_mul(self.pmdcs);
+        self.cwnd.min(flight.saturating_add(burst))
     }
 
     /// The slow start threshold, in bytes of user data.
@@ -4551,6 +4579,8 @@ impl Association {
             );
             return Err(Error::ErrTsnRequestNotExist);
         }
+        // A time for the sender to transmit (RFC 9260 6.1 D), whenever the owner gets to it.
+        self.sacks_since_send = self.sacks_since_send.saturating_add(1);
 
         // RFC 9260 6.2: "When an endpoint receives a SACK chunk, it MAY use the duplicate TSN
         // information to determine if SACK chunk loss is occurring." A TSN this side sent
@@ -6847,19 +6877,12 @@ impl Association {
         let suspended = self.sending_suspended();
         // New DATA held by the bound on the send rate: no zero window probe stands in for it.
         let mut rate_limited = false;
+        // The SACKs since the last pass are this pass's times to transmit, whether or not it
+        // has DATA to send: credit does not pile up while nothing is written.
+        let sacks = std::mem::take(&mut self.sacks_since_send);
         if !self.pending_queue.is_empty() {
             self.decay_idle_congestion_window(now);
-            // RFC 9260 6.1 D: with Max.Burst, cwnd is brought down to what is outstanding
-            // plus Max.Burst packets before DATA is sent, so that a SACK for many chunks at
-            // once does not release them all at once.
-            if let Some(max_burst) = self.max_burst {
-                let flight =
-                    u32::try_from(self.inflight_queue.get_num_wire_bytes()).unwrap_or(u32::MAX);
-                let limit = flight.saturating_add(max_burst.saturating_mul(self.pmdcs));
-                if limit < self.cwnd {
-                    self.cwnd = limit;
-                }
-            }
+            let send_window = self.burst_window(sacks);
             // RFC 4960 sec 6.1.  Transmission of DATA Chunks
             //   A) At any given time, the data sender MUST NOT transmit new data to
             //      any destination transport address if its peer's rwnd indicates
@@ -6927,8 +6950,8 @@ impl Association {
                 // chunk that crosses cwnd is still sent (by less than one PMDCS), and it is
                 // the last: a window that the next chunk does not fit exactly would
                 // otherwise never be in full use, and so never grow.
-                if self.inflight_queue.get_num_wire_bytes() >= self.send_window() as usize {
-                    break; // cwnd is in full use
+                if self.inflight_queue.get_num_wire_bytes() >= send_window as usize {
+                    break; // cwnd (or this pass's burst) is in full use
                 }
 
                 // The bound on the send rate from outside, when set: the chunk that empties

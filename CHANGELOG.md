@@ -72,6 +72,16 @@ merged"; the first definition of a label is the one that counts. -->
   held only while the application leaves messages unread. `with_sctp_max_receive_buffer_size`
   sets another; the rtci-sctp crate's own default is unchanged.
   Performance: sctp-receive-window-5mib
+- **rtci-sctp: Max.Burst no longer cuts the congestion window** (#115). Before new DATA was
+  sent, cwnd was set to what was outstanding plus Max.Burst (4) packets and stayed there, which
+  RFC 9260 6.1 D allows only "temporarily" ("cwnd SHOULD NOT be changed permanently"). The
+  peer connection takes every datagram of a read before it sends (one flush a batch), so after
+  a batch of SACKs little was outstanding and cwnd was cut to a few packets on every round of
+  reads, so a bulk data channel could run well under its window (not yet measured). The limit is now the sending pass's
+  alone, one burst for each SACK taken since the last pass (each is a time to transmit), so a
+  batch sends what a sender answering each SACK at once would; cwnd is left as the RFC 9260
+  7.2 rules set it.
+  Performance: sctp-max-burst-per-sack
 
 ## [0.6.11] - 2026-12-07
 
