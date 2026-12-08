@@ -62,7 +62,7 @@ pub(crate) const RTX_REQUEST_LIFETIME: Duration = Duration::from_secs(3);
 pub(crate) const MAX_RTX_REQUESTS: usize = 8192;
 
 pub(crate) struct InterceptorHandlerContext {
-    is_dtls_handshake_complete: bool,
+    pub(crate) is_dtls_handshake_complete: bool,
     pub(crate) ssrc_owners: SsrcOwners,
     /// When each (`mid`, `rid`) layer was last bound to an SSRC (first bind or move), for the
     /// binds of the last [`MIN_RID_SSRC_REBIND_INTERVAL`] only.

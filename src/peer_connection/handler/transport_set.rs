@@ -598,6 +598,11 @@ impl TransportSet {
     }
 
     /// Every transport, in the order they were created.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &TransportBundle> {
+        self.bundles.iter()
+    }
+
+    /// Every transport, in the order they were created.
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut TransportBundle> {
         self.bundles.iter_mut()
     }

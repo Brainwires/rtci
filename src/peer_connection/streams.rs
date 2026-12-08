@@ -1362,13 +1362,24 @@ impl RTCPeerConnection {
             return;
         }
         self.flush_writes();
-        let mut kept = std::collections::VecDeque::new();
-        while let Some(msg) = self.pipeline_context.write_outs.pop_front() {
-            if let Some(msg) = self.route_stream_write(msg) {
-                kept.push_back(msg);
+        // The queue is filtered between two buffers kept from call to call (this runs at
+        // every poll of the driver), in order: what routing a datagram queues behind the rest
+        // is routed after it, as from one queue drained to the end.
+        let mut pending = std::mem::take(&mut self.pipeline_context.write_outs);
+        let mut kept = std::mem::take(&mut self.pipeline_context.scratch.kept_writes);
+        loop {
+            while let Some(msg) = pending.pop_front() {
+                if let Some(msg) = self.route_stream_write(msg) {
+                    kept.push_back(msg);
+                }
             }
+            if self.pipeline_context.write_outs.is_empty() {
+                break;
+            }
+            pending.append(&mut self.pipeline_context.write_outs);
         }
         self.pipeline_context.write_outs = kept;
+        self.pipeline_context.scratch.kept_writes = pending;
     }
 
     /// Takes `msg` when it leaves from an engine TCP candidate (and returns `None`), else

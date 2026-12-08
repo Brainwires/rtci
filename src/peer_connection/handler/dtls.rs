@@ -74,6 +74,16 @@ pub(crate) struct DtlsHandlerContext {
 }
 
 impl DtlsHandlerContext {
+    /// Whether the handler's `poll_write` would hand out or change anything: a record
+    /// queued, or a handshake or `close_notify` to start. `false` means a pass may leave it
+    /// out.
+    pub(crate) fn write_due(&self) -> bool {
+        !self.write_outs.is_empty()
+            || self.waiting_for_session.is_some()
+            || self.connect_requested.is_some()
+            || self.close_requested.is_some()
+    }
+
     pub(crate) fn new(dtls_transport: DtlsTransport) -> Self {
         Self {
             dtls_transport,
