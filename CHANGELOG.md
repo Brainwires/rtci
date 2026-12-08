@@ -184,6 +184,9 @@ merged"; the first definition of a label is the one that counts. -->
   next step flushed again first: a pass of the connection's write pipeline and event sweep
   that found nothing. The loop now skips it unless the round read messages from the connection.
   Performance: driver-task-no-double-flush
+- **rtci-stream-driver: a received datagram is copied once** (#121), into the buffer the
+  engine is handed, instead of into a `Vec` and then again into a `BytesMut`.
+  Performance: driver-receive-one-copy
 - **rtci-stream-driver: the connection's timers run when due** (#121). `PeerDriver::step`
   called the connection's `handle_timeout` after every wake, a pass over every timer of the
   pipeline for each datagram received. It now calls it when the connection's `poll_timeout` is

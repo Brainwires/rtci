@@ -158,13 +158,14 @@ use std::time::{Duration, Instant};
 /// A datagram a socket of the driver received: its local address, the sender, the bytes, and
 /// when the reader took it off the socket (the runtime's clock; RFC 8888 section 3: "the
 /// arrival time at the receiver needs to be recorded at the earliest available opportunity").
+#[cfg_attr(test, derive(Clone))]
 struct Received {
     /// The local address it arrived at (the group's, for mDNS, where the socket reports it).
     local: SocketAddr,
     /// The sender.
     peer: SocketAddr,
-    /// The datagram.
-    data: Vec<u8>,
+    /// The datagram (copied once off the reader's buffer, then handed to the engine as is).
+    data: BytesMut,
     /// When the reader took it off the socket.
     at: Instant,
     /// The ECN codepoint of its IP header, where the socket reports it.
@@ -1167,7 +1168,7 @@ impl PeerDriver {
         self.engine_time = now;
         // A datagram the engine cannot take (a stray, a late one) is its business, not the
         // driver's: it goes on.
-        let _ = self.pc.handle_read(tagged(&received, now));
+        let _ = self.pc.handle_read(tagged(received, now));
     }
 
     fn feed_stream(&mut self, input: DriverInput) {
@@ -2330,7 +2331,7 @@ enum Woke {
 
 /// What the engine is given for a received datagram at `now`: its addresses, its bytes and the
 /// ECN codepoint the socket reported (Not-ECT and an unreported field are both `None`).
-fn tagged(received: &Received, now: Instant) -> TaggedBytesMut {
+fn tagged(received: Received, now: Instant) -> TaggedBytesMut {
     TaggedBytesMut {
         now,
         transport: TransportContext {
@@ -2339,7 +2340,7 @@ fn tagged(received: &Received, now: Instant) -> TaggedBytesMut {
             ecn: received.ecn.and_then(EcnCodepoint::from_bits),
             transport_protocol: TransportProtocol::UDP,
         },
-        message: BytesMut::from(&received.data[..]),
+        message: received.data,
     }
 }
 
@@ -2406,7 +2407,7 @@ async fn read_loop(
                 let received = Received {
                     local: to,
                     peer: meta.addr,
-                    data: buf[..meta.len].to_vec(),
+                    data: BytesMut::from(&buf[..meta.len]),
                     at: runtime.now(),
                     ecn: meta.ecn,
                 };
@@ -2472,7 +2473,7 @@ mod tests {
         assert_eq!(got[0].at, sent_at, "stamped when taken off the socket");
         assert_eq!(got[0].ecn, Some(0b01), "ECT(1) as sent");
         assert_eq!(got[0].peer, a);
-        assert_eq!(got[0].data, b"ect1");
+        assert_eq!(&got[0].data[..], b"ect1");
     }
 
     /// RFC 6679 section 7.2.1, the driver's hand-over: the ECN field the socket reported
@@ -2484,7 +2485,7 @@ mod tests {
         let mut received = Received {
             local: "10.0.0.2:4000".parse().unwrap(),
             peer: "10.0.0.1:4000".parse().unwrap(),
-            data: vec![0x80, 0, 0, 1],
+            data: BytesMut::from(&[0x80, 0, 0, 1][..]),
             at: now,
             ecn: None,
         };
@@ -2496,7 +2497,7 @@ mod tests {
             (None, None),
         ] {
             received.ecn = field;
-            let tagged = tagged(&received, now);
+            let tagged = tagged(received.clone(), now);
             assert_eq!(tagged.transport.ecn, expected, "{field:?}");
             assert_eq!(tagged.transport.peer_addr, received.peer);
             assert_eq!(&tagged.message[..], &received.data[..]);
