@@ -9,7 +9,7 @@
 #              [--out DIR] [--keep-data]
 #
 # Scenarios: throughput (16 KiB), throughput-1k, rtt (200 B), media (1 x 1000 pps x 1200 B),
-# forward (1 -> 1), idle (100 pairs), setup. Default: throughput,rtt,media,forward,idle.
+# forward (1 -> 1), idle (100 pairs), setup. Default: throughput,rtt,media,forward,idle,setup.
 # Recording starts after the warm-up (`perf record -D`), so connecting is left out (except for
 # setup, which is all connecting).
 #
@@ -22,7 +22,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 BIN=${BENCH_RTCI:-$HERE/build/bin/bench-rtci}
 PERF=${PERF:-perf}
-scenarios=throughput,rtt,media,forward,idle
+scenarios=throughput,rtt,media,forward,idle,setup
 seconds=10
 frequency=999
 call_graph=fp
@@ -70,9 +70,13 @@ for s in ${scenarios//,/ }; do
 	esac
 	case "$s" in rtt | setup) ;; *) args+=(--warmup "$warmup") ;; esac
 	delay_ms=$((warmup * 1000))
+	# perf rejects `-D 0` (it prints its usage text and records nothing), so the scenarios
+	# without a warm-up (rtt, setup) record from the start without the option.
+	delay=()
+	[ "$delay_ms" -gt 0 ] && delay=(-D "$delay_ms")
 	echo "== $s: bench-rtci ${args[*]} (recording after ${delay_ms} ms)" >&2
 	data="$out/$s.perf.data"
-	if ! "$PERF" record -F "$frequency" "${graph[@]}" -D "$delay_ms" -o "$data" -- \
+	if ! "$PERF" record -F "$frequency" "${graph[@]}" ${delay[@]+"${delay[@]}"} -o "$data" -- \
 		"$BIN" "${args[@]}" >"$out/$s.stdout" 2>"$out/$s.stderr"; then
 		echo "::warning::$s: the driver or perf failed (see $s.stderr)" >&2
 	fi
