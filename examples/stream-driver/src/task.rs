@@ -93,7 +93,10 @@ enum Command {
 
 /// The loop of a driver run as a task (see the [module documentation](self)).
 pub struct PeerTask {
-    driver: PeerDriver,
+    /// Boxed: the loop's future holds the task by value more than once (an `async fn`'s
+    /// argument and the local it is moved to are separate places), and a driver is about
+    /// 14 KB; boxed, each copy is a pointer.
+    driver: Box<PeerDriver>,
     /// Polled as a stream, pinned: its listener is kept from one round to the next.
     commands: Pin<Box<async_channel::Receiver<Command>>>,
     events: async_channel::Sender<PeerTaskEvent>,
@@ -140,7 +143,7 @@ pub fn task(driver: PeerDriver) -> (PeerTask, PeerHandle, PeerEvents) {
     let (events, events_rx) = async_channel::unbounded();
     (
         PeerTask {
-            driver,
+            driver: Box::new(driver),
             commands: Box::pin(commands),
             events,
             wait: DEFAULT_STEP_WAIT,
@@ -170,9 +173,8 @@ impl PeerTask {
     /// Runs the loop on the driver's runtime.
     pub fn spawn(self) -> Box<dyn JoinHandle> {
         let runtime = self.driver.runtime().clone();
-        runtime.spawn(Box::pin(async move {
-            self.run().await;
-        }))
+        // The loop's own future, not one more future around it that would hold `self` again.
+        runtime.spawn(Box::pin(self.run()))
     }
 
     /// Runs the loop until [`PeerHandle::shutdown`] or until every handle is dropped (the

@@ -1049,7 +1049,7 @@ impl<'a> SctpHandler<'a> {
             )
             .map_err(|e| Error::Other(e.to_string()))?;
         SctpTransport::size_association(&mut conn, sizes);
-        transport.sctp_associations.insert(ch, conn);
+        transport.sctp_associations.insert(ch, Box::new(conn));
         transport.lost = false;
 
         // `connect` queued the INIT. Mark dirty so poll_write emits it at the next flush
@@ -1315,7 +1315,7 @@ impl<'a>
                 match event {
                     DatagramEvent::NewAssociation(mut conn) => {
                         SctpTransport::size_association(&mut conn, sizes);
-                        sctp_associations.insert(ch, conn);
+                        sctp_associations.insert(ch, Box::new(conn));
                         // An association is there again: the one before it, if it was lost
                         // (see `SctpTransport::association_lost`), no longer counts.
                         self.ctx.sctp_transport.lost = false;
@@ -2364,7 +2364,7 @@ mod tests {
         // `a_message_over_16_kb_is_refused_without_interleaving`).
         transport.limit_message_size_without_interleaving = false;
         transport.sctp_endpoint = Some(client_ep);
-        transport.sctp_associations.insert(ch, conn);
+        transport.sctp_associations.insert(ch, Box::new(conn));
         SctpHandlerContext::new(now, transport)
     }
 
@@ -3118,8 +3118,8 @@ mod tests {
         // `a_message_over_16_kb_is_refused_without_interleaving`).
         transport.limit_message_size_without_interleaving = false;
         transport.sctp_endpoint = Some(client_ep);
-        transport.sctp_associations.insert(ch_a, conn_a);
-        transport.sctp_associations.insert(ch_b, conn_b);
+        transport.sctp_associations.insert(ch_a, Box::new(conn_a));
+        transport.sctp_associations.insert(ch_b, Box::new(conn_b));
         let mut ctx = SctpHandlerContext::new(now, transport);
 
         {
