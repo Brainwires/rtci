@@ -922,7 +922,7 @@ that ported code trips over first:
 
 Each claim above, with its specification section, where it is implemented and the test that proves it, is in
 [docs/conformance.md](docs/conformance.md), which also lists what is not implemented on purpose (media coding, DTLS 1.3 resumption
-other than between the transports of one connection, 0-RTT, a TURN server and others).
+other than between the transports of one connection, 0-RTT and others).
 
 ## Behaviour profiles
 
