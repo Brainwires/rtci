@@ -1266,7 +1266,8 @@ This project follows [Semantic Versioning](https://semver.org/):
 - **While `0.x`**: the minor (`0.X.0`) may break the public API; a patch (`0.x.Y`) never breaks it and may
   add to it (0.6.6 added `RTCStatsReport::tls_group`, 0.6.7 `with_prefer_post_quantum_1024`, 0.6.8
   `MockRuntime::deterministic` and `NackGeneratorBuilder::with_repeat_interval`, 0.6.9
-  `with_require_post_quantum_key_exchange`). Each release's CHANGELOG
+  `with_require_post_quantum_key_exchange`, 0.6.10 `dtls::rustls_provider::require_post_quantum_key_exchange`,
+  0.6.11 `rtci_stun::server` and `rtci::observability`). Each release's CHANGELOG
   entry says which it is, and the SemVer Check job compares every published crate with the last tag.
 - **From `1.0.0`**: a patch (`x.y.Z`) is fixes only, a minor (`x.Y.0`) backwards-compatible additions or
   deprecations, a major (`X.0.0`) breaking changes.

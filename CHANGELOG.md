@@ -11,7 +11,8 @@ the released sections below stay byte for byte what their tags have
 definitions at the end of the file belong to the upstream entries under "Upstream changes
 merged"; the first definition of a label is the one that counts. -->
 
-[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.10...HEAD
+[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.11...HEAD
+[0.6.11]: https://github.com/Brainwires/rtci/compare/v0.6.10...v0.6.11
 [0.6.10]: https://github.com/Brainwires/rtci/compare/v0.6.9...v0.6.10
 [0.6.9]: https://github.com/Brainwires/rtci/compare/v0.6.8...v0.6.9
 [0.6.8]: https://github.com/Brainwires/rtci/compare/v0.6.7...v0.6.8
@@ -44,6 +45,8 @@ merged"; the first definition of a label is the one that counts. -->
 [0.21.1+brainwires.1]: https://github.com/Brainwires/rtci/releases/tag/v0.21.1+brainwires.1
 
 ## [Unreleased]
+
+## [0.6.11] - 2026-12-07
 
 ### Security
 
@@ -141,7 +144,7 @@ merged"; the first definition of a label is the one that counts. -->
 - FORK.md's title and introduction describe rtci as developed independently from a fork of
   webrtc-rs/rtc. `docs/conformance-status.md` opens in plain words (its open-MUST sentence is now
   "Open MUST rows: N (...)", which `scripts/audit-count.py --check` reads);
-  `docs/performance.md` opens with what the ledger is; "train" is replaced with release wording
+  `docs/performance.md` opens with what the ledger is; release-process jargon is replaced with release wording
   in `docs/interop.md` and the README.
 - README: a new first screen. What rtci is, its status (`0.x`, one maintainer, not externally
   audited), what it does, its limitations (no codecs, Rust only, the browsers CI covers, the
@@ -164,8 +167,8 @@ merged"; the first definition of a label is the one that counts. -->
   hardening, the fuzzing gate, dependency checks), the published advisories, the supported
   versions, that no external audit has been done, and how to report a vulnerability.
 - The public files no longer point at the maintainer's private working notes: every
-  `handoff/...` path is gone from the docs, the audit tables, code comments and scripts (the
-  facts they supported stay, with their CI run ids), "coordinator" reads "maintainer", and the
+  reference to them is gone from the docs, the audit tables, code comments and scripts (the
+  facts they supported stay, with their CI run ids), and the
   open-MUST table's last column is "of them being worked on". Downstream product names are left
   only where they name a test configuration (the `parolnet` chain of the capacity instrument);
   elsewhere they read "a downstream application". Released CHANGELOG sections are unchanged.
@@ -177,9 +180,9 @@ merged"; the first definition of a label is the one that counts. -->
 - `with_require_post_quantum_key_exchange`'s documentation (and its row in
   `docs/behaviour-profiles.md`) no longer says every browser is DTLS 1.2 and that the setting
   fails every browser call.
-- `docs/interop.md`: the matrix is the train 0.6.10 release gate's, as `matrix.mjs` wrote it
+- `docs/interop.md`: the matrix is the 0.6.10 release gate's, as `matrix.mjs` wrote it
   (run 47885015906: 307 pass, 0 fail), with the browser builds (Chromium 156.0.8078.4,
-  Firefox 157.0, WebKit 27.2 under Playwright 1.64.1), in place of the train 10 peer table.
+  Firefox 157.0, WebKit 27.2 under Playwright 1.64.1), in place of an older peer table.
 - Rustdoc: the 38 warnings of `cargo doc --workspace --no-deps` are gone (unresolved intra-doc
   links from quoted `[RFCxxxx]` references and W3C `[[slot]]` names, links to private items,
   two unclosed HTML tags, redundant link targets), so no broken link reaches docs.rs.
@@ -188,8 +191,8 @@ merged"; the first definition of a label is the one that counts. -->
 - README: the "Event Loop Example" binds its UDP socket to the host address given as its first
   argument (loopback by default) instead of `192.168.1.100`, an address few hosts have.
 - `docs/performance.md`: a ledger row for the `SCTP/recv-gap-blocks/middle-*` shift that shipped
-  in 0.6.2 unrecorded (about x1.10 on ubuntu-latest in five bench runs of train/40 and
-  rel/0.6.2, with no change to the code that bench drives): accepted as code placement, with
+  in 0.6.2 unrecorded (about x1.10 on ubuntu-latest in five bench runs of the 0.6.2
+  release candidates, with no change to the code that bench drives): accepted as code placement, with
   the runs and figures.
   Performance: sctp-recv-gap-blocks-0-6-2
 - `CONTRIBUTING.md` (reporting, what a change needs, the checks), `CODE_OF_CONDUCT.md`
