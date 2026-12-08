@@ -138,7 +138,10 @@ pub struct DTLSConn {
     outgoing_queued_packets: VecDeque<Packet>,
     outgoing_compacted_raw_packets: VecDeque<BytesMut>,
 
-    pub(crate) state: State, // Internal state
+    /// Boxed: most of an association's size (about 1.3 of 2.1 KB). An endpoint keeps its
+    /// associations in a B-tree map, whose node holds room for eleven of them: with the state
+    /// inline, the one association of a peer connection took a 23 KB node.
+    pub(crate) state: Box<State>, // Internal state
 
     handshake_completed: bool,
     /// When the handshake completed, the start of [`FINAL_FLIGHT_ANSWER_PERIOD`]: nanoseconds
@@ -325,7 +328,7 @@ impl DTLSConn {
             outgoing_compacted_raw_packets: VecDeque::new(),
 
             cache: HandshakeCache::new(),
-            state,
+            state: Box::new(state),
             handshake_completed: false,
             handshake_completed_after_ns: u64::MAX,
             connection_closed_by_user: false,
@@ -463,7 +466,7 @@ impl DTLSConn {
         let next_sequence = v13.plaintext_send_sequence();
         let clock = self.state.clock;
         self.state.forget_secrets();
-        self.state = State::new(self.handshake_config.crypto_provider.clone(), true);
+        *self.state = State::new(self.handshake_config.crypto_provider.clone(), true);
         self.state.local_sequence_number = vec![next_sequence];
         self.state.clock = clock;
         self.v13 = None;

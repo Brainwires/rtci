@@ -394,7 +394,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyFrameRequestInterceptor {
         {
             msg.message.attributes.push(Attribute::DeliverToApplication);
         }
-        self.reads.push_back(msg);
+        crate::enqueue(&mut self.reads, msg);
         Ok(())
     }
 
@@ -403,7 +403,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyFrameRequestInterceptor {
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.writes.push_back(msg);
+        crate::enqueue(&mut self.writes, msg);
         Ok(())
     }
 
@@ -413,6 +413,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyFrameRequestInterceptor {
 }
 
 impl Interceptor for KeyFrameRequestInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     fn bind_local_stream(&mut self, _info: &StreamInfo) {}
     fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}

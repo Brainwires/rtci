@@ -181,6 +181,34 @@ impl SctpHandlerContext {
     /// RFC 8842 section 5), and the selected-pair event ends at the DTLS handler, so a count
     /// that moved is how this handler learns of it. Whether the pair took another route is
     /// for [`SctpHandler::apply_path`] to tell.
+    /// Whether constructing the handler would look at the path again
+    /// ([`Self::take_path_refresh`]), given the data transport's selected pair count.
+    fn path_refresh_due(&self, selected_pair_changes: u64) -> bool {
+        self.path_dirty || selected_pair_changes != self.selected_pair_changes
+    }
+
+    /// Whether the handler's `poll_write` would hand out or change anything (the path looked
+    /// at again included). `false` means a pass may leave it out.
+    pub(crate) fn write_due(&self, selected_pair_changes: u64) -> bool {
+        !self.write_outs.is_empty()
+            || self.flush_dirty
+            || self.abort_requested
+            || self.path_refresh_due(selected_pair_changes)
+    }
+
+    /// As [`Self::write_due`], for `poll_read` (which also resumes the streams parked by
+    /// back-pressure).
+    pub(crate) fn read_due(&self, selected_pair_changes: u64) -> bool {
+        !self.read_outs.is_empty()
+            || !self.pending_readable.is_empty()
+            || self.path_refresh_due(selected_pair_changes)
+    }
+
+    /// As [`Self::write_due`], for `poll_event`.
+    pub(crate) fn event_due(&self, selected_pair_changes: u64) -> bool {
+        !self.event_outs.is_empty() || self.path_refresh_due(selected_pair_changes)
+    }
+
     pub(crate) fn take_path_refresh(&mut self, selected_pair_changes: u64) -> bool {
         if selected_pair_changes != self.selected_pair_changes {
             self.selected_pair_changes = selected_pair_changes;
@@ -1049,7 +1077,7 @@ impl<'a> SctpHandler<'a> {
             )
             .map_err(|e| Error::Other(e.to_string()))?;
         SctpTransport::size_association(&mut conn, sizes);
-        transport.sctp_associations.insert(ch, conn);
+        transport.sctp_associations.insert(ch, Box::new(conn));
         transport.lost = false;
 
         // `connect` queued the INIT. Mark dirty so poll_write emits it at the next flush
@@ -1315,7 +1343,7 @@ impl<'a>
                 match event {
                     DatagramEvent::NewAssociation(mut conn) => {
                         SctpTransport::size_association(&mut conn, sizes);
-                        sctp_associations.insert(ch, conn);
+                        sctp_associations.insert(ch, Box::new(conn));
                         // An association is there again: the one before it, if it was lost
                         // (see `SctpTransport::association_lost`), no longer counts.
                         self.ctx.sctp_transport.lost = false;
@@ -1741,7 +1769,7 @@ impl<'a>
             self.ctx.unannounced.clear();
         }
 
-        self.ctx.event_outs.push_back(evt);
+        crate::peer_connection::event::queue_event(&mut self.ctx.event_outs, evt);
 
         Ok(())
     }
@@ -2364,7 +2392,7 @@ mod tests {
         // `a_message_over_16_kb_is_refused_without_interleaving`).
         transport.limit_message_size_without_interleaving = false;
         transport.sctp_endpoint = Some(client_ep);
-        transport.sctp_associations.insert(ch, conn);
+        transport.sctp_associations.insert(ch, Box::new(conn));
         SctpHandlerContext::new(now, transport)
     }
 
@@ -3118,8 +3146,8 @@ mod tests {
         // `a_message_over_16_kb_is_refused_without_interleaving`).
         transport.limit_message_size_without_interleaving = false;
         transport.sctp_endpoint = Some(client_ep);
-        transport.sctp_associations.insert(ch_a, conn_a);
-        transport.sctp_associations.insert(ch_b, conn_b);
+        transport.sctp_associations.insert(ch_a, Box::new(conn_a));
+        transport.sctp_associations.insert(ch_b, Box::new(conn_b));
         let mut ctx = SctpHandlerContext::new(now, transport);
 
         {

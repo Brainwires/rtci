@@ -853,6 +853,12 @@ impl EngineTurn {
         self.links.iter().flat_map(TurnLink::relays).collect()
     }
 
+    /// Whether any link has a relayed address ([`Self::relays`] not empty), without
+    /// collecting them.
+    pub(crate) fn has_relays(&self) -> bool {
+        self.links.iter().any(|link| link.relays().next().is_some())
+    }
+
     pub(crate) fn tls_config(&self) -> &TurnTlsConfig {
         &self.tls
     }

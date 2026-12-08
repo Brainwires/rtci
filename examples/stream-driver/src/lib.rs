@@ -284,7 +284,8 @@ pub struct StreamDriver {
     runtime: Arc<dyn Runtime>,
     config: DriverConfig,
     inputs_tx: async_channel::Sender<DriverInput>,
-    inputs: async_channel::Receiver<DriverInput>,
+    /// Pinned so that it can be polled as a stream ([`Self::poll_next_input`]).
+    inputs: std::pin::Pin<Box<async_channel::Receiver<DriverInput>>>,
     listeners: HashMap<ListenerId, Box<dyn JoinHandle>>,
     connections: HashMap<StreamId, Connection>,
     /// The engine's listener answered with the shared passive address.
@@ -324,7 +325,7 @@ impl StreamDriver {
             runtime,
             config,
             inputs_tx,
-            inputs,
+            inputs: Box::pin(inputs),
             listeners: HashMap::new(),
             connections: HashMap::new(),
             shared_listener: None,
@@ -593,6 +594,21 @@ impl StreamDriver {
         self.inputs.try_recv().ok()
     }
 
+    /// [`next`](Self::next) as a poll, for a loop that waits on several things at once
+    /// (`PeerDriver`'s step): the receiver keeps its waiting listener from one poll to the
+    /// next, so a step that ends for another reason leaves nothing to register again.
+    #[cfg(feature = "peer")]
+    pub(crate) fn poll_next_input(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<DriverInput> {
+        use futures_core::Stream;
+        self.inputs
+            .as_mut()
+            .poll_next(cx)
+            .map(|input| input.expect("the driver keeps its own sender"))
+    }
+
     /// Connections and listeners open.
     pub fn sockets(&self) -> (usize, usize) {
         (self.connections.len(), self.listeners.len())
@@ -660,6 +676,20 @@ async fn accept_loop(
     }
 }
 
+/// The read buffer a TCP connection starts with: enough for its connectivity checks and
+/// DTLS handshake, so an idle connection does not hold [`MAX_STREAM_READ`].
+const FIRST_STREAM_READ: usize = 4 * 1024;
+/// The largest a TCP connection's read buffer grows to, doubling each time a read fills it.
+const MAX_STREAM_READ: usize = 64 * 1024;
+
+/// After a read of `n` bytes into `buf`: a read that filled it (more was likely waiting) has
+/// it doubled, up to [`MAX_STREAM_READ`].
+fn grow_stream_read(buf: &mut Vec<u8>, n: usize) {
+    if n == buf.len() && buf.len() < MAX_STREAM_READ {
+        buf.resize((buf.len() * 2).min(MAX_STREAM_READ), 0);
+    }
+}
+
 /// What the writer of a connection waits for next.
 enum Next {
     Message(Option<WriterMessage>),
@@ -678,7 +708,7 @@ async fn run_connection(
     let reader_tx = tx.clone();
     let read_half = stream.clone();
     let mut reader = runtime.spawn(Box::pin(async move {
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; FIRST_STREAM_READ];
         loop {
             match read_half.read(&mut buf).await {
                 Ok(0) => {
@@ -695,6 +725,7 @@ async fn run_connection(
                     {
                         return;
                     }
+                    grow_stream_read(&mut buf, n);
                 }
                 Err(_) => {
                     let _ = reader_tx.try_send(DriverInput::Event(StreamEvent::Reset { id }));
@@ -1142,6 +1173,26 @@ mod dns {
 #[cfg(test)]
 mod self_connection_tests {
     use super::*;
+
+    /// A TCP connection reads into a small buffer first, so an idle one does not hold 64 KiB;
+    /// a read that fills it doubles it, up to the largest.
+    #[test]
+    fn a_stream_read_buffer_starts_small_and_grows_when_filled() {
+        let mut buf = vec![0u8; FIRST_STREAM_READ];
+        grow_stream_read(&mut buf, 100);
+        assert_eq!(
+            buf.len(),
+            FIRST_STREAM_READ,
+            "a short read leaves it as it is"
+        );
+        grow_stream_read(&mut buf, FIRST_STREAM_READ);
+        assert_eq!(buf.len(), 2 * FIRST_STREAM_READ, "a full read doubles it");
+        for _ in 0..10 {
+            let n = buf.len();
+            grow_stream_read(&mut buf, n);
+        }
+        assert_eq!(buf.len(), MAX_STREAM_READ, "never beyond the largest");
+    }
 
     #[test]
     fn a_connection_is_to_itself_only_when_both_ends_are_the_same_address() {

@@ -532,7 +532,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFec03SendInterceptor {
                 .into_packet(msg.now, msg.transport),
             );
         }
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         Ok(())
     }
 
@@ -561,12 +561,12 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFec03SendInterceptor {
         if self.wire.is_some() {
             // The packets are protected as they leave, from the tap: here they only pass.
             self.protect_wire_images();
-            self.write_queue.push_back(msg);
+            crate::enqueue(&mut self.write_queue, msg);
             return Ok(());
         }
 
         let Packet::Rtp(rtp_packet) = &msg.message.packet else {
-            self.write_queue.push_back(msg);
+            crate::enqueue(&mut self.write_queue, msg);
             return Ok(());
         };
         let rtp_packet = rtp_packet.clone();
@@ -574,7 +574,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFec03SendInterceptor {
         let transport = msg.transport;
 
         // The media packet goes out first; the repair packets protect what has already left.
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         self.protect(now, transport, &rtp_packet);
         Ok(())
     }
@@ -604,6 +604,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFec03SendInterceptor {
 }
 
 impl Interceptor for FlexFec03SendInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     fn bind_local_stream(&mut self, info: &StreamInfo) {
         // The gate FEC-PRE-01 exists to open. Both halves or neither: an SSRC with no payload
         // type has nothing to mark its packets with, and a payload type with no SSRC has nowhere

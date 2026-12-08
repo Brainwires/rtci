@@ -168,7 +168,34 @@ impl RTCPeerConnection {
     }
 
     fn announce_selected_candidate_pair_on_active(&mut self) {
+        // The agent's pair still shows as the candidates the announced pair was made from:
+        // the pair made now would be the announced one (a comparison, no allocation).
+        {
+            let ice = self.ice_transport();
+            if let (Some((local, remote)), Some(source)) = (
+                ice.agent.get_selected_candidate_pair(),
+                self.active_announced().selected_pair_source.as_deref(),
+            ) && local.shows_as(&source.0)
+                && remote.shows_as(&source.1)
+                && ice.remote_address_exposed(remote) == source.2
+            {
+                return;
+            }
+        }
+        let source = {
+            let ice = self.ice_transport();
+            ice.agent
+                .get_selected_candidate_pair()
+                .map(|(local, remote)| {
+                    Box::new((
+                        local.clone(),
+                        remote.clone(),
+                        ice.remote_address_exposed(remote),
+                    ))
+                })
+        };
         let pair = self.ice_transport().get_selected_candidate_pair();
+        self.active_announced_mut().selected_pair_source = source;
         if pair == self.active_announced().selected_pair {
             return;
         }
@@ -244,6 +271,7 @@ impl RTCPeerConnection {
         if self.active_announced().ice != RTCIceTransportState::Closed {
             self.active_announced_mut().ice = RTCIceTransportState::Closed;
             self.active_announced_mut().selected_pair = None;
+            self.active_announced_mut().selected_pair_source = None;
             self.fire_transport_event(
                 RTCPeerConnectionEvent::OnIceTransportStateChange(RTCIceTransportState::Closed),
                 RTCTransportEventKind::IceStateChange(RTCIceTransportState::Closed),
@@ -258,6 +286,7 @@ impl RTCPeerConnection {
             bundle.announced.ice = RTCIceTransportState::Closed;
             bundle.announced.dtls = bundle.dtls_handler_context.dtls_transport.state();
             bundle.announced.selected_pair = None;
+            bundle.announced.selected_pair_source = None;
         }
         self.announced.sctp = self.sctp().map(|sctp| sctp.state());
     }

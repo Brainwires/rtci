@@ -280,7 +280,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for SenderReportInterceptor {
                 }
             }
         }
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         Ok(())
     }
 
@@ -302,7 +302,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for SenderReportInterceptor {
             }
         }
 
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
 
         Ok(())
     }
@@ -374,6 +374,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for SenderReportInterceptor {
 }
 
 impl Interceptor for SenderReportInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     /// A stream unbound a moment ago (since the chain was last polled) and bound again with the
     /// same SSRC is the same stream re-bound by a renegotiation: it keeps its packet and octet
     /// counts and RTP / NTP timing, takes the new clock rate, and its goodbye is withdrawn.

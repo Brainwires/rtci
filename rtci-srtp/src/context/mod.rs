@@ -542,6 +542,11 @@ impl Context {
         self.events.pop_front()
     }
 
+    /// Whether an event is queued for [`Context::poll_event`].
+    pub fn has_event(&self) -> bool {
+        !self.events.is_empty()
+    }
+
     /// How many received packets were discarded so far: (replays, authentication failures)
     /// (RFC 3711 section 3.3).
     pub fn discarded_packets(&self) -> (u64, u64) {

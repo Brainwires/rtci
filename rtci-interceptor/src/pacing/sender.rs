@@ -1968,7 +1968,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
             })));
         }
 
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         Ok(())
     }
 
@@ -2024,7 +2024,7 @@ impl PacerInterceptor {
         // RTCP is control traffic and mostly time-sensitive — feedback is only useful while it is
         // fresh — so it is not paced.
         if matches!(msg.message.packet, Packet::Rtcp(_)) {
-            self.write_queue.push_back(msg);
+            crate::enqueue(&mut self.write_queue, msg);
             return Ok(not_sending);
         }
 
@@ -2314,6 +2314,11 @@ impl PacerInterceptor {
 }
 
 impl Interceptor for PacerInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     /// Audio streams (and their repair flows) are not queued behind others. The repair flows of
     /// the other streams are remembered: a discard on one asks for no key frame.
     fn bind_local_stream(&mut self, info: &StreamInfo) {

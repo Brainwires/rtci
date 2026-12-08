@@ -224,6 +224,17 @@
 
 use std::time::Instant;
 
+/// Queues `item` on an interceptor's queue. An empty queue's first place is made alone: the
+/// chain hands an interceptor one packet at a time, and a queue growing from nothing takes four
+/// places (about 900 bytes of packets), which every queue a control message passed through
+/// would then keep for the life of the connection. A queue that holds more grows as before.
+pub(crate) fn enqueue<T>(queue: &mut std::collections::VecDeque<T>, item: T) {
+    if queue.capacity() == 0 {
+        queue.reserve_exact(1);
+    }
+    queue.push_back(item);
+}
+
 pub(crate) mod chain;
 pub(crate) mod noop;
 pub(crate) mod pass_through;
@@ -559,6 +570,35 @@ pub trait Interceptor:
 
     /// unbind_remote_stream is called when the Stream is removed. It can be used to clean up any data related to that track.
     fn unbind_remote_stream(&mut self, info: &StreamInfo);
+
+    /// Whether everything `poll_read` and `poll_write` hand out was queued by a call the chain
+    /// made (`handle_read`, `handle_write`, `handle_timeout`, `close`, a stream bound or
+    /// unbound), into this interceptor or into another of the same chain it shares state with
+    /// (as a FEC encoder reads the packets the wire-image tap saw leave): once both return
+    /// `None` on a pass that moved nothing through the chain, they keep returning `None` until
+    /// the chain is next handed something. `false` by default: an interceptor whose output can
+    /// appear from outside the chain (a channel or a handle the application feeds) is polled on
+    /// every pass.
+    ///
+    /// A chain whose interceptors all say `true` skips the pass over them that a `poll_read` or
+    /// `poll_write` would make while nothing has been handed to it since a pass that found
+    /// nothing: what it hands out, and when, is the same.
+    fn idle_until_called(&self) -> bool {
+        false
+    }
+
+    /// Whether a `poll_read` now would return `None` and change nothing, so that a caller
+    /// with nothing to hand in may leave it uncalled. `false` (the default) when it cannot
+    /// tell: then the caller polls.
+    fn read_quiescent(&self) -> bool {
+        false
+    }
+
+    /// Whether a `poll_write` now would return `None` and change nothing, as
+    /// [`Interceptor::read_quiescent`] for the write leg.
+    fn write_quiescent(&self) -> bool {
+        false
+    }
 }
 
 /// An interceptor whose concrete type has been erased.
@@ -576,12 +616,28 @@ impl<P: Interceptor + ?Sized> Interceptor for Box<P> {
         (**self).unbind_local_stream(info)
     }
 
+    fn move_local_stream_out(&mut self, info: &StreamInfo) {
+        (**self).move_local_stream_out(info)
+    }
+
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         (**self).bind_remote_stream(info)
     }
 
     fn unbind_remote_stream(&mut self, info: &StreamInfo) {
         (**self).unbind_remote_stream(info)
+    }
+
+    fn idle_until_called(&self) -> bool {
+        (**self).idle_until_called()
+    }
+
+    fn read_quiescent(&self) -> bool {
+        (**self).read_quiescent()
+    }
+
+    fn write_quiescent(&self) -> bool {
+        (**self).write_quiescent()
     }
 }
 
@@ -604,11 +660,114 @@ impl<P: Interceptor + ?Sized> Interceptor for &mut P {
         (**self).unbind_local_stream(info)
     }
 
+    fn move_local_stream_out(&mut self, info: &StreamInfo) {
+        (**self).move_local_stream_out(info)
+    }
+
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         (**self).bind_remote_stream(info)
     }
 
     fn unbind_remote_stream(&mut self, info: &StreamInfo) {
         (**self).unbind_remote_stream(info)
+    }
+
+    fn idle_until_called(&self) -> bool {
+        (**self).idle_until_called()
+    }
+
+    fn read_quiescent(&self) -> bool {
+        (**self).read_quiescent()
+    }
+
+    fn write_quiescent(&self) -> bool {
+        (**self).write_quiescent()
+    }
+}
+
+#[cfg(test)]
+mod forward_test {
+    use super::*;
+
+    /// Records which stream calls it received; a move must not arrive as an unbind.
+    #[derive(Default)]
+    struct Calls {
+        moved: usize,
+        unbound: usize,
+    }
+
+    impl sansio::Protocol<TaggedPacket, TaggedPacket, ()> for Calls {
+        type Rout = TaggedPacket;
+        type Wout = TaggedPacket;
+        type Eout = ();
+        type Error = shared::error::Error;
+        type Time = std::time::Instant;
+        fn handle_read(&mut self, _msg: TaggedPacket) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn poll_read(&mut self) -> Option<Self::Rout> {
+            None
+        }
+        fn handle_write(&mut self, _msg: TaggedPacket) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn poll_write(&mut self) -> Option<Self::Wout> {
+            None
+        }
+    }
+
+    impl Interceptor for Calls {
+        fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+        fn unbind_local_stream(&mut self, _info: &StreamInfo) {
+            self.unbound += 1;
+        }
+        fn move_local_stream_out(&mut self, _info: &StreamInfo) {
+            self.moved += 1;
+        }
+        fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+        fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+    }
+
+    /// A stream moving out reaches the interceptor as a move through a `Box` and a `&mut`, not
+    /// as the default unbind (which would send an RTCP BYE for a stream that did not end).
+    #[test]
+    fn a_move_reaches_the_interceptor_through_box_and_reference() {
+        let info = StreamInfo::default();
+        let mut boxed: Box<Calls> = Box::default();
+        boxed.move_local_stream_out(&info);
+        assert_eq!((boxed.moved, boxed.unbound), (1, 0));
+        let mut inner = Calls::default();
+        {
+            let mut by_ref = &mut inner;
+            Interceptor::move_local_stream_out(&mut by_ref, &info);
+        }
+        assert_eq!((inner.moved, inner.unbound), (1, 0));
+    }
+}
+
+#[cfg(test)]
+mod enqueue_test {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// A queue that hands on one packet at a time keeps one place (a packet's worth, about
+    /// 220 bytes), not the four a growing queue starts with; one that holds more grows.
+    #[test]
+    fn a_queue_of_one_packet_at_a_time_keeps_one_place() {
+        let packet = || TaggedPacket {
+            now: Instant::now(),
+            transport: shared::TransportContext::default(),
+            message: AttributedPacket::new(Packet::Rtcp(vec![])),
+        };
+        let mut queue = VecDeque::new();
+        for _ in 0..3 {
+            enqueue(&mut queue, packet());
+            assert!(queue.pop_front().is_some());
+        }
+        assert_eq!(queue.capacity(), 1);
+        for _ in 0..5 {
+            enqueue(&mut queue, packet());
+        }
+        assert_eq!(queue.len(), 5, "a queue that holds more grows as before");
     }
 }

@@ -3554,7 +3554,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
             msg.message.add(Attribute::Custom(Arc::new(share)));
         }
         if pass {
-            self.read_queue.push_back(msg);
+            crate::enqueue(&mut self.read_queue, msg);
         }
         Ok(())
     }
@@ -3591,7 +3591,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
             // After the BYE nothing more is said (RFC 3550 6.1: BYE is the last packet), and
             // before the session joins there is no RTP session to say it in.
             if matches!(msg.message.packet, Packet::Rtp(_)) {
-                self.write_queue.push_back(msg);
+                crate::enqueue(&mut self.write_queue, msg);
             }
             return Ok(());
         }
@@ -3616,11 +3616,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
                     // A repair SSRC joins with its first packet.
                     self.sync(now);
                 }
-                self.write_queue.push_back(msg);
+                crate::enqueue(&mut self.write_queue, msg);
             }
             // An attribute carrier (see `Packet::Rtcp`): not the session's.
             Packet::Rtcp(ref packets) if packets.is_empty() => {
-                self.write_queue.push_back(msg);
+                crate::enqueue(&mut self.write_queue, msg);
             }
             Packet::Rtcp(packets) => {
                 let congestion_feedback = !packets.is_empty()
@@ -3679,6 +3679,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
 }
 
 impl Interceptor for RtcpSessionInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     /// A stream this endpoint sends: its SSRC reports from now on, and its RTX and FEC SSRCs
     /// from their first packet. A stream unbound a moment ago and bound again with the same
     /// SSRC (a renegotiation) carries on: no BYE, and its counts are kept. A stream bound under

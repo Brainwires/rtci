@@ -498,6 +498,7 @@ impl RTCPeerConnection {
             announced_ice_connection_state: RTCIceConnectionState::New,
             now,
             fragmentable_datagrams: VecDeque::new(),
+            scratch: Default::default(),
             observability: crate::observability::ObservabilityState::new(ice_transport_id.value()),
         };
 

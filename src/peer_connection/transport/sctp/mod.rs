@@ -164,7 +164,9 @@ pub(crate) struct SctpTransport {
 
     pub(crate) sctp_endpoint: Option<::sctp::Endpoint>,
     pub(crate) sctp_transport_config: Option<::sctp::TransportConfig>,
-    pub(crate) sctp_associations: BTreeMap<AssociationHandle, Association>,
+    /// Boxed: a B-tree node holds room for eleven values, and an association is about 4 KB, so
+    /// the map of the one association a connection has took about 48 KB.
+    pub(crate) sctp_associations: BTreeMap<AssociationHandle, Box<Association>>,
 
     // SCTPTransportState doesn't have an enum to distinguish between New/Connecting
     // so we need a dedicated field
@@ -362,7 +364,7 @@ impl SctpTransport {
         self.is_started
             && (self.lost
                 || (!self.sctp_associations.is_empty()
-                    && self.sctp_associations.values().all(Self::ended)))
+                    && self.sctp_associations.values().all(|a| Self::ended(a))))
     }
 
     /// A port for a new association: never 0 (which closes, RFC 8841 section 9.3) and never
@@ -699,6 +701,7 @@ impl SctpTransport {
             .values()
             .find(|association| !Self::ended(association))
             .or_else(|| self.sctp_associations.values().next())
+            .map(|association| &**association)
     }
 
     /// An association that is over: closed after its handshake, or during it (an ABORT, a
@@ -972,7 +975,7 @@ mod tests {
         let mut transport = started_transport(SctpMaxMessageSize::Bounded(65536), 65536);
         transport
             .sctp_associations
-            .insert(AssociationHandle(0), Association::default());
+            .insert(AssociationHandle(0), Box::new(Association::default()));
         assert_eq!(transport.state(), RTCSctpTransportState::Connecting);
         assert_eq!(
             None,
@@ -995,7 +998,7 @@ mod tests {
         assert!(association.is_handshaking());
         transport
             .sctp_associations
-            .insert(AssociationHandle(0), association);
+            .insert(AssociationHandle(0), Box::new(association));
         assert_eq!(transport.state(), RTCSctpTransportState::Closed);
     }
 
@@ -1244,7 +1247,7 @@ mod tests {
         assert!(association.is_ended());
         transport
             .sctp_associations
-            .insert(AssociationHandle(0), association);
+            .insert(AssociationHandle(0), Box::new(association));
         assert_eq!(RTCSctpTransportState::Closed, transport.state());
         assert_eq!(
             None,
@@ -1537,7 +1540,7 @@ mod tests {
                         server_ep.handle(now, peer, None, dgram)
                     {
                         new_associations += 1;
-                        transport.sctp_associations.insert(ch, a);
+                        transport.sctp_associations.insert(ch, Box::new(a));
                     }
                 }
             }

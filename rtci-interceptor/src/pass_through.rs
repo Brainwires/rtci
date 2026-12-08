@@ -60,7 +60,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PassThroughInterceptor {
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         Ok(())
     }
 
@@ -69,7 +69,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PassThroughInterceptor {
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 
@@ -79,6 +79,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PassThroughInterceptor {
 }
 
 impl Interceptor for PassThroughInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     fn bind_local_stream(&mut self, _info: &StreamInfo) {}
     fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}

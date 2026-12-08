@@ -592,7 +592,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
             self.generate_nacks(msg.now, Pass::FirstRequests, Some(ssrc));
         }
 
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
 
         Ok(())
     }
@@ -622,7 +622,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
                 None => self.horizons.remove(media_ssrc),
             };
         }
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 
@@ -664,6 +664,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
 }
 
 impl Interceptor for NackGeneratorInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         if stream_supports_nack(info)
             && let Some(receive_log) = ReceiveLog::new(self.size)

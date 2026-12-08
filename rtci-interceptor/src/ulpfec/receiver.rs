@@ -326,7 +326,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecReceiveInterceptor {
     fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
         let of_fec_session = msg.message.custom::<FecSessionPacket>().copied();
         let Packet::Rtp(rtp_packet) = &mut msg.message.packet else {
-            self.read_queue.push_back(msg);
+            crate::enqueue(&mut self.read_queue, msg);
             return Ok(());
         };
         let ssrc = rtp_packet.header.ssrc;
@@ -377,7 +377,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecReceiveInterceptor {
         }
 
         let Some(decoder) = self.decoders.get_mut(&ssrc) else {
-            self.read_queue.push_back(msg);
+            crate::enqueue(&mut self.read_queue, msg);
             return Ok(());
         };
 
@@ -419,7 +419,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecReceiveInterceptor {
                                 .unwrap_or(fec_payload_type);
                             rtp_packet.payload = Bytes::new();
                             msg.message.add(Attribute::Custom(Arc::new(UlpfecRepair)));
-                            self.read_queue.push_back(msg);
+                            crate::enqueue(&mut self.read_queue, msg);
                         }
                         self.queue_recovered(now, transport, recovered);
                         self.report(now, transport, ssrc);
@@ -440,7 +440,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecReceiveInterceptor {
         self.media_transport.insert(ssrc, transport);
         self.media_payload_type
             .insert(ssrc, rtp_packet.header.payload_type);
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         self.queue_recovered(now, transport, recovered);
         self.report(now, transport, ssrc);
         Ok(())
@@ -451,7 +451,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecReceiveInterceptor {
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 
@@ -469,6 +469,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecReceiveInterceptor {
 }
 
 impl Interceptor for UlpfecReceiveInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         if !(self.filter)(info) {
             return;

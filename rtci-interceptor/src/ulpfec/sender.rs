@@ -604,12 +604,12 @@ impl UlpfecSendInterceptor {
     /// note what its block's FEC will need. `msg` already has its wire sequence number.
     fn pass_to_the_wire(&mut self, mut msg: TaggedPacket) {
         let Packet::Rtp(rtp_packet) = &mut msg.message.packet else {
-            self.write_queue.push_back(msg);
+            crate::enqueue(&mut self.write_queue, msg);
             return;
         };
         let ssrc = rtp_packet.header.ssrc;
         let Some(stream) = self.streams.get_mut(&ssrc) else {
-            self.write_queue.push_back(msg);
+            crate::enqueue(&mut self.write_queue, msg);
             return;
         };
         let sequence_number = rtp_packet.header.sequence_number;
@@ -694,7 +694,7 @@ impl UlpfecSendInterceptor {
             sends,
             enhancement,
         });
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
     }
 
     /// With a wire tap: take the media packets that left since the last call into their blocks,
@@ -1207,7 +1207,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
                 .into_packet(msg.now, msg.transport),
             );
         }
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         Ok(())
     }
 
@@ -1226,13 +1226,13 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
         // FEC for what has left goes ahead of what is passing now.
         self.protect_wire_images();
         let Packet::Rtp(rtp_packet) = &mut msg.message.packet else {
-            self.write_queue.push_back(msg);
+            crate::enqueue(&mut self.write_queue, msg);
             return Ok(());
         };
         let ssrc = rtp_packet.header.ssrc;
         let Some(retransmission) = self.streams.get(&ssrc).map(|stream| stream.retransmission)
         else {
-            self.write_queue.push_back(msg);
+            crate::enqueue(&mut self.write_queue, msg);
             return Ok(());
         };
         // The amount of FEC for the blocks of this stream that close from here on (the loss
@@ -1262,7 +1262,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
             if let Some(stream) = self.streams.get_mut(&ssrc) {
                 stream.last_wire_sequence = rtp_packet.header.sequence_number;
             }
-            self.write_queue.push_back(msg);
+            crate::enqueue(&mut self.write_queue, msg);
             return Ok(());
         }
         if self.wire.is_some() {
@@ -1272,7 +1272,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
 
         // A packet that cannot be protected (it does not serialise) still leaves.
         let Ok(image) = wire_image(rtp_packet) else {
-            self.write_queue.push_back(msg);
+            crate::enqueue(&mut self.write_queue, msg);
             return Ok(());
         };
 
@@ -1281,7 +1281,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
         let marker = rtp_packet.header.marker;
 
         let Some(stream) = self.streams.get_mut(&ssrc) else {
-            self.write_queue.push_back(msg);
+            crate::enqueue(&mut self.write_queue, msg);
             return Ok(());
         };
         // RFC 8854 section 8: a packet of a temporal layer above the base is not protected.
@@ -1336,7 +1336,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
             && matches!(stream.carriage, Carriage::Red { .. });
 
         // The media packet goes first; the FEC protects what has already left.
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
 
         let one_level_only = self
             .streams
@@ -1433,6 +1433,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
 }
 
 impl Interceptor for UlpfecSendInterceptor {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     fn bind_local_stream(&mut self, info: &StreamInfo) {
         if !(self.filter)(info) {
             return;

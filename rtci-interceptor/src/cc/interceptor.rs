@@ -326,7 +326,7 @@ impl<E: BandwidthEstimator> CongestionControlBuilder<E> {
                 probe_unanswered: false,
                 probe_chain_changed: false,
                 probe_senders: std::collections::BTreeSet::new(),
-                sent: VecDeque::new(),
+                sent: SentWindow::default(),
                 last_target: None,
                 send_rate_told_to_rtcp: self.send_rate_told_to_rtcp,
                 told_rate: None,
@@ -573,7 +573,7 @@ pub struct CongestionControlInterceptor<E: BandwidthEstimator> {
     /// The SSRCs that have sent since probing began.
     probe_senders: std::collections::BTreeSet<u32>,
     /// Departures of the last second with their sizes, for the rate being sent.
-    sent: VecDeque<(Instant, usize)>,
+    sent: SentWindow,
     circuit_breaker: Option<CircuitBreakerHandle>,
     shared: Arc<Mutex<Shared>>,
     prune_horizon: Duration,
@@ -589,6 +589,55 @@ pub struct CongestionControlInterceptor<E: BandwidthEstimator> {
     wall_clock: Option<shared::time::SystemInstant>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
+}
+
+/// The most departures [`SentWindow`] keeps.
+const SENT_WINDOW_MAX: usize = 4096;
+
+/// The departures of the last second with their sizes, and the sum of the sizes kept as they
+/// come and go: the rate being sent, without a pass over every departure for each packet.
+#[derive(Default)]
+struct SentWindow {
+    sent: VecDeque<(Instant, usize)>,
+    octets: u64,
+}
+
+impl SentWindow {
+    /// A departure of `size` octets at `now`; the oldest goes past [`SENT_WINDOW_MAX`].
+    fn push(&mut self, now: Instant, size: usize) {
+        self.sent.push_back((now, size));
+        self.octets += size as u64;
+        if self.sent.len() > SENT_WINDOW_MAX {
+            self.pop_front();
+        }
+    }
+
+    fn pop_front(&mut self) {
+        if let Some((_, size)) = self.sent.pop_front() {
+            self.octets -= size as u64;
+        }
+    }
+
+    /// Forgets the departures more than a second before `now`.
+    fn expire(&mut self, now: Instant) {
+        while let Some((at, _)) = self.sent.front() {
+            if now.saturating_duration_since(*at) <= Duration::from_secs(1) {
+                break;
+            }
+            self.pop_front();
+        }
+    }
+
+    /// The bits of the departures kept.
+    fn bits(&self) -> f64 {
+        // Exact: every partial sum of whole octets is an integer far below 2^53, as the sum
+        // of `size * 8.0` over the departures was.
+        self.octets as f64 * 8.0
+    }
+
+    fn is_empty(&self) -> bool {
+        self.sent.is_empty()
+    }
 }
 
 impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
@@ -1142,13 +1191,8 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
 
     /// Bits per second sent over the last second.
     fn sending_rate(&mut self, now: Instant) -> f64 {
-        while let Some((at, _)) = self.sent.front() {
-            if now.saturating_duration_since(*at) <= Duration::from_secs(1) {
-                break;
-            }
-            self.sent.pop_front();
-        }
-        self.sent.iter().map(|(_, size)| *size as f64 * 8.0).sum()
+        self.sent.expire(now);
+        self.sent.bits()
     }
 
     /// Sorts the reports of probe packets into their clusters, and gives the estimator the
@@ -1362,13 +1406,14 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
             );
         }
         let mut reported = false;
-        if let Packet::Rtcp(ref rtcp_packets) = msg.message.packet {
-            // `for` over a borrow of `msg` while `self` is borrowed mutably: collect first.
-            let feedback: Vec<_> = rtcp_packets.to_vec();
+        if let Packet::Rtcp(rtcp_packets) = &mut msg.message.packet {
+            // Taken out of the packet while `self` reads it, and put back: no copy.
+            let feedback = std::mem::take(rtcp_packets);
             for rtcp_packet in &feedback {
                 reported |= self.ingest(msg.now, rtcp_packet);
             }
             self.observe_congestion_marks(msg.now, &feedback);
+            *rtcp_packets = feedback;
         }
         let named = std::mem::take(&mut self.tmmbn_from);
         if std::mem::take(&mut self.tmmbn_owed) {
@@ -1403,7 +1448,7 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
             }
         }
 
-        self.read_queue.push_back(msg);
+        crate::enqueue(&mut self.read_queue, msg);
         Ok(())
     }
 
@@ -1483,10 +1528,7 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
                             }
                         }
                     }
-                    self.sent.push_back((msg.now, size));
-                    if self.sent.len() > 4096 {
-                        self.sent.pop_front();
-                    }
+                    self.sent.push(msg.now, size);
                     // The pacer marked it as part of a cluster: its report is the cluster's.
                     // Only a packet per-packet feedback will report is counted: one of a
                     // stream without it (audio that negotiated none, leaving while the
@@ -1516,7 +1558,7 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
             self.poll_probe(msg.now);
         }
 
-        self.write_queue.push_back(msg);
+        crate::enqueue(&mut self.write_queue, msg);
         Ok(())
     }
 
@@ -1589,6 +1631,11 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
 }
 
 impl<E: BandwidthEstimator> Interceptor for CongestionControlInterceptor<E> {
+    /// Its output is queued by the calls into it.
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+
     fn bind_local_stream(&mut self, info: &StreamInfo) {
         // Tracked whether or not it negotiated transport-wide CC: RFC 8888 reports against the RTP
         // sequence number and needs no extension, so a stream without one is still worth recording.
@@ -1641,5 +1688,39 @@ impl<E: BandwidthEstimator> Interceptor for CongestionControlInterceptor<E> {
 
     fn unbind_remote_stream(&mut self, info: &StreamInfo) {
         self.tmmbr_requests.unbind(info.ssrc);
+    }
+}
+
+#[cfg(test)]
+mod sent_window_tests {
+    use super::*;
+
+    fn rescan(window: &SentWindow) -> f64 {
+        window.sent.iter().map(|(_, size)| *size as f64 * 8.0).sum()
+    }
+
+    #[test]
+    fn the_running_sum_is_the_sum_of_the_departures_kept() {
+        let start = Instant::now();
+        let mut window = SentWindow::default();
+        assert_eq!(window.bits(), 0.0);
+        assert!(window.is_empty());
+        let mut size = 17usize;
+        for step in 0..12_000u64 {
+            // Uneven sizes and spacing, bursts past the cap, gaps past the second.
+            size = (size * 31 + 7) % 1500 + 1;
+            let now =
+                start + Duration::from_micros(step * 150) + Duration::from_secs(step / 5_000 * 3);
+            window.push(now, size);
+            if step % 7 == 0 {
+                window.expire(now);
+            }
+            assert!(window.sent.len() <= SENT_WINDOW_MAX);
+            assert_eq!(window.bits(), rescan(&window), "step {step}");
+        }
+        let later = start + Duration::from_secs(3600);
+        window.expire(later);
+        assert!(window.is_empty());
+        assert_eq!(window.bits(), 0.0);
     }
 }

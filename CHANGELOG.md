@@ -11,7 +11,8 @@ the released sections below stay byte for byte what their tags have
 definitions at the end of the file belong to the upstream entries under "Upstream changes
 merged"; the first definition of a label is the one that counts. -->
 
-[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.12...HEAD
+[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.13...HEAD
+[0.6.13]: https://github.com/Brainwires/rtci/compare/v0.6.12...v0.6.13
 [0.6.12]: https://github.com/Brainwires/rtci/compare/v0.6.11...v0.6.12
 [0.6.11]: https://github.com/Brainwires/rtci/compare/v0.6.10...v0.6.11
 [0.6.10]: https://github.com/Brainwires/rtci/compare/v0.6.9...v0.6.10
@@ -46,6 +47,114 @@ merged"; the first definition of a label is the one that counts. -->
 [0.21.1+brainwires.1]: https://github.com/Brainwires/rtci/releases/tag/v0.21.1+brainwires.1
 
 ## [Unreleased]
+
+## [0.6.13] - 2026-12-08
+
+### Added
+
+- `Interceptor::read_quiescent` and `Interceptor::write_quiescent` (`rtci-interceptor`):
+  provided methods, `false` by default, by which an interceptor (the chain, from the idle state
+  it keeps) says that a poll now would find nothing; the peer connection leaves such a poll out.
+  `Agent::may_have_write` and `Agent::has_event` (`rtci-ice`), `Context::has_event`
+  (`rtci-srtp`), `DataChannel::has_pending_write` (`rtci-datachannel`),
+  `Mdns::has_pending_write` (`rtci-mdns`) and
+  `Candidate::shows_as` (`rtci-ice`: whether two candidates are shown alike, without
+  allocating) answer the same for theirs.
+- `Interceptor::idle_until_called` (`rtci-interceptor`): a provided method, `false` by default,
+  by which an interceptor says it queues its output only from the calls its chain makes. Every
+  built-in interceptor says so; a chain made only of such interceptors skips the pass over them
+  that a `poll_read` or `poll_write` would make while nothing was handed to it since a pass that
+  found nothing. A chain with any other interceptor (an application's own, unless it says so)
+  is walked as before.
+
+### Changed
+
+- Less CPU per media packet on the send, receive and forwarding paths, with the same packets,
+  feedback and statistics:
+  - the interceptor chain is no longer walked, interceptor by interceptor, by every poll that
+    finds it empty, and a pass allocates nothing for itself;
+  - the congestion controller keeps the rate it is sending as a running sum, where it added up
+    every packet of the last second for each packet sent;
+  - the circuit breaker keeps the largest frame interval of the last ten seconds as a sliding
+    maximum, where it went over every frame of those seconds at each report;
+  - the per-transport interceptor wrapper reads a packet's attributes once, and no longer
+    allocates a new transport tag for each packet;
+  - a received RTP packet no longer copies its codec's parameters or allocates a string for
+    each header extension it looks up, and `RTCRtpSender::write_rtp` no longer copies the
+    negotiated header extensions for every packet.
+  Performance: interceptor-chain-idle-passes, interceptor-windowed-sums, media-path-allocations
+- Less CPU and fewer allocations each time a driver polls the connection (after every
+  datagram, write and timer), with the same datagrams, messages and events in the same order:
+  - a poll that finds its queue empty runs the write, read or event pipeline only when some
+    stage has something queued or would make something; otherwise it returns at once, where it
+    went over every stage of every transport;
+  - the transport list, the queues a pipeline pass carries messages on and the list of
+    connections a DTLS timeout looks at are kept from poll to poll, not allocated again;
+  - the selected candidate pair is no longer rebuilt (two candidates, about fifteen strings) at
+    every poll to see whether it changed: the candidates it was made from are compared instead;
+  - the stream routing that runs at every poll while the engine has TCP or TURN connections
+    reuses its queue; a connection with nothing left to close collects nothing;
+  - a received RTP packet no longer looks up the receivers synchronized with it unless its
+    SSRC is new.
+  Performance: pc-pipeline-passes-when-due, pc-poll-allocations
+
+### Performance
+
+- **rtci-stream-driver: work the connection wants done now is done now** (#121).
+  When the connection asked to be called back at once (a connectivity check after a candidate
+  is added, the DTLS client's first flight once a candidate pair is selected), `PeerDriver::step`
+  still set a runtime timer for "now", and tokio's timers fire on the next millisecond tick: each
+  such moment of a connection's start waited up to a millisecond for nothing, on both sides. A
+  step whose deadline is already due now runs it
+  without a timer (datagrams, stream input and commands that are waiting still go first). After
+  32 such steps in a row with nothing read or written in between, it waits for the timer again
+  as before, so that a deadline that never clears cannot keep the loop busy.
+  Performance: driver-due-deadline-at-once
+- **rtci-stream-driver: a step keeps its timer and its waits between rounds** (#121). Each
+  step made a new timer and registered a new wait on each of its queues (datagrams, stream
+  input, and in `PeerTask` the commands), and dropped them when a datagram or a command ended
+  the step. The timer is now kept while its deadline holds, and the queues are polled so that
+  their waits outlive the step.
+  Performance: driver-step-keeps-timer
+- **rtci-stream-driver: no mDNS receive queue for a connection without mDNS** (#121). Every
+  `PeerDriver` made a bounded queue for received mDNS datagrams with room for 256 of them
+  (about 32 KiB, held from the start); it is now made when the first mDNS socket is bound.
+  Performance: driver-mdns-queue-lazy
+- **Less memory per connection: about 85 KB less heap for each peer connection** (#121).
+  A connection's one SCTP association sat in a map whose first node holds room for eleven
+  associations of about 4 KB each (48 KB); the map now holds each association behind a pointer.
+  The same for its DTLS association (a 23 KB node, now 9 KB): the bulk of the association's state
+  is held behind a pointer. And `rtci-stream-driver`'s `PeerTask` stored its driver (about 14 KB,
+  the connection included) three times over in the task's future; it now holds it behind a
+  pointer, once.
+  Performance: idle-memory-maps-and-task
+- **Less memory per connection: about 150 KB less heap for each idle peer connection** (#121),
+  counted from the heap of an idle connection with one data channel and no media:
+  - the interceptors kept once per RTP session (congestion control, pacer, RTCP reports,
+    transport-wide feedback) sat in a map whose first node holds room for eleven of them
+    whatever the count: about 66 KB for a connection's one session. They are now held behind a
+    pointer, as are the per-stream state of the congestion controller's delay signal, the REMB
+    estimates, the circuit breaker's flows and the NACK responder's send buffers (nodes of 6 to
+    17 KB each, from the first stream);
+  - the interceptors' queues, the per-session wrapper's and the connection's internal event
+    queues hand on one packet or event at a time but grew to four places on first use (about
+    900 bytes of packets, 2.9 KB of events) and kept them; they now start with one. The
+    wrapper keeps the control messages it replays to a session made later at half the size;
+  - the internal event of a completed DTLS handshake holds its SRTP contexts behind a pointer,
+    which makes every place of those event queues 424 bytes instead of 720;
+  - the data channels and the TCP connections of a connection are held behind a pointer in
+    their maps (nodes of about 3.5 KB each);
+  - `rtci-stream-driver`: a TCP connection's read buffer starts at 4 KiB and doubles when a
+    read fills it, up to the 64 KiB it always had; `PeerDriver` lets go of its event queue's
+    places once a burst of events (a connection's start) is handed out.
+  Performance: interceptor-state-boxed, interceptor-queues-one-place, idle-memory-events-and-buffers
+
+### Fixed
+
+- `rtci-interceptor`: a stream moving to another RTP session (`move_local_stream_out`) reached
+  an interceptor held in a `Box`, behind a `&mut` or inside a `Chain` as a plain unbind, so
+  RTCP-sending interceptors said goodbye (RTCP BYE) for a stream that had not ended. All three
+  now pass the move on.
 
 ## [0.6.12] - 2026-12-08
 

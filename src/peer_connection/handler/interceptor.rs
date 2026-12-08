@@ -20,6 +20,7 @@ use crate::rtp_transceiver::rtp_sender::rtp_codec::{
 use crate::rtp_transceiver::rtp_sender::rtp_coding_parameters::{
     RTCRtpCodingParameters, RTCRtpRtxParameters,
 };
+#[cfg(test)]
 use crate::rtp_transceiver::rtp_sender::rtp_header_extension_capability::RTCRtpHeaderExtensionCapability;
 use crate::rtp_transceiver::{
     PayloadType, RTCRtpReceiverId, SSRC, internal::RTCRtpTransceiverInternal,
@@ -61,7 +62,7 @@ pub(crate) const RTX_REQUEST_LIFETIME: Duration = Duration::from_secs(3);
 pub(crate) const MAX_RTX_REQUESTS: usize = 8192;
 
 pub(crate) struct InterceptorHandlerContext {
-    is_dtls_handshake_complete: bool,
+    pub(crate) is_dtls_handshake_complete: bool,
     pub(crate) ssrc_owners: SsrcOwners,
     /// When each (`mid`, `rid`) layer was last bound to an SSRC (first bind or move), for the
     /// binds of the last [`MIN_RID_SSRC_REBIND_INTERVAL`] only.
@@ -1725,11 +1726,7 @@ impl<'a> InterceptorHandler<'a> {
     fn record_in_band_ntp(&mut self, packet: &rtp::Packet, now: Instant) {
         use shared::marshal::Unmarshal;
         let id = |uri: &str| {
-            let (id, audio, video) =
-                self.media_engine
-                    .get_header_extension_id(RTCRtpHeaderExtensionCapability {
-                        uri: uri.to_owned(),
-                    });
+            let (id, audio, video) = self.media_engine.header_extension_id(uri);
             ((audio || video) && id != 0).then_some(id as u8)
         };
         let Some(stream) = self.stats.inbound_rtp_streams.get_mut(&packet.header.ssrc) else {
@@ -2622,11 +2619,7 @@ impl<'a> InterceptorHandler<'a> {
             if !header.extension || !signalled(uri) {
                 return None;
             }
-            let (extension_id, audio, _) =
-                self.media_engine
-                    .get_header_extension_id(RTCRtpHeaderExtensionCapability {
-                        uri: uri.to_owned(),
-                    });
+            let (extension_id, audio, _) = self.media_engine.header_extension_id(uri);
             (audio && extension_id != 0)
                 .then(|| header.get_extension(extension_id as u8))
                 .flatten()
@@ -2647,11 +2640,9 @@ impl<'a> InterceptorHandler<'a> {
         // webrtc-extensions 8: the absolute capture time, audio or video.
         let capture = (header.extension && signalled(rtp::extension::ABS_CAPTURE_TIME_URI))
             .then(|| {
-                let (extension_id, audio, video) =
-                    self.media_engine
-                        .get_header_extension_id(RTCRtpHeaderExtensionCapability {
-                            uri: rtp::extension::ABS_CAPTURE_TIME_URI.to_owned(),
-                        });
+                let (extension_id, audio, video) = self
+                    .media_engine
+                    .header_extension_id(rtp::extension::ABS_CAPTURE_TIME_URI);
                 ((audio || video) && extension_id != 0)
                     .then(|| header.get_extension(extension_id as u8))
                     .flatten()
@@ -2673,12 +2664,9 @@ impl<'a> InterceptorHandler<'a> {
         let dependency_descriptor = (header.extension
             && signalled(rtp::codec::dependency_descriptor::DEPENDENCY_DESCRIPTOR_URI))
         .then(|| {
-            let (extension_id, _, video) =
-                self.media_engine
-                    .get_header_extension_id(RTCRtpHeaderExtensionCapability {
-                        uri: rtp::codec::dependency_descriptor::DEPENDENCY_DESCRIPTOR_URI
-                            .to_owned(),
-                    });
+            let (extension_id, _, video) = self
+                .media_engine
+                .header_extension_id(rtp::codec::dependency_descriptor::DEPENDENCY_DESCRIPTOR_URI);
             (video && extension_id != 0)
                 .then(|| header.get_extension(extension_id as u8))
                 .flatten()
@@ -2688,8 +2676,7 @@ impl<'a> InterceptorHandler<'a> {
         // pending offer lists for the section, the offer's.
         let clock_rate = self
             .media_engine
-            .get_codec_by_payload(header.payload_type)
-            .ok()
+            .codec_by_payload(header.payload_type)
             .map(|(codec, _)| codec.rtp_codec.clock_rate)
             .or_else(|| {
                 self.rtp_transceivers[id]
@@ -2718,24 +2705,36 @@ impl<'a> InterceptorHandler<'a> {
                     .unwrap_or(true)
             });
         let receptive = self.rtp_transceivers[id].receptive();
-        // W3C webrtc 5.3: the larger target of the receivers synchronized with this one.
-        let jitter_buffer_target =
-            crate::rtp_transceiver::rtp_receiver::synchronized_jitter_buffer_target(
-                self.rtp_transceivers,
-                id,
-            );
+        let Some((ssrc_changed, csrc_changed)) = self.rtp_transceivers[id]
+            .receiver_mut()
+            .as_mut()
+            .map(|receiver| {
+                receiver.record_sources(
+                    now,
+                    wall_clock,
+                    header,
+                    audio_level,
+                    csrc_levels.as_ref().map(|ext| ext.levels.as_slice()),
+                    vad,
+                    capture,
+                    clock_rate,
+                    dependency_descriptor.as_deref(),
+                )
+            })
+        else {
+            return;
+        };
+        // W3C webrtc 5.3: the larger target of the receivers synchronized with this one,
+        // looked up only for a new stream (it is not touched by recording the sources).
+        let jitter_buffer_target = ssrc_changed
+            .then(|| {
+                crate::rtp_transceiver::rtp_receiver::synchronized_jitter_buffer_target(
+                    self.rtp_transceivers,
+                    id,
+                )
+            })
+            .flatten();
         if let Some(receiver) = self.rtp_transceivers[id].receiver_mut() {
-            let (ssrc_changed, csrc_changed) = receiver.record_sources(
-                now,
-                wall_clock,
-                header,
-                audio_level,
-                csrc_levels.as_ref().map(|ext| ext.levels.as_slice()),
-                vad,
-                capture,
-                clock_rate,
-                dependency_descriptor.as_deref(),
-            );
             // W3C webrtc 5.3 jitterBufferTarget: a stream the receiver did not have when the
             // target was set is given it now (`RTCRtpReceiver::set_jitter_buffer_target`).
             if ssrc_changed && let Some(target) = jitter_buffer_target {
@@ -3042,9 +3041,9 @@ impl<'a>
                         // RFC 7160 section 3.2: the clock rate this packet's timestamp runs at,
                         // for placing it against a sender report taken at another one. Comfort
                         // noise and telephone events ride the stream's clock as they are.
-                        if let Ok((codec, _)) = self
+                        if let Some((codec, _)) = self
                             .media_engine
-                            .get_codec_by_payload(rtp_packet.header.payload_type)
+                            .codec_by_payload(rtp_packet.header.payload_type)
                             && !super::endpoint::is_auxiliary_mime_type(&codec.rtp_codec.mime_type)
                             && let Some(stream) = self
                                 .stats
@@ -3063,11 +3062,9 @@ impl<'a>
                     // measurements MUST be present". The stream's corruption members exist
                     // from the first such packet that arrives.
                     if rtp_packet.header.extension {
-                        let (extension_id, _, video) = self.media_engine.get_header_extension_id(
-                            RTCRtpHeaderExtensionCapability {
-                                uri: rtp::extension::CORRUPTION_DETECTION_URI.to_owned(),
-                            },
-                        );
+                        let (extension_id, _, video) = self
+                            .media_engine
+                            .header_extension_id(rtp::extension::CORRUPTION_DETECTION_URI);
                         if video
                             && extension_id != 0
                             && rtp_packet
@@ -3133,7 +3130,9 @@ impl<'a>
     }
 
     fn poll_read(&mut self) -> Option<Self::Rout> {
-        if self.ctx.is_dtls_handshake_complete {
+        // What the chain has goes behind what is queued: while something is, the chain is
+        // not asked (a caller drains until `None`, and the last call asks it).
+        if self.ctx.is_dtls_handshake_complete && self.ctx.read_outs.is_empty() {
             while let Some(packet) = self.interceptor.poll_read() {
                 // Attributes are how information crosses interceptors, and this is where the ones
                 // that mean something beyond the chain are recorded. The estimate reaches the
@@ -3280,7 +3279,8 @@ impl<'a>
     }
 
     fn poll_write(&mut self) -> Option<Self::Wout> {
-        if self.ctx.is_dtls_handshake_complete {
+        // As for `poll_read`: the chain is asked once what is queued is out.
+        if self.ctx.is_dtls_handshake_complete && self.ctx.write_outs.is_empty() {
             while let Some(mut packet) = self.interceptor.poll_write() {
                 // An empty RTCP packet is an attribute carrier (a control message no
                 // interceptor took): nothing to send.
@@ -3374,7 +3374,7 @@ impl<'a>
             // data-channel-only connection has no RTP session and sends no RTCP.
         }
 
-        self.ctx.event_outs.push_back(evt);
+        crate::peer_connection::event::queue_event(&mut self.ctx.event_outs, evt);
         Ok(())
     }
 

@@ -31,7 +31,7 @@ dns-records = ["runtime-tokio", "dep:hickory-resolver"]
 # On by default. `rtci` dev-depends on this crate without a version and without this feature,
 # so the two are published in the order rtc, then rtci-stream-driver.
 default = ["peer", "runtime-tokio"]
-peer = ["dep:rtci", "dep:bytes"]
+peer = ["dep:rtci", "dep:bytes", "dep:futures-core"]
 # Built-in runtime types (`runtime::TokioRuntime`). Features only decide which types exist,
 # never what the driver uses: a driver runs on the `Arc<dyn Runtime>` it is given. With none
 # the crate builds without any async runtime, for an application's own (`custom-runtime`).
@@ -49,10 +49,14 @@ socket2.workspace = true
 # One warning: a loopback join of the mDNS group on Windows (`runtime::std_multicast`).
 log.workspace = true
 async-channel = "2.5"
+# `Stream::poll_next` of async-channel's receivers: a receiver polled that way keeps its waiting
+# listener between the driver's steps instead of registering a new one at each (already a
+# dependency of async-channel).
+futures-core = { version = "0.3", optional = true }
 smol = { version = "2.0", optional = true }
 async-task = { version = "4.7", optional = true }
 hickory-resolver = { version = "0.26.2", optional = true, default-features = false, features = ["tokio", "system-config"] }
-rtci = { version = "0.6.12", path = "../..", optional = true }
+rtci = { version = "0.6.13", path = "../..", optional = true }
 bytes = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]

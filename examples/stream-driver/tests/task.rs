@@ -175,3 +175,28 @@ fn two_tasks_negotiate_through_glare_with_perfect_negotiation_and_open_both_chan
     assert!(mock.run(sides[0].handle.call(|_| ())).is_err());
     Ok(())
 }
+
+/// A task's loop holds its driver once, behind a pointer: the future `PeerTask::run` makes
+/// (and `spawn` runs) stays small however large the connection is. `run(mut self)` with the
+/// driver inline held it twice (the argument and the local it is moved to) and `spawn`'s own
+/// future a third time: about 42 KB a connection for a 14 KB driver.
+#[test]
+fn the_task_future_holds_the_driver_once_behind_a_pointer() -> Result<()> {
+    let runtime: Arc<dyn Runtime> = Arc::new(MockRuntime::new());
+    let pc = RTCPeerConnectionBuilder::new().build(runtime.now())?;
+    let driver = PeerDriver::with_runtime(runtime.clone(), pc, PeerDriverConfig::on(vec![A]));
+    let driver_size = std::mem::size_of_val(&driver);
+    let (loop_, _handle, _events) = task(driver);
+    assert!(
+        std::mem::size_of_val(&loop_) < 256,
+        "PeerTask holds its driver boxed: {} bytes",
+        std::mem::size_of_val(&loop_)
+    );
+    let run = loop_.run();
+    let run_size = std::mem::size_of_val(&run);
+    assert!(
+        run_size < 2048 && run_size < driver_size,
+        "the loop's future: {run_size} bytes (the driver alone: {driver_size})"
+    );
+    Ok(())
+}
