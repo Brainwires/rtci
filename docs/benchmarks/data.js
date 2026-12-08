@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796681448138,
+  "lastUpdate": 1796712254461,
   "repoUrl": "https://github.com/Brainwires/rtci",
   "entries": {
     "WebRTC-RS Criterion Benchmarks": [
@@ -39611,6 +39611,978 @@ window.BENCHMARK_DATA = {
             "name": "SCTP/reconfig-every-stream-answers/4000-x200",
             "value": 5874928,
             "range": "± 623462",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "joshguyette@yahoo.com",
+            "name": "Josh Guyette",
+            "username": "nightness"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "00dff9cd2f412d14d7171f2cc10adf0fec8d46b2",
+          "message": "Release 0.6.11 (#116)\n\n* pause_resume: bound the per-SSRC last_heard map (security review I-3)\n\nThe SSRCs whose last RTP or RTCP the pause/resume interceptor remembers come from\nthe peer, unchecked against the RTCP session's member table, and nothing removed\nthem but a BYE. The map now holds at most MAX_HEARD_SOURCES (1024, the RTCP\nsession's MAX_MEMBERS) entries: when a new SSRC would take it past that, only the\nrequesters of the local streams are kept, which are the only entries the\ntime-out of RFC 7728 section 6.3.2 reads. A source that pauses a stream later is\nheard again in its PAUSE, so no behaviour changes.\n\nTests: rtp_from_ever_new_ssrcs_keeps_the_heard_map_bounded (4096 new SSRCs),\na_requester_outlives_an_overflow_of_the_heard_map (the time-out still resumes a\nstream after an overflow).\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* TURN over TLS: with_require_post_quantum_key_exchange reaches rustls\n\n0.6.9's requirement covered DTLS 1.3 only; TURN over TLS and stuns: kept the\nrustls provider's classical groups, so a TLS server without the hybrids got\nX25519 with the setting on. Now the setting is threaded through\nturn_tls::rustls_provider_with and TurnTlsConfig::client_config_with into\nsrflx and turn_streams: the provider's key exchange groups are retained to\nX25519MLKEM768 and SecP384r1MLKEM1024 (in the order prefer_post_quantum_1024\ngives) and TLS 1.2 is not offered. rustls then sends no classical share (a\nhybrid_component share goes out only when its group is configured) and refuses\na server that selects any other group; a curves-only TURN server fails the\nhandshake and is not used.\n\nrtci-dtls gains rustls_provider::require_post_quantum_key_exchange(provider)\nand is_post_quantum_hybrid(group), the rustls form of the DTLS setting.\n\nTests: turn_tls_test.rs requiring_post_quantum_offers_the_hybrids_alone_over_tls13\n(ClientHello: TLS 1.3 alone, the hybrids alone, no classical share, both\norders, both backends) and requiring_post_quantum_refuses_a_server_without_the_hybrids.\nDocs: setting_engine, behaviour-profiles.md, crypto-provider-decisions.md.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* fuzz: every target on the release gate, sharded; OSS-Fuzz files ready to submit\n\n122 of the 167 fuzz targets never ran in CI (testing audit R1.1): pull requests\nran the stateful and parser lists, and the `targets: all` dispatch had never\nbeen used. fuzz.yml now has a release gate: a push to master, a tag, a dispatch\n(new default `targets: gate`) and a pull request from a train/, rel/ or\nrelease/ branch build every target of every fuzz crate (`cargo fuzz build`)\nand run each, the stateful and parser targets 60 s and the others 30 s.\nscripts/fuzz-plan.py packs a crate's runs into shards of at most ten minutes\nof fuzzing (longest first), so the gate is 21 jobs (sctp and rtcp in three,\ndtls in two) whose wall time is about one shard's. Ordinary pull requests keep\nthe per-crate filter (scripts/fuzz-crates-changed.py) and the stateful lists.\n\nThe workflow-level `paths:` filter is gone: it would also have kept a train\npull request that touches no crate from the gate; a `plan` job (no secrets, so\nfork pull requests use it too) is the filter, and a pull request that reaches\nno fuzz crate costs that one short job. The two identical matrices are one\n(`MATRIX` of the plan job). Each fuzz crate's target directory is cached\n(Swatinem/rust-cache, one key per crate, saved by master's gate only).\nPush runs are not cancelled by a newer push.\n\noss-fuzz/: project.yaml (the contact is filled in the submitted copy only),\na Dockerfile that clones main_repo, and build.sh now writes each target's seed\ncorpus (committed corpus plus prefixed regressions) and a malloc_limit_mb=512\noptions file. docs/oss-fuzz.md: the tiers, the files, how to build them with\nOSS-Fuzz's helper and how to submit.\n\nTests: scripts/test_fuzz_plan.py (in the Test inventory job): every target\nof every crate runs once on the gate, time boxes, shard budget, names.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* CI budget: capacity-compare quick by default; the sctp bench gate measured\n\ncapacity-compare.yml gains `scope`: `quick` (the default: 250 gate seeds,\n30 star seeds, every cell) for iterating, `full` (1000 / 100, the earlier\ndefault) for a release gate (docs/releasing.md now asks for it on the cut).\nFrom run 47831800356's per-call rates a quick run is about 10 to 14 min a side,\nabout 20 to 28 job-min against 79; the dispatches cost 4,818 job-min in 12 days\n(testing audit). The merge-point rule's 1 % family-wise level holds at any seed\ncount, so a quick run that breaks it is as real as a full one; it loses power\nonly (half-widths x2 in the gate cells, x1.8 in the star cells). Ledger row\nci-capacity-compare-quick; docs/capacity-instrument.md.\n\nThe sctp bench gate is kept as it is (blocking on train/rel/release pull\nrequests, advisory elsewhere, since the testing audit), on measurement: 13\npull-request runs with unchanged SCTP code (529 two-round, 17 six-round\nbenchmark measurements) peak at +5.0 % separation over two rounds and -2.3 %\nover the six confirmation rounds, against the rule's +5 %. All 11 failures of\nthe audit's window were runs whose SCTP code differed from the base: fixture\nlayout (2, fixed by bench-6-layout), sack-overlapping-blocks (4, a cost\nsctp-sack-repeat-block removed), idata-16384 (2, accepted), and a\nrecv-gap-blocks/middle shift of x1.04 to x1.12 at the threshold's size (3 alone)\nthat shipped in 0.6.2 without a ledger row. More rounds or a higher threshold\nwould buy nothing against that noise and would have passed the real costs.\nscripts/bench-noise.py reads the gate's job logs and prints the separations, so\nthe measurement can be repeated; ledger row bench-7-sctp-gate-noise.\n\ncheck-performance-ledger.py accepts a queued row naming a train/ or rel/\nbranch (the integration trains carry the work now).\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* CHANGELOG: [Unreleased] for train 0.6.10 (I-3, require-PQ for TURN over TLS, fuzz gate, OSS-Fuzz files, CI budget)\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* scripts: register bench_noise before exec_module (dataclasses on Python 3.14 look the module up in sys.modules)\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* SECURITY.md: list the published advisories; 0.6.x from 0.6.9 is supported\n\nGHSA-xrh4-9crw-x4p9 (DTLS 1.2 forged ChangeCipherSpec, fixed in 0.4.1) and\nGHSA-qj4c-qcw2-j445 (DTLS 1.3 forged unprotected records, fixed in 0.6.9) are\npublished for rtci-dtls and rtci, and both are submitted to RustSec. The\nsupported-versions table names 0.6.x from 0.6.9; 0.6.0 to 0.6.8 are below the\nDTLS 1.3 fix.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* test-env: the browser DTLS cells record the key exchange group (#106)\n\n`DTLS and SRTP are negotiated` now also reads rtci's side of the call from the\ninterop peer's report (RTCStatsReport::tls_group; the browsers' own stats have\nno tlsGroup), requires a known group and the same DTLS version on both sides,\nand logs and annotates the version, group, rtci's DTLS role and the browser\nbuild. A new cell, `DTLS key exchange group, Rust offers`, covers the other\nrole: the browser's ClientHello, rtci choosing as server. matrix.mjs carries\nthe annotations into the summary and prints a per-build table.\n\nCI history (train 0.6.10's run, Playwright 1.64.1: Chromium 156, Firefox 157,\nWebKit 27.2) shows DTLS 1.3 with all three browsers but never logged the\ngroup, so the README and docs/interop.md no longer say browser calls are DTLS\n1.2 and classical, and make no PQ claim for browsers until the next run\nrecords the group.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* README: a first screen for newcomers, and a browser quick start\n\nThe README opens with what rtci is, its status, what it does, its limitations,\nits relationship to webrtc-rs and install, then a quick start that connects to\na browser: PeerDriver with the Chrome profile and the default interceptors,\ncopy-and-paste signalling, candidates gathered by the driver. The program is\nexamples/stream-driver/examples/browser-data-channel.rs (rtci cannot\ndev-depend on the driver's `peer` feature, so it lives in that crate), and a\ntest keeps the README's copy identical to the compiled file.\n\nThe 5,245-row conformance status moves to docs/conformance-status.md, and the\naudit-count and behaviour-profiles gates read it there. The docs.rs title is\nrtci's, async-std is no longer named, and the 0.6.8 references are current.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* README: a Security section of verifiable claims\n\nDTLS 1.3 / 1.2 hardening as the code has it (AEAD suites by default, constant-\ntime comparisons, sequence-number and key-lifetime limits, measured key\nerasure, the require-PQ setting), the fuzzing gate (167 targets, the registry\ncheck, crash replay; OSS-Fuzz not enrolled yet), cargo-deny, the two published\nadvisories, supported versions, the absence of an external audit, and how to\nreport a vulnerability. Each claim names the file or job that shows it.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* Release 0.6.10\n\nVersion 0.6.10 in the workspace, rtci-video, examples/stream-driver and the layers peer's lock\nfile; CHANGELOG [Unreleased] becomes [0.6.10] (2026-12-07) with its compare link.\n\nGates on 619f98b: PR checks green except one macOS key-residue job that GitHub never acquired\na hosted runner for and then the 2026-12-07 GitHub Actions outage; release ensemble 47893357028\npassed; capacity-compare 47893366076 against v0.6.9: RULE HOLDS; full fuzz gate (all 167\ntargets) passed; mutant i3 47878850846 failed exactly the two expected tests.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* docs: drop references to private working notes and downstream products\n\nEvery `handoff/...` path (about 100, in docs, the clause-audit tables, code\ncomments and scripts) is removed with the sentence kept grammatical and the\nCI run ids kept; \"coordinator\" becomes \"maintainer\"; OPEN-MUST's \"owned by a\nrunning agent\" column is \"of them being worked on\" (open-must.py). ParolNet,\nReachMyDevice and Denext attributions in the docs read \"a downstream\napplication\"; the capacity instrument's `parolnet` chain keeps its name, which\nis a test and fixture identifier. Released CHANGELOG sections are untouched\n(check-changelog-released.py passes); benches/recorded-figures.toml is left\nfor the benchmark work that follows.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* docs: C toolchain, PQ-with-browsers wording, and a current interop matrix\n\nThe ring provider compiles C and assembly (rtci-ring, as ring), so the README\nsays a C compiler is needed instead of \"no C toolchain required\", what\naws-lc-rs needs, and that the default graph links rtci-ring and upstream ring\n(through rustls, rustls-webpki and rcgen), only the first erasing RSA limbs.\n\nThe require-PQ setting's rustdoc and profile note no longer say every browser\nis DTLS 1.2 (CI shows DTLS 1.3 with all three).\n\ndocs/interop.md's matrix is now the one the train 0.6.10 release gate wrote\n(test-env run 47885015906, matrix.mjs output unedited), with the Playwright\n1.64.1 browser builds, replacing the train 10 round 5 peer table.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* rustdoc: no warnings, and CI fails on one\n\nThe 38 warnings of `cargo doc --workspace --no-deps` are fixed: quoted RFC\nreferences and W3C internal-slot names escaped so they are not taken for\nintra-doc links, links to private items written as code, two unclosed HTML\ntags escaped, redundant explicit targets dropped, and one event link given\nits path. `RUSTDOCFLAGS=\"-D warnings\" cargo doc --workspace --no-deps` passes\nlocally. The rustfmt-and-clippy job gains that step.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* performance ledger: the recv-gap-blocks shift of 0.6.2, accepted\n\n`SCTP/recv-gap-blocks/middle-*` moved about x1.10 (five bench runs of train/40\nand rel/0.6.2, separated over six rounds) and shipped in 0.6.2 with no row.\nThe code that bench drives (PayloadQueue, TsnRanges) did not change between\n0.6.1 and 0.6.2 beyond one moved function it does not call, so the row\nrecords it as code placement, accepted, with every run's figures and the\nsame-code runs that did not separate. CHANGELOG [Unreleased] carries the tag.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* CONTRIBUTING, Code of Conduct, issue forms\n\nCONTRIBUTING.md: how to report a bug or an interop problem, what a pull\nrequest needs (a test that fails without the change, RFC defaults with the\nbrowser choice as a setting, no I/O or clock in the engine, CHANGELOG and\nledger lines, SemVer), the local checks, and the licence of contributions.\nCODE_OF_CONDUCT.md is the Contributor Covenant 2.1 as published, reporting to\nthe repository's private reporting form. Issue forms for bugs (version, peer,\nprofile, platform, reproduction, logs) and feature requests; the chooser links\nthe security form and rtci.dev. The README's Contributing section links them.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* benchmarks/compare: a comparison harness against str0m, webrtc-rs, rustrtc, Pion, libdatachannel\n\nIssues #100 and #101. One driver program per stack, each pinned (exact crate versions with\ncommitted Cargo.lock files, go.mod/go.sum, a libdatachannel tag commit) and each driven through\nits own API the way its examples do, with one command line and one JSON line per run:\ndata-channel throughput between 1 MiB / 512 KiB watermarks (1, 16, 64 KiB and 200 B messages,\nordered and unordered, 1 and 10 connections), data-channel round trips (p50/p99), SRTP media\ncost (CPU per packet, packets per core-second), forwarding and fan-out (1 to 1000 subscribers),\nsetup from creation to the data channel open, idle memory (RSS/PSS) and CPU per connection at\n1 to 5000 pairs, and allocations per packet or message (a counting global allocator in the Rust\ndrivers, runtime.MemStats in Go).\n\nharness.py runs the matrix (profiles quick, full, scale) one program at a time and records the\nmachine; report.py turns results.json into tables (median and range per cell, n/a and errors\nwith their reasons); run.sh builds and runs everything. The bench-compare workflow\n(workflow_dispatch only, GitHub-hosted ubuntu-latest, actions pinned by SHA) builds the drivers\nwith caches and uploads the results. docs/performance.md gains the method and an empty results\ntable; no figures yet.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* docs: missing_docs on rtci-crypto and rtci-interceptor-derive; docs.rs shows ecdsa-rfc6979\n\nThe documentation audit's last open rtci items: the two crates without #![warn(missing_docs)]\n(rtci-crypto's one undocumented public item, the providers module, now has its doc), and the\nroot crate's docs.rs feature list without rtci-crypto's ecdsa-rfc6979.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* README: build and run prerequisites\n\nRust 1.89, the C compiler ring needs (per platform), aws-lc-rs's extra needs, and what the quick\nstart needs: a browser on the same machine or LAN, and a STUN (or TURN) server to cross NATs —\nrtci is the client of both and ships no server.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* Memory-safety assurance and platform builds in CI (#113, #109)\n\nUnsafe hygiene (#113): every unsafe block, unsafe impl, unsafe extern block and\n#[unsafe(...)] attribute has a SAFETY comment, every unsafe fn a # Safety section.\nThe sixteen library crates without unsafe code #![forbid(unsafe_code)], the four\nwith it #![deny(unsafe_op_in_unsafe_fn)]. scripts/check-unsafe.py (unit-tested)\nchecks it and the inventory table in docs/memory-safety.md on every pull request\n(cargo.yml test_inventory, Python only).\n\nrtci-media's audio buffer drops its unsafe code: no transmute of\nVec<MaybeUninit<T>> to Vec<T>, no raw byte views; from_bytes returns Err for a\npartial frame or zero channels instead of panicking. rtci-shared's Windows\ninterface enumeration reads GetAdaptersAddresses into a Vec<u64>, so the\nIP_ADAPTER_ADDRESSES it reads is 8-byte aligned.\n\nmemory-safety.yml (release gate only, path-filtered): Miri over the pure-Rust\ncrates' unit tests in three groups, ASan over every library crate's unit tests,\nTSan over the stream driver, on nightly-2026-12-05 (scripts/memory-safety.sh).\n\nplatforms.yml (#109): every PR touching Rust code checks wasm32-unknown-unknown\n(the crates that build there), x86_64-unknown-freebsd and aarch64-linux-android\n(every crate's own code, no C providers) in one Linux job; the release gate adds\nthe workspace natively on aarch64 Linux and for aarch64/x86_64-apple-ios\n(scripts/check-platforms.sh). docs/platforms.md has the tier table.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* rename gate: the webrtc-rs comparison driver keeps upstream's crate names\n\nbenchmarks/compare/webrtc-rs builds against upstream's webrtc crates under their own names, so\nthe rename check excludes it, and a lock file beside an excluded manifest is not counted as a lock\nto regenerate.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* Observability (#111): tracing spans, an event log, plaintext capture to pcapng\n\nWithin the sans-I/O rules (no clock read, no I/O in the engine; every time is one the\napplication passed in):\n\n- Feature `tracing` (off by default, nothing compiled in without it): a span per connection\n  (`rtci.peer_connection`, entered by every `sansio::Protocol` call and the description\n  calls) and per transport (`rtci.transport`), and a DEBUG event on target `rtci::event`\n  with `kind` / `transport` / `state` fields for each state change, candidate pair change,\n  description, key frame request and congestion decision.\n- An event log in the spirit of libwebrtc's RtcEventLog: `enable_event_log(start,\n  capacity)` / `poll_event_log` / `disable_event_log`, typed records\n  (`rtci::observability`) in a documented, versioned binary format with a reader, and an\n  `event-log-dump` example. No addresses or payloads in it.\n- Plaintext capture, off by default and never turned on by a profile:\n  `enable_plaintext_capture(capacity)` / `poll_plaintext_capture` hand the application RTP\n  and RTCP after SRTP decryption / before encryption and SCTP packets as DTLS carries them.\n  `rtci_stream_driver::pcapng::PcapngWriter` writes them as pcapng (raw IP, synthetic\n  UDP / IP headers, direction flags) for Wireshark.\n\nTests: the encoding byte for byte and its compatibility rules, the queues, the capture\npoints, descriptions logged, no profile turning anything on, a subscriber's view (feature\n`tracing`, run in the chrome-defaults job), a whole call in virtual time\n(tests/observability_rtc2rtc.rs), the pcapng blocks and checksums. docs/observability.md.\n\nTrain leftovers: docs/security-review-brief.md's fuzz count (167 targets in 16 crates); the\nREADME's event loop binds a host address given as its argument instead of 192.168.1.100;\na CHANGELOG line for benchmarks/compare (#100, #101) and its common crate's unit tests in\nthe test inventory job when a pull request touches it; the rename gate excludes the\nwebrtc-rs comparison driver, which names upstream's `rtc` crate rightly.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* rtci-stun: a sans-I/O STUN Binding server and examples/stun-server\n\nBindingServer answers Binding requests (RFC 8489 6.3) with XOR-MAPPED-ADDRESS (IPv4\nand IPv6), SOFTWARE (configurable, optional) and FINGERPRINT; 420 with\nUNKNOWN-ATTRIBUTES for unknown comprehension-required attributes; optional\nshort-term credentials (400 / 401, the request's integrity algorithm in the answer).\nEverything else is dropped without an answer. handle_limited consults a RateLimiter\n(PerSourceRateLimiter: a token bucket per IPv4 address or IPv6 /64, bounded table,\ntime passed in). stream_message_len frames STUN over TCP.\n\nUnit tests include RFC 5769 2.1-2.3 through the server (registered in\ndocs/conformance/vectors.tsv); fuzz target server_handle_datagram (stateful list,\nseeds replayed by the regression test). examples/stun-server runs it on UDP and TCP\nlisteners, IPv4 and IPv6, with the rate limit and a TCP connection cap.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* README: Built with rtci (ParolNet, ReachMyDevice)\n\nThe status line no longer says \"no known production deployments outside the maintainer's own\nprojects\"; it points to a section naming the two Brainwires applications that run on rtci, with\nwhat each uses it for (checked against their sources).\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* README: Built with rtci in the contents list\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* Application starter template (templates/app) and its CI job\n\ncargo generate --git https://github.com/Brainwires/rtci templates/app gives a\nCargo workspace: an axum signaling server (rooms of two, offer / answer /\ntrickled candidate relay, /ice-servers with STUN and coturn use-auth-secret\nTURN credentials, the browser page compiled in), a native peer on rtci and\nrtci-stream-driver from crates.io (data channel echo, ICE restart, rejoin,\nclean shutdown), a plain HTML+JS page, a hardened coturn docker-compose.yml\nand a loopback smoke script.\n\ntemplate.yml (path-filtered to templates/**): generates the project with a\npinned cargo-generate release (SHA-256 checked), patches rtci and\nrtci-stream-driver to this repository, runs fmt, clippy -D warnings, unit\ntests and the two-peer smoke test.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* docs: newcomer review fixes; the STUN server in the README\n\nREADME: badge row; an install block a newcomer can use (clone and run, or the\ndependencies of an own crate: rtci, rtci-stream-driver, tokio macros+rt, base64);\nthe quick start as numbered steps outside the code with the expected output,\ntroubleshooting (same machine or LAN, an ICE server on both sides, mDNS) and why\nthe Chrome profile; Chrome/Firefox \"allow pasting\"; data-channels-offer needs its\nanswer half; benchmarks/compare has no published results; the STUN server example\nin Prerequisites, Examples and Documentation (TURN still #117); \"train\" replaced\nwith release wording. The TURN re-allocation essay (without the dated anecdote)\nmoved to docs/turn-reallocation.md, the stream interface details and the driver's\nserver socket table to docs/streams.md.\n\nbrowser-data-channel: an optional STUN/TURN server on the command line, given to\nthe browser too; the offer is logged in 64-character lines and read up to an empty\nline (or from a file), so a canonical-mode tty does not cut it; the snippet can be\npasted twice. The README copy is the file, byte for byte.\n\nrtci-stream-driver README and crate docs lead with PeerDriver; docs.rs landing of\nrtci points to the browser quick start and uses a LOCAL_IP placeholder; the\ndocs.rs logo is rtci.dev's. FORK.md title and intro; docs/conformance-status.md\nopens in plain words (\"Open MUST rows: N (...)\", which audit-count.py now reads);\ndocs/performance.md gets a plain-language intro; docs/interop.md drops \"train\".\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* template CI: every master / train / release push builds it against the current API\n\nPath-filtered pushes would only catch an API change that breaks the template when the template\nitself changed. Pull requests stay filtered to templates/**.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* README: the candidate example takes the bound socket's address\n\n\"Feeding ICE Candidates\" hard-coded 192.168.1.100:8080; it now builds the host candidate from the\nSocketAddr of the socket the application bound, which is what the paragraph above it says to do.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* CHANGELOG: 0.6.11's entries back under [Unreleased]\n\nMerging the 0.6.10 release commit renamed the [Unreleased] heading these entries sat under to\n[0.6.10]; the released section is restored to v0.6.10's text and the train's entries (Security 1,\nAdded 5, Fixed 2, Documentation 19, CI 5) moved back to [Unreleased].\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* template CI: set USER for cargo-generate\n\ncargo-generate fills the authors placeholder from $USER and stops (\"could not determine the\ncurrent user\") when it is unset, as on GitHub's hosted runners (run 47917437534).\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* memory-safety: the TSan run enables the stream-driver tests' required features\n\ncargo refused `--test task` without `peer` and `runtime-mock` (run on ef4ab0c, job\n147003447946); the run now passes the union of the three targets' required features.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* STUN server: SOFTWARE before XOR-MAPPED-ADDRESS, RFC 5769's order\n\nThe RFC 5769 test compares the response with the RFC's sample byte for byte up to\nMESSAGE-INTEGRITY, and the sample puts SOFTWARE first; the server wrote XOR-MAPPED-ADDRESS first\n(test-env unit 1/4 on ef4ab0c). Any order is valid STUN; this one matches the RFC's vectors.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* CI: the tracing observability tests run on one thread\n\ntracing caches callsite interest globally; with the observability tests on parallel threads in\none process, another test registered the connection span's callsite with no subscriber and the\nscoped subscriber of a_subscriber_sees_the_span_and_an_event_per_record never saw the span\n(chrome-defaults job on ef4ab0c). One thread removes the race; nextest's other runs are one\nprocess per test already.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* Observability: an inbound capture carries its datagram's 5-tuple\n\nThe ICE handler hands DTLS, and everything DTLS carries (SCTP, and SRTP's\ninput), an unspecified TransportContext: the association is tunneled, bound\nto the ICE transport rather than a 5-tuple, and the DTLS endpoint and SCTP\nkey their state by that default address. The capture points after DTLS and\nSRTP copied message.transport, so every inbound RTP, RTCP and SCTP capture\nhad 127.0.0.1:0 / 127.0.0.1:65535 instead of the datagram's addresses\n(observability_rtc2rtc a_call_is_captured_in_the_clear_and_logged).\n\npump_reads_on_active now keeps the read's 5-tuple before the pipeline\nstrips it and capture_inbound addresses the packets with it; a pump without\na datagram (packets released on a timer or an event) keeps the messages'\nown, unspecified, context. The pipeline's contexts are unchanged, so DTLS,\nSCTP and SRTP see what they saw before. The rtc2rtc test checks the 5-tuple\nof every inbound capture on both sides (RTP, RTCP, SCTP); a unit test checks\ncapture_inbound with and without an arrival.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* rtci-media: audio buffer conversions without the zero-filled output\n\nDropping the transmute of Vec<MaybeUninit<T>> (#113) left the interleave\nand de-interleave conversions writing into vec![T::default(); n]: a\nzero-fill pass over the output before the strided writes, x1.18 / x1.19 on\nMedia/Buffer/{Interleaved to Deinterleaved, Deinterleaved to Interleaved}.\n\nThe output is now written in order into Vec::with_capacity, extended by\niterators of trusted length (no initializing pass, no capacity check per\nsample), with the stride on the reads: de-interleaving takes channel after\nchannel from chunks_exact(channels) (no bounds check left in the loop);\ninterleaving takes frame after frame, with the channel count a const\ngeneric for 1 to 8 channels (for four channels LLVM emits four vector loads\nand an st4 per four frames) and a general loop above. The cross-layout\nfrom_bytes conversions decode straight into the output again (one pass, one\nallocation) instead of decoding into a temporary first. Safe code only; the\nfrom_bytes errors of #113 stay. A test covers channel counts 1 to 11.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* memory-safety: suppress TSan's report on tokio's epoll handoff\n\nTSan reported a race in rtci-stream-driver --test runtimes (job 147022213428): tokio writes a\nsocket's ScheduledIo when it registers and its I/O driver thread reads it when epoll_wait returns\nthe pointer; the ordering is the kernel's epoll_ctl -> epoll_wait, which TSan does not model.\nscripts/tsan-suppressions.txt suppresses those two tokio frames only, with the reason; nothing in\nrtci's code is suppressed.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* README drift test: compare with line endings normalised\n\nOn Windows the checkout gives README.md CRLF line endings and the test's \"```rust,ignore\\n\" never\nmatched (Test (Windows, default features) on 4ca4330).\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* memory-safety: fit each Miri group in its job\n\nMiri (rtp) ran 32 minutes on a GitHub-hosted runner and was killed with 153 of 597 tests run:\nfour tests had each run 26 to 29 minutes. Tests with large loops now run fewer rounds under\ncfg!(miri), with the same assertions (thresholds scaled to the same share):\n\n- rtci-rtp: the Annex B byte-scan comparison (16 inputs per length, was 2000), the mutated\n  dependency descriptors (1000 rounds, was 20000), telephone-event and RED state bounds, the\n  VP8 prefix sweep (every prefix to 64 bytes, then every 16th), the SVC pattern tests (six\n  modes covering every axis, was 38; 100 pictures, was 400, for the layer-switching ones).\n- rtci-rtcp: the damaged-datagram rounds (1000, was 60000).\n- rtci-sdp: session-id draws, the rtcp-fb cap, the browser-offer mutations (12 per offer).\n- rtci-media: the H.26x access-unit bound (just past MAX_ACCESS_UNIT_NALS), the sample\n  builder's two-wrap data test (a window across one wrap), the drop counter (preset near\n  u16::MAX).\n- rtci-shared: the stream segmentation tests (8 random messages, 30 TURN messages; no 1- and\n  2-byte maximums, 3 covers them).\n\nThe four rtci-rtp tests that fill the H.264 and H.265 reordering buffers to the library's\nbounds (4096 NAL units, 32 MiB; every push walks the buffer) cannot shrink and are left out of\nthe Miri rtp group by name in scripts/memory-safety.sh.\n\nnextest gets a `miri` profile: slow every 120 s, terminated after 5 periods, so a runaway test\nnames itself. The Miri job timeouts are per group: 60 min for codecs and rtp, 20 for chunks\n(were 120).\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* memory-safety: Miri skips the two SDP limit tests sized by the library's bounds\n\nMiri (codecs) ran all 158 tests in 14 minutes with no Undefined Behavior; two rtci-sdp tests hit\nthe 10-minute cut-off (job 147095371659): test_unmarshal_rejects_too_many_lines parses past\nMAX_SDP_LINES (65,536), and test_unmarshal_scales_with_section_count times parses of up to\n100,000 sections, which Miri's timing cannot judge. Both are left out of the group, with the\nreason in the script, like rtp's buffer-bound tests.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* Release 0.6.11\n\nVersion 0.6.11 in the workspace, rtci-video, examples/stream-driver and the layers peer's lock\nfile; CHANGELOG [Unreleased] becomes [0.6.11] (2026-12-07) with its compare link, its wording\nfree of release-process jargon; the README's SemVer note names 0.6.10's and 0.6.11's additions.\n\nGates on 7b05b73 (the train before this commit and the Miri fix edfc9c0): PR checks green\nexcept Miri (codecs), whose two library-bound SDP tests edfc9c0 leaves out; the release gates\n(ensemble, capacity-compare) run on this commit.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* memory-safety: Miri leaves out rtci-sdp's input-limit and mutation sweeps\n\nOn a slower self-hosted runner two more of them passed the 10-minute cut-off (job 147107801793:\nmutated_browser_offers_never_break_the_parse_and_marshal_fixed_point and\ntest_unmarshal_attribute_limits) after the previous run's two. They parse inputs at the library's\nbounds or thousands of mutations; the whole family (test_unmarshal_rejects_*, *_limit*,\nscales_*) and the mutation sweep are left out by pattern, with the reason in the script.\nrtci-sdp forbids unsafe code; its other tests run the parser under Miri. Script only: the\nlibrary code the release gates measured on c48bdb5 is unchanged.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* memory-safety: Miri leaves out rtci-shared's every-segmentation stream test\n\nrfc4571_messages_survive_any_segmentation cuts each framed message at every boundary; under\nMiri it passed the 10-minute cut-off (job 147118191577) while the rest of the codecs group\n(rtci-sdp 151, rtci-rtcp 210, rtci-shared 70) passed. The stream module's other tests run.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* Post-quantum with browsers, measured (#106); Miri leaves out three more rtp sweeps\n\n- docs/interop.md, README: the 0.6.11 release gate's interop run (47959465410) recorded the DTLS\n  key exchange group per browser: Chromium 156.0.8078.80 and Firefox 157.0 negotiate DTLS 1.3\n  with X25519MLKEM768 with rtci whichever side is the DTLS client; WebKit 27.2 DTLS 1.3 with\n  secp256r1 (rtci client) or x25519 (rtci server). The README no longer says to assume browser\n  calls are classical; WebKit's is.\n- memory-safety: the rtp group also leaves out the two SVC tests that walk every scalability mode\n  and the VP9 payloader test's 32,768-payload picture-ID wrap, which passed the 10-minute cut-off\n  on one runner (job 147118191572, 590 of 593 passing) and not on another.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* memory-safety: rtci-media in a Miri job of its own, without the sample builder's sweeps\n\nrtci-media alone ran 37 minutes inside the codecs group, five sample_builder tests past the\n10-minute cut-off (pretest 47962872756; sdp 151, rtcp 210 and shared 70 passed there). It is now\nthe media group (40 minutes), and the sample builder's tests, which push sequence numbers through\nlong windows and the 16-bit wrap, are left out with the reason. rtci-media forbids unsafe code.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* memory-safety: Miri leaves out rtci-rtp's scalability-pattern module and the descriptor mutation sweep\n\nPretest 47972652217 passed every group but rtp, where two more of these sweeps passed the\n10-minute cut-off (588 of 590, no Undefined Behavior): which ones does depends on the runner. The\nwhole svc_pattern_test module and the Dependency Descriptor mutation sweep are left out, with\nthe reason in the script.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* memory-safety: Miri on GitHub's runners, 20 minutes per test\n\nThe same Miri group ran 4.5x slower on the shared self-hosted pool than on GitHub's runner\n(rtci-sdp 1088 s against 239 s; pretests 47972652217 and 47979340417), so which sweeps passed\nthe 10-minute cut-off depended on the host's load. Miri now runs on ubuntu-latest, the baseline\nits budgets were measured on, with the per-test cut-off doubled to 20 minutes and the jobs'\ntimeouts to match (codecs and rtp 90, media 60, chunks 40). No Undefined Behavior was reported\nin any run. ASan and TSan stay on the pool.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* memory-safety: TSan runs its tests with address randomisation off\n\nOn self-hosted runner linux-x64-3 TSan aborted at start (\"encountered an incompatible memory\nlayout but was unable to disable ASLR\", job 147208599846): that kernel's mmap entropy is higher\nthan TSan's layout allows. The test processes now run under setarch -R when it is available.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* memory-safety: TSan on GitHub's runner\n\nThe self-hosted pool's job containers refuse personality(ADDR_NO_RANDOMIZE) (Docker's default\nseccomp profile), so setarch -R cannot work there and a TSan process that draws an incompatible\nrandom layout aborts before testing anything; it did in three of five runs. TSan gets no plan\nentry and falls back to ubuntu-latest until the pool allows the call. ASan stays on the pool.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-12-08T00:11:25-06:00",
+          "tree_id": "5e9d2e3ff5026ac11810f0147d98fc8fefe3a8dc",
+          "url": "https://github.com/Brainwires/rtci/commit/00dff9cd2f412d14d7171f2cc10adf0fec8d46b2"
+        },
+        "date": 1796712253435,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "RTP/MarshalTo",
+            "value": 20,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTP/Marshal",
+            "value": 36,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTP/Unmarshal",
+            "value": 131,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/SenderReport MarshalTo",
+            "value": 12,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/SenderReport Marshal",
+            "value": 27,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/SenderReport Unmarshal",
+            "value": 88,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/ReceiverReport MarshalTo",
+            "value": 11,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/ReceiverReport Marshal",
+            "value": 26,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/ReceiverReport Unmarshal",
+            "value": 89,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/PictureLossIndication MarshalTo",
+            "value": 1,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/PictureLossIndication Marshal",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/PictureLossIndication Unmarshal",
+            "value": 62,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/TransportLayerNack MarshalTo",
+            "value": 4,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/TransportLayerNack Marshal",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/TransportLayerNack Unmarshal",
+            "value": 77,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/Goodbye MarshalTo",
+            "value": 11,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/Goodbye Marshal",
+            "value": 27,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/Goodbye Unmarshal",
+            "value": 81,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/SourceDescription MarshalTo",
+            "value": 52,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/SourceDescription Marshal",
+            "value": 73,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/SourceDescription Unmarshal",
+            "value": 141,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/Compound Unmarshal",
+            "value": 173,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/Compound Marshal",
+            "value": 38,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMappedAddress_AddTo",
+            "value": 41,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkAlternateServer_AddTo",
+            "value": 42,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_GetNotFound",
+            "value": 3,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_Get",
+            "value": 12,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkErrorCode_AddTo",
+            "value": 67,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkErrorCodeAttribute_AddTo",
+            "value": 46,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkErrorCodeAttribute_GetFrom",
+            "value": 23,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkFingerprint_AddTo",
+            "value": 48,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkFingerprint_Check",
+            "value": 29,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkBuildOverhead/Build",
+            "value": 192,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkBuildOverhead/Raw",
+            "value": 134,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessageIntegrity_AddTo",
+            "value": 235,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessageIntegrity_Check",
+            "value": 227,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_Write",
+            "value": 37,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessageType_Value",
+            "value": 0,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_WriteTo",
+            "value": 2,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_ReadFrom",
+            "value": 26,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_ReadBytes",
+            "value": 9,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkIsMessage",
+            "value": 0,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_NewTransactionID",
+            "value": 13,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessageFull",
+            "value": 157,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessageFullHardcore",
+            "value": 66,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_WriteHeader",
+            "value": 2,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_CloneTo",
+            "value": 45,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_AddTo",
+            "value": 1,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkDecode",
+            "value": 27,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkUsername_AddTo",
+            "value": 23,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkUsername_GetFrom",
+            "value": 18,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkNonce_AddTo",
+            "value": 32,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkNonce_AddTo_BadLength",
+            "value": 5,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkNonce_GetFrom",
+            "value": 19,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkUnknownAttributes/AddTo",
+            "value": 32,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkUnknownAttributes/GetFrom",
+            "value": 15,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkXOR",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkXORMappedAddress_AddTo",
+            "value": 40,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkXORMappedAddress_GetFrom",
+            "value": 22,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SDP/Marshal",
+            "value": 1471,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SDP/Unmarshal",
+            "value": 3943,
+            "range": "± 20",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP",
+            "value": 1080,
+            "range": "± 13",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP",
+            "value": 1090,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTCP",
+            "value": 197,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTCP",
+            "value": 229,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP/AEAD-AES-128-GCM/ring",
+            "value": 359,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP/AEAD-AES-128-GCM/ring",
+            "value": 346,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP-again/AEAD-AES-128-GCM/ring",
+            "value": 343,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP-160B/AEAD-AES-128-GCM/ring",
+            "value": 223,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP-160B/AEAD-AES-128-GCM/ring",
+            "value": 204,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP/AEAD-AES-256-GCM/ring",
+            "value": 377,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP/AEAD-AES-256-GCM/ring",
+            "value": 363,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP-160B/AEAD-AES-256-GCM/ring",
+            "value": 230,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP-160B/AEAD-AES-256-GCM/ring",
+            "value": 210,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP/AES-CM-HMAC-SHA1-80/ring",
+            "value": 1057,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP/AES-CM-HMAC-SHA1-80/ring",
+            "value": 1079,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP-again/AES-CM-HMAC-SHA1-80/ring",
+            "value": 1058,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP-160B/AES-CM-HMAC-SHA1-80/ring",
+            "value": 325,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP-160B/AES-CM-HMAC-SHA1-80/ring",
+            "value": 339,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Setup/AES-128-CM-HMAC-SHA1-80/ring",
+            "value": 2980,
+            "range": "± 47",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Setup/AEAD-AES-128-GCM/ring",
+            "value": 2102,
+            "range": "± 22",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkIsChannelData",
+            "value": 1,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkChannelData_Encode",
+            "value": 4,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkChannelData_Decode",
+            "value": 23,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkChannelNumber/AddTo",
+            "value": 31,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkChannelNumber/GetFrom",
+            "value": 14,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkData/AddTo",
+            "value": 28,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkData/AddToRaw",
+            "value": 28,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkLifetime/AddTo",
+            "value": 31,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkLifetime/GetFrom",
+            "value": 14,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Media/Buffer/Interleaved to Deinterleaved",
+            "value": 166990,
+            "range": "± 374",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Media/Buffer/Deinterleaved to Interleaved",
+            "value": 132262,
+            "range": "± 1168",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Setup/AES-128-GCM/ring",
+            "value": 1488,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Encrypt/AES-128-GCM/ring",
+            "value": 264,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Decrypt/AES-128-GCM/ring",
+            "value": 269,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Setup/AES-256-CBC/ring",
+            "value": 1946,
+            "range": "± 15",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Encrypt/AES-256-CBC/ring",
+            "value": 3199,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Decrypt/AES-256-CBC/ring",
+            "value": 2656,
+            "range": "± 12",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Setup/AES-128-CCM/ring",
+            "value": 1117,
+            "range": "± 21",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Encrypt/AES-128-CCM/ring",
+            "value": 1597,
+            "range": "± 20",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Decrypt/AES-128-CCM/ring",
+            "value": 1637,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Setup/AES-128-CCM-8/ring",
+            "value": 1101,
+            "range": "± 7",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Encrypt/AES-128-CCM-8/ring",
+            "value": 1607,
+            "range": "± 21",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Decrypt/AES-128-CCM-8/ring",
+            "value": 1639,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Setup/CHACHA20-POLY1305/ring",
+            "value": 1204,
+            "range": "± 45",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Encrypt/CHACHA20-POLY1305/ring",
+            "value": 792,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Decrypt/CHACHA20-POLY1305/ring",
+            "value": 806,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Record/DTLS-1.3/AES-128-GCM/ring",
+            "value": 1140,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Record/DTLS-1.3/CHACHA20-POLY1305/ring",
+            "value": 2269,
+            "range": "± 46",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Handshake/DTLS-1.2/ring",
+            "value": 344165,
+            "range": "± 2115",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Interceptor/Pacer/write+poll",
+            "value": 87,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Interceptor/NackResponder/buffer",
+            "value": 98,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Interceptor/NackResponder/buffer+answer",
+            "value": 1336,
+            "range": "± 67",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Interceptor/NackResponder/nack-75-full-memory",
+            "value": 559189,
+            "range": "± 11560",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Interceptor/Gcc/feedback-10",
+            "value": 2164,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Interceptor/Ulpfec/encode-10x1200",
+            "value": 1658,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-reverse-fragments/unordered-4096",
+            "value": 680157,
+            "range": "± 4523",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-reverse-fragments/unordered-16384",
+            "value": 2811343,
+            "range": "± 32330",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-reverse-fragments/ordered-4096",
+            "value": 762751,
+            "range": "± 9209",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-reverse-fragments/ordered-16384",
+            "value": 3101164,
+            "range": "± 43266",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-run/ordered-4096",
+            "value": 691533,
+            "range": "± 3984",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-run/ordered-16384",
+            "value": 2803870,
+            "range": "± 13005",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-run/unordered-4096",
+            "value": 607479,
+            "range": "± 8416",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-run/unordered-16384",
+            "value": 2357161,
+            "range": "± 30501",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-run/idata-4096",
+            "value": 1423474,
+            "range": "± 12996",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-run/idata-16384",
+            "value": 6063825,
+            "range": "± 40247",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-messages/unordered-4096",
+            "value": 2779257,
+            "range": "± 17056",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-messages/unordered-16384",
+            "value": 12193058,
+            "range": "± 69076",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-messages/idata-4096",
+            "value": 7732783,
+            "range": "± 38051",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-messages/idata-16384",
+            "value": 40432522,
+            "range": "± 212727",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-messages/ordered-4096",
+            "value": 7248538,
+            "range": "± 53377",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-messages/ordered-16384",
+            "value": 37400909,
+            "range": "± 333732",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/orphan-looks/4096",
+            "value": 6879677,
+            "range": "± 29643",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/renege-largest/4096",
+            "value": 4811163,
+            "range": "± 32275",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/orphan-looks/16384",
+            "value": 30907165,
+            "range": "± 252914",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/renege-largest/16384",
+            "value": 25435413,
+            "range": "± 452779",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-pattern/repeat-2000-x1000",
+            "value": 949245,
+            "range": "± 4908",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-pattern/repeat-8000-x1000",
+            "value": 3428392,
+            "range": "± 26416",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-pattern/top-down-2000-x1000",
+            "value": 1244947,
+            "range": "± 15593",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-pattern/top-down-8000-x1000",
+            "value": 4172828,
+            "range": "± 22434",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/forward-tsn-streams/1000-x1000",
+            "value": 1227217,
+            "range": "± 15166",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/forward-tsn-streams/4000-x1000",
+            "value": 6278987,
+            "range": "± 120099",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-performed-with-held/1024-x256",
+            "value": 355322,
+            "range": "± 2382",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-performed-with-held/4096-x256",
+            "value": 992617,
+            "range": "± 10997",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-data-past-requests/64x4000-1024",
+            "value": 2769256,
+            "range": "± 96314",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-data-past-requests/64x4000-4096",
+            "value": 5364022,
+            "range": "± 111933",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-gap-blocks/middle-4096",
+            "value": 367998,
+            "range": "± 8219",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-gap-blocks/middle-16384",
+            "value": 1538277,
+            "range": "± 11214",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-gap-blocks/alternate-4096",
+            "value": 3003890,
+            "range": "± 15936",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-gap-blocks/alternate-16384",
+            "value": 11413649,
+            "range": "± 583723",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-duplicate-tsns/1000-x300",
+            "value": 963,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-duplicate-tsns/4000-x300",
+            "value": 963,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-overlapping-blocks/1000-x300",
+            "value": 3910,
+            "range": "± 30",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-overlapping-blocks/4000-x300",
+            "value": 3852,
+            "range": "± 21",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-every-stream-kept/4000-x1",
+            "value": 5301641,
+            "range": "± 76321",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-every-stream-kept/4000-x60",
+            "value": 5356377,
+            "range": "± 65065",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-every-stream-answers/8-x200",
+            "value": 330495,
+            "range": "± 3853",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-every-stream-answers/4000-x200",
+            "value": 5867795,
+            "range": "± 59444",
             "unit": "ns/iter"
           }
         ]
