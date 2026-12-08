@@ -642,6 +642,10 @@ struct HostSocket {
 /// The most datagrams a socket holds while it is not ready to send ([`HostSocket::waiting`]).
 const MAX_WAITING_SENDS: usize = 64;
 
+/// The places [`PeerDriver::poll_event`]'s queue keeps once drained: what one event's growth
+/// makes. A queue that a burst grew beyond it is let go.
+const EVENTS_KEPT: usize = 4;
+
 /// A datagram of the engine waiting for its socket, with the marking it is to go with.
 struct WaitingSend {
     datagram: TaggedBytesMut,
@@ -1035,7 +1039,14 @@ impl PeerDriver {
     /// "disconnected": an application that does not relay the end-of-candidates candidate, or
     /// whose peer never sends its own, needs a timer of its own to restart or close.
     pub fn poll_event(&mut self) -> Option<RTCPeerConnectionEvent> {
-        self.events.pop_front()
+        let event = self.events.pop_front();
+        // Events come in bursts (a connection's start, a negotiation) and are rare between:
+        // the queue's places (about 400 bytes each, dozens after a start) go once it is
+        // drained, rather than staying with an idle connection.
+        if event.is_none() && self.events.capacity() > EVENTS_KEPT {
+            self.events = VecDeque::new();
+        }
+        event
     }
 
     /// Hands what the connection wants to send to the sockets and the stream driver, and
@@ -2802,5 +2813,45 @@ mod tests {
             ..config
         };
         assert!(!asked.skips_loopback_mdns_v4());
+    }
+
+    /// The events of a burst (a start, a negotiation) are handed out and their queue's places
+    /// let go: an idle connection does not keep room for dozens of events (about 400 bytes
+    /// each). A queue of a few keeps its places, so events one at a time make no allocation.
+    #[cfg(feature = "runtime-mock")]
+    #[test]
+    fn a_drained_burst_of_events_leaves_no_places_behind() {
+        use crate::runtime::MockRuntime;
+        let runtime: Arc<dyn Runtime> = Arc::new(MockRuntime::new());
+        let pc = rtci::peer_connection::RTCPeerConnectionBuilder::new()
+            .build(runtime.now())
+            .unwrap();
+        let mut driver = PeerDriver::with_runtime(
+            runtime,
+            pc,
+            PeerDriverConfig::on(vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]),
+        );
+        while driver.poll_event().is_some() {}
+        for _ in 0..40 {
+            driver
+                .events
+                .push_back(RTCPeerConnectionEvent::OnNegotiationNeededEvent);
+        }
+        assert!(driver.events.capacity() >= 40);
+        let mut handed = 0;
+        while driver.poll_event().is_some() {
+            handed += 1;
+        }
+        assert_eq!(handed, 40, "every event is handed out");
+        assert_eq!(driver.events.capacity(), 0, "the burst's places are let go");
+        driver
+            .events
+            .push_back(RTCPeerConnectionEvent::OnNegotiationNeededEvent);
+        assert!(driver.poll_event().is_some());
+        assert!(driver.poll_event().is_none());
+        assert!(
+            driver.events.capacity() <= EVENTS_KEPT && driver.events.capacity() > 0,
+            "one event's places are kept"
+        );
     }
 }
