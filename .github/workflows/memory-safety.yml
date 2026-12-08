@@ -51,7 +51,11 @@ jobs:
       - id: pick
         uses: Brainwires/.github/actions/pick-runners@7475d2c4523faa74d428c3607a8fe195c1f782ac # pick-runners
         with:
-          jobs: asan=linux-x64 tsan=linux-x64
+          # TSan is not routed to the pool: its job containers' seccomp profile refuses
+          # personality(ADDR_NO_RANDOMIZE), and a TSan process that draws an incompatible random
+          # layout then aborts (jobs 147208599846, 147217404569, and attempt 3 of 47989300151).
+          # Without a plan entry it falls back to ubuntu-latest, until the pool allows it.
+          jobs: asan=linux-x64
           vars: ${{ toJSON(vars) }}
           runner-token: ${{ secrets.RUNNER_STATUS_TOKEN }}
 
