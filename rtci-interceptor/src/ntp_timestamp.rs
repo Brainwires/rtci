@@ -255,6 +255,15 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NtpTimestampInterceptor {
 }
 
 impl Interceptor for NtpTimestampInterceptor {
+    /// Outbound RTP of a stream it stamps; with none bound, nothing.
+    fn interest(&self) -> crate::Interest {
+        if self.streams.is_empty() {
+            crate::Interest::NONE
+        } else {
+            crate::Interest::WRITE_RTP
+        }
+    }
+
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true

@@ -124,6 +124,12 @@ fn is_session_tag(attribute: &Attribute) -> bool {
 }
 
 impl Interceptor for NoopInterceptor {
+    /// Inbound RTCP and attribute carriers, which it ends or lets through; RTP and the write
+    /// leg pass as they came.
+    fn interest(&self) -> crate::Interest {
+        crate::Interest::READ_RTCP | crate::Interest::READ_CARRIER
+    }
+
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true

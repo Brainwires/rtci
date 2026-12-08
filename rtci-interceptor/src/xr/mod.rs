@@ -946,6 +946,12 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for XrReportInterceptor {
 }
 
 impl Interceptor for XrReportInterceptor {
+    /// The read leg (arrivals, and the round trip on whatever carries it); its reports it
+    /// queues on a timeout.
+    fn interest(&self) -> crate::Interest {
+        crate::Interest::READ
+    }
+
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true

@@ -79,6 +79,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PassThroughInterceptor {
 }
 
 impl Interceptor for PassThroughInterceptor {
+    /// Nothing: everything passes as it came.
+    fn interest(&self) -> crate::Interest {
+        crate::Interest::NONE
+    }
+
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true

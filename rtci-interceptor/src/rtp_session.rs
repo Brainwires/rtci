@@ -616,6 +616,24 @@ impl<T: Interceptor> Interceptor for PerRtpSession<T> {
         self.unbind(true, info.ssrc);
     }
 
+    /// The stream leaves the session it is bound in without ending: that instance is told it
+    /// moved, not that it ended.
+    fn move_local_stream_out(&mut self, info: &StreamInfo) {
+        let Some((info, session)) = self.streams.remove(&(true, info.ssrc)) else {
+            return;
+        };
+        if let Some(instance) = self.instances.get_mut(&session) {
+            instance.move_local_stream_out(&info);
+        }
+        self.drop_if_empty(session);
+    }
+
+    /// Every kind, whatever the instances act on: the wrapper routes each packet to a session,
+    /// learns sessions from what is read, and tags what leaves it.
+    fn interest(&self) -> crate::Interest {
+        crate::Interest::ALL
+    }
+
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         let session = match self.streams.get(&(false, info.ssrc)) {
             Some((_, bound)) => *bound,
@@ -1123,5 +1141,68 @@ mod tests {
         estimates.sort_by(|a, b| a.partial_cmp(b).unwrap());
         // Instance 1 serves session 0, instance 2 session 1.
         assert_eq!(estimates, vec![(Some(0), 1.0), (Some(1), 2.0)]);
+    }
+
+    /// Counts the moves and unbinds of local streams it is given.
+    #[derive(Default)]
+    struct Moves {
+        moved: Arc<Mutex<(usize, usize)>>,
+        queue: VecDeque<TaggedPacket>,
+    }
+
+    impl Protocol<TaggedPacket, TaggedPacket, ()> for Moves {
+        type Rout = TaggedPacket;
+        type Wout = TaggedPacket;
+        type Eout = ();
+        type Error = Error;
+        type Time = Instant;
+        fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+            self.queue.push_back(msg);
+            Ok(())
+        }
+        fn poll_read(&mut self) -> Option<TaggedPacket> {
+            self.queue.pop_front()
+        }
+        fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+            self.queue.push_back(msg);
+            Ok(())
+        }
+        fn poll_write(&mut self) -> Option<TaggedPacket> {
+            self.queue.pop_front()
+        }
+    }
+
+    impl Interceptor for Moves {
+        fn bind_local_stream(&mut self, _: &StreamInfo) {}
+        fn unbind_local_stream(&mut self, _: &StreamInfo) {
+            self.moved.lock().unwrap().1 += 1;
+        }
+        fn move_local_stream_out(&mut self, _: &StreamInfo) {
+            self.moved.lock().unwrap().0 += 1;
+        }
+        fn bind_remote_stream(&mut self, _: &StreamInfo) {}
+        fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
+        fn interest(&self) -> crate::Interest {
+            crate::Interest::NONE
+        }
+    }
+
+    /// A stream moved out of the wrapper reaches its instance as a move, not an unbind; the
+    /// wrapper declares every kind whatever its instances act on (it routes and tags).
+    #[test]
+    fn a_move_out_of_the_wrapper_reaches_the_instance_as_a_move() {
+        let counts = Arc::new(Mutex::new((0, 0)));
+        let shared = counts.clone();
+        let mut wrapper = PerRtpSession::new(move || Moves {
+            moved: shared.clone(),
+            queue: VecDeque::new(),
+        });
+        assert_eq!(wrapper.interest(), crate::Interest::ALL);
+        wrapper.bind_local_stream(&stream(5));
+        wrapper.move_local_stream_out(&stream(5));
+        assert_eq!(*counts.lock().unwrap(), (1, 0));
+        // Gone from the wrapper: a later unbind reaches nothing.
+        wrapper.unbind_local_stream(&stream(5));
+        assert_eq!(*counts.lock().unwrap(), (1, 0));
     }
 }

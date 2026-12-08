@@ -331,6 +331,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TstnResponderInterceptor {
 }
 
 impl Interceptor for TstnResponderInterceptor {
+    /// Inbound RTCP, where the requests are; its notifications it queues itself.
+    fn interest(&self) -> crate::Interest {
+        crate::Interest::READ_RTCP
+    }
+
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true

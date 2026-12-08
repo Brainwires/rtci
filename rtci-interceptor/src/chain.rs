@@ -52,6 +52,7 @@
 //! depth as network delay variation.
 
 use crate::Interceptor;
+use crate::Interest;
 use crate::TaggedPacket;
 use crate::stream_info::StreamInfo;
 use sansio::Protocol;
@@ -66,6 +67,9 @@ use std::time::Instant;
 pub(crate) struct Chain {
     /// Ordered by distance from the wire: index 0 is closest to the network.
     interceptors: Vec<Box<dyn Interceptor>>,
+    /// What each interceptor acts on ([`Interceptor::interest`]), by the same index: read
+    /// when the chain is built and after each stream call.
+    interests: Vec<Interest>,
     read_outs: VecDeque<TaggedPacket>,
     write_outs: VecDeque<TaggedPacket>,
     /// While packets the read leg made wait in `write_outs`: the earliest instant one of them
@@ -81,6 +85,9 @@ pub(crate) struct Chain {
     /// The belt a pass carries packets on, kept between passes so that a pass does not
     /// allocate one.
     belt: VecDeque<TaggedPacket>,
+    /// Where packets carried past an interceptor wait while what it has ready goes onto the
+    /// belt ahead of them; empty between uses.
+    carried: VecDeque<TaggedPacket>,
 }
 
 impl Chain {
@@ -93,11 +100,23 @@ impl Chain {
         let skips_idle_passes = interceptors
             .iter()
             .all(|interceptor| interceptor.idle_until_called());
-        Self {
+        let mut chain = Self {
             interceptors,
             skips_idle_passes,
             ..Self::default()
-        }
+        };
+        chain.read_interests();
+        chain
+    }
+
+    /// Reads what each interceptor acts on, after something that may have changed it.
+    fn read_interests(&mut self) {
+        self.interests.clear();
+        self.interests.extend(
+            self.interceptors
+                .iter()
+                .map(|interceptor| interceptor.interest()),
+        );
     }
 
     /// How many interceptors the chain has.
@@ -120,23 +139,38 @@ impl Chain {
     /// One pass over `interceptors`, feeding each from the belt and collecting what it emits back onto
     /// the belt; whether any interceptor emitted anything.
     ///
-    /// `handle` and `poll` pick the direction's method pair; the iterator picks the direction. A
-    /// packet an interceptor emits lands on the belt *behind* the ones it passed through, and is then
-    /// carried to every interceptor still ahead — which is what makes injected packets impossible to
-    /// bypass with.
-    fn walk<'a, T>(
-        interceptors: impl Iterator<Item = &'a mut Box<dyn Interceptor>>,
-        belt: &mut VecDeque<T>,
-        handle: fn(&mut dyn Interceptor, T) -> Result<(), Error>,
-        poll: fn(&mut dyn Interceptor) -> Option<T>,
+    /// `handle` and `poll` pick the direction's method pair; the iterator picks the direction,
+    /// and `write` says which leg it is, for the interests. A packet an interceptor emits lands
+    /// on the belt *behind* the ones it passed through, and is then carried to every
+    /// interceptor still ahead — which is what makes injected packets impossible to bypass with.
+    ///
+    /// When nothing on the belt is of a kind an interceptor acts on ([`Interceptor::interest`]),
+    /// the belt is carried past it: what it has ready goes onto the belt first and the carried
+    /// packets behind, the order it would have handed them out in had it been handed them.
+    fn walk<'a>(
+        interceptors: impl Iterator<Item = (&'a mut Box<dyn Interceptor>, &'a Interest)>,
+        belt: &mut VecDeque<TaggedPacket>,
+        carried: &mut VecDeque<TaggedPacket>,
+        write: bool,
+        handle: fn(&mut dyn Interceptor, TaggedPacket) -> Result<(), Error>,
+        poll: fn(&mut dyn Interceptor) -> Option<TaggedPacket>,
     ) -> bool {
         let mut moved = false;
-        for interceptor in interceptors {
-            while let Some(next) = belt.pop_front() {
-                // An interceptor takes the packet and decides what becomes of it: hold it, drop
-                // it, or put it on its own queue to be collected below.
-                if let Err(err) = handle(interceptor.as_mut(), next) {
-                    log::warn!("interceptor handle failed: {err}");
+        for (interceptor, &interest) in interceptors {
+            let carry = interest != Interest::ALL
+                && !belt.is_empty()
+                && belt.iter().all(|packet| {
+                    !interest.intersects(Interest::of(&packet.message.packet, write))
+                });
+            if carry {
+                std::mem::swap(belt, carried);
+            } else {
+                while let Some(next) = belt.pop_front() {
+                    // An interceptor takes the packet and decides what becomes of it: hold it,
+                    // drop it, or put it on its own queue to be collected below.
+                    if let Err(err) = handle(interceptor.as_mut(), next) {
+                        log::warn!("interceptor handle failed: {err}");
+                    }
                 }
             }
             // Whatever it has ready — passed through, transformed, generated, or released — is
@@ -144,6 +178,11 @@ impl Chain {
             while let Some(next) = poll(interceptor.as_mut()) {
                 moved = true;
                 belt.push_back(next);
+            }
+            if carry {
+                // As it would have handed them out: behind what it had ready.
+                moved = true;
+                belt.append(carried);
             }
         }
         moved
@@ -161,8 +200,10 @@ impl Chain {
 
     fn walk_read(&mut self) -> bool {
         let moved = Self::walk(
-            self.interceptors.iter_mut(),
+            self.interceptors.iter_mut().zip(&self.interests),
             &mut self.belt,
+            &mut self.carried,
+            false,
             |s, p| s.handle_read(p),
             |s| s.poll_read(),
         );
@@ -172,8 +213,10 @@ impl Chain {
 
     fn walk_write(&mut self) -> bool {
         let moved = Self::walk(
-            self.interceptors.iter_mut().rev(),
+            self.interceptors.iter_mut().zip(&self.interests).rev(),
             &mut self.belt,
+            &mut self.carried,
+            true,
             |s, p| s.handle_write(p),
             |s| s.poll_write(),
         );
@@ -203,8 +246,10 @@ impl Chain {
     /// has queued for `poll_write`.
     fn collect_read_writes(&mut self) {
         let moved = Self::walk(
-            self.interceptors.iter_mut().rev(),
+            self.interceptors.iter_mut().zip(&self.interests).rev(),
             &mut self.belt,
+            &mut self.carried,
+            true,
             |s, p| s.handle_write(p),
             |s| s.poll_write(),
         );
@@ -309,6 +354,7 @@ impl Interceptor for Chain {
         for interceptor in self.interceptors.iter_mut() {
             interceptor.bind_local_stream(info);
         }
+        self.read_interests();
     }
 
     /// A local stream this endpoint has stopped sending.
@@ -317,6 +363,17 @@ impl Interceptor for Chain {
         for interceptor in self.interceptors.iter_mut() {
             interceptor.unbind_local_stream(info);
         }
+        self.read_interests();
+    }
+
+    /// A local stream moving to another RTP session: it leaves every interceptor in the chain
+    /// without ending.
+    fn move_local_stream_out(&mut self, info: &StreamInfo) {
+        self.called();
+        for interceptor in self.interceptors.iter_mut() {
+            interceptor.move_local_stream_out(info);
+        }
+        self.read_interests();
     }
 
     /// A remote stream this endpoint is now receiving.
@@ -325,6 +382,7 @@ impl Interceptor for Chain {
         for interceptor in self.interceptors.iter_mut() {
             interceptor.bind_remote_stream(info);
         }
+        self.read_interests();
     }
 
     /// A remote stream this endpoint has stopped receiving.
@@ -333,6 +391,13 @@ impl Interceptor for Chain {
         for interceptor in self.interceptors.iter_mut() {
             interceptor.unbind_remote_stream(info);
         }
+        self.read_interests();
+    }
+
+    /// Every kind, whatever its interceptors act on: a chain hands out what it collected on a
+    /// call before walking again, so a packet carried past it would leave in another order.
+    fn interest(&self) -> Interest {
+        Interest::ALL
     }
 
     /// Whether every interceptor in it is.
@@ -474,5 +539,207 @@ mod tests {
         let walked = polls.load(Ordering::Relaxed);
         assert!(chain.poll_write().is_none());
         assert!(polls.load(Ordering::Relaxed) > walked);
+    }
+
+    /// Logs which packets it is handed, queues them unchanged, and says what it acts on.
+    struct Declaring {
+        name: &'static str,
+        interest: Interest,
+        log: Arc<std::sync::Mutex<Vec<(&'static str, u16)>>>,
+        reads: VecDeque<TaggedPacket>,
+        writes: VecDeque<TaggedPacket>,
+        moved: Arc<AtomicUsize>,
+        unbound: Arc<AtomicUsize>,
+    }
+
+    impl Protocol<TaggedPacket, TaggedPacket, ()> for Declaring {
+        type Rout = TaggedPacket;
+        type Wout = TaggedPacket;
+        type Eout = ();
+        type Error = Error;
+        type Time = Instant;
+
+        fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+            self.log.lock().unwrap().push((self.name, sequence(&msg)));
+            self.reads.push_back(msg);
+            Ok(())
+        }
+        fn poll_read(&mut self) -> Option<TaggedPacket> {
+            self.reads.pop_front()
+        }
+        fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+            self.log.lock().unwrap().push((self.name, sequence(&msg)));
+            self.writes.push_back(msg);
+            Ok(())
+        }
+        fn poll_write(&mut self) -> Option<TaggedPacket> {
+            self.writes.pop_front()
+        }
+    }
+
+    impl Interceptor for Declaring {
+        fn bind_local_stream(&mut self, _: &StreamInfo) {}
+        fn unbind_local_stream(&mut self, _: &StreamInfo) {
+            self.unbound.fetch_add(1, Ordering::Relaxed);
+        }
+        fn move_local_stream_out(&mut self, _: &StreamInfo) {
+            self.moved.fetch_add(1, Ordering::Relaxed);
+        }
+        fn bind_remote_stream(&mut self, _: &StreamInfo) {}
+        fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
+        fn interest(&self) -> Interest {
+            self.interest
+        }
+    }
+
+    /// The default: every kind on both legs.
+    struct Custom(Declaring);
+
+    impl Protocol<TaggedPacket, TaggedPacket, ()> for Custom {
+        type Rout = TaggedPacket;
+        type Wout = TaggedPacket;
+        type Eout = ();
+        type Error = Error;
+        type Time = Instant;
+
+        fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+            self.0.handle_read(msg)
+        }
+        fn poll_read(&mut self) -> Option<TaggedPacket> {
+            self.0.poll_read()
+        }
+        fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+            self.0.handle_write(msg)
+        }
+        fn poll_write(&mut self) -> Option<TaggedPacket> {
+            self.0.poll_write()
+        }
+    }
+
+    impl Interceptor for Custom {
+        fn bind_local_stream(&mut self, _: &StreamInfo) {}
+        fn unbind_local_stream(&mut self, _: &StreamInfo) {}
+        fn bind_remote_stream(&mut self, _: &StreamInfo) {}
+        fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
+    }
+
+    type Log = Arc<std::sync::Mutex<Vec<(&'static str, u16)>>>;
+
+    fn declaring(name: &'static str, interest: Interest, log: &Log) -> Declaring {
+        Declaring {
+            name,
+            interest,
+            log: log.clone(),
+            reads: VecDeque::new(),
+            writes: VecDeque::new(),
+            moved: Arc::new(AtomicUsize::new(0)),
+            unbound: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// An RTP packet numbered `seq`, or (`seq` 0) an attribute carrier.
+    fn numbered(seq: u16) -> TaggedPacket {
+        let packet = if seq == 0 {
+            Packet::Rtcp(vec![])
+        } else {
+            let mut rtp = rtp::Packet::default();
+            rtp.header.sequence_number = seq;
+            Packet::Rtp(rtp)
+        };
+        TaggedPacket {
+            now: Instant::now(),
+            transport: TransportContext::default(),
+            message: AttributedPacket::new(packet),
+        }
+    }
+
+    fn sequence(msg: &TaggedPacket) -> u16 {
+        match &msg.message.packet {
+            Packet::Rtp(rtp) => rtp.header.sequence_number,
+            _ => 0,
+        }
+    }
+
+    /// A packet reaches every interceptor that acts on its kind on its leg, and one that
+    /// declares nothing (the default) gets everything; the rest are carried past it.
+    #[test]
+    fn a_packet_reaches_every_interceptor_that_acts_on_it() {
+        let log = Log::default();
+        let mut chain = Chain::new(vec![
+            Box::new(declaring("write-rtp", Interest::WRITE_RTP, &log)),
+            Box::new(declaring("read-rtp", Interest::READ_RTP, &log)),
+            Box::new(Custom(declaring("custom", Interest::NONE, &log))),
+            Box::new(declaring(
+                "carriers",
+                Interest::READ_CARRIER | Interest::WRITE_CARRIER,
+                &log,
+            )),
+            Box::new(declaring("none", Interest::NONE, &log)),
+        ]);
+
+        chain.handle_read(numbered(7)).unwrap();
+        let read: Vec<u16> = std::iter::from_fn(|| chain.poll_read())
+            .map(|p| sequence(&p))
+            .collect();
+        assert_eq!(read, vec![7]);
+        assert_eq!(*log.lock().unwrap(), vec![("read-rtp", 7), ("custom", 7)]);
+
+        log.lock().unwrap().clear();
+        chain.handle_write(numbered(8)).unwrap();
+        let written: Vec<u16> = std::iter::from_fn(|| chain.poll_write())
+            .map(|p| sequence(&p))
+            .collect();
+        assert_eq!(written, vec![8]);
+        assert_eq!(*log.lock().unwrap(), vec![("custom", 8), ("write-rtp", 8)]);
+
+        log.lock().unwrap().clear();
+        chain.handle_write(numbered(0)).unwrap();
+        assert_eq!(std::iter::from_fn(|| chain.poll_write()).count(), 1);
+        assert_eq!(*log.lock().unwrap(), vec![("carriers", 0), ("custom", 0)]);
+    }
+
+    /// A packet carried past an interceptor leaves behind what that interceptor had ready, as
+    /// it would had it been handed the packet and queued it.
+    #[test]
+    fn a_carried_packet_leaves_behind_what_the_interceptor_had_ready() {
+        let log = Log::default();
+        let mut generator = declaring("generator", Interest::NONE, &log);
+        generator.writes.push_back(numbered(1));
+        let mut chain = Chain::new(vec![
+            Box::new(declaring("wire", Interest::ALL, &log)),
+            Box::new(generator),
+        ]);
+        chain.handle_write(numbered(2)).unwrap();
+        let written: Vec<u16> = std::iter::from_fn(|| chain.poll_write())
+            .map(|p| sequence(&p))
+            .collect();
+        assert_eq!(
+            written,
+            vec![1, 2],
+            "what it had ready first, then the carried packet"
+        );
+        assert_eq!(*log.lock().unwrap(), vec![("wire", 1), ("wire", 2)]);
+    }
+
+    /// The chain, a `Box` and a `&mut` pass the interest and a stream's move on; the chain
+    /// itself declares every kind.
+    #[test]
+    fn interest_and_moves_are_passed_on() {
+        let log = Log::default();
+        let member = declaring("member", Interest::READ_RTCP, &log);
+        let (moved, unbound) = (member.moved.clone(), member.unbound.clone());
+        let mut boxed: Box<Declaring> = Box::new(declaring("boxed", Interest::WRITE_RTCP, &log));
+        assert_eq!(Interceptor::interest(&boxed), Interest::WRITE_RTCP);
+        {
+            let by_ref = &mut *boxed;
+            let by_ref = &by_ref;
+            assert_eq!(Interceptor::interest(by_ref), Interest::WRITE_RTCP);
+        }
+        let mut chain = Chain::new(vec![Box::new(member)]);
+        assert_eq!(chain.interests, vec![Interest::READ_RTCP]);
+        assert_eq!(chain.interest(), Interest::ALL);
+        chain.move_local_stream_out(&StreamInfo::default());
+        assert_eq!(moved.load(Ordering::Relaxed), 1);
+        assert_eq!(unbound.load(Ordering::Relaxed), 0);
     }
 }

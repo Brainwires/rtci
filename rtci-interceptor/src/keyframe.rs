@@ -413,6 +413,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyFrameRequestInterceptor {
 }
 
 impl Interceptor for KeyFrameRequestInterceptor {
+    /// Inbound RTCP: RTP, attribute carriers and the write leg pass as they came.
+    fn interest(&self) -> crate::Interest {
+        crate::Interest::READ_RTCP
+    }
+
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true

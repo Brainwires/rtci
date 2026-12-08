@@ -418,6 +418,16 @@ fn abs_send_time_id(info: &StreamInfo) -> Option<u8> {
 }
 
 impl Interceptor for RembGeneratorInterceptor {
+    /// Inbound RTP of a stream it estimates for; with none bound, nothing. What it reports
+    /// it queues on a timeout.
+    fn interest(&self) -> crate::Interest {
+        if self.streams.is_empty() {
+            crate::Interest::NONE
+        } else {
+            crate::Interest::READ_RTP
+        }
+    }
+
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true
@@ -551,6 +561,15 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for AbsSendTimeInterceptor {
 }
 
 impl Interceptor for AbsSendTimeInterceptor {
+    /// Outbound RTP of a stream it stamps; with none bound, nothing.
+    fn interest(&self) -> crate::Interest {
+        if self.ids.is_empty() {
+            crate::Interest::NONE
+        } else {
+            crate::Interest::WRITE_RTP
+        }
+    }
+
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true

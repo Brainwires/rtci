@@ -239,6 +239,7 @@ pub(crate) mod fec_session;
 pub(crate) mod first_transmission;
 pub(crate) mod flexfec;
 pub(crate) mod gcc;
+pub(crate) mod interest;
 pub(crate) mod intervalpli;
 pub(crate) mod jitterbuffer;
 pub(crate) mod keyframe;
@@ -372,6 +373,7 @@ pub use gcc::threshold::{
 pub use gcc::twcc_gcc::{GccHandle, GccInterceptor, GccInterceptorBuilder, GccShared};
 /// Derive macros for nested (`#[next]`-field) interceptors.
 pub use interceptor_derive::{Interceptor, interceptor};
+pub use interest::Interest;
 pub use intervalpli::generator::{
     DEFAULT_INTERVAL as INTERVAL_PLI_DEFAULT_INTERVAL, IntervalPliInterceptor,
 };
@@ -588,6 +590,22 @@ pub trait Interceptor:
     fn write_quiescent(&self) -> bool {
         false
     }
+
+    /// The kinds of packet, per leg, this interceptor acts on: [`Interest::ALL`] by default.
+    ///
+    /// A packet of a kind outside it is one this interceptor, handed it, would queue unchanged
+    /// behind everything its `poll_*` of that leg would hand out now, with nothing else changed
+    /// (no state, no other output, no deadline). A chain carries such a packet past the
+    /// interceptor without handing it in: it collects what the interceptor has ready first and
+    /// puts the packet behind it, which is the order the interceptor would have handed them out
+    /// in. Reading an attribute off a packet is acting on it: an interceptor that reads one
+    /// from whatever packet carries it is interested in every kind on that leg.
+    ///
+    /// Read when the chain is built and again after each stream is bound, unbound or moved;
+    /// it must stay the same between those calls.
+    fn interest(&self) -> Interest {
+        Interest::ALL
+    }
 }
 
 /// An interceptor whose concrete type has been erased.
@@ -603,6 +621,10 @@ impl<P: Interceptor + ?Sized> Interceptor for Box<P> {
 
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
         (**self).unbind_local_stream(info)
+    }
+
+    fn move_local_stream_out(&mut self, info: &StreamInfo) {
+        (**self).move_local_stream_out(info)
     }
 
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
@@ -623,6 +645,10 @@ impl<P: Interceptor + ?Sized> Interceptor for Box<P> {
 
     fn write_quiescent(&self) -> bool {
         (**self).write_quiescent()
+    }
+
+    fn interest(&self) -> Interest {
+        (**self).interest()
     }
 }
 
@@ -645,6 +671,10 @@ impl<P: Interceptor + ?Sized> Interceptor for &mut P {
         (**self).unbind_local_stream(info)
     }
 
+    fn move_local_stream_out(&mut self, info: &StreamInfo) {
+        (**self).move_local_stream_out(info)
+    }
+
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         (**self).bind_remote_stream(info)
     }
@@ -663,5 +693,9 @@ impl<P: Interceptor + ?Sized> Interceptor for &mut P {
 
     fn write_quiescent(&self) -> bool {
         (**self).write_quiescent()
+    }
+
+    fn interest(&self) -> Interest {
+        (**self).interest()
     }
 }
