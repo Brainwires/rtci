@@ -63,6 +63,14 @@ merged"; the first definition of a label is the one that counts. -->
   that a `poll_read` or `poll_write` would make while nothing was handed to it since a pass that
   found nothing. A chain with any other interceptor (an application's own, unless it says so)
   is walked as before.
+- `Interceptor::interest` and `Interest` (`rtci-interceptor`): a provided method, every kind on
+  both legs by default, by which an interceptor says which kinds of packet (RTP, RTCP, attribute
+  carriers) it acts on, per leg. A chain carries a packet past an interceptor that does not act
+  on its kind, behind what that interceptor has ready, which is the order it would have handed
+  them out in. The NTP timestamp, abs-send-time, REMB, key-frame request, TSTN, XR, terminus
+  and pass-through interceptors declare theirs; the per-transport wrapper and a chain declare
+  every kind. `Box`, `&mut`, `Chain` and `PerRtpSession` pass it on, and pass on
+  `move_local_stream_out` as well.
 
 ### Changed
 
@@ -94,6 +102,17 @@ merged"; the first definition of a label is the one that counts. -->
   - a received RTP packet no longer looks up the receivers synchronized with it unless its
     SSRC is new.
   Performance: pc-pipeline-passes-when-due, pc-poll-allocations
+- Less CPU and fewer allocations per media packet in the interceptors, with the same packets,
+  feedback and statistics:
+  - an outbound RTP packet no longer goes through the interceptors that only act on inbound
+    packets or on RTCP (five of the default chain's seventeen), nor an inbound one through the
+    four that only act on outbound RTP or on inbound RTCP;
+  - the transport-wide sequence number and the abs-send-time stamp of each outbound packet no
+    longer allocate their bytes: they are cut from a buffer shared by about a thousand of them;
+  - the NTP timestamp interceptor no longer reads the wall clock for a packet it does not stamp;
+  - an RTCP report no longer copies the CNAME or builds every SSRC's SDES chunk to size it, and
+    a received one no longer copies the remote CNAME again into the statistics.
+  Performance: interceptor-interest, interceptor-stamp-allocations
 
 ### Performance
 
