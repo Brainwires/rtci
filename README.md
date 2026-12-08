@@ -70,7 +70,7 @@ In use in two Brainwires applications ([Built with rtci](#built-with-rtci)).
 
 How it is checked: about 8,300 tests; interop in CI against Chromium, Firefox and WebKit
 (Playwright, Linux) and against Pion, str0m and aiortc ([docs/interop.md](docs/interop.md));
-168 fuzz targets; and a clause-by-clause self-audit against 114 specifications, each row naming its
+169 fuzz targets; and a clause-by-clause self-audit against 114 specifications, each row naming its
 code and test ([docs/conformance-status.md](docs/conformance-status.md)). The audit is the
 project's own, not a certification. Performance: a harness that compares rtci with str0m,
 webrtc-rs, Pion and libdatachannel is in [benchmarks/compare](benchmarks/compare/README.md); no
@@ -136,10 +136,11 @@ copyright notice (WebRTC.rs).
   (and NASM on Windows); see aws-lc-rs's platform requirements.
 - **To run the quick start:** a desktop browser (Chrome, Firefox or Safari) on the same machine or
   LAN. Connecting across NATs needs a STUN server on both sides, and some networks need TURN.
-  rtci is the client side of both; a STUN server ships as an example
-  ([`examples/stun-server`](examples/stun-server/README.md)), a TURN server not yet
-  ([#117](https://github.com/Brainwires/rtci/issues/117)). Any standard server works, for
-  example [coturn](https://github.com/coturn/coturn) for STUN and TURN.
+  rtci is the client side of both, and ships both servers as examples:
+  [`examples/stun-server`](examples/stun-server/README.md) and
+  [`examples/turn-server`](examples/turn-server/README.md) (on `rtci_turn::server`; not yet
+  production-proven, [#117](https://github.com/Brainwires/rtci/issues/117)). Any standard server
+  works too, for example [coturn](https://github.com/coturn/coturn) for STUN and TURN.
 
 ### Dependencies
 
@@ -427,7 +428,7 @@ What can be checked in this repository:
   the stack ([docs/key-erasure.md](docs/key-erasure.md)). An application that requires
   post-quantum key exchange sets `SettingEngineBuilder::with_require_post_quantum_key_exchange`:
   DTLS 1.3 with a hybrid group, or no handshake.
-- **Fuzzing.** 168 cargo-fuzz targets in 16 fuzz crates, among them stateful targets for DTLS,
+- **Fuzzing.** 169 cargo-fuzz targets in 16 fuzz crates, among them stateful targets for DTLS,
   SCTP, ICE, TURN, mDNS, SRTP, SFrame, data channels and a whole peer connection. The release
   gate of `.github/workflows/fuzz.yml` builds and runs every target; `scripts/check-fuzz-registry.py`
   fails CI when a target is not built or not run; committed crash inputs are replayed by
@@ -882,6 +883,9 @@ that ported code trips over first:
   verifier from the application, Mozilla roots with feature `turn-tls-webpki-roots`), relayed candidates with
   `relayProtocol`; TURN over DTLS (RFC 7350) and over plain UDP on the application's socket as well (who gathers
   from `turn:` servers over UDP: `with_relay_gathering`)
+- **A TURN server** - `rtci_turn::server`, a sans-I/O TURN server (RFC 8656: UDP relaying, long-term and coturn REST
+  credentials, quotas, a bandwidth limit, special-purpose peer ranges denied by default), and `examples/turn-server` on
+  tokio ([docs/turn-server.md](docs/turn-server.md))
 - **NAT-assisted candidates in the reference driver** - `rtci_stream_driver::nat_mapping` (opt-in, no dependency): a
   PCP (RFC 6887) MAP request with a NAT-PMP (RFC 6886) fallback to the gateway the application names; the mapping is
   added as a server-reflexive candidate with type preference 105 (RFC 6544 section 5.3)
@@ -1009,6 +1013,8 @@ The repository has examples for the common cases (they are not part of the publi
   PeerConnection
 - [stun-server](examples/stun-server/README.md) - A STUN server (UDP and TCP, IPv4 and IPv6)
   for your clients' `iceServers`
+- [turn-server](examples/turn-server/README.md) - A TURN server (UDP and TCP listeners, REST
+  credentials, coturn's hardening defaults) on `rtci_turn::server`
 
 Run one with its registered example name. `data-channels-offer` and `data-channels-answer` are
 the two halves of one connection: start the answer side, then the offer side in a second
@@ -1032,7 +1038,7 @@ The engine is the root crate, `rtci`; each protocol is a crate of its own, usabl
 | [`rtci-shared`](rtci-shared/README.md) | Marshalling traits, transport context, replay detection, the stream transport interface |
 | [`rtci-ice`](rtci-ice/README.md) | The ICE agent (RFC 8445), trickle ICE, ICE-TCP, consent freshness |
 | [`rtci-stun`](rtci-stun/README.md) | STUN messages, integrity, a client and a Binding server (RFC 8489) |
-| [`rtci-turn`](rtci-turn/README.md) | The TURN client (RFC 8656, RFC 6062) |
+| [`rtci-turn`](rtci-turn/README.md) | The TURN client (RFC 8656, RFC 6062) and a sans-I/O TURN server |
 | [`rtci-mdns`](rtci-mdns/README.md) | mDNS querier and responder (RFC 6762) |
 | [`rtci-dtls`](rtci-dtls/README.md) | DTLS 1.2 and 1.3, DTLS-SRTP key export |
 | [`rtci-srtp`](rtci-srtp/README.md) | SRTP and SRTCP, AES-GCM, Cryptex |
@@ -1223,6 +1229,7 @@ Which sections of each are implemented, and which are not, is in [docs/conforman
   TLS, name resolution) and the reference driver's socket choices for servers
 - [TURN re-allocation](docs/turn-reallocation.md) - Releasing a TURN allocation and allocating again from the same socket
 - [STUN server](examples/stun-server/README.md) - Running the STUN server example, and what it answers
+- [TURN server](docs/turn-server.md) - The sans-I/O TURN server and its driver: deploying, hardening defaults, coturn option mapping, REST secret
 - [Examples](examples/) - Working code examples
 - [Sans-I/O Pattern](https://sans-io.readthedocs.io/) - The sans-I/O design
 - [FORK.md](FORK.md) - What this code base carries over upstream, and why

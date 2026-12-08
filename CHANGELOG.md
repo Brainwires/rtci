@@ -70,6 +70,35 @@ merged"; the first definition of a label is the one that counts. -->
     `capacity-compare.yml`'s `loss_cells` input: random loss of 2, 5 and 10 % and bursty loss of
     5 % on the open path, for the default chain and the `Chrome` profile.
   Performance: chrome-loss-based-bwe-v2
+- `rtci_turn::server` (feature `server`, on by default): a sans-I/O TURN server (RFC 8656), roadmap
+  #117 phases 1 and 2. Allocate (REQUESTED-TRANSPORT UDP, IPv4 or IPv6 by
+  REQUESTED-ADDRESS-FAMILY, LIFETIME clamped to 600..=3600 s, retransmissions answered again,
+  437 for another Allocate on the 5-tuple), Refresh (0 deletes), CreatePermission (all or
+  nothing), ChannelBind, Send and Data indications, ChannelData (padded towards TCP clients),
+  Binding requests on the same port under a per-source limit. Long-term credentials: 401 with
+  REALM and a stateless NONCE (HMAC over its expiry and the client's 5-tuple), 438 for a stale or
+  forged nonce, MESSAGE-INTEGRITY or MESSAGE-INTEGRITY-SHA256 checked and answered in kind,
+  FINGERPRINT on everything, 441 for another user on an allocation; static users by password or
+  coturn `turnadmin -k` key, and coturn's `use-auth-secret` REST credentials (`<expiry>:<id>`,
+  base64(HMAC-SHA1(secret, username))) refused once expired against a wall clock the driver
+  passes in. Hardening: special-purpose IPv4 and IPv6 peer ranges denied by default (403;
+  IPv4-mapped, NAT64 and 6to4 addresses judged by their IPv4 address) with an allow-list
+  override, nothing relayed to the server's own addresses, per-user (a REST user counted by its
+  id) and total allocation quotas (486), a per-allocation, per-direction bandwidth limit, a cap
+  on permissions per allocation. The I/O boundary: client and relay datagrams in, transmits,
+  relay socket open / close requests and metrics events out, timers and time passed in.
+  `stream_frame_len` frames TURN over TCP. Not yet: TLS / DTLS listeners, RFC 6062 TCP relaying
+  (442), dual-stack allocations, EVEN-PORT and reservations (420), USERHASH.
+- `rtci_turn::rest::rest_password`: the REST password for a username and shared secret.
+- `examples/turn-server`: the server on tokio, UDP and TCP listeners, a relay port range,
+  relay and external addresses, coturn option names on the command line or in a `name=value`
+  file (`denied-peer-ip` ranges as coturn writes them), the REST secret from a file or
+  `RTCI_TURN_STATIC_AUTH_SECRET` (never logged), periodic metrics in the log.
+  [docs/turn-server.md](docs/turn-server.md) covers deploying it, the hardening defaults and the
+  coturn option mapping.
+- A fuzz target, `server_handle_inputs` (rtci-turn): raw and harness-signed requests, peer
+  datagrams, relay sockets and the clock, checking that nothing is relayed to a denied peer or
+  to the server itself.
 
 ### Fixed
 

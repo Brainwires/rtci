@@ -49,6 +49,11 @@ use crate::proto::relayaddr::RelayedAddress;
 use crate::proto::reqfamily::RequestedAddressFamily;
 use crate::proto::rsrvtoken::ReservationToken;
 
+#[cfg(feature = "server")]
+mod server;
+#[cfg(feature = "server")]
+pub use server::server_handle_inputs;
+
 const USERNAME: &str = "fuzz-user";
 const PASSWORD: &str = "fuzz-password";
 
