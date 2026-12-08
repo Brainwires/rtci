@@ -1,0 +1,45 @@
+[package]
+name = "rtci-whip"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "WHIP (RFC 9725) and WHEP (draft-ietf-wish-whep) for any HTTP stack: offer/answer over HTTP, trickle ICE and ICE restarts in application/trickle-ice-sdpfrag (RFC 8840), entity-tags, ICE server Link headers and bearer tokens, as pure functions over http::Request / http::Response"
+license.workspace = true
+repository.workspace = true
+keywords = ["webrtc", "whip", "whep", "http", "sans-io"]
+categories = ["network-programming", "multimedia"]
+readme = "README.md"
+# Not on crates.io yet: the release list (docs/releasing.md, .github/workflows/release.yml)
+# does not name it. Taking it there is a release decision of its own.
+publish = false
+
+[dependencies]
+# The request and response types every Rust HTTP stack shares (hyper, axum, actix, reqwest
+# convert to and from them). No server or client framework here.
+http = "1"
+bytes.workspace = true
+url.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# The examples: an axum WHIP ingest server and a hyper WHEP player, both on the engine.
+rtci = { path = ".." }
+stream-driver = { workspace = true, features = ["peer"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+log.workspace = true
+
+[[example]]
+name = "whip-server"
+path = "examples/whip-server.rs"
+
+[[example]]
+name = "whep-client"
+path = "examples/whep-client.rs"
