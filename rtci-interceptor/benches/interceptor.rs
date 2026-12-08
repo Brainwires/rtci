@@ -125,10 +125,12 @@ fn drain(chain: &mut impl Interceptor) -> usize {
 
 fn pacer(c: &mut Criterion) {
     let payload = Bytes::from(vec![0u8; PAYLOAD_BYTES]);
-    let mut chain = PacerBuilder::new()
-        .with_target_bitrate(1e9)
-        .with_burst_bits(1e6)
-        .build();
+    let mut chain = rtci_interceptor::compat::Solo::new(
+        PacerBuilder::new()
+            .with_target_bitrate(1e9)
+            .with_burst_bits(1e6)
+            .build(),
+    );
     let epoch = Instant::now();
     let mut now = epoch;
     let mut sequence_number = 0u16;

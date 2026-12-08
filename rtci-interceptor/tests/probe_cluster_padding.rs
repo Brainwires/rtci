@@ -95,7 +95,9 @@ fn request(cluster: u32, at: Instant) -> ControlMsg {
 }
 
 fn pacer() -> impl Interceptor {
-    let mut pacer = PacerBuilder::new().with_target_bitrate(TARGET).build();
+    let mut pacer = rtci_interceptor::compat::Solo::new(
+        PacerBuilder::new().with_target_bitrate(TARGET).build(),
+    );
     pacer.bind_local_stream(&stream_info());
     pacer
 }

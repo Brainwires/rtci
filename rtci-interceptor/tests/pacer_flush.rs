@@ -99,10 +99,12 @@ fn target(now: Instant, bits_per_second: f64) -> ControlMsg {
 /// The pacer, driven alone as a chain drives it (the targets it hands on are kept for
 /// `poll_control` beside the notices it makes).
 fn pacer(backlog: PacerBacklog) -> impl Interceptor {
-    let mut pacer = PacerBuilder::new()
-        .with_target_bitrate(HIGH)
-        .with_backlog(backlog)
-        .build();
+    let mut pacer = rtci_interceptor::compat::Solo::new(
+        PacerBuilder::new()
+            .with_target_bitrate(HIGH)
+            .with_backlog(backlog)
+            .build(),
+    );
     pacer.bind_local_stream(&stream_info());
     Alone::new(pacer)
 }

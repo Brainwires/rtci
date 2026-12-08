@@ -1137,13 +1137,15 @@ pub fn register_default_interceptors_with_options(
         .with_per_rtp_session(
             Slot::Pacer,
             PerRtpSession::new(move || {
-                PacerBuilder::new()
-                    .with_target_bitrate(initial_target)
-                    .with_immediate_release(pacer_immediate_release)
-                    .with_queue_overflow(pacer_queue_overflow)
-                    .with_backlog(pacer_backlog)
-                    .with_audio_in_share(pacer_audio_in_share)
-                    .build()
+                Solo::new(
+                    PacerBuilder::new()
+                        .with_target_bitrate(initial_target)
+                        .with_immediate_release(pacer_immediate_release)
+                        .with_queue_overflow(pacer_queue_overflow)
+                        .with_backlog(pacer_backlog)
+                        .with_audio_in_share(pacer_audio_in_share)
+                        .build(),
+                )
             }),
         );
 

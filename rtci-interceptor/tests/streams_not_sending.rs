@@ -96,7 +96,8 @@ fn left(interceptor: &mut impl Interceptor) -> Vec<(u32, u16)> {
 #[test]
 fn the_pacer_drops_what_it_holds_of_a_stream_that_may_not_send() {
     let start = Instant::now();
-    let mut pacer = PacerBuilder::new().with_target_bitrate(RATE).build();
+    let mut pacer =
+        rtci_interceptor::compat::Solo::new(PacerBuilder::new().with_target_bitrate(RATE).build());
     pacer.bind_local_stream(&stream_info(VIDEO, Some(RTX)));
     pacer.bind_local_stream(&stream_info(OTHER, None));
     for seq in 0..10 {

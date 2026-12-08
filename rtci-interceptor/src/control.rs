@@ -347,6 +347,11 @@ impl Outbox {
         }
     }
 
+    /// The first item queued, packet or control message.
+    pub(crate) fn pop(&mut self) -> Option<Out> {
+        self.items.pop_front()
+    }
+
     /// Whether nothing is queued.
     pub(crate) fn is_empty(&self) -> bool {
         self.items.is_empty()

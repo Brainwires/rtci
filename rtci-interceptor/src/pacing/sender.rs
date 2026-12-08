@@ -4,10 +4,12 @@ use super::pacer::Pacer as LeakyBucket;
 use crate::StreamInfo;
 use crate::cc::probe::{ProbeFill, ProbeRequest};
 use crate::keyframe::LocalKeyFrameRequest;
-use crate::legacy::LegacyInterceptor as Interceptor;
-use crate::{AttributedPacket, Packet, PacketFlags, TaggedPacket, TargetBitrateChanged};
+use crate::stage::Boxed;
+use crate::{
+    AttributedPacket, Context, ControlPass, Interceptor, Interest, Packet, PacketFlags, Pass,
+    RtpPacket, TaggedPacket, TargetBitrateChanged,
+};
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
-use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
@@ -1866,50 +1868,25 @@ struct ActiveProbe {
     started: Instant,
 }
 
-impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
-    type Rout = TaggedPacket;
-    type Wout = TaggedPacket;
-    type Eout = ();
-    type Error = Error;
-    type Time = Instant;
-
-    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.read_queue.push_back(msg);
-        Ok(())
-    }
-
-    fn poll_read(&mut self) -> Option<Self::Rout> {
-        self.read_queue.pop_front()
-    }
-
-    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        let now = msg.now;
-        let rtp = matches!(msg.message.packet, Packet::Rtp(_));
-        // Nothing here borrows `msg` before it moves into `enqueue`: a borrow makes the move a
-        // copy of every packet written (248 bytes on x86-64).
-        self.enqueue(msg)?;
-        if rtp {
-            self.tell_application_ward(now);
+impl PacerInterceptor {
+    /// Hands on what the call made, in the order made: on the read leg the notices (targets,
+    /// discards, flushes, retransmissions that left) and the key-frame requests for the
+    /// application; on the write leg what was released, unpaced traffic first.
+    fn hand_on(&mut self, cx: &mut Context<'_>) {
+        while let Some(out) = self.read_queue.pop() {
+            match out {
+                crate::control::Out::Control(msg) => cx.emit_control(crate::Leg::Read, msg),
+                crate::control::Out::Packet(packet) => {
+                    cx.emit_tagged(crate::Leg::Read, packet, false)
+                }
+            }
         }
-        Ok(())
-    }
-
-    fn poll_write(&mut self) -> Option<TaggedPacket> {
-        // Unpaced traffic goes first — RTCP is only useful while it is fresh, and holding it
-        // behind the budget would be pacing it after all.
-        self.write_queue
-            .pop_front()
-            .or_else(|| self.released.pop_front())
-    }
-
-    fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
-        self.release_due(now);
-        self.tell_application_ward(now);
-        Ok(())
-    }
-
-    fn poll_timeout(&mut self) -> Option<Instant> {
-        self.next_release()
+        while let Some(packet) = self.write_queue.pop_front() {
+            cx.emit_tagged(crate::Leg::Write, packet, false);
+        }
+        while let Some(packet) = self.released.pop_front() {
+            cx.emit_tagged(crate::Leg::Write, packet, false);
+        }
     }
 }
 
@@ -2214,9 +2191,36 @@ impl PacerInterceptor {
 }
 
 impl Interceptor for PacerInterceptor {
-    /// Its output is queued by the calls into it.
-    fn idle_until_called(&self) -> bool {
-        true
+    /// Outbound RTP, which it paces, and the control messages; RTCP passes it without a call
+    /// (feedback is only useful while it is fresh), and so does inbound RTP.
+    fn interest(&self) -> Interest {
+        Interest::WRITE_RTP | Interest::CONTROL
+    }
+
+    /// The packet is taken: released at once (on its way on behind this call), queued or
+    /// discarded.
+    fn write_rtp(&mut self, packet: Pass<'_, RtpPacket>, cx: &mut Context<'_>) {
+        let mut packet = packet.take();
+        let now = packet.now;
+        // Queued as the 0.6 interceptor queued it: the pacer's queues hold `TaggedPacket`s
+        // until the RTP header takes its 0.7 form.
+        let msg = Boxed::take_tagged(&mut *packet);
+        cx.recycle_rtp(packet);
+        if let Err(err) = self.enqueue(msg) {
+            log::warn!("pacer: {err}");
+        }
+        self.tell_application_ward(now);
+        self.hand_on(cx);
+    }
+
+    fn handle_timeout(&mut self, now: Instant, cx: &mut Context<'_>) {
+        self.release_due(now);
+        self.tell_application_ward(now);
+        self.hand_on(cx);
+    }
+
+    fn poll_timeout(&mut self) -> Option<Instant> {
+        self.next_release()
     }
 
     /// Audio streams (and their repair flows) are not queued behind others. The repair flows of
@@ -2264,11 +2268,8 @@ impl Interceptor for PacerInterceptor {
     /// Read leg: the congestion controller's target (zero while the source is paused, with
     /// [`PacerPause`]), a circuit breaker's notice and a probe request (with [`ProbeFill`]
     /// attached). Write leg: the streams' priorities and the streams that may not send.
-    fn handle_control(
-        &mut self,
-        leg: crate::Leg,
-        mut msg: crate::ControlMsg,
-    ) -> Option<crate::ControlMsg> {
+    fn control(&mut self, leg: crate::Leg, mut msg: ControlPass<'_>, cx: &mut Context<'_>) {
+        let msg = &mut *msg;
         match leg {
             crate::Leg::Read => {
                 // Follow the congestion controller's estimate.
@@ -2295,7 +2296,7 @@ impl Interceptor for PacerInterceptor {
                     // A new rate changes how long the queue takes to leave: the pause may begin or
                     // end, and the application reads it on this message.
                     self.update_pause(msg.now);
-                    self.tag_target(&mut msg);
+                    self.tag_target(msg);
                 }
 
                 // A flow the circuit breaker ceased or restarted (it sits wire-ward of here).
@@ -2330,22 +2331,15 @@ impl Interceptor for PacerInterceptor {
                         octets: request.octets.saturating_sub(queued_octets),
                     });
                 }
-                Some(msg)
             }
             crate::Leg::Write => {
                 // The streams that may not send from now on: what waits of them goes.
-                if self.apply_notice(&msg) {
+                if self.apply_notice(msg) {
                     self.tell_application_ward(msg.now);
                 }
-                Some(msg)
             }
         }
-    }
-
-    fn poll_control(&mut self, leg: crate::Leg) -> Option<crate::ControlMsg> {
-        match leg {
-            crate::Leg::Read => self.read_queue.pop_control(),
-            crate::Leg::Write => None,
-        }
+        // The message goes on; what it made the pacer say or release, behind it.
+        self.hand_on(cx);
     }
 }

@@ -486,7 +486,6 @@ legacy::legacy_stage!(
     Rfc8888Interceptor,
     TwccReceiverInterceptor,
     XrReportInterceptor,
-    PacerInterceptor,
     RembGeneratorInterceptor,
     AbsSendTimeInterceptor,
     FlexFecSendInterceptor,
