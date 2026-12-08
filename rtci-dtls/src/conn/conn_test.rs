@@ -837,3 +837,12 @@ fn a_client_hello_offering_only_the_null_cipher_suite_is_refused() -> Result<()>
     assert!(server.is_failed());
     Ok(())
 }
+
+/// An endpoint keeps its associations in a B-tree map, whose node holds room for eleven of
+/// them whatever the count: the association's state is boxed so that the node of the one
+/// association a peer connection has stays a few KB (it was 23 KB with the state inline).
+#[test]
+fn an_association_keeps_its_state_behind_a_pointer() {
+    let size = std::mem::size_of::<DTLSConn>();
+    assert!(size <= 1024, "DTLSConn is {size} bytes");
+}

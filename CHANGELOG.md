@@ -68,7 +68,7 @@ merged"; the first definition of a label is the one that counts. -->
   `PeerDriver` made a bounded queue for received mDNS datagrams with room for 256 of them
   (about 32 KiB, held from the start); it is now made when the first mDNS socket is bound.
   Performance: driver-mdns-queue-lazy
-- **Less memory per connection: about 85 KB less for each idle peer connection** (#121).
+- **Less memory per connection: about 85 KB less heap for each peer connection** (#121).
   A connection's one SCTP association sat in a map whose first node holds room for eleven
   associations of about 4 KB each (48 KB); the map now holds each association behind a pointer.
   The same for its DTLS association (a 23 KB node, now 9 KB): the bulk of the association's state
