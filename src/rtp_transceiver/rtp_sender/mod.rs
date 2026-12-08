@@ -1068,20 +1068,6 @@ impl RTCRtpSender<'_> {
             .setting_engine
             .unnegotiated_header_extensions;
         let ssrc_per_clock_rate = self.peer_connection.setting_engine.ssrc_per_clock_rate;
-        // Only read when the sender's parameters are made again (`get_parameters` keeps them
-        // until something changes them): not copied for every packet.
-        let negotiated_header_extensions = {
-            let transceiver = &self.peer_connection.rtp_transceivers[self.id.0];
-            if transceiver
-                .sender()
-                .as_ref()
-                .is_some_and(|sender| sender.has_parameters())
-            {
-                Vec::new()
-            } else {
-                transceiver.negotiated_header_extensions().to_vec()
-            }
-        };
         let sender = self.peer_connection.rtp_transceivers[self.id.0]
             .sender_mut()
             .as_mut()
@@ -1177,6 +1163,24 @@ impl RTCRtpSender<'_> {
                 let encoder = &stream.encoder_stats;
                 Some((encoder.frame_width?, encoder.frame_height?))
             });
+        // Only read when the sender's parameters are made again (`get_parameters` keeps them
+        // until something changes them): not copied for every packet. Decided here, after the
+        // move to another clock rate's SSRC above, which makes them again: decided before it,
+        // the new SSRC's parameters were made without the section's header extensions and its
+        // packets left without a MID, which a receiver needs to route an SSRC it was not told
+        // of (RFC 9143 section 9.2).
+        let negotiated_header_extensions = {
+            let transceiver = &self.peer_connection.rtp_transceivers[self.id.0];
+            if transceiver
+                .sender()
+                .as_ref()
+                .is_some_and(|sender| sender.has_parameters())
+            {
+                Vec::new()
+            } else {
+                transceiver.negotiated_header_extensions().to_vec()
+            }
+        };
         let (sender, media_engine) = (
             self.peer_connection.rtp_transceivers[self.id.0]
                 .sender_mut()

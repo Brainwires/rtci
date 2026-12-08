@@ -566,6 +566,24 @@ fn each_clock_rate_is_sent_with_an_ssrc_of_its_own() -> Result<()> {
     assert_eq!(ssrcs[0], ssrcs[1], "one clock rate, one SSRC");
     assert_ne!(ssrcs[1], ssrcs[2], "8 kHz after 48 kHz: another SSRC");
     assert_eq!(ssrcs[2], ssrcs[3], "PCMA has PCMU's clock rate");
+    // Every SSRC's packets carry the section's header extensions, the MID among them: a
+    // receiver routes an SSRC it was not told of by its MID (RFC 9143 section 9.2). The
+    // parameters made for a new clock rate's SSRC once left them out.
+    let extension_ids = |header: &Header| -> Vec<u8> {
+        let mut ids: Vec<u8> = header.extensions.iter().map(|e| e.id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let first = extension_ids(&world.wire[0]);
+    assert!(!first.is_empty(), "the first packet carries the MID");
+    for header in &world.wire {
+        assert_eq!(
+            extension_ids(header),
+            first,
+            "SSRC {:x}: the same header extensions as the first packet",
+            header.ssrc
+        );
+    }
     let distinct: HashSet<u32> = ssrcs.iter().copied().collect();
     assert_eq!(
         distinct.len(),
