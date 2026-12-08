@@ -1050,10 +1050,15 @@ impl PeerDriver {
         Ok(())
     }
 
-    /// One round: flushes, then waits up to `wait` (less when a timer of the connection is due
-    /// first) for a datagram, a stream input, a socket ready for a datagram that waited for it
-    /// (one not ready when the connection wrote it, as before the first send after the bind)
-    /// or the timer, hands it over, and flushes again.
+    /// One round: flushes, then waits up to `wait` (less when a timer of the connection or
+    /// of the driver is due first) for a datagram, a stream input, a socket ready for a
+    /// datagram that waited for it (one not ready when the connection wrote it, as before the
+    /// first send after the bind) or the timer, hands it over, runs the connection's timers if
+    /// they are due, and flushes again.
+    ///
+    /// The connection's `handle_timeout` runs only when its `poll_timeout` is due (the
+    /// sans-I/O contract): a datagram that arrives before then is read, not followed by a
+    /// pass over every timer of the pipeline.
     ///
     /// # Errors
     ///
@@ -1061,12 +1066,12 @@ impl PeerDriver {
     pub async fn step(&mut self, wait: Duration) -> Result<()> {
         self.flush()?;
         let now = self.runtime.now();
-        let deadline = self
-            .pc
-            .poll_timeout()
+        let engine_deadline = self.pc.poll_timeout();
+        let deadline = engine_deadline
             .into_iter()
             .chain(self.mdns_egress.next_ready(now))
             .chain(self.next_interface_check)
+            .chain(self.next_socket_close())
             .fold(now + wait, Instant::min)
             .max(now);
         let woke = {
@@ -1104,6 +1109,7 @@ impl PeerDriver {
             })
             .await
         };
+        let timer_fired = matches!(woke, Woke::Timer);
         match woke {
             Woke::Datagram(received) => {
                 self.feed(received);
@@ -1130,10 +1136,15 @@ impl PeerDriver {
             }
             Woke::Timer => {}
         }
-        // The engine's timers; one that fails is the connection's to report (its states).
+        // The engine's timers, when one is due: the one the wait was for (the timer fired),
+        // or one that came due while something else woke the step. One that fails is the
+        // connection's to report (its states).
         let now = self.runtime.now();
-        self.engine_time = self.engine_time.max(now);
-        let _ = self.pc.handle_timeout(now);
+        let due_by = if timer_fired { deadline.max(now) } else { now };
+        if engine_deadline.is_some_and(|at| at <= due_by) {
+            self.engine_time = self.engine_time.max(now);
+            let _ = self.pc.handle_timeout(now);
+        }
         self.close_due_sockets(now);
         self.check_interfaces(now, false);
         self.flush()
@@ -2189,6 +2200,11 @@ impl PeerDriver {
 
     /// Closes the sockets whose time has come ([`HostSocket::close_at`]) and that the engine's
     /// TURN client no longer uses.
+    /// When the next retired socket is due to close ([`Self::close_due_sockets`]).
+    fn next_socket_close(&self) -> Option<Instant> {
+        self.sockets.iter().filter_map(|s| s.close_at).min()
+    }
+
     fn close_due_sockets(&mut self, now: Instant) {
         if !self
             .sockets

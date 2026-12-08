@@ -173,6 +173,12 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Performance
 
+- **rtci-stream-driver: the connection's timers run when due** (#121). `PeerDriver::step`
+  called the connection's `handle_timeout` after every wake, a pass over every timer of the
+  pipeline for each datagram received. It now calls it when the connection's `poll_timeout` is
+  due (the timer that woke the step, or one that came due meanwhile), as the sans-I/O contract
+  asks. The driver's deadline for closing a retired socket is part of the wait.
+  Performance: driver-timeout-when-due
 - **`poll_write` runs the write pipeline once per drain** (#121). Every call ran the whole
   write pipeline (endpoint, interceptor chain, SRTP, data channels, SCTP, DTLS, ICE, demuxer)
   before handing out the next queued datagram, so a caller draining N datagrams ran it N + 1
