@@ -3415,6 +3415,22 @@ impl Agent {
             })
     }
 
+    /// Whether a `poll_write` may hand out a datagram: one is queued, in the agent or in its
+    /// mDNS connection (whose queued datagrams `poll_write` takes). `false` means a
+    /// `poll_write` now returns `None` and changes nothing.
+    pub fn may_have_write(&self) -> bool {
+        !self.write_outs.is_empty()
+            || self
+                .mdns
+                .as_ref()
+                .is_some_and(|mdns| mdns.has_pending_write())
+    }
+
+    /// Whether an event is queued for `poll_event`.
+    pub fn has_event(&self) -> bool {
+        !self.event_outs.is_empty()
+    }
+
     /// Returns the selected pair (local_candidate, remote_candidate) or none
     ///
     /// Before a pair is selected, with [`AgentConfig::send_data_before_nomination`], the pair

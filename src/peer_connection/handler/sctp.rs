@@ -181,6 +181,34 @@ impl SctpHandlerContext {
     /// RFC 8842 section 5), and the selected-pair event ends at the DTLS handler, so a count
     /// that moved is how this handler learns of it. Whether the pair took another route is
     /// for [`SctpHandler::apply_path`] to tell.
+    /// Whether constructing the handler would look at the path again
+    /// ([`Self::take_path_refresh`]), given the data transport's selected pair count.
+    fn path_refresh_due(&self, selected_pair_changes: u64) -> bool {
+        self.path_dirty || selected_pair_changes != self.selected_pair_changes
+    }
+
+    /// Whether the handler's `poll_write` would hand out or change anything (the path looked
+    /// at again included). `false` means a pass may leave it out.
+    pub(crate) fn write_due(&self, selected_pair_changes: u64) -> bool {
+        !self.write_outs.is_empty()
+            || self.flush_dirty
+            || self.abort_requested
+            || self.path_refresh_due(selected_pair_changes)
+    }
+
+    /// As [`Self::write_due`], for `poll_read` (which also resumes the streams parked by
+    /// back-pressure).
+    pub(crate) fn read_due(&self, selected_pair_changes: u64) -> bool {
+        !self.read_outs.is_empty()
+            || !self.pending_readable.is_empty()
+            || self.path_refresh_due(selected_pair_changes)
+    }
+
+    /// As [`Self::write_due`], for `poll_event`.
+    pub(crate) fn event_due(&self, selected_pair_changes: u64) -> bool {
+        !self.event_outs.is_empty() || self.path_refresh_due(selected_pair_changes)
+    }
+
     pub(crate) fn take_path_refresh(&mut self, selected_pair_changes: u64) -> bool {
         if selected_pair_changes != self.selected_pair_changes {
             self.selected_pair_changes = selected_pair_changes;

@@ -339,6 +339,18 @@ impl Interceptor for Chain {
     fn idle_until_called(&self) -> bool {
         self.skips_idle_passes
     }
+
+    /// Nothing queued, and a read pass found nothing with nothing handed in since: the pass a
+    /// `poll_read` would make is skipped ([`Protocol::poll_read`]).
+    fn read_quiescent(&self) -> bool {
+        self.read_outs.is_empty() && self.skips_idle_passes && self.read_idle
+    }
+
+    /// As [`Interceptor::read_quiescent`], for `poll_write` (which, with nothing queued,
+    /// has nothing made by the read leg waiting either).
+    fn write_quiescent(&self) -> bool {
+        self.write_outs.is_empty() && self.skips_idle_passes && self.write_idle
+    }
 }
 
 #[cfg(test)]

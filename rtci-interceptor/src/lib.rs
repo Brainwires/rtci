@@ -575,6 +575,19 @@ pub trait Interceptor:
     fn idle_until_called(&self) -> bool {
         false
     }
+
+    /// Whether a `poll_read` now would return `None` and change nothing, so that a caller
+    /// with nothing to hand in may leave it uncalled. `false` (the default) when it cannot
+    /// tell: then the caller polls.
+    fn read_quiescent(&self) -> bool {
+        false
+    }
+
+    /// Whether a `poll_write` now would return `None` and change nothing, as
+    /// [`Interceptor::read_quiescent`] for the write leg.
+    fn write_quiescent(&self) -> bool {
+        false
+    }
 }
 
 /// An interceptor whose concrete type has been erased.
@@ -602,6 +615,14 @@ impl<P: Interceptor + ?Sized> Interceptor for Box<P> {
 
     fn idle_until_called(&self) -> bool {
         (**self).idle_until_called()
+    }
+
+    fn read_quiescent(&self) -> bool {
+        (**self).read_quiescent()
+    }
+
+    fn write_quiescent(&self) -> bool {
+        (**self).write_quiescent()
     }
 }
 
@@ -634,5 +655,13 @@ impl<P: Interceptor + ?Sized> Interceptor for &mut P {
 
     fn idle_until_called(&self) -> bool {
         (**self).idle_until_called()
+    }
+
+    fn read_quiescent(&self) -> bool {
+        (**self).read_quiescent()
+    }
+
+    fn write_quiescent(&self) -> bool {
+        (**self).write_quiescent()
     }
 }

@@ -49,6 +49,14 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Added
 
+- `Interceptor::read_quiescent` and `Interceptor::write_quiescent` (`rtci-interceptor`):
+  provided methods, `false` by default, by which an interceptor (the chain, from the idle state
+  it keeps) says that a poll now would find nothing; the peer connection leaves such a poll out.
+  `Agent::may_have_write` and `Agent::has_event` (`rtci-ice`), `Context::has_event`
+  (`rtci-srtp`), `DataChannel::has_pending_write` (`rtci-datachannel`),
+  `Mdns::has_pending_write` (`rtci-mdns`) and
+  `Candidate::shows_as` (`rtci-ice`: whether two candidates are shown alike, without
+  allocating) answer the same for theirs.
 - `Interceptor::idle_until_called` (`rtci-interceptor`): a provided method, `false` by default,
   by which an interceptor says it queues its output only from the calls its chain makes. Every
   built-in interceptor says so; a chain made only of such interceptors skips the pass over them
@@ -72,6 +80,20 @@ merged"; the first definition of a label is the one that counts. -->
     each header extension it looks up, and `RTCRtpSender::write_rtp` no longer copies the
     negotiated header extensions for every packet.
   Performance: interceptor-chain-idle-passes, interceptor-windowed-sums, media-path-allocations
+- Less CPU and fewer allocations each time a driver polls the connection (after every
+  datagram, write and timer), with the same datagrams, messages and events in the same order:
+  - a poll that finds its queue empty runs the write, read or event pipeline only when some
+    stage has something queued or would make something; otherwise it returns at once, where it
+    went over every stage of every transport;
+  - the transport list, the queues a pipeline pass carries messages on and the list of
+    connections a DTLS timeout looks at are kept from poll to poll, not allocated again;
+  - the selected candidate pair is no longer rebuilt (two candidates, about fifteen strings) at
+    every poll to see whether it changed: the candidates it was made from are compared instead;
+  - the stream routing that runs at every poll while the engine has TCP or TURN connections
+    reuses its queue; a connection with nothing left to close collects nothing;
+  - a received RTP packet no longer looks up the receivers synchronized with it unless its
+    SSRC is new.
+  Performance: pc-pipeline-passes-when-due, pc-poll-allocations
 
 ### Performance
 

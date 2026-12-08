@@ -124,6 +124,12 @@ impl DataChannel {
         }
     }
 
+    /// Whether a message is queued for the transmit poll (`poll_write`): `false` means that
+    /// poll returns `None` now.
+    pub fn has_pending_write(&self) -> bool {
+        !self.write_outs.is_empty()
+    }
+
     /// Dial opens a data channel over SCTP.
     ///
     /// A DCEP `DataChannelOpen` message is always constructed so that the SCTP

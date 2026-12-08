@@ -137,6 +137,30 @@ pub(crate) struct PipelineContext {
 
     /// The event log, plaintext capture and `tracing` span ([`crate::observability`]).
     pub(crate) observability: crate::observability::ObservabilityState,
+
+    /// The queues a pass of the pipeline carries messages on, kept between passes (empty) so
+    /// that a pass does not allocate them again.
+    pub(crate) scratch: PipelineScratch,
+}
+
+/// The queues of [`PipelineContext::scratch`]. Each is taken for a pass and given back empty;
+/// a pass that runs inside another (it finds one taken) works with a new one.
+#[derive(Default)]
+pub(crate) struct PipelineScratch {
+    /// The write pass's messages above SRTP.
+    pub(crate) wouts: VecDeque<TaggedRTCMessageInternal>,
+    /// The write pass's messages of each transport, SRTP and below.
+    pub(crate) per_transport: Vec<VecDeque<TaggedRTCMessageInternal>>,
+    /// The DTLS datagrams the write pass made of the data transport's SCTP packets.
+    pub(crate) protected: VecDeque<TaggedRTCMessageInternal>,
+    /// What DTLS made of one SCTP packet.
+    pub(crate) written: Vec<TaggedRTCMessageInternal>,
+    /// The read pass's messages.
+    pub(crate) routs: VecDeque<TaggedRTCMessageInternal>,
+    /// The datagrams `route_stream_writes` keeps for `poll_write`.
+    pub(crate) kept_writes: VecDeque<TaggedBytesMut>,
+    /// The event pass's events.
+    pub(crate) eouts: VecDeque<crate::peer_connection::event::TaggedRTCEventInternal>,
 }
 
 /// How many [`PipelineContext::fragmentable_datagrams`] are remembered: more than one flush
@@ -210,6 +234,16 @@ thread_local! {
     /// How many passes of the write pipeline this thread ran (`flush_writes`), for the test
     /// that a caller draining `poll_write` does not run one per datagram.
     pub(crate) static WRITE_PASSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Set by a test to have every pass run, due or not (`write_pass_due`, `read_pass_due`,
+    /// `event_pass_due` say `true`), to check that one left out would have done nothing.
+    pub(crate) static FORCE_PASSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many of those passes went over the handlers (the rest found nothing due:
+    /// `write_pass_due`).
+    pub(crate) static WRITE_PASSES_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many read passes with nothing handed in were left out (`read_pass_due`).
+    pub(crate) static READ_PASSES_LEFT_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many event sweeps were left out (`event_pass_due`).
+    pub(crate) static EVENT_PASSES_LEFT_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 impl RTCPeerConnection {
     /*
@@ -477,9 +511,16 @@ impl RTCPeerConnection {
         use sansio::Protocol;
         #[cfg(test)]
         WRITE_PASSES.with(|passes| passes.set(passes.get() + 1));
+        // Nothing any handler would hand on or change: the pass is left out (every
+        // `poll_write` that finds the queue empty asks for one).
+        if !self.write_pass_due() {
+            return;
+        }
+        #[cfg(test)]
+        WRITE_PASSES_RUN.with(|passes| passes.set(passes.get() + 1));
 
         // The stages above SRTP are the connection's: they run once.
-        let mut intermediate_wouts = VecDeque::new();
+        let mut intermediate_wouts = std::mem::take(&mut self.pipeline_context.scratch.wouts);
         process_handler_list!(call_macro: process_handler!(self, handler, {
             while let Some(msg) = intermediate_wouts.pop_front() {
                 if let Err(err) = handler.handle_write(msg) {
@@ -496,8 +537,8 @@ impl RTCPeerConnection {
         // (RFC 9143 section 9; RFC 9429 section 5.2.1: a transport per unbundled section).
         let ids = self.pipeline_context.transports.ids();
         let data = self.pipeline_context.transports.data_transport_id();
-        let mut per_transport: Vec<VecDeque<TaggedRTCMessageInternal>> =
-            ids.iter().map(|_| VecDeque::new()).collect();
+        let mut per_transport = std::mem::take(&mut self.pipeline_context.scratch.per_transport);
+        per_transport.resize_with(ids.len(), VecDeque::new);
         while let Some(mut msg) = intermediate_wouts.pop_front() {
             // RTCP an RTP session's instance wrote goes down that session's transport.
             let mut named = None;
@@ -558,8 +599,10 @@ impl RTCPeerConnection {
             .interceptor_handler_context
             .rtcp_leaving
             .clear();
+        self.pipeline_context.scratch.wouts = intermediate_wouts;
 
-        for (id, mut wouts) in ids.into_iter().zip(per_transport) {
+        for (index, id) in ids.into_iter().enumerate() {
+            let mut wouts = std::mem::take(&mut per_transport[index]);
             // Plaintext capture (off by default): RTP and RTCP before SRTP encrypts them.
             self.capture_outbound(id, CapturePoint::Srtp, &wouts);
             let previous = self.pipeline_context.transports.active_id();
@@ -598,7 +641,8 @@ impl RTCPeerConnection {
                 // close_notify, runs after the last SCTP packet, so that the alert follows the
                 // data written before the close (and the association it closes is still there
                 // to protect that data).
-                let mut protected = VecDeque::new();
+                let mut protected = std::mem::take(&mut self.pipeline_context.scratch.protected);
+                let mut written = std::mem::take(&mut self.pipeline_context.scratch.written);
                 {
                     let mut handler = self.get_dtls_handler();
                     while let Some(out) = handler.take_queued_write() {
@@ -617,11 +661,10 @@ impl RTCPeerConnection {
                     if let Err(err) = handler.handle_write(msg) {
                         warn!("{}.handle_write got error: {}", handler.name(), err);
                     }
-                    let mut written = vec![];
                     while let Some(out) = handler.take_queued_write() {
                         written.push(out);
                     }
-                    for out in written {
+                    for out in written.drain(..) {
                         if let (Some(size), RTCMessageInternal::Dtls(DTLSMessage::Raw(datagram))) =
                             (fragment, &out.message)
                             && datagram.len() > size
@@ -642,7 +685,10 @@ impl RTCPeerConnection {
                         protected.push_back(out);
                     }
                 }
-                wouts = protected;
+                self.pipeline_context.scratch.written = written;
+                // `wouts`, drained, is kept for the next pass's DTLS datagrams.
+                std::mem::swap(&mut wouts, &mut protected);
+                self.pipeline_context.scratch.protected = protected;
                 process_handler_list!(call_macro: process_handler!(self, handler, {
                     while let Some(msg) = wouts.pop_front() {
                         if let Err(err) = handler.handle_write(msg) {
@@ -688,7 +734,9 @@ impl RTCPeerConnection {
                     self.pipeline_context.write_outs.push_back(out);
                 }
             }
+            per_transport[index] = wouts;
         }
+        self.pipeline_context.scratch.per_transport = per_transport;
     }
 
     /// The transport an RTP or RTCP packet on its way to SRTP goes down: that of the m=
@@ -825,6 +873,115 @@ impl RTCPeerConnection {
             .rtcp_joined = wanted.into_keys().collect();
     }
 
+    /// The data transport's selected pair count, which the SCTP handler compares with the one
+    /// it last saw (`get_sctp_handler`).
+    fn data_selected_pair_changes(&self) -> u64 {
+        self.pipeline_context
+            .transports
+            .data_transport()
+            .ice_handler_context
+            .selected_pair_changes
+    }
+
+    /// Whether a write pass ([`Self::flush_writes`]) could hand anything on or change
+    /// anything: some handler has a message queued, or its `poll_write` would make one or
+    /// change its state (a timer's retransmission waiting in the interceptor chain, a
+    /// handshake or close to start, SCTP's deferred flush, a data channel's message, the
+    /// path under SCTP to look at again, an RTCP session that left). Each condition is
+    /// exactly what that handler's `poll_write` reads, so a pass left out when this is
+    /// `false` is one that would have done nothing.
+    pub(crate) fn write_pass_due(&self) -> bool {
+        #[cfg(test)]
+        if FORCE_PASSES.with(|force| force.get()) {
+            return true;
+        }
+        let pc = &self.pipeline_context;
+        let interceptor = &pc.interceptor_handler_context;
+        if !pc.endpoint_handler_context.write_outs.is_empty()
+            || !interceptor.write_outs.is_empty()
+            || (interceptor.is_dtls_handshake_complete && !self.interceptor.write_quiescent())
+            || !interceptor.rtcp_leaving.is_empty()
+            || !pc.demuxer_handler_context.write_outs.is_empty()
+            || pc
+                .sctp_handler_context
+                .write_due(self.data_selected_pair_changes())
+            || !pc.datachannel_handler_context.write_outs.is_empty()
+            || self.data_channels.values().any(|channel| {
+                channel
+                    .data_channel
+                    .as_ref()
+                    .is_some_and(|channel| channel.has_pending_write())
+            })
+        {
+            return true;
+        }
+        pc.transports.iter().any(|bundle| {
+            !bundle.srtp_handler_context.write_outs.is_empty()
+                || bundle.dtls_handler_context.write_due()
+                || !bundle.ice_handler_context.write_outs.is_empty()
+                || bundle
+                    .ice_handler_context
+                    .ice_transport
+                    .agent
+                    .may_have_write()
+        })
+    }
+
+    /// As [`Self::write_pass_due`], for a read pass with nothing handed in (`pump_reads(None)`).
+    /// The pass also refreshes the MIDs an unknown SSRC is looked up among, which only a
+    /// packet handed in reads.
+    fn read_pass_due(&self) -> bool {
+        #[cfg(test)]
+        if FORCE_PASSES.with(|force| force.get()) {
+            return true;
+        }
+        let pc = &self.pipeline_context;
+        let interceptor = &pc.interceptor_handler_context;
+        if !pc.demuxer_handler_context.read_outs.is_empty()
+            || pc
+                .sctp_handler_context
+                .read_due(self.data_selected_pair_changes())
+            || !pc.datachannel_handler_context.read_outs.is_empty()
+            || !interceptor.read_outs.is_empty()
+            || (interceptor.is_dtls_handshake_complete && !self.interceptor.read_quiescent())
+            || !pc.endpoint_handler_context.read_outs.is_empty()
+        {
+            return true;
+        }
+        pc.transports.iter().any(|bundle| {
+            !bundle.ice_handler_context.read_outs.is_empty()
+                || !bundle.dtls_handler_context.read_outs.is_empty()
+                || !bundle.srtp_handler_context.read_outs.is_empty()
+        })
+    }
+
+    /// As [`Self::write_pass_due`], for an event sweep (`pump_events`): an event queued in
+    /// some handler, one the ICE agent or an SRTP context has, or an SRTP threshold to
+    /// report.
+    fn event_pass_due(&self) -> bool {
+        #[cfg(test)]
+        if FORCE_PASSES.with(|force| force.get()) {
+            return true;
+        }
+        let pc = &self.pipeline_context;
+        if !pc.demuxer_handler_context.event_outs.is_empty()
+            || pc
+                .sctp_handler_context
+                .event_due(self.data_selected_pair_changes())
+            || !pc.datachannel_handler_context.event_outs.is_empty()
+            || !pc.interceptor_handler_context.event_outs.is_empty()
+            || !pc.endpoint_handler_context.event_outs.is_empty()
+        {
+            return true;
+        }
+        pc.transports.iter().any(|bundle| {
+            !bundle.ice_handler_context.event_outs.is_empty()
+                || bundle.ice_handler_context.ice_transport.agent.has_event()
+                || !bundle.dtls_handler_context.event_outs.is_empty()
+                || bundle.srtp_handler_context.event_due()
+        })
+    }
+
     /// Takes the DTLS datagrams the active transport's ICE handler held from before it had a
     /// path, once it has one (RFC 8842 section 5.2: a ClientHello that overtook the answer),
     /// up the pipeline.
@@ -845,6 +1002,12 @@ impl RTCPeerConnection {
     /// Runs the pipeline's reads: `msg` up the active transport, or, without one, what every
     /// transport's handlers have queued.
     fn pump_reads(&mut self, msg: Option<TaggedRTCMessageInternal>) {
+        // Nothing handed in and nothing any handler would hand on: the pass is left out.
+        if msg.is_none() && !self.read_pass_due() {
+            #[cfg(test)]
+            READ_PASSES_LEFT_OUT.with(|passes| passes.set(passes.get() + 1));
+            return;
+        }
         if msg.is_some() || self.pipeline_context.transports.len() == 1 {
             self.pump_reads_on_active(msg);
             return;
@@ -860,7 +1023,7 @@ impl RTCPeerConnection {
         self.pipeline_context
             .interceptor_handler_context
             .arrival_mids = self.active_transport_mids();
-        let mut intermediate_routs = VecDeque::<TaggedRTCMessageInternal>::new();
+        let mut intermediate_routs = std::mem::take(&mut self.pipeline_context.scratch.routs);
         // The datagram's 5-tuple, for the capture: past the ICE handler the messages carry an
         // unspecified one (DTLS is tunneled, `IceHandler::handle_read`).
         let arrival = msg.as_ref().map(|msg| msg.transport);
@@ -966,6 +1129,7 @@ impl RTCPeerConnection {
                 }
             }
         }
+        self.pipeline_context.scratch.routs = intermediate_routs;
     }
 
     /// RFC 5764 section 4.4: "Once the key lifetime has been reached, a new DTLS session SHOULD
@@ -1155,8 +1319,14 @@ impl RTCPeerConnection {
     /// Returns whether any handler raised an event during the sweep, of any transport.
     fn pump_events(&mut self) -> bool {
         let mut raised = false;
-        for id in self.pipeline_context.transports.ids() {
-            raised |= self.with_transport(id, |pc| pc.pump_events_on_active());
+        // No handler has an event, nor would make one: the sweep is left out.
+        if self.event_pass_due() {
+            for id in self.pipeline_context.transports.ids() {
+                raised |= self.with_transport(id, |pc| pc.pump_events_on_active());
+            }
+        } else {
+            #[cfg(test)]
+            EVENT_PASSES_LEFT_OUT.with(|passes| passes.set(passes.get() + 1));
         }
         // A handshake that completed may have keyed a transport that carries RTP sections.
         if raised {
@@ -1209,7 +1379,7 @@ impl RTCPeerConnection {
     }
 
     fn pump_events_on_active(&mut self) -> bool {
-        let mut intermediate_eouts = VecDeque::new();
+        let mut intermediate_eouts = std::mem::take(&mut self.pipeline_context.scratch.eouts);
         let mut raised = false;
 
         use sansio::Protocol;
@@ -1343,6 +1513,7 @@ impl RTCPeerConnection {
                 _ => {}
             }
         }
+        self.pipeline_context.scratch.eouts = intermediate_eouts;
 
         raised
     }
@@ -2068,8 +2239,12 @@ mod handler_test {
 
 #[cfg(test)]
 mod write_pass_tests {
-    use super::WRITE_PASSES;
+    use super::{
+        EVENT_PASSES_LEFT_OUT, FORCE_PASSES, READ_PASSES_LEFT_OUT, WRITE_PASSES, WRITE_PASSES_RUN,
+    };
+    use crate::peer_connection::RTCPeerConnection;
     use crate::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent};
+    use crate::peer_connection::message::RTCMessage;
     use crate::peer_connection::util_test::{Pair, new_pair, signal_pair};
     use bytes::BytesMut;
     use sansio::Protocol;
@@ -2109,6 +2284,127 @@ mod write_pass_tests {
         }
         assert!(datagrams >= 2, "{datagrams} datagrams");
         assert_eq!(WRITE_PASSES.with(|passes| passes.get()), 2);
+        Ok(())
+    }
+
+    /// Runs `pass` with every pass forced to run (`FORCE_PASSES`).
+    fn forced<R>(pass: impl FnOnce() -> R) -> R {
+        FORCE_PASSES.with(|force| force.set(true));
+        let result = pass();
+        FORCE_PASSES.with(|force| force.set(false));
+        result
+    }
+
+    /// Wherever `pc` says a pass is not due, runs it anyway and checks that it hands nothing
+    /// out; returns how many passes were checked so.
+    fn left_out_passes_find_nothing(pc: &mut RTCPeerConnection) -> usize {
+        let mut checked = 0;
+        if !pc.write_pass_due() {
+            let queued = pc.pipeline_context.write_outs.len();
+            forced(|| pc.flush_writes());
+            assert_eq!(
+                pc.pipeline_context.write_outs.len(),
+                queued,
+                "a write pass left out would have written"
+            );
+            checked += 1;
+        }
+        if !pc.read_pass_due() {
+            let queued = (
+                pc.pipeline_context.media_read_outs.len(),
+                pc.pipeline_context.data_read_outs.len(),
+            );
+            forced(|| pc.pump_reads(None));
+            assert_eq!(
+                (
+                    pc.pipeline_context.media_read_outs.len(),
+                    pc.pipeline_context.data_read_outs.len(),
+                ),
+                queued,
+                "a read pass left out would have read"
+            );
+            checked += 1;
+        }
+        if !pc.event_pass_due() {
+            let raised = forced(|| {
+                let mut raised = false;
+                for id in pc.pipeline_context.transports.ids() {
+                    raised |= pc.with_transport(id, |pc| pc.pump_events_on_active());
+                }
+                raised
+            });
+            assert!(
+                !raised,
+                "an event sweep left out would have raised an event"
+            );
+            checked += 1;
+        }
+        checked
+    }
+
+    /// The passes the pipeline leaves out are exactly ones that would have done nothing, and
+    /// nothing is starved: at every turn of a pair that connects, opens a channel, exchanges
+    /// messages and runs its timers (output a timeout queued included: the check runs right
+    /// after each `handle_timeout`, before anything is drained), a pass that is not due, run
+    /// anyway, hands nothing out; a message written is always due to be written; every
+    /// message arrives.
+    #[test]
+    fn passes_left_out_would_have_done_nothing() -> shared::error::Result<()> {
+        let (mut offerer, mut answerer) = new_pair()?;
+        let id = offerer.create_data_channel("quiet", None)?.id();
+        signal_pair(&mut offerer, &mut answerer)?;
+        let mut pair = Pair::new(offerer, answerer);
+        let mut checked = 0;
+        let mut sent = 0;
+        WRITE_PASSES.with(|passes| passes.set(0));
+        WRITE_PASSES_RUN.with(|passes| passes.set(0));
+        READ_PASSES_LEFT_OUT.with(|passes| passes.set(0));
+        EVENT_PASSES_LEFT_OUT.with(|passes| passes.set(0));
+        pair.run_until(Duration::from_secs(20), |pair| {
+            checked += left_out_passes_find_nothing(&mut pair.offerer);
+            checked += left_out_passes_find_nothing(&mut pair.answerer);
+            let open = pair.offerer_seen.events.iter().any(|event| {
+                matches!(
+                    event,
+                    RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnOpen(open))
+                        if *open == id
+                )
+            });
+            if open && sent < 40 {
+                let now = pair.now;
+                pair.offerer
+                    .data_channel(id)
+                    .expect("the channel")
+                    .send(now, BytesMut::from(&[sent as u8; 300][..]))
+                    .expect("send");
+                sent += 1;
+                // An input reaches its handler: the write pass is due.
+                assert!(pair.offerer.write_pass_due(), "a message written is due");
+            }
+            false
+        })?;
+        let skipped =
+            WRITE_PASSES.with(|passes| passes.get()) - WRITE_PASSES_RUN.with(|passes| passes.get());
+        assert!(checked > 0, "no pass was ever left out");
+        // In steady state (connected, the channel open, its messages and the timers of
+        // ICE consent and SCTP running) each kind of pass is left out.
+        assert!(skipped > 0, "no write pass was ever left out");
+        assert!(
+            READ_PASSES_LEFT_OUT.with(|passes| passes.get()) > 0,
+            "no read pass was ever left out"
+        );
+        assert!(
+            EVENT_PASSES_LEFT_OUT.with(|passes| passes.get()) > 0,
+            "no event sweep was ever left out"
+        );
+        assert_eq!(sent, 40, "the channel opened");
+        let received = pair
+            .answerer_seen
+            .reads
+            .iter()
+            .filter(|message| matches!(message, RTCMessage::DataChannelMessage(..)))
+            .count();
+        assert_eq!(received, sent, "every message arrived");
         Ok(())
     }
 }

@@ -229,6 +229,65 @@ impl SrtpHandlerContext {
     /// larger of the two. The rate is measured from the keys' first packet, and taken once
     /// they have been in use for that time at least, so that a first burst does not stand
     /// for it.
+    /// A key has a thirty-second of its lifetime left, which `drain_context_events` has not
+    /// reported for this key set.
+    pub(crate) fn rekeying_due_unreported(&self) -> bool {
+        !self.rekeying_due_reported
+            && [
+                self.local_srtp_context.as_ref(),
+                self.remote_srtp_context.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|context| {
+                let usage = context.key_usage();
+                let near =
+                    |used: u64, limit: u64| limit.saturating_sub(used) <= (limit / 32).max(1);
+                near(usage.srtp_packets, usage.lifetime.srtp_packets)
+                    || near(usage.srtcp_packets, usage.lifetime.srtcp_packets)
+            })
+    }
+
+    /// The keys have been used, which `drain_context_events` has not recorded the time of.
+    pub(crate) fn keys_first_use_unrecorded(&self) -> bool {
+        self.keys_first_used.is_none()
+            && [
+                self.local_srtp_context.as_ref(),
+                self.remote_srtp_context.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|context| {
+                let usage = context.key_usage();
+                usage.srtp_packets > 0 || usage.srtcp_packets > 0
+            })
+    }
+
+    /// Whether the SRTP handler's `poll_event` would hand out or record anything: an event
+    /// queued, one of the contexts' events (deferred or still in a context), or one of the
+    /// thresholds `drain_context_events` reports or records crossed since. `false` means
+    /// that poll returns `None` and changes nothing.
+    pub(crate) fn event_due(&self) -> bool {
+        if !self.event_outs.is_empty() {
+            return true;
+        }
+        let Some(now) = self.now else {
+            return false;
+        };
+        !self.deferred_context_events.is_empty()
+            || self
+                .local_srtp_context
+                .as_ref()
+                .is_some_and(|c| c.has_event())
+            || self
+                .remote_srtp_context
+                .as_ref()
+                .is_some_and(|c| c.has_event())
+            || self.rekeying_due_unreported()
+            || self.keys_first_use_unrecorded()
+            || (!self.rekeying_margin_reported && self.rekeying_margin_reached(now))
+    }
+
     pub(crate) fn rekeying_margin_reached(&self, now: Instant) -> bool {
         let (Some(needed), Some(since)) = (self.rekeying_time, self.keys_first_used) else {
             return false;
@@ -452,36 +511,11 @@ impl<'a> SrtpHandler<'a> {
         }
         // The DTLS server's re-keying threshold: a thirty-second of a key's lifetime left
         // (`SettingEngineBuilder::with_srtp_rekeying_dtls_client_first`), once per key set.
-        if !self.ctx.rekeying_due_reported
-            && [
-                self.ctx.local_srtp_context.as_ref(),
-                self.ctx.remote_srtp_context.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|context| {
-                let usage = context.key_usage();
-                let near =
-                    |used: u64, limit: u64| limit.saturating_sub(used) <= (limit / 32).max(1);
-                near(usage.srtp_packets, usage.lifetime.srtp_packets)
-                    || near(usage.srtcp_packets, usage.lifetime.srtcp_packets)
-            })
-        {
+        if self.ctx.rekeying_due_unreported() {
             self.ctx.rekeying_due_reported = true;
             events.push(RTCEventInternal::SrtpRekeyingDue);
         }
-        if self.ctx.keys_first_used.is_none()
-            && [
-                self.ctx.local_srtp_context.as_ref(),
-                self.ctx.remote_srtp_context.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|context| {
-                let usage = context.key_usage();
-                usage.srtp_packets > 0 || usage.srtcp_packets > 0
-            })
-        {
+        if self.ctx.keys_first_use_unrecorded() {
             self.ctx.keys_first_used = Some(now);
         }
         // The re-keying margin measured in time, where it is larger than the lifetime
