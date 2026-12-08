@@ -51,14 +51,18 @@ jobs:
       - id: pick
         uses: Brainwires/.github/actions/pick-runners@7475d2c4523faa74d428c3607a8fe195c1f782ac # pick-runners
         with:
-          jobs: miri_codecs=linux-x64 miri_rtp=linux-x64 miri_chunks=linux-x64 miri_media=linux-x64 asan=linux-x64 tsan=linux-x64
+          jobs: asan=linux-x64 tsan=linux-x64
           vars: ${{ toJSON(vars) }}
           runner-token: ${{ secrets.RUNNER_STATUS_TOKEN }}
 
   miri:
     name: Miri (${{ matrix.group }})
     needs: runners
-    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}')[matrix.key] || 'ubuntu-latest' }}
+    # runners-first: Miri's per-test cut-off and job budgets assume a runner of known speed; on
+    # the shared self-hosted pool the same group ran 1088 s where GitHub's took 239 s (pretests
+    # 47972652217, 47979340417), so which tests passed depended on the host's load. GitHub's
+    # ubuntu-latest is the measured baseline.
+    runs-on: ubuntu-latest
     if: github.event_name != 'pull_request_target' && !cancelled()
     # Estimated on a 4-core GitHub-hosted runner, with the tests' Miri scaling and nextest's
     # `miri` profile stopping any test at ten minutes: codecs and rtp about 25 minutes each,
@@ -68,10 +72,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { group: codecs, key: miri_codecs, timeout: 60 }
-          - { group: rtp, key: miri_rtp, timeout: 60 }
-          - { group: chunks, key: miri_chunks, timeout: 20 }
-          - { group: media, key: miri_media, timeout: 40 }
+          - { group: codecs, key: miri_codecs, timeout: 90 }
+          - { group: rtp, key: miri_rtp, timeout: 90 }
+          - { group: chunks, key: miri_chunks, timeout: 40 }
+          - { group: media, key: miri_media, timeout: 60 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable

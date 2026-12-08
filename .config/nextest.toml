@@ -16,5 +16,7 @@ test-group = 'fixed-ports'
 # under `cfg!(miri)`; a test that still runs away is reported slow every two minutes and stopped
 # after ten, naming itself, instead of holding the job until its timeout.
 [profile.miri]
-slow-timeout = { period = "120s", terminate-after = 5 }
+# 20 minutes per test before it is stopped and named: twice the first budget, so the result
+# does not hinge on one runner being a few times slower than another.
+slow-timeout = { period = "120s", terminate-after = 10 }
 fail-fast = false
