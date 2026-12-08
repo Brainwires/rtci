@@ -1,3 +1,7 @@
+//! The crypto providers this crate ships: `ring` (feature `crypto-ring`) and `aws-lc-rs` (feature
+//! `crypto-aws-lc-rs`), each with its hashing/AEAD/signature implementation, its random source
+//! and its provider object for the DTLS, SRTP and TURN layers.
+
 #[cfg(feature = "crypto-aws-lc-rs")]
 mod aws_lc_rs;
 #[cfg(feature = "crypto-ring")]

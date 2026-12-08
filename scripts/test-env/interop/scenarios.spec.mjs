@@ -1056,8 +1056,7 @@ test("balanced, video answered outside the group: a rollback of Rust's offer kee
 // 7.2, 13): the answer accepts it with a port and no `a=bundle-only` (RFC 9429 5.3.1). 0.1.0 and
 // 0.2.0 took a bundle-only data section for a rejected one and closed the channel, and missed
 // Cryptex when every RTP section was bundle-only (the data section first); nothing caught it,
-// since browsers default to balanced and no cell asked them for max-bundle (handoff
-// bundleonly.md). Each cell asserts the channel opens and carries messages both ways, the SCTP
+// since browsers default to balanced and no cell asked them for max-bundle. Each cell asserts the channel opens and carries messages both ways, the SCTP
 // association is connected on both sides, and audio and video flow. What the browser wrote
 // (section order, ports, bundle-only) is the `max-bundle-offer` / `max-bundle-answer`
 // annotation, not asserted: browsers differ in where they place the data section.

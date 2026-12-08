@@ -1,0 +1,17 @@
+# What every Rust driver of the comparison harness shares (benchmarks/compare/README.md): the
+# command line, the process figures (CPU time, RSS, PSS), the counting allocator, the pacing of
+# media and the JSON line a run ends with. No WebRTC stack here: each driver is its own
+# workspace, so their dependency trees (and their `ring` builds) never meet.
+[package]
+name = "bench-common"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"

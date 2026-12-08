@@ -813,7 +813,10 @@ fn mutated_descriptors_never_panic_and_round_trip() {
         seed
     };
     let mut interpreted = 0;
-    for round in 0..20_000 {
+    // Under Miri (scripts/memory-safety.sh) a twentieth of the rounds, with the same share of
+    // them required to be interpreted.
+    let rounds = if cfg!(miri) { 1_000 } else { 20_000 };
+    for round in 0..rounds {
         let mut input = if round % 2 == 0 {
             valid.clone()
         } else {
@@ -849,5 +852,8 @@ fn mutated_descriptors_never_panic_and_round_trip() {
         }
         assert_eq!(again, expected);
     }
-    assert!(interpreted > 1000, "{interpreted} inputs were interpreted");
+    assert!(
+        interpreted > rounds / 20,
+        "{interpreted} inputs were interpreted"
+    );
 }

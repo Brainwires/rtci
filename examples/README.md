@@ -89,6 +89,8 @@ package is named).
 - ✅ [ICE TCP Active-Passive](ice-tcp-active-passive): Example ice-tcp-active-passive demonstrates the engine's ICE-TCP
   active mode (`ice-tcp-active-offer` and `ice-tcp-passive-answer`).
 - ✅ [Stats](stats): Stats demonstrates how to use the WebRTC statistics implementation provided by rtci.
+- ✅ [Event Log Dump](event-log-dump): Prints an event log written from `RTCPeerConnection::poll_event_log`
+  (`cargo run --example event-log-dump -- call.rtcievlog`); the format is in `docs/observability.md`.
 - ✅ [Perfect Negotiation](perfect-negotiation): Glare-free renegotiation with rollback (W3C "perfect negotiation"),
   two engines against each other; its README analyses the pattern.
 
@@ -100,6 +102,8 @@ package is named).
 - ✅ [Stream Driver Loopback](stream-driver-loopback): Two peer connections over loopback TCP through the driver, with a
   data channel: the smallest complete program that runs the engine's stream half
   (`cargo run --example stream-driver-loopback`).
+- ✅ [STUN Server](stun-server): A STUN Binding server on UDP and TCP (IPv4 and IPv6) with a per-source rate limit,
+  built on `rtci_stun::server` (`cargo run --example stun-server`): the `stun:` server for your clients' `iceServers`.
 - ✅ [Custom Runtime](custom-runtime): Bring your own async runtime: the driver built without tokio or smol, on a
   `Runtime` this program implements over `async-executor` and `async-io` (`cargo run -p rtci-custom-runtime-example`).
   CI checks that its dependency tree holds no built-in runtime.

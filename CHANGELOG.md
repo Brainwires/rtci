@@ -11,7 +11,8 @@ the released sections below stay byte for byte what their tags have
 definitions at the end of the file belong to the upstream entries under "Upstream changes
 merged"; the first definition of a label is the one that counts. -->
 
-[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.10...HEAD
+[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.11...HEAD
+[0.6.11]: https://github.com/Brainwires/rtci/compare/v0.6.10...v0.6.11
 [0.6.10]: https://github.com/Brainwires/rtci/compare/v0.6.9...v0.6.10
 [0.6.9]: https://github.com/Brainwires/rtci/compare/v0.6.8...v0.6.9
 [0.6.8]: https://github.com/Brainwires/rtci/compare/v0.6.7...v0.6.8
@@ -44,6 +45,198 @@ merged"; the first definition of a label is the one that counts. -->
 [0.21.1+brainwires.1]: https://github.com/Brainwires/rtci/releases/tag/v0.21.1+brainwires.1
 
 ## [Unreleased]
+
+## [0.6.11] - 2026-12-07
+
+### Security
+
+- Published GitHub security advisories for the fixes in 0.4.1 and 0.6.9:
+  [GHSA-xrh4-9crw-x4p9](https://github.com/Brainwires/rtci/security/advisories/GHSA-xrh4-9crw-x4p9)
+  (DTLS 1.2 forged ChangeCipherSpec, `rtci-dtls` / `rtci` < 0.4.1) and
+  [GHSA-qj4c-qcw2-j445](https://github.com/Brainwires/rtci/security/advisories/GHSA-qj4c-qcw2-j445)
+  (DTLS 1.3 forged unprotected records, < 0.6.9), and submitted both to RustSec. SECURITY.md
+  lists the published advisories, and its supported-versions table now reads 0.6.x from 0.6.9.
+
+### Added
+
+- Observability (#111, `docs/observability.md`), within the sans-I/O rules (no clock read, no
+  I/O; every time is one the application passed in):
+  - Feature `tracing` (off by default; without it nothing is compiled in): a span per connection
+    (`rtci.peer_connection`, entered by every `sansio::Protocol` call and the description calls)
+    and per transport (`rtci.transport`), and a `DEBUG` event on target `rtci::event` with
+    structured fields (`kind`, `transport`, `state`) for every ICE, DTLS, SCTP and connection
+    state change, candidate pair change, description, key frame request and congestion decision.
+    The engine's other diagnostics stay on `log`.
+  - An event log in the spirit of libwebrtc's `RtcEventLog`:
+    `RTCPeerConnection::enable_event_log(start, capacity)` / `poll_event_log` /
+    `disable_event_log`, typed records (`rtci::observability::RTCEventLogRecord`,
+    `RTCEventLogEvent`) in a documented, versioned binary format
+    (`encode_event_log_header`, `RTCEventLogRecord::encode` / `decode`, `RTCEventLogReader`),
+    no addresses or payloads in it. Example `event-log-dump` prints a log.
+  - Plaintext capture, **off by default and never turned on by a behaviour profile: it hands the
+    application the call in the clear**: `RTCPeerConnection::enable_plaintext_capture(capacity)` /
+    `poll_plaintext_capture` / `plaintext_capture_dropped` / `disable_plaintext_capture`, RTP and
+    RTCP after SRTP decryption or before encryption and SCTP packets as DTLS carries them
+    (`rtci::observability::RTCCapturedPacket`), each with its 5-tuple: an inbound packet the
+    datagram's own (taken where the read enters the pipeline: past ICE the tunneled DTLS
+    association and what it carries have none), an outbound one the selected candidate pair.
+    `rtci_stream_driver::pcapng::PcapngWriter` writes
+    them as pcapng (raw IP, synthetic UDP / IP headers, direction flags) that Wireshark opens.
+- `benchmarks/compare/` (#100, #101): a harness that runs the same scenarios (data channel
+  throughput and round trips, SRTP media, forwarding and fan-out, setup, idle cost) for rtci,
+  str0m, webrtc-rs, rustrtc, Pion and libdatachannel, each pinned, on one machine
+  (`benchmarks/compare/run.sh`, the `bench-compare` workflow, `docs/performance.md`
+  "Comparison with other stacks"). Its shared Rust code's unit tests run in the test inventory
+  job when a pull request touches it.
+- STUN server. `rtci_stun::server::BindingServer`, a sans-I/O Binding server (RFC 8489 section
+  6.3): a datagram and its source address in, the response (or nothing) out. It answers a
+  Binding request with XOR-MAPPED-ADDRESS (IPv4 and IPv6), SOFTWARE (default `rtci`, settable
+  or off) and FINGERPRINT, and a request with an unknown comprehension-required attribute with
+  420 and UNKNOWN-ATTRIBUTES. With `with_short_term_credentials` it requires USERNAME and
+  MESSAGE-INTEGRITY or MESSAGE-INTEGRITY-SHA256 (400 when missing, 401 when wrong, the request's
+  algorithm in the answer). Everything else is dropped without an answer: input that is not
+  STUN, a wrong FINGERPRINT, indications, responses, other methods, RFC 3489 requests. The
+  answer copies nothing from the request (at most 60 bytes with the default SOFTWARE).
+  `handle_limited` consults a `RateLimiter` first; `PerSourceRateLimiter` is a token bucket per
+  IPv4 address or IPv6 /64 with a bounded table, the time passed in. `stream_message_len`
+  frames STUN over TCP (RFC 8489 section 6.2.2). Tests include RFC 5769 sections 2.1 to 2.3
+  through the server; a new fuzz target, `server_handle_datagram` (rtci-stun).
+- `examples/stun-server`: the server on UDP and TCP listeners (IPv4 and IPv6, IPv6-only sockets
+  so both share a port), with the per-source rate limit, a TCP connection cap and an idle
+  timeout (`cargo run --example stun-server`). A TURN server is still to come (#117).
+- Application starter template (`templates/app`): `cargo generate --git
+  https://github.com/Brainwires/rtci templates/app` gives an axum signaling server (rooms, trickle
+  ICE relay, STUN and coturn REST TURN credentials), a native peer on `rtci` and
+  `rtci-stream-driver` (data channel echo, ICE restart and rejoin, clean shutdown), a plain
+  browser page and a hardened coturn `docker-compose.yml`; `template.yml` generates, checks and
+  smoke-tests it.
+
+### Fixed
+
+- rtci-shared (Windows): the interface enumeration's buffer for `GetAdaptersAddresses` is a
+  `Vec<u64>`, so the first `IP_ADAPTER_ADDRESSES` it holds is 8-byte aligned (a `Vec<u8>` only
+  promised alignment 1 before it was read as that structure); every unsafe block of the Windows
+  FFI now says why it is sound.
+- rtci-media: the audio buffer conversions (`Buffer` between layouts, `FromBytes` for `i16`) no
+  longer turn a `Vec<MaybeUninit<T>>` into a `Vec<T>` with `transmute` (a layout std does not
+  guarantee) or view bytes through raw pointers; the crate has no unsafe code. `from_bytes`
+  returns `Err(())` for a byte count that is not a whole number of frames, or zero channels,
+  where it used to panic.
+
+### Documentation
+
+- Post-quantum with browsers (#106), measured: in the 0.6.11 release gate's interop run Chromium
+  156 and Firefox 157 negotiate DTLS 1.3 with X25519MLKEM768 with rtci in both DTLS roles, and
+  WebKit 27.2 DTLS 1.3 with a classical group (secp256r1 or x25519). `docs/interop.md` gives the
+  table and the README's limitations and feature list say so.
+- README, for newcomers: badges; an install block that works (clone and run, or the
+  dependencies for a crate of your own: `rtci`, `rtci-stream-driver`, `tokio` with `macros` and
+  `rt`, `base64`); the quick start as numbered steps with the output to expect, what to do when
+  it stays `connecting` (same machine or LAN, an ICE server on both sides, mDNS) and why it uses
+  the `Chrome` profile; that `data-channels-offer` needs `data-channels-answer`; a note that the
+  comparison harness (`benchmarks/compare`) has no published results yet; a STUN server now
+  ships as an example. The TURN re-allocation notes moved to `docs/turn-reallocation.md` and the
+  stream interface's details and the driver's server socket choices to `docs/streams.md`.
+- The quick start example (`browser-data-channel`) takes an optional STUN or TURN server
+  (`-- stun:host:port`, or `-- turn:host:port user password`) and gives the same one to the
+  browser; it reads the offer as several lines up to an empty line, or from a file, so a long
+  paste is not cut by a terminal's line limit; the browser snippet can be pasted again in the
+  same console.
+- `rtci-stream-driver`'s README and crate documentation start with `PeerDriver`; the docs.rs
+  landing page of `rtci` points to the browser quick start first, and its examples use a
+  `LOCAL_IP` placeholder instead of a hard-coded address; the docs.rs logo is rtci.dev's.
+- FORK.md's title and introduction describe rtci as developed independently from a fork of
+  webrtc-rs/rtc. `docs/conformance-status.md` opens in plain words (its open-MUST sentence is now
+  "Open MUST rows: N (...)", which `scripts/audit-count.py --check` reads);
+  `docs/performance.md` opens with what the ledger is; release-process jargon is replaced with release wording
+  in `docs/interop.md` and the README.
+- README: a new first screen. What rtci is, its status (`0.x`, one maintainer, not externally
+  audited), what it does, its limitations (no codecs, Rust only, the browsers CI covers, the
+  `Chrome` profile toward browsers, post-quantum with browsers), its relationship to webrtc-rs,
+  install, and a quick start that opens a data channel with a browser through `PeerDriver` with
+  the `Chrome` profile: `cargo run -p rtci-stream-driver --example browser-data-channel`
+  (`examples/stream-driver/examples/browser-data-channel.rs`; the README's copy is checked
+  against the file by `examples/stream-driver/tests/readme_quick_start.rs`).
+- The clause audit's status table moved from the README to `docs/conformance-status.md`, which
+  `scripts/audit-count.py --check` and `scripts/behaviour-profiles.py --check` now read.
+- The docs.rs front page of `rtci` is titled "rtci: sans-I/O WebRTC in Rust" (was "RTC"), and the
+  crate docs no longer name async-std (discontinued); FORK.md's release row and the README's
+  crate list no longer stop at 0.6.8.
+- Post-quantum key exchange with browsers: earlier entries (0.6.x) and the README said browsers
+  speak DTLS 1.2 to rtci, so a browser call is classical. The test environment's browser cells
+  show Chromium, Firefox and WebKit (Playwright 1.64.1) negotiating DTLS 1.3 with rtci; which key
+  exchange group each settles on was not recorded. The README and `docs/interop.md` now say that
+  and no more, until the browser cells (CI, below) record the group.
+- README: a Security section with what can be checked in the repository (DTLS 1.3 / 1.2
+  hardening, the fuzzing gate, dependency checks), the published advisories, the supported
+  versions, that no external audit has been done, and how to report a vulnerability.
+- The public files no longer point at the maintainer's private working notes: every
+  reference to them is gone from the docs, the audit tables, code comments and scripts (the
+  facts they supported stay, with their CI run ids), and the
+  open-MUST table's last column is "of them being worked on". Downstream product names are left
+  only where they name a test configuration (the `parolnet` chain of the capacity instrument);
+  elsewhere they read "a downstream application". Released CHANGELOG sections are unchanged.
+- The README no longer says the default build needs no C toolchain: the ring provider
+  (`rtci-ring`, like ring) compiles C and assembly and needs a C compiler; aws-lc-rs needs one
+  and, on some targets, CMake and NASM. It also says the default graph carries two copies of
+  ring's code (`rtci-ring` for rtci's cryptography, upstream `ring` through rustls,
+  rustls-webpki and rcgen) and which one erases RSA key limbs.
+- `with_require_post_quantum_key_exchange`'s documentation (and its row in
+  `docs/behaviour-profiles.md`) no longer says every browser is DTLS 1.2 and that the setting
+  fails every browser call.
+- `docs/interop.md`: the matrix is the 0.6.10 release gate's, as `matrix.mjs` wrote it
+  (run 47885015906: 307 pass, 0 fail), with the browser builds (Chromium 156.0.8078.4,
+  Firefox 157.0, WebKit 27.2 under Playwright 1.64.1), in place of an older peer table.
+- Rustdoc: the 38 warnings of `cargo doc --workspace --no-deps` are gone (unresolved intra-doc
+  links from quoted `[RFCxxxx]` references and W3C `[[slot]]` names, links to private items,
+  two unclosed HTML tags, redundant link targets), so no broken link reaches docs.rs.
+- `docs/security-review-brief.md` counts the fuzzing as 167 cargo-fuzz targets in 16 fuzz crates (it said
+  166 in 15) and names `scripts/check-fuzz-registry.py`, which prints the current count.
+- README: the "Event Loop Example" binds its UDP socket to the host address given as its first
+  argument (loopback by default) instead of `192.168.1.100`, an address few hosts have.
+- `docs/performance.md`: a ledger row for the `SCTP/recv-gap-blocks/middle-*` shift that shipped
+  in 0.6.2 unrecorded (about x1.10 on ubuntu-latest in five bench runs of the 0.6.2
+  release candidates, with no change to the code that bench drives): accepted as code placement, with
+  the runs and figures.
+  Performance: sctp-recv-gap-blocks-0-6-2
+- `CONTRIBUTING.md` (reporting, what a change needs, the checks), `CODE_OF_CONDUCT.md`
+  (Contributor Covenant 2.1), and issue forms for bugs and feature requests, with the security
+  form linked from the issue chooser.
+- `docs/memory-safety.md`: the `unsafe` inventory per crate (generated and checked by
+  `scripts/check-unsafe.py`), what Miri and the sanitizers run and what they do not cover.
+  `docs/platforms.md`: the platform tier table (tested, builds, builds own code, unknown) and the
+  crates that build for wasm32-unknown-unknown.
+
+### CI
+
+- cargo.yml: the `rustfmt_and_clippy` job also builds the workspace's documentation with
+  `RUSTDOCFLAGS=-D warnings` (`cargo doc --workspace --no-deps`), so a rustdoc warning fails CI.
+- test-env: the browser DTLS cells record the key exchange group (issue #106). `DTLS and SRTP
+  are negotiated` now also reads rtci's view (`RTCStatsReport::tls_group`, from the interop peer's
+  report), requires a known group and the same DTLS version on both sides, and a new cell `DTLS
+  key exchange group, Rust offers` covers the other DTLS role (the browser as client). Both
+  annotate their matrix cell with the version, group and rtci's role, and the matrix lists them
+  per browser build (`scripts/test-env/interop/matrix.mjs`).
+- Unsafe hygiene (roadmap #113): every `unsafe` block, `unsafe impl`, `unsafe extern` block and
+  `#[unsafe(...)]` attribute has a `// SAFETY:` comment and every `unsafe fn` a `# Safety`
+  section; the sixteen library crates without unsafe code `#![forbid(unsafe_code)]` and the four
+  with it `#![deny(unsafe_op_in_unsafe_fn)]`. `scripts/check-unsafe.py` (and its unit tests)
+  checks all of it, and the inventory in `docs/memory-safety.md`, in the Test inventory job.
+- memory-safety.yml (new; release gate only: a push to a `train/`, `rel/` or `release/` branch
+  that changes Rust code or a manifest, or a dispatch): Miri over the pure-Rust crates' unit
+  tests in three groups, AddressSanitizer over every library crate's unit tests,
+  ThreadSanitizer over the stream driver, on `nightly-2026-12-05` (`scripts/memory-safety.sh`).
+- memory-safety.yml, Miri: each group fits its job. Tests with large loops (fuzz-style rounds,
+  long sweeps, random draws, the SVC modes) run fewer rounds under `cfg!(miri)` with the same
+  assertions; the four rtci-rtp tests of the H.264 and H.265 reordering buffers' bounds, whose
+  size is the library's bound, are left out of Miri. nextest's new `miri` profile
+  (`.config/nextest.toml`) reports a test slow every two minutes and stops it at ten; the job
+  timeouts are 60 minutes for codecs and rtp and 20 for chunks (were 120).
+- platforms.yml (new; roadmap #109): every pull request that touches Rust code checks
+  wasm32-unknown-unknown (the crates that build there), x86_64-unknown-freebsd and
+  aarch64-linux-android (every crate's own code) in one Linux job; the release gate adds the
+  whole workspace natively on aarch64 Linux and for aarch64-apple-ios / x86_64-apple-ios
+  (`scripts/check-platforms.sh`).
 
 ## [0.6.10] - 2026-12-07
 

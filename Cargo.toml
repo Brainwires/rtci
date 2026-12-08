@@ -45,7 +45,7 @@ opt-level = 2
 opt-level = 2
 
 [workspace.package]
-version = "0.6.10"
+version = "0.6.11"
 authors = ["The rtci authors"]
 edition = "2024"
 # The lowest toolchain the workspace builds on (checked by the MSRV job of cargo.yml).
@@ -54,23 +54,23 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Brainwires/rtci"
 
 [workspace.dependencies]
-crypto = { version = "0.6.10", path = "rtci-crypto", package = "rtci-crypto", default-features = false }
-datachannel = { version = "0.6.10", path = "rtci-datachannel", package = "rtci-datachannel" }
-dtls = { version = "0.6.10", path = "rtci-dtls", package = "rtci-dtls", default-features = false }
-ice = { version = "0.6.10", path = "rtci-ice", package = "rtci-ice", default-features = false }
-interceptor = { version = "0.6.10", path = "rtci-interceptor", package = "rtci-interceptor" }
-interceptor-derive = { version = "0.6.10", path = "rtci-interceptor-derive", package = "rtci-interceptor-derive" }
-mdns = { version = "0.6.10", path = "rtci-mdns", package = "rtci-mdns" }
-media = { version = "0.6.10", path = "rtci-media", package = "rtci-media" }
-rtcp = { version = "0.6.10", path = "rtci-rtcp", package = "rtci-rtcp" }
-rtp = { version = "0.6.10", path = "rtci-rtp", package = "rtci-rtp" }
-sctp = { version = "0.6.10", path = "rtci-sctp", package = "rtci-sctp" }
-sdp = { version = "0.6.10", path = "rtci-sdp", package = "rtci-sdp" }
-sframe = { version = "0.6.10", path = "rtci-sframe", package = "rtci-sframe", default-features = false }
-shared = { version = "0.6.10", path = "rtci-shared", package = "rtci-shared", default-features = false }
-srtp = { version = "0.6.10", path = "rtci-srtp", package = "rtci-srtp", default-features = false }
-stun = { version = "0.6.10", path = "rtci-stun", package = "rtci-stun", default-features = false }
-turn = { version = "0.6.10", path = "rtci-turn", package = "rtci-turn", default-features = false }
+crypto = { version = "0.6.11", path = "rtci-crypto", package = "rtci-crypto", default-features = false }
+datachannel = { version = "0.6.11", path = "rtci-datachannel", package = "rtci-datachannel" }
+dtls = { version = "0.6.11", path = "rtci-dtls", package = "rtci-dtls", default-features = false }
+ice = { version = "0.6.11", path = "rtci-ice", package = "rtci-ice", default-features = false }
+interceptor = { version = "0.6.11", path = "rtci-interceptor", package = "rtci-interceptor" }
+interceptor-derive = { version = "0.6.11", path = "rtci-interceptor-derive", package = "rtci-interceptor-derive" }
+mdns = { version = "0.6.11", path = "rtci-mdns", package = "rtci-mdns" }
+media = { version = "0.6.11", path = "rtci-media", package = "rtci-media" }
+rtcp = { version = "0.6.11", path = "rtci-rtcp", package = "rtci-rtcp" }
+rtp = { version = "0.6.11", path = "rtci-rtp", package = "rtci-rtp" }
+sctp = { version = "0.6.11", path = "rtci-sctp", package = "rtci-sctp" }
+sdp = { version = "0.6.11", path = "rtci-sdp", package = "rtci-sdp" }
+sframe = { version = "0.6.11", path = "rtci-sframe", package = "rtci-sframe", default-features = false }
+shared = { version = "0.6.11", path = "rtci-shared", package = "rtci-shared", default-features = false }
+srtp = { version = "0.6.11", path = "rtci-srtp", package = "rtci-srtp", default-features = false }
+stun = { version = "0.6.11", path = "rtci-stun", package = "rtci-stun", default-features = false }
+turn = { version = "0.6.11", path = "rtci-turn", package = "rtci-turn", default-features = false }
 # The examples' signalling helper is not published: path only, so `cargo publish` drops the
 # root crate's dev-dependency on it.
 signal = { path = "examples/signal", package = "rtci-signal" }
@@ -200,7 +200,7 @@ include = [
 ]
 
 [package.metadata.docs.rs]
-features = ["crypto-ring", "crypto-aws-lc-rs", "pem", "turn-tls-webpki-roots"]
+features = ["crypto-ring", "crypto-aws-lc-rs", "ecdsa-rfc6979", "pem", "turn-tls-webpki-roots", "tracing"]
 
 [features]
 default = ["crypto-ring"]
@@ -237,6 +237,10 @@ ecdsa-rfc6979 = ["crypto/ecdsa-rfc6979"]
 # predictable; without an active source nothing changes. docs/randomness-audit.md.
 deterministic = ["shared/deterministic", "crypto/deterministic"]
 crypto-aws-lc-rs = ["crypto/crypto-aws-lc-rs", "dtls/crypto-aws-lc-rs", "rustls/aws-lc-rs", "rcgen/aws_lc_rs", "ice/crypto-aws-lc-rs", "stun/crypto-aws-lc-rs", "srtp/crypto-aws-lc-rs", "turn/crypto-aws-lc-rs", "sframe/crypto-aws-lc-rs"]
+# Structured `tracing` spans and events (docs/observability.md): a span per connection and per
+# transport, an event per state change, candidate pair change and description. Off by default;
+# without it no `tracing` code is compiled in. The engine's other diagnostics stay on `log`.
+tracing = ["dep:tracing"]
 
 [dependencies]
 shared = { workspace = true, default-features = false, features = ["marshal", "replay"] }
@@ -271,6 +275,9 @@ rustls = { workspace = true, features = ["tls12"] }
 url.workspace = true
 # Feature `turn-tls-webpki-roots`: the Mozilla roots for TURN over TLS.
 webpki-roots = { version = "1", optional = true }
+# Feature `tracing`: spans and structured events (docs/observability.md). `std` only: no
+# attributes macro, no `log` bridge.
+tracing = { version = "0.1.44", optional = true, default-features = false, features = ["std"] }
 hex.workspace = true
 base64.workspace = true
 pem.workspace = true
@@ -303,6 +310,8 @@ tokio-tungstenite.workspace = true
 futures-util.workspace = true
 # The statistics tests and the interop peer read and write JSON.
 serde_json.workspace = true
+# examples/stun-server: IPv6-only listeners, so IPv4 and IPv6 share a port.
+socket2.workspace = true
 
 # Interop tests against the independent (pre-sans-I/O) webrtc implementation. 0.17.3 is the
 # last release of that line, and the first whose DTLS uses p256 0.14 (crypto-bigint 0.7, past
@@ -323,6 +332,11 @@ libc = "0.2"
 [[example]]
 name = "interop-peer"
 path = "examples/interop-peer/interop-peer.rs"
+bench = false
+
+[[example]]
+name = "event-log-dump"
+path = "examples/event-log-dump/event-log-dump.rs"
 bench = false
 
 [[example]]
@@ -473,6 +487,11 @@ bench = false
 [[example]]
 name = "stream-driver-loopback"
 path = "examples/stream-driver-loopback/stream-driver-loopback.rs"
+bench = false
+
+[[example]]
+name = "stun-server"
+path = "examples/stun-server/stun-server.rs"
 bench = false
 
 [[example]]

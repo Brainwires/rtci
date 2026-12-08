@@ -356,7 +356,7 @@ fn media_flows_on(
 }
 
 /// How long the data channels' send rate is measured over (RFC 8836 section 2, requirement
-/// 6a; [`DataChannelCoupling`]).
+/// 6a; `DataChannelCoupling`).
 pub const DATA_CHANNEL_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What the data channels may take of the target beyond what they sent in the last
@@ -636,7 +636,7 @@ impl crate::peer_connection::RTCPeerConnection {
     /// flow of the connection shares one codepoint, the highest of them (RFC 8837 section 5,
     /// a MUST). STUN (connectivity checks, their responses, consent checks, and the engine's
     /// requests to STUN and TURN servers) carries the codepoint of the highest-priority flow
-    /// whose marking is not blocked ([`Self::check_dscp`]; RFC 8445 sections 7.2.3 and 7.3:
+    /// whose marking is not blocked (`Self::check_dscp`; RFC 8445 sections 7.2.3 and 7.3:
     /// "the agent SHOULD apply the same markings to Binding requests and responses", and "If
     /// multiple DSCP markings are used on the data packets, the agent SHOULD choose one of
     /// them"). RTCP and what the engine cannot place go with Default Forwarding.

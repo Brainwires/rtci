@@ -22,7 +22,7 @@ fn visit() {
 /// Nodes entered so far on this thread by every tree's insertions, removals, splits, joins and
 /// lookups. An insertion enters about the depth of the tree (2 ln n expected); replacing it by a
 /// removal and a split and two joins entered about four times as many (the treap as e48f3c76
-/// put it in, `handoff/sctp-reassembly-regression.md`).
+/// put it in).
 #[cfg(test)]
 pub(crate) fn visits() -> usize {
     VISITS.with(|v| v.get())

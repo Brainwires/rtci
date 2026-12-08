@@ -37,3 +37,10 @@ path = "fuzz_targets/message_roundtrip.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "server_handle_datagram"
+path = "fuzz_targets/server_handle_datagram.rs"
+test = false
+doc = false
+bench = false

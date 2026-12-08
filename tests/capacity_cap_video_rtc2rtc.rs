@@ -358,7 +358,7 @@ fn seeds(
 /// distributions over an ensemble, with the requirement and its power stated. This file held
 /// "never more than 2 s without a usable frame" and "the oldest picture no older than 2.9 s" on
 /// two to six seeds: a frame counted however old it was, and six seeds cannot tell a share of
-/// 8 % from none (handoff review of 2026-11-24). Both assertions are RETIRED; the figures are
+/// 8 % from none (the review of 2026-11-24). Both assertions are RETIRED; the figures are
 /// still printed. The bounds below are regression tripwires, set from the ensemble of six seeds, three wall clocks and six
 /// incidental perturbations ([`Perturbation`]) of every cap length and both rules these tests
 /// run (`measure_the_capacity_cap` with `RTC_CAP_AT_TARGET=1000000`; 864 cells on master

@@ -239,6 +239,11 @@ impl RTCTransportId {
     pub(crate) fn new(nonce: u64, kind: TransportKind) -> Self {
         Self((nonce << 2) | (kind as u64))
     }
+
+    /// The id's value, as `Display` prints it (the event log keeps it).
+    pub(crate) fn value(&self) -> u64 {
+        self.0
+    }
 }
 
 impl fmt::Display for RTCTransportId {

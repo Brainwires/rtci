@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rtci app</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { max-width: 44rem; margin: 2rem auto; padding: 0 1rem; }
+  form { display: flex; gap: .5rem; margin: .75rem 0; }
+  input { flex: 1; padding: .4rem; font: inherit; }
+  button { padding: .4rem .9rem; font: inherit; }
+  #log { border: 1px solid #8884; border-radius: 6px; padding: .5rem; height: 22rem;
+         overflow-y: auto; font: 13px/1.45 ui-monospace, monospace; white-space: pre-wrap; }
+  .me { color: #2a7; } .them { color: #37c; } .sys { opacity: .7; }
+</style>
+</head>
+<body>
+<h1>rtci app</h1>
+<p>Joins a room on the signaling server and opens a data channel to the other peer in it
+(the native peer: <code>cargo run --bin peer</code>), which echoes what you send.</p>
+
+<form id="join">
+  <input id="room" aria-label="Room" placeholder="room" pattern="[A-Za-z0-9_\-]{1,64}" required>
+  <button>Join</button>
+</form>
+<div id="log" role="log"></div>
+<form id="chat">
+  <input id="text" aria-label="Message" placeholder="message" autocomplete="off" disabled>
+  <button id="send" disabled>Send</button>
+</form>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const roomInput = $("room");
+roomInput.value = new URLSearchParams(location.search).get("room") || "demo";
+
+let ws = null;          // the signaling WebSocket
+let pc = null;          // the RTCPeerConnection, while the other peer is in the room
+let dc = null;          // the data channel, once open
+let role = null;        // "offer" or "answer", as the server decided
+let early = [];         // candidates that arrived before the remote description
+
+function log(text, cls = "sys") {
+  const line = document.createElement("div");
+  line.className = cls;
+  line.textContent = text; // text, never HTML
+  $("log").append(line);
+  $("log").scrollTop = $("log").scrollHeight;
+}
+
+function send(message) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+}
+
+function setChannel(channel) {
+  dc = channel;
+  dc.onopen = () => {
+    log("data channel open");
+    $("text").disabled = $("send").disabled = false;
+    if (role === "offer") dc.send("hello from the browser");
+  };
+  dc.onclose = () => { log("data channel closed"); $("text").disabled = $("send").disabled = true; };
+  dc.onmessage = (e) => log("< " + e.data, "them");
+}
+
+function closePeer() {
+  if (pc) pc.close();
+  pc = dc = null;
+  early = [];
+  $("text").disabled = $("send").disabled = true;
+}
+
+async function newPeer(iceServers) {
+  closePeer();
+  pc = new RTCPeerConnection({ iceServers });
+  // Trickle ICE: each candidate goes out as soon as it is gathered. The final `null` is not
+  // sent; the empty-string candidate before it ends the generation.
+  pc.onicecandidate = (e) => { if (e.candidate) send({ type: "candidate", candidate: e.candidate.toJSON() }); };
+  pc.ondatachannel = (e) => setChannel(e.channel);
+  pc.onconnectionstatechange = () => {
+    log("connection: " + pc.connectionState);
+    // The offerer restarts ICE when the connection fails (new credentials, same session).
+    if (pc.connectionState === "failed" && role === "offer") restartIce();
+  };
+}
+
+async function makeOffer() {
+  await pc.setLocalDescription();
+  send({ type: "offer", sdp: pc.localDescription.sdp });
+}
+
+async function restartIce() {
+  log("restarting ICE");
+  pc.restartIce();
+  await makeOffer();
+}
+
+async function addEarly() {
+  for (const c of early.splice(0)) await pc.addIceCandidate(c).catch((e) => log("candidate: " + e));
+}
+
+async function onSignal(m, iceServers) {
+  switch (m.type) {
+    case "waiting": log("waiting for the other peer"); break;
+    case "start":
+      role = m.role;
+      log("the other peer is here; this page " + (role === "offer" ? "offers" : "answers"));
+      await newPeer(iceServers);
+      if (role === "offer") { setChannel(pc.createDataChannel("chat")); await makeOffer(); }
+      break;
+    case "offer":
+      if (!pc) await newPeer(iceServers);
+      await pc.setRemoteDescription({ type: "offer", sdp: m.sdp });
+      await addEarly();
+      await pc.setLocalDescription();
+      send({ type: "answer", sdp: pc.localDescription.sdp });
+      break;
+    case "answer":
+      await pc.setRemoteDescription({ type: "answer", sdp: m.sdp });
+      await addEarly();
+      break;
+    case "candidate":
+      if (!pc) break;
+      if (pc.remoteDescription) await pc.addIceCandidate(m.candidate).catch((e) => log("candidate: " + e));
+      else early.push(m.candidate);
+      break;
+    case "peer-left": case "bye": log("the other peer left"); closePeer(); break;
+    case "error": log("server: " + m.reason); break;
+  }
+}
+
+async function join(room) {
+  if (ws) ws.close();
+  closePeer();
+  // STUN and, when the server has a TURN secret, short-lived TURN credentials.
+  const { iceServers } = await (await fetch("/ice-servers?room=" + encodeURIComponent(room))).json();
+  const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+  const socket = new WebSocket(scheme + "//" + location.host + "/ws?room=" + encodeURIComponent(room));
+  ws = socket;
+  socket.onopen = () => log("joined room " + room);
+  socket.onclose = () => { if (ws === socket) { log("signaling closed"); closePeer(); } };
+  // Messages are handled one after another: an answer must not overtake its offer.
+  let queue = Promise.resolve();
+  socket.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    queue = queue.then(() => onSignal(m, iceServers)).catch((err) => log("error: " + err));
+  };
+}
+
+$("join").onsubmit = (e) => { e.preventDefault(); join(roomInput.value); };
+$("chat").onsubmit = (e) => {
+  e.preventDefault();
+  const text = $("text").value;
+  if (!text || !dc || dc.readyState !== "open") return;
+  dc.send(text);
+  log("> " + text, "me");
+  $("text").value = "";
+};
+join(roomInput.value);
+</script>
+</body>
+</html>

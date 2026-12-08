@@ -1,0 +1,144 @@
+name: template
+
+# The application starter template (templates/app, `cargo generate --git
+# https://github.com/Brainwires/rtci templates/app`): generates a project from it with a pinned
+# cargo-generate, builds it against this repository's crates (a `[patch.crates-io]` in the
+# generated project's .cargo/config.toml, written here only: the template itself depends on
+# crates.io's `rtci` 0.6), runs fmt, clippy -D warnings and its unit tests, and a smoke test on
+# loopback (the signaling server and two native peers exchange a greeting and its echo over a
+# data channel; scripts/smoke.sh, time-limited).
+#
+# Path-filtered to the template and this file: one cheap job when they change, nothing otherwise.
+#
+# Self-hosted runners only take a push, a dispatch or a pull request from a branch of this
+# repository. A pull request from a fork runs `template_fork` on GitHub's runner and never names
+# our labels (the fork's run still needs a maintainer's approval, and a fork can edit this file:
+# review `runs-on` and `.github/` changes before approving one). No schedule, by the CI rule.
+on:
+  # Every push to master or a train / release branch builds the template against the current API
+  # (an API change elsewhere can break it); a pull request only when it touches the template.
+  push:
+    branches: [ master, 'train/**', 'rel/**', 'release/**' ]
+  pull_request:
+    branches: [ master, v0.20.x, v0.21.x, v1.x ]
+    paths:
+      - 'templates/**'
+      - '.github/workflows/template.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  # cargo-generate's release binary, pinned by version and SHA-256 (GitHub's asset digest).
+  CARGO_GENERATE_VERSION: v0.26.0
+  CARGO_GENERATE_SHA256: 20e5cc64a8bef8e37d657ca49c05f8be4ccda4ff0144ecbacfa694f4e46b791a
+
+jobs:
+  runners:
+    name: pick runners
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      plan: ${{ steps.pick.outputs.plan }}
+    steps:
+      - id: pick
+        uses: Brainwires/.github/actions/pick-runners@7475d2c4523faa74d428c3607a8fe195c1f782ac # pick-runners
+        with:
+          jobs: template=linux-x64
+          vars: ${{ toJSON(vars) }}
+          runner-token: ${{ secrets.RUNNER_STATUS_TOKEN }}
+
+  # On our Linux pool first (the runners job's pick), GitHub's ubuntu-latest when it is busy.
+  template:
+    name: Starter template (generate, check, smoke)
+    needs: runners
+    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').template || 'ubuntu-latest' }}
+    # Self-hosted only for a push or a same-repository pull request; never for
+    # pull_request_target.
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      !cancelled()
+    timeout-minutes: 30
+    steps: &template-steps
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - name: cargo-generate
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/cargo-generate.tar.gz"
+          curl -sSfL --retry 3 -o "$archive" \
+            "https://github.com/cargo-generate/cargo-generate/releases/download/$CARGO_GENERATE_VERSION/cargo-generate-$CARGO_GENERATE_VERSION-x86_64-unknown-linux-musl.tar.gz"
+          echo "$CARGO_GENERATE_SHA256  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar xzf "$archive" -C "$RUNNER_TEMP/bin" cargo-generate
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Generate a project from the template
+        # cargo-generate fills the authors placeholder from $USER and stops when it is unset, as it
+        # is on GitHub's hosted runners.
+        env:
+          USER: ci
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/rtci-app-ci"
+          cargo generate --path templates/app --name rtci-app-ci --destination "$RUNNER_TEMP" --vcs none --silent
+          cd "$RUNNER_TEMP/rtci-app-ci"
+          if grep -rn --exclude-dir=target '{{' .; then
+            echo "::error::a template placeholder was left in the generated project"
+            exit 1
+          fi
+          # This repository's crates in place of crates.io's: the template is checked against
+          # the code it ships with.
+          mkdir -p .cargo
+          printf '[patch.crates-io]\nrtci = { path = "%s" }\nrtci-stream-driver = { path = "%s/examples/stream-driver" }\n' \
+            "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE" > .cargo/config.toml
+          cat .cargo/config.toml
+      # GitHub's runners only (the cache buys our runners nothing).
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
+        with:
+          workspaces: ${{ runner.temp }}/rtci-app-ci -> target
+      - name: Format
+        working-directory: ${{ runner.temp }}/rtci-app-ci
+        run: cargo fmt --all --check
+      - name: Clippy (-D warnings)
+        working-directory: ${{ runner.temp }}/rtci-app-ci
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit tests
+        working-directory: ${{ runner.temp }}/rtci-app-ci
+        run: cargo test --workspace
+      - name: Smoke test (signaling server and two native peers on loopback)
+        working-directory: ${{ runner.temp }}/rtci-app-ci
+        timeout-minutes: 5
+        run: |
+          cargo build --workspace --bins
+          SMOKE_TIMEOUT=90 bash scripts/smoke.sh
+
+  # A pull request from a fork: the same on GitHub's runner only.
+  template_fork:
+    name: Starter template (fork pull request)
+    # runners-first: a fork's pull request must never reach our pools (scripts/check-workflow-pins.py; as test_platforms_fork)
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name != github.repository
+    timeout-minutes: 30
+    steps: *template-steps

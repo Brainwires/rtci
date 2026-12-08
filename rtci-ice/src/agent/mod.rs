@@ -360,7 +360,7 @@ pub(crate) fn erase_url_passwords(urls: &mut [Url]) {
 }
 
 /// The agent's copies of the TURN passwords are overwritten when it is dropped (its ICE
-/// passwords are in [`ErasedCredentials`]).
+/// passwords are in `ErasedCredentials`).
 impl Drop for Agent {
     fn drop(&mut self) {
         erase_url_passwords(&mut self.urls);
@@ -1998,7 +1998,7 @@ impl Agent {
     /// (the driver enumerates the interfaces; the agent cannot know their prefixes). RFC 6762
     /// section 5.5: a responder checks "that the source address in the query packet matches
     /// the local subnet for that link (or, in the case of IPv6, the source address has an
-    /// on-link prefix) and silently ignore[s] the packet if not"; section 11 holds the senders
+    /// on-link prefix) and silently ignore\[s\] the packet if not"; section 11 holds the senders
     /// of answers to the same test. Empty (the default): the scope of the source address
     /// decides (private, shared, link-local and loopback IPv4; link-local, unique-local and
     /// loopback IPv6).

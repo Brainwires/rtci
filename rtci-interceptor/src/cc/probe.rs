@@ -851,7 +851,7 @@ impl ProbeController {
         }
     }
 
-    /// `cluster` left no packet: nothing in the chain could carry it ([`ProbeUnsent`]). It is
+    /// `cluster` left no packet: nothing in the chain could carry it (`ProbeUnsent`). It is
     /// counted as never asked for: what asking for it used up (its place in the start-up
     /// sequence, the further cluster it was, the time since the last cluster that spaces the
     /// next one) is owed again, and the next poll at which something can carry it asks for it

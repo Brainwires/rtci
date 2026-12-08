@@ -74,10 +74,11 @@ fn drain_transmits(table: &mut StreamTable) -> Vec<StreamTransmit> {
 }
 
 /// Messages of every interesting size: empty, one byte, a DTLS-record size and the largest
-/// RFC 4571 frame.
+/// RFC 4571 frame, and random ones (8 of them under Miri, scripts/memory-safety.sh).
 fn sample_messages(rng: &mut XorShift) -> Vec<Vec<u8>> {
     let mut messages = vec![vec![], vec![0x42], vec![0x17; 1200], vec![0x99; 65535]];
-    for _ in 0..200 {
+    let random = if cfg!(miri) { 8 } else { 200 };
+    for _ in 0..random {
         let len = rng.size(3000);
         messages.push((0..len).map(|i| (i as u8) ^ (len as u8)).collect());
     }
@@ -92,7 +93,15 @@ fn rfc4571_messages_survive_any_segmentation() {
     for m in &messages {
         wire.extend(Framing::Rfc4571.encode(m).unwrap());
     }
-    for max_piece in [1, 2, 3, 7, 100, 1500, 70_000, 300_000] {
+    // Under Miri (scripts/memory-safety.sh) not the one- and two-byte maximums, which read the
+    // largest frame a byte or two at a time: pieces of up to three bytes are one, two or three
+    // bytes long.
+    let max_pieces: &[usize] = if cfg!(miri) {
+        &[3, 7, 100, 1500, 70_000, 300_000]
+    } else {
+        &[1, 2, 3, 7, 100, 1500, 70_000, 300_000]
+    };
+    for &max_piece in max_pieces {
         let mut table = StreamTable::default();
         let id = connected(&mut table, Framing::Rfc4571);
         let mut received = Vec::new();
@@ -178,7 +187,10 @@ fn channel_data(data: &[u8]) -> Vec<u8> {
 fn turn_messages_survive_any_segmentation() {
     let mut rng = XorShift(7);
     let mut messages = Vec::new();
-    for i in 0..300u16 {
+    // Under Miri (scripts/memory-safety.sh) 30 messages, still STUN and ChannelData of many
+    // lengths, every one cut at every maximum.
+    let count = if cfg!(miri) { 30 } else { 300u16 };
+    for i in 0..count {
         if i % 3 == 0 {
             messages.push(stun((i % 40) * 4, i as u8));
         } else {

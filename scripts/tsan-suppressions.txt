@@ -1,0 +1,10 @@
+# ThreadSanitizer suppressions for scripts/memory-safety.sh tsan. Each entry names a race TSan
+# reports that is ordered by something it cannot see. Nothing in rtci's own code is suppressed.
+#
+# tokio's I/O driver: a socket's ScheduledIo is written when it registers (Arc::new in
+# RegistrationSet::allocate, on the registering thread), and read by the driver thread when
+# epoll_wait returns its pointer (dispatch_event -> ScheduledIo::set_readiness). The
+# happens-before edge is the kernel's epoll_ctl -> epoll_wait, which TSan does not model.
+# Seen on train 0.6.11 (job 147022213428, rtci-stream-driver --test runtimes).
+race:tokio::runtime::io::scheduled_io::ScheduledIo::set_readiness
+race:tokio::runtime::io::driver::dispatch_event

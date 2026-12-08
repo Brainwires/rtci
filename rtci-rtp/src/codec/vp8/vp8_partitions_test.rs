@@ -343,7 +343,12 @@ fn a_frame_whose_partitions_cannot_be_read_is_sent_whole() -> Result<()> {
         }
         Ok(())
     };
-    for len in 0..=LIBVPX_KEY_FRAME.len().min(1200) {
+    // Under Miri (scripts/memory-safety.sh) every prefix of up to 64 bytes (the frame header and
+    // the start of the first partition), then every sixteenth and the whole.
+    let longest = LIBVPX_KEY_FRAME.len().min(1200);
+    for len in
+        (0..=longest).filter(|len| !cfg!(miri) || *len < 64 || len % 16 == 0 || *len == longest)
+    {
         check(&LIBVPX_KEY_FRAME[..len])?;
     }
     let frame = inter_frame(3, 30, &[2, 2, 2, 2, 2, 2, 3, 4]);

@@ -56,7 +56,7 @@ A `setting` row's note starts in this form, which `audit-count.py` checks:
     Default differs: <the cell or peer> cannot interoperate with it: <its error>. <rest>
 
 or `Default differs: <the standards work, or libwebrtc's form with the source path and
-revision>. <rest>` (the "Grounds" section below; amended 2026-11-30, coordinator ruling on
+revision>. <rest>` (the "Grounds" section below; amended 2026-11-30, maintainer ruling on
 RFC7714-7.2-1).
 
 The setting's last path segment must be a `fn` in the Rust sources and each test must exist (as

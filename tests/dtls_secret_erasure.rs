@@ -115,8 +115,12 @@ fn note_free(address: usize) {
 
 struct Quarantine;
 
+// SAFETY: every method hands the caller's arguments to `System` (or, for a block kept
+// back, frees nothing) and returns what `System` returns, so `System`'s `GlobalAlloc`
+// guarantees hold; the bookkeeping around it allocates nothing.
 unsafe impl GlobalAlloc for Quarantine {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's arguments, unchanged, under the same `GlobalAlloc` contract.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() && WINDOW.load(Ordering::SeqCst) {
             note_alloc(ptr as usize, layout.size());
@@ -140,6 +144,8 @@ unsafe impl GlobalAlloc for Quarantine {
             }
             OVERFLOWED.fetch_add(1, Ordering::SeqCst);
         }
+        // SAFETY: `ptr` and `layout` are the caller's, unchanged: a block `System` allocated
+        // with this layout, freed once.
         unsafe { System.dealloc(ptr, layout) }
     }
 }

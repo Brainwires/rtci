@@ -7,8 +7,8 @@ src/peer_connection/configuration/behaviour_profile.rs.
 
 Also checks that each standing departure from a MUST in docs/conformance.md (the rows other than
 an internal conflict of the RFC and an opt-in) has a governed behaviour that the StrictRfc profile
-turns to the RFC form, and that README's sentence "N defaults depart from a MUST" names each of
-them with the right count words.
+turns to the RFC form, and that docs/conformance-status.md's sentence "N defaults depart from a
+MUST" names each of them with the right count words.
 
 Also checks, as the crate's `every_setting_is_governed_or_listed_as_left_alone` test does,
 that every setting of the setting engine, the media engine and the default interceptor options
@@ -25,7 +25,7 @@ CONFIG = ROOT / "src/peer_connection/configuration"
 SOURCE = CONFIG / "behaviour_profile.rs"
 DOC = ROOT / "docs/behaviour-profiles.md"
 CONFORMANCE = ROOT / "docs/conformance.md"
-README = ROOT / "README.md"
+STATUS = ROOT / "docs/conformance-status.md"
 
 COUNT_WORDS = {1: "One", 2: "Two", 3: "Three", 4: "Four", 5: "Five", 6: "Six"}
 SETS_WORDS = {1: "sets it", 2: "sets both", 3: "sets all three", 4: "sets all four",
@@ -153,21 +153,21 @@ def standing_departures(rows):
 
 
 def check_readme(departures):
-    """README's sentence on the defaults that depart from a MUST names each departure of
+    """docs/conformance-status.md's sentence on the defaults that depart from a MUST names each departure of
     docs/conformance.md, with the right count words."""
-    text = " ".join(README.read_text().split())
+    text = " ".join(STATUS.read_text().split())
     m = re.search(r"(\w+) defaults? departs? from a MUST\b(.*?)Known issues", text)
     if not m:
-        return ["README.md: no sentence 'N defaults depart from a MUST'"]
+        return ["docs/conformance-status.md: no sentence 'N defaults depart from a MUST'"]
     n, errors = len(departures), []
     if m.group(1) != COUNT_WORDS.get(n):
-        errors.append(f"README.md: '{m.group(1)} defaults depart from a MUST', docs/conformance.md "
+        errors.append(f"docs/conformance-status.md: '{m.group(1)} defaults depart from a MUST', docs/conformance.md "
                       f"lists {n} ({COUNT_WORDS.get(n)})")
     if SETS_WORDS.get(n) and f"the `StrictRfc` profile {SETS_WORDS[n]}" not in m.group(2):
-        errors.append(f"README.md: the sentence should say 'the `StrictRfc` profile {SETS_WORDS.get(n)}'")
+        errors.append(f"docs/conformance-status.md: the sentence should say 'the `StrictRfc` profile {SETS_WORDS.get(n)}'")
     for number, sec, _ in departures:
         if f"RFC {number} section {sec.split('.')[0]}" not in m.group(2):
-            errors.append(f"README.md: the departure from RFC {number} section {sec} is not named")
+            errors.append(f"docs/conformance-status.md: the departure from RFC {number} section {sec} is not named")
     return errors
 
 
@@ -420,8 +420,8 @@ def render(rows, not_governed, not_expressible, departures):
     w("  between profiles, and the `StrictRfc` refusals.")
     w("- `scripts/behaviour-profiles.py --check` (a Python gate of `cargo.yml`): this document is")
     w("  what the code says, every standing departure from a MUST of `docs/conformance.md` has a")
-    w("  governed behaviour whose `StrictRfc` value differs from its `Rfc` one, and README's")
-    w("  sentence on those departures names each of them with the right count.")
+    w("  governed behaviour whose `StrictRfc` value differs from its `Rfc` one, and the status")
+    w("  page's (`docs/conformance-status.md`) sentence on those departures names each of them with the right count.")
     w("- The browser matrix runs the core scenarios with the Rust peer under `Chrome`")
     w("  (`examples/interop-peer`, `profile=chrome`).")
     w("")

@@ -165,7 +165,7 @@ repaired longer, an `rtx-time` over two seconds or the age rule off.
 
 ### Why two seconds of backlog and not one
 
-One second was measured first (200 calls a cell, ParolNet's chain). It gives up while the
+One second was measured first (200 calls a cell, the `parolnet` chain). It gives up while the
 target is still falling or while the path's queue still holds a second of old media, and the
 key frame asked for goes into that queue: behind a 100 ms queue 8 calls showed no frame for
 2.5 s (none at two seconds, none without the rule), behind a 1000 ms queue 24 calls for over
@@ -294,14 +294,14 @@ probing: the call stands at 2.5 Mbit/s when the cap comes).
 
 | cell | figure | before | after |
 |---|---|---|---|
-| ParolNet's chain (no pacer), bounded receiver | retransmissions a call / dropped again | 142 / 38 | 18 / 16 |
+| the `parolnet` chain (no pacer), bounded receiver | retransmissions a call / dropped again | 142 / 38 | 18 / 16 |
 | | median target under the cap | 229 kbit/s | 257 kbit/s |
 | | key frames the caller sends / requests the callee sends | 9 / 7 | 5 / 2 |
-| ParolNet's chain, receiver without a bound | oldest picture (median / 90th / worst) | 7.48 / 8.89 / 9.27 s | 1.13 / 1.61 / 1.69 s |
+| the `parolnet` chain, receiver without a bound | oldest picture (median / 90th / worst) | 7.48 / 8.89 / 9.27 s | 1.13 / 1.61 / 1.69 s |
 | | missed | 200 | 0 |
-| ParolNet's chain, 100 ms path queue | retransmissions / dropped again | 263 / 155 | 39 / 37 |
+| the `parolnet` chain, 100 ms path queue | retransmissions / dropped again | 263 / 155 | 39 / 37 |
 | | median target under the cap; oldest picture (median) | 142 kbit/s; 1.72 s | 252 kbit/s; 0.79 s |
-| ParolNet's chain, both directions capped | missed; no frame for over 2 s | 25; 28 | 0; 0 |
+| the `parolnet` chain, both directions capped | missed; no frame for over 2 s | 25; 28 | 0; 0 |
 | default chain without the pacer, 1000 ms path queue | no frame for over 2 s; over 1 s without audio | 10; 20 | 0; 7 |
 | default chain, outage, receiver without a bound | resume later than 2 s | 66 | 0 |
 | default chain, the capacity cells above | every figure | | unchanged or within noise (the flush fires first) |

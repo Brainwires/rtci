@@ -498,6 +498,7 @@ impl RTCPeerConnection {
             announced_ice_connection_state: RTCIceConnectionState::New,
             now,
             fragmentable_datagrams: VecDeque::new(),
+            observability: crate::observability::ObservabilityState::new(ice_transport_id.value()),
         };
 
         // One CNAME for the connection (RFC 7022, RFC 8834 section 4.9): what RTCP says, what
@@ -2112,6 +2113,14 @@ impl RTCPeerConnection {
         id: TransportId,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
+        #[cfg(feature = "tracing")]
+        let _transport_span = {
+            let transport = self.ice_transport_of(id).id.value();
+            self.pipeline_context
+                .observability
+                .transport_span(transport)
+                .entered()
+        };
         let previous = self.pipeline_context.transports.active_id();
         self.pipeline_context.activate_transport(id);
         let result = f(self);

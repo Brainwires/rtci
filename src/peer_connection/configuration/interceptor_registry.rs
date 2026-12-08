@@ -519,7 +519,7 @@ pub struct DefaultInterceptorOptions {
     /// Whether video offers `red` and `ulpfec` (RFC 2198, RFC 5109 section 14.2) and the
     /// chain sends and recovers ULPFEC in RED ([`configure_video_red_ulpfec`]). `false` by
     /// default: RFC 8854 section 7, "Implementations MAY support additional FEC mechanisms if
-    /// desired, e.g., [RFC5109]", and FlexFEC is the mechanism it names for video; Chromium
+    /// desired, e.g., \[RFC5109\]", and FlexFEC is the mechanism it names for video; Chromium
     /// offers both for every video section.
     pub video_red_ulpfec: bool,
     /// Whether the ULPFEC of [`Self::video_red_ulpfec`] covers the transport-wide sequence
@@ -661,7 +661,7 @@ pub struct DefaultInterceptorOptions {
     /// ago is declined, and for a video stream everything sent so far is given up and a key
     /// frame asked for (`RTCPeerConnectionEvent::OnKeyFrameRequest`). Two seconds by default
     /// (RFC 8834 section 6.1: the likelihood of a retransmission "arriving in time to be
-    /// useful need[s] to be considered"); `None`: no bound, also what
+    /// useful need\[s\] to be considered"); `None`: no bound, also what
     /// [`pacer_backlog`](Self::pacer_backlog) `Keep` and the `Chrome` profile give. See
     /// [`NackResponderBuilder::with_max_repair_age`](interceptor::NackResponderBuilder::with_max_repair_age)
     /// and `docs/capacity-collapse.md`.

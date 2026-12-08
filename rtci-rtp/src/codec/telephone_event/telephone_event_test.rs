@@ -850,7 +850,10 @@ fn malformed_packets_are_errors_and_leave_state_alone() {
 #[test]
 fn receiver_state_stays_bounded_over_many_events() {
     let mut r = TelephoneEventReceiver::new();
-    for i in 0..10_000u32 {
+    // Under Miri (scripts/memory-safety.sh) fewer events: still every event code, both E bits
+    // and markers, many times over.
+    let events = if cfg!(miri) { 1_000 } else { 10_000u32 };
+    for i in 0..events {
         let ts = i.wrapping_mul(977);
         let out = r
             .receive(

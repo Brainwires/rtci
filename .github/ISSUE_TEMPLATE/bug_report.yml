@@ -1,0 +1,55 @@
+name: Bug report
+description: Something rtci does wrong, crashes on, or fails to interoperate with.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security problems go to the private reporting form instead (see SECURITY.md), not here.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: rtci version
+      description: The crate version or commit, and the crates and features you build with.
+      placeholder: rtci 0.6.10, default features
+    validations:
+      required: true
+  - type: input
+    id: peer
+    attributes:
+      label: The other peer
+      description: Browser and version, or the stack and version on the other side (if any).
+      placeholder: Chrome 156 on macOS / str0m 0.26.0 / another rtci
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Behaviour profile
+      options:
+        - Rfc (the default)
+        - Chrome
+        - StrictRfc
+        - Performance
+        - Not sure
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      placeholder: Linux x86_64, rustc 1.92
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: A minimal program or test, or the steps. The SDP both sides set helps with negotiation problems.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Output at `debug` level from the `log` crate, trimmed to the relevant part.
+      render: text

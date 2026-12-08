@@ -34,7 +34,8 @@ jobs:
   # What this run is and what it touched: `gate` is true on the release gate (a push, a
   # dispatch, or a pull request from a `train/`, `rel/` or `release/` branch), `crypto` when a
   # pull request changes the crypto crates, the manifests or the toolchain (a push or a
-  # dispatch counts as touching everything). The files come from the compare API (the
+  # dispatch counts as touching everything), `bench_common` when it changes the comparison
+  # harness's shared code (benchmarks/compare/common). The files come from the compare API (the
   # merge-base diff, no history needed); if it cannot be read, everything counts as touched.
   changes:
     name: What changed
@@ -44,6 +45,7 @@ jobs:
     outputs:
       gate: ${{ steps.classify.outputs.gate }}
       crypto: ${{ steps.classify.outputs.crypto }}
+      bench_common: ${{ steps.classify.outputs.bench_common }}
     steps:
       - id: classify
         shell: bash
@@ -59,12 +61,17 @@ jobs:
           case "$EVENT" in pull_request) ;; *) gate=true ;; esac
           case "$HEAD_REF" in train/*|rel/*|release/*) gate=true ;; esac
           crypto=true
+          bench_common=true
           if [ "$EVENT" = pull_request ]; then
             if files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" --jq '.files[].filename'); then
               crypto=false
+              bench_common=false
               while IFS= read -r f; do
                 case "$f" in
                   rtci-crypto/*|rtci-dtls/*|rtci-srtp/*|rtci-sframe/*|Cargo.toml|Cargo.lock|rust-toolchain*|.github/workflows/cargo.yml|.github/workflows/cargo-macos.yml) crypto=true ;;
+                esac
+                case "$f" in
+                  benchmarks/compare/common/*|.github/workflows/cargo.yml) bench_common=true ;;
                 esac
               done <<< "$files"
             else
@@ -73,7 +80,8 @@ jobs:
           fi
           echo "gate=$gate" >> "$GITHUB_OUTPUT"
           echo "crypto=$crypto" >> "$GITHUB_OUTPUT"
-          echo "gate=$gate crypto=$crypto"
+          echo "bench_common=$bench_common" >> "$GITHUB_OUTPUT"
+          echo "gate=$gate crypto=$crypto bench_common=$bench_common"
 
   build:
     # The Windows leg also compiles every test of the workspace (`cargo test --no-run`): the
@@ -311,6 +319,7 @@ jobs:
     timeout-minutes: 20
     name: Test inventory, upstream parity, fuzz registry, workflows
     runs-on: ubuntu-latest
+    needs: changes
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: No hidden tests; every test the clause audit cites exists (and the gate's unit tests)
@@ -349,6 +358,13 @@ jobs:
         run: python3 scripts/test_mutants_summary.py
       - name: Every criterion benchmark has a name of its own that starts with its crate (scripts/check-bench-names.py)
         run: python3 scripts/test_check_bench_names.py && python3 scripts/check-bench-names.py
+      - name: Every unsafe has a SAFETY comment; unsafe-free crates forbid unsafe code (docs/memory-safety.md)
+        run: python3 scripts/test_check_unsafe.py && python3 scripts/check-unsafe.py
+      # Its own workspace (libc, serde_json; no WebRTC stack): a few seconds of build on the
+      # runner's preinstalled cargo, only when a pull request touches it (always on a push).
+      - name: The comparison harness's shared code, unit tests (benchmarks/compare/common)
+        if: needs.changes.outputs.bench_common == 'true'
+        run: cargo test --manifest-path benchmarks/compare/common/Cargo.toml
 
   # The `chrome-defaults` feature makes `BehaviourProfile::default()` Chrome, and with it every
   # default of the setting engine, media engine and interceptor options. One job, not a test
@@ -374,6 +390,15 @@ jobs:
         run: |
           cargo test --package rtci --features chrome-defaults --lib behaviour_profile --verbose
           cargo test --package rtci --features chrome-defaults --test behaviour_profiles --verbose
+      # Another opt-in feature of rtci, too small for a job of its own: the `tracing` spans and
+      # events (docs/observability.md). The workspace jobs build without it; clippy builds it
+      # (`--all-features`).
+      - name: The tracing feature's tests (observability)
+        # One thread: tracing caches each callsite's interest globally, and a test thread that
+        # registers a callsite with no subscriber can race this test's scoped one (the
+        # connection span went missing on ef4ab0c). nextest runs one process per test; this
+        # step uses cargo test.
+        run: cargo test --package rtci --features tracing --lib observability --verbose -- --test-threads=1
 
   # The `ecdsa-rfc6979` feature (off by default): RFC 6979 deterministic ECDSA for the
   # certificate key (RFC 8446 appendix C.3, `SettingEngineBuilder::with_deterministic_ecdsa`,
@@ -1032,3 +1057,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Check formatting
         run: cargo fmt --all -- --check
+      # The API documentation as docs.rs builds the crates' default features: a broken
+      # intra-doc link, a link to a private item or an unclosed HTML tag fails the job.
+      - name: Rustdoc without warnings
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps

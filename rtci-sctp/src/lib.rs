@@ -49,6 +49,7 @@
 
 #![warn(rust_2018_idioms)]
 #![warn(missing_docs)]
+#![forbid(unsafe_code)]
 #![allow(dead_code)]
 #![allow(clippy::bool_to_int_with_if)]
 

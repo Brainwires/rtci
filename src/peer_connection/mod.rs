@@ -26,7 +26,7 @@
 //!
 //! ## Sans-I/O Benefits
 //!
-//! - **Flexibility**: Works with any I/O runtime (tokio, async-std, blocking, etc.)
+//! - **Flexibility**: Works with any I/O runtime (tokio, smol, blocking, etc.)
 //! - **Testability**: Protocol logic can be tested without network I/O
 //! - **Control**: Application has full control over threading and scheduling
 //!
@@ -257,6 +257,8 @@ pub(crate) mod handler;
 pub mod identity;
 mod internal;
 mod object_model;
+/// The event log and plaintext capture of [`crate::observability`], on the connection.
+mod observability;
 /// webrtc-extensions 7: the pairs removed when the engine frees an unused candidate.
 mod pair_removal;
 pub mod priority;
@@ -1517,6 +1519,18 @@ impl RTCPeerConnection {
     pub fn set_local_description(
         &mut self,
         now: Instant,
+        local_description: RTCSessionDescription,
+    ) -> Result<()> {
+        crate::observability::enter_connection_span!(self);
+        let sdp_type = local_description.sdp_type;
+        let applied = self.set_local_description_unobserved(now, local_description);
+        self.observe_description(now, true, sdp_type, &applied);
+        applied
+    }
+
+    fn set_local_description_unobserved(
+        &mut self,
+        now: Instant,
         mut local_description: RTCSessionDescription,
     ) -> Result<()> {
         if self.peer_connection_state == RTCPeerConnectionState::Closed {
@@ -2041,8 +2055,11 @@ impl RTCPeerConnection {
         now: Instant,
         remote_description: RTCSessionDescription,
     ) -> Result<()> {
-        let is_answer = remote_description.sdp_type == RTCSdpType::Answer;
+        crate::observability::enter_connection_span!(self);
+        let sdp_type = remote_description.sdp_type;
+        let is_answer = sdp_type == RTCSdpType::Answer;
         let applied = self.set_remote_description_with_rollback(now, remote_description);
+        self.observe_description(now, false, sdp_type, &applied);
         if applied.is_ok() {
             self.discard_peer_identity_if_fingerprints_changed();
             // RFC 9429 section 5.11: "If the description is of type "answer" and there are
@@ -4048,7 +4065,7 @@ impl RTCPeerConnection {
     /// for the new size and sends a waiting flight again at once; SCTP, only when the quote
     /// was checked (RFC 8899 section 6.2.3.4: SCTP cannot check one itself; section 4.6.2:
     /// a validated report "MUST NOT be used directly to set the PLPMTU"); and the application,
-    /// as [`RTCPeerConnectionEvent::OnPathMtuExceeded`]. Returns whether it was taken.
+    /// as [`OnPathMtuExceeded`](event::RTCPeerConnectionEvent::OnPathMtuExceeded). Returns whether it was taken.
     ///
     /// The headers taken off the MTU are the IP header, UDP's and, on a relayed local
     /// candidate, TURN ChannelData's 4 bytes. A report for a relayed path is matched on the

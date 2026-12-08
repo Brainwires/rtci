@@ -42,7 +42,7 @@
 //! function's frame: held inline, its address followed the size of `Association` and of this
 //! frame, and eight bytes more in `AssociationStats` made `sack-duplicate-tsns` x1.34 and
 //! `sack-overlapping-blocks` x1.19 against 0.6.0 with the same SACK instructions (runs
-//! 46889174082, 46887863614; `handoff/sctp-sack-cost.md`). The frame no longer holds anything
+//! 46889174082, 46887863614). The frame no longer holds anything
 //! whose size the library decides, so every bench of this target runs at the same stack depth
 //! whatever `Association` holds.
 

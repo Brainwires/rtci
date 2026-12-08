@@ -1,5 +1,6 @@
 #![warn(rust_2018_idioms)]
 #![warn(missing_docs)]
+#![forbid(unsafe_code)]
 #![allow(dead_code)]
 
 //! Package rtcp implements encoding and decoding of RTCP packets according to RFCs 3550 and 5506,

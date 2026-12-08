@@ -1523,7 +1523,7 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
     NotGoverned {
         setting: "SettingEngineBuilder::with_require_post_quantum_key_exchange",
         class: NotGovernedClass::EngineOnly,
-        note: "DTLS 1.3 with a hybrid post-quantum group (RFC 10024) or no handshake at all, for the peer connection's DTLS and TURN over DTLS, and TLS 1.3 with one of them for TURN over TLS and `stuns:` (rustls: the hybrids alone, no classical share); off in every profile: RFC 8446 negotiation lets a peer without the hybrids take a curve and a DTLS 1.2 peer take DTLS 1.2, which every browser is; when on, a server answers a client without the hybrids with insufficient_security (RFC 8446 6.2) and a client refuses a classical ServerHello or DTLS 1.2, for peers known to have them",
+        note: "DTLS 1.3 with a hybrid post-quantum group (RFC 10024) or no handshake at all, for the peer connection's DTLS and TURN over DTLS, and TLS 1.3 with one of them for TURN over TLS and `stuns:` (rustls: the hybrids alone, no classical share); off in every profile: RFC 8446 negotiation lets a peer without the hybrids take a curve and a DTLS 1.2 peer take DTLS 1.2, and whether a browser offers a hybrid group depends on its build (docs/interop.md); when on, a server answers a client without the hybrids with insufficient_security (RFC 8446 6.2) and a client refuses a classical ServerHello or DTLS 1.2, for peers known to have them",
     },
     NotGoverned {
         setting: "SettingEngineBuilder::with_disable_sdp_tls_id",

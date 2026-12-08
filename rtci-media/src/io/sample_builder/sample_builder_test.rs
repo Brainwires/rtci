@@ -1638,8 +1638,15 @@ fn test_too_old_ok_timestamp_wrapping() {
 fn test_sample_builder_data() {
     let now = Instant::now();
     let mut s = SampleBuilder::new(10, FakeDepacketizer::new(), 1);
-    let mut j: usize = 0;
-    for i in 0..0x20000_usize {
+    // Under Miri (scripts/memory-safety.sh) a window across one sequence number wrap instead of
+    // two whole cycles of the sequence numbers.
+    let (first, end) = if cfg!(miri) {
+        (0xFF00, 0x1_0100)
+    } else {
+        (0, 0x20000_usize)
+    };
+    let mut j = first;
+    for i in first..end {
         let p = Packet {
             header: Header {
                 sequence_number: i as u16,
@@ -1657,7 +1664,7 @@ fn test_sample_builder_data() {
         }
     }
     // only the last packet should be dropped
-    assert_eq!(j, 0x1FFFF);
+    assert_eq!(j, end - 1);
 }
 
 /// A peer sending only packets that can never build a sample (here VP8 payloads that are not a
@@ -1667,7 +1674,14 @@ fn test_sample_builder_data() {
 fn test_sample_builder_drop_counter_does_not_overflow() {
     let now = Instant::now();
     let mut s = SampleBuilder::new(10, rtp::codec::vp8::Vp8Packet::default(), 90000);
-    for i in 0..70_000u32 {
+    // Under Miri (scripts/memory-safety.sh) the counter starts 64 drops short of u16::MAX
+    // instead of counting there from zero, and 256 packets take it past.
+    let mut packets = 70_000u32;
+    if cfg!(miri) {
+        s.dropped_packets = u16::MAX - 64;
+        packets = 256;
+    }
+    for i in 0..packets {
         s.push(
             now,
             Packet {

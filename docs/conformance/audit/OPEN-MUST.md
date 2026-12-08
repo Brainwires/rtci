@@ -12,7 +12,7 @@ Verdicts and classes are defined in `RULES.md`.
 - Tested as the default (`tested`): 5204 of 5245 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
 - Open (not tested in any form): 1: 0 untested, 1 partial, 0 missing, 0 violated.
 
-| Class | Meaning | Rows | of them owned by a running agent |
+| Class | Meaning | Rows | of them being worked on |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs on a cited ground (standards work, libwebrtc, a cell or peer, a measurement) | 28 | 20 |
 | B | implemented, lacking a test that fails without it | 0 | 0 |
@@ -55,7 +55,7 @@ Sorted by class, then owner, size and ID.
 | RFC9429-5.2.2-10 | `rfc9429.md` | A section bundled into another carries no ICE credentials | setting | A | `setting`: bundle attributes in the tagged section only | S | jsep (running) |
 | RFC9429-5.2.2-27 | `rfc9429.md` | Bundled sections omit IDENTICAL and TRANSPORT parameters | setting | A | `setting`: bundle attributes in the tagged section only | S | jsep (running) |
 | RFC9429-5.3-1 | `rfc9429.md` | createAnswer output is compatible with the remote description and RFC ... | setting | A | `setting`: bundle attributes in the tagged section only (umbrella; 5.3.2-5, and 5.3.1-6 `conflict`) | S | jsep (running) |
-| RFC9429-5.3.1-16 | `rfc9429.md` | Available formats absent from the offer are added after the offered ... | setting | A | `setting`: since 0.3.0 the default answers with the offered formats only (jsep-95; the 5.3.1 MAY bullet, every browser); with_answer_offered_formats_only(false) / StrictRfc add the others; closes only if the default changes back or the RFC is corrected (draft erratum handoff/erratum-rfc9429-5.3.1.md) | S | jsep (running) |
+| RFC9429-5.3.1-16 | `rfc9429.md` | Available formats absent from the offer are added after the offered ... | setting | A | `setting`: since 0.3.0 the default answers with the offered formats only (jsep-95; the 5.3.1 MAY bullet, every browser); with_answer_offered_formats_only(false) / StrictRfc add the others; closes only if the default changes back or the RFC is corrected (an erratum is drafted) | S | jsep (running) |
 | RFC9429-5.3.2-5 | `rfc9429.md` | A bundled section carries no ICE credentials | setting | A | `setting`: bundle attributes in the tagged section only | S | jsep (running) |
 | RFC9429-5.8-1 | `rfc9429.md` | Any line that is not well formed rejects the description, even when ... | setting | A | `setting`: trailing white space in attribute values (webrtc-rs 0.17) | S | jsep (running) |
 | RFC6184-7.2.2-1 | `rfc6184.md` | De-interleaving process (DON-ordered output, ... | setting | A | `setting` (measured, must-3): `MediaEngine::set_h264_literal_pdon(true)` (`StrictRfc`), RFC test mutation-checked; the engine's own mode-2 sender numbers from DON 0, and the RFC's PDON 0 passes 31 of its 32 NAL units on before the SPS (28 and 30 for first DONs 65533, 65535), the default none (`tests/h264_deinterleaving_profile.rs`); mode 2 is not negotiated by default | S | media |

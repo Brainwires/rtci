@@ -41,62 +41,80 @@ impl BufferLayout for Interleaved {
 
 #[cfg(test)]
 #[inline(always)]
-pub(crate) fn deinterleaved<T>(input: &[T], output: &mut [T], channels: usize)
+pub(crate) fn deinterleaved<T>(input: &[T], channels: usize) -> Vec<T>
 where
     T: Copy,
 {
-    deinterleaved_by(input, output, channels, |sample| *sample)
+    deinterleaved_by(input, channels, |sample| *sample)
 }
 
-/// De-interleaves an interleaved slice using a memory access pattern
-/// that's optimized for efficient cached (i.e. sequential) reads.
-pub(crate) fn deinterleaved_by<T, U, F>(input: &[T], output: &mut [U], channels: usize, f: F)
+// The conversions write their output in order, into a vector of the right capacity extended by
+// iterators of trusted length: no pass that initializes it first and no capacity check per
+// sample (the unsafe `MaybeUninit` buffer they used to fill was for the first). The strided side
+// is the reads.
+
+/// De-interleaves an interleaved slice: `f` of each sample, channel after channel.
+pub(crate) fn deinterleaved_by<T, U, F>(input: &[T], channels: usize, f: F) -> Vec<U>
 where
     F: Fn(&T) -> U,
 {
-    assert_eq!(input.len(), output.len());
     assert_eq!(input.len() % channels, 0);
 
-    let frames = input.len() / channels;
-    let mut interleaved_index = 0;
-    for frame in 0..frames {
-        let mut deinterleaved_index = frame;
-        for _channel in 0..channels {
-            output[deinterleaved_index] = f(&input[interleaved_index]);
-            interleaved_index += 1;
-            deinterleaved_index += frames;
-        }
+    let mut output = Vec::with_capacity(input.len());
+    for channel in 0..channels {
+        output.extend(input.chunks_exact(channels).map(|frame| f(&frame[channel])));
     }
+    output
 }
 
 #[cfg(test)]
 #[inline(always)]
-pub(crate) fn interleaved<T>(input: &[T], output: &mut [T], channels: usize)
+pub(crate) fn interleaved<T>(input: &[T], channels: usize) -> Vec<T>
 where
     T: Copy,
 {
-    interleaved_by(input, output, channels, |sample| *sample)
+    interleaved_by(input, channels, |sample| *sample)
 }
 
-/// Interleaves an de-interleaved slice using a memory access pattern
-/// that's optimized for efficient cached (i.e. sequential) reads.
-pub(crate) fn interleaved_by<T, U, F>(input: &[T], output: &mut [U], channels: usize, f: F)
+/// Interleaves a de-interleaved slice: `f` of each sample, frame after frame.
+pub(crate) fn interleaved_by<T, U, F>(input: &[T], channels: usize, f: F) -> Vec<U>
 where
     F: Fn(&T) -> U,
 {
-    assert_eq!(input.len(), output.len());
     assert_eq!(input.len() % channels, 0);
 
-    let frames = input.len() / channels;
-    let mut deinterleaved_index = 0;
-    for channel in 0..channels {
-        let mut interleaved_index = channel;
-        for _frame in 0..frames {
-            output[interleaved_index] = f(&input[deinterleaved_index]);
-            deinterleaved_index += 1;
-            interleaved_index += channels;
+    // A frame is a few samples: with their count known at compile time the loop over frames
+    // is straight-line code per frame; other counts take the general loop.
+    match channels {
+        1 => input.iter().map(f).collect(),
+        2 => interleaved_n::<T, U, F, 2>(input, f),
+        3 => interleaved_n::<T, U, F, 3>(input, f),
+        4 => interleaved_n::<T, U, F, 4>(input, f),
+        5 => interleaved_n::<T, U, F, 5>(input, f),
+        6 => interleaved_n::<T, U, F, 6>(input, f),
+        7 => interleaved_n::<T, U, F, 7>(input, f),
+        8 => interleaved_n::<T, U, F, 8>(input, f),
+        _ => {
+            let frames = input.len() / channels;
+            let mut output = Vec::with_capacity(input.len());
+            for frame in 0..frames {
+                output.extend((0..channels).map(|channel| f(&input[channel * frames + frame])));
+            }
+            output
         }
     }
+}
+
+/// [`interleaved_by`] for `C` channels.
+fn interleaved_n<T, U, F, const C: usize>(input: &[T], f: F) -> Vec<U>
+where
+    F: Fn(&T) -> U,
+{
+    let frames = input.len() / C;
+    let channels: [&[T]; C] = std::array::from_fn(|channel| &input[channel * frames..][..frames]);
+    let mut output = Vec::with_capacity(input.len());
+    output.extend((0..frames).flat_map(|frame| channels.map(|channel| f(&channel[frame]))));
+    output
 }
 
 #[cfg(test)]
@@ -106,12 +124,9 @@ mod tests {
     #[test]
     fn interleaved_1_channel() {
         let input: Vec<_> = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-        let mut output = vec![0; input.len()];
         let channels = 1;
 
-        interleaved(&input[..], &mut output[..], channels);
-
-        let actual = output;
+        let actual = interleaved(&input[..], channels);
         let expected = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
         assert_eq!(actual, expected);
@@ -120,12 +135,9 @@ mod tests {
     #[test]
     fn deinterleaved_1_channel() {
         let input: Vec<_> = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-        let mut output = vec![0; input.len()];
         let channels = 1;
 
-        deinterleaved(&input[..], &mut output[..], channels);
-
-        let actual = output;
+        let actual = deinterleaved(&input[..], channels);
         let expected = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
         assert_eq!(actual, expected);
@@ -134,12 +146,9 @@ mod tests {
     #[test]
     fn interleaved_2_channel() {
         let input: Vec<_> = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-        let mut output = vec![0; input.len()];
         let channels = 2;
 
-        interleaved(&input[..], &mut output[..], channels);
-
-        let actual = output;
+        let actual = interleaved(&input[..], channels);
         let expected = vec![0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15];
 
         assert_eq!(actual, expected);
@@ -148,12 +157,9 @@ mod tests {
     #[test]
     fn deinterleaved_2_channel() {
         let input: Vec<_> = vec![0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15];
-        let mut output = vec![0; input.len()];
         let channels = 2;
 
-        deinterleaved(&input[..], &mut output[..], channels);
-
-        let actual = output;
+        let actual = deinterleaved(&input[..], channels);
         let expected = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
         assert_eq!(actual, expected);
@@ -162,12 +168,9 @@ mod tests {
     #[test]
     fn interleaved_3_channel() {
         let input: Vec<_> = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
-        let mut output = vec![0; input.len()];
         let channels = 3;
 
-        interleaved(&input[..], &mut output[..], channels);
-
-        let actual = output;
+        let actual = interleaved(&input[..], channels);
         let expected = vec![0, 5, 10, 1, 6, 11, 2, 7, 12, 3, 8, 13, 4, 9, 14];
 
         assert_eq!(actual, expected);
@@ -176,14 +179,37 @@ mod tests {
     #[test]
     fn deinterleaved_3_channel() {
         let input: Vec<_> = vec![0, 5, 10, 1, 6, 11, 2, 7, 12, 3, 8, 13, 4, 9, 14];
-        let mut output = vec![0; input.len()];
         let channels = 3;
 
-        deinterleaved(&input[..], &mut output[..], channels);
-
-        let actual = output;
+        let actual = deinterleaved(&input[..], channels);
         let expected = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
 
         assert_eq!(actual, expected);
+    }
+
+    /// Every channel count (the ones with a loop of their own and the general one), for no
+    /// frames, one and several: sample `frame * channels + channel` of the interleaved buffer is
+    /// sample `channel * frames + frame` of the de-interleaved one.
+    #[test]
+    fn interleaving_any_channel_count() {
+        for channels in 1..=11usize {
+            for frames in [0usize, 1, 7] {
+                let len = channels * frames;
+                let planar: Vec<usize> = (0..len).collect();
+                let packed: Vec<usize> = (0..len)
+                    .map(|i| (i % channels) * frames + i / channels)
+                    .collect();
+                assert_eq!(
+                    interleaved(&planar, channels),
+                    packed,
+                    "{channels} x {frames}"
+                );
+                assert_eq!(
+                    deinterleaved(&packed, channels),
+                    planar,
+                    "{channels} x {frames}"
+                );
+            }
+        }
     }
 }

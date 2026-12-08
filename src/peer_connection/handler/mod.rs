@@ -32,6 +32,7 @@ use crate::peer_connection::message::{
         TaggedRTCMessageInternal,
     },
 };
+use crate::peer_connection::observability::CapturePoint;
 use crate::peer_connection::state::peer_connection_state::RTCPeerConnectionState;
 use crate::peer_connection::state::signaling_state::RTCSignalingState;
 use crate::peer_connection::transport::dtls::SrtpRekeying;
@@ -133,6 +134,9 @@ pub(crate) struct PipelineContext {
     /// Kept as a hash of the datagram, the newest [`FRAGMENTABLE_KEPT`] of them, for
     /// [`RTCPeerConnection::dont_fragment`](crate::peer_connection::RTCPeerConnection::dont_fragment).
     pub(crate) fragmentable_datagrams: VecDeque<u64>,
+
+    /// The event log, plaintext capture and `tracing` span ([`crate::observability`]).
+    pub(crate) observability: crate::observability::ObservabilityState,
 }
 
 /// How many [`PipelineContext::fragmentable_datagrams`] are remembered: more than one flush
@@ -232,6 +236,7 @@ impl RTCPeerConnection {
     }
 
     fn hand_out_event(&mut self, evt: RTCPeerConnectionEvent) -> RTCPeerConnectionEvent {
+        self.observe_event(&evt);
         if let RTCPeerConnectionEvent::OnIceCandidateEvent(RTCPeerConnectionIceEvent {
             candidate: Some(candidate),
             ice_transport,
@@ -538,6 +543,8 @@ impl RTCPeerConnection {
             .clear();
 
         for (id, mut wouts) in ids.into_iter().zip(per_transport) {
+            // Plaintext capture (off by default): RTP and RTCP before SRTP encrypts them.
+            self.capture_outbound(id, CapturePoint::Srtp, &wouts);
             let previous = self.pipeline_context.transports.active_id();
             self.pipeline_context.activate_transport(id);
             process_handler_list!(call_macro: process_handler!(self, handler, {
@@ -563,6 +570,8 @@ impl RTCPeerConnection {
                 }), [get_datachannel_handler, get_sctp_handler]);
             }
             if id == data {
+                // Plaintext capture (off by default): SCTP packets before DTLS encrypts them.
+                self.capture_outbound(id, CapturePoint::Dtls, &wouts);
                 // One SCTP packet at a time through DTLS, so that the datagram carrying a
                 // fragment made before a path MTU reduction is known: it goes without DF
                 // (`RTCPeerConnection::dont_fragment`).
@@ -835,6 +844,9 @@ impl RTCPeerConnection {
             .interceptor_handler_context
             .arrival_mids = self.active_transport_mids();
         let mut intermediate_routs = VecDeque::<TaggedRTCMessageInternal>::new();
+        // The datagram's 5-tuple, for the capture: past the ICE handler the messages carry an
+        // unspecified one (DTLS is tunneled, `IceHandler::handle_read`).
+        let arrival = msg.as_ref().map(|msg| msg.transport);
 
         if let Some(msg) = msg {
             intermediate_routs.push_back(msg);
@@ -854,6 +866,8 @@ impl RTCPeerConnection {
                 intermediate_routs.push_back(msg);
             }
         }), [get_demuxer_handler, get_ice_handler, get_dtls_handler]);
+        // Plaintext capture (off by default): what DTLS decrypted, SCTP packets.
+        self.capture_inbound(CapturePoint::Dtls, arrival, &intermediate_routs);
         if carries_data {
             process_handler_list!(call_macro: process_handler!(self, handler, {
             while let Some(msg) = intermediate_routs.pop_front() {
@@ -875,7 +889,19 @@ impl RTCPeerConnection {
             while let Some(msg) = handler.poll_read() {
                 intermediate_routs.push_back(msg);
             }
-        }), [get_srtp_handler, get_interceptor_handler, get_endpoint_handler]);
+        }), [get_srtp_handler]);
+        // Plaintext capture (off by default): what SRTP decrypted, RTP and RTCP.
+        self.capture_inbound(CapturePoint::Srtp, arrival, &intermediate_routs);
+        process_handler_list!(call_macro: process_handler!(self, handler, {
+            while let Some(msg) = intermediate_routs.pop_front() {
+                if let Err(err) = handler.handle_read(msg) {
+                    warn!("{}.handle_read got error: {}", handler.name(), err);
+                }
+            }
+            while let Some(msg) = handler.poll_read() {
+                intermediate_routs.push_back(msg);
+            }
+        }), [get_interceptor_handler, get_endpoint_handler]);
 
         // Finally, put intermediate_routs into RTCPeerConnection's routs
         while let Some(msg) = intermediate_routs.pop_front() {
@@ -1385,6 +1411,7 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
     ///         peer_addr: peer, transport_protocol: TransportProtocol::UDP, ecn: None } })?;
     /// ```
     fn handle_read(&mut self, msg: TaggedBytesMut) -> Result<(), Self::Error> {
+        crate::observability::enter_connection_span!(self);
         self.pipeline_context.observe(msg.now);
         // Closed: only the answers to the TURN releases still under way are read (RFC 8656
         // section 8: the Refresh of LIFETIME 0 is a transaction like any other).
@@ -1420,6 +1447,7 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
     }
 
     fn poll_read(&mut self) -> Option<Self::Rout> {
+        crate::observability::enter_connection_span!(self);
         self.pump_reads(None);
 
         if let (Some(data), Some(media)) = (
@@ -1439,6 +1467,7 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
     }
 
     fn handle_write(&mut self, msg: TaggedRTCMessage) -> Result<(), Self::Error> {
+        crate::observability::enter_connection_span!(self);
         let now = msg.now;
         self.pipeline_context.observe(now);
         let rtc_message_internal = match msg.message {
@@ -1475,6 +1504,7 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
     /// RFC 8656 sections 11 and 12), not directly. Datagrams of the engine's own allocations
     /// are already wrapped: they leave from a host address to the TURN server.
     fn poll_write(&mut self) -> Option<Self::Wout> {
+        crate::observability::enter_connection_span!(self);
         self.flush_writes();
         // A datagram for one of the engine's own TCP candidates goes on its connection
         // (`poll_stream_transmit`), not to the application.
@@ -1496,6 +1526,7 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
     }
 
     fn poll_event(&mut self) -> Option<Self::Eout> {
+        crate::observability::enter_connection_span!(self);
         // A description or a timeout may have moved a transport's state (DTLS to "connecting"
         // when its handshake starts, say): announce it behind what is queued.
         self.announce_transport_states();
@@ -1541,6 +1572,7 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
     }
 
     fn handle_timeout(&mut self, now: Instant) -> Result<(), Self::Error> {
+        crate::observability::enter_connection_span!(self);
         self.pipeline_context.observe(now);
         // Closed: only the TURN releases still under way have timers.
         if self.is_closed() {
@@ -1592,6 +1624,7 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
     }
 
     fn poll_timeout(&mut self) -> Option<Instant> {
+        crate::observability::enter_connection_span!(self);
         // Closed: the TURN releases still under way are all that is left; `None` once they
         // are done (nothing more will be sent or read).
         if self.is_closed() {
@@ -1648,6 +1681,7 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
     }
 
     fn close(&mut self) -> Result<(), Self::Error> {
+        crate::observability::enter_connection_span!(self);
         // https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-close (step #1)
         if self.peer_connection_state == RTCPeerConnectionState::Closed {
             return Ok(());

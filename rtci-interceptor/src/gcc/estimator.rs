@@ -499,7 +499,7 @@ impl BandwidthEstimator for Gcc {
     }
 
     /// RFC 8836 section 2, requirement 9: each codepoint's packets get a delay detection of
-    /// their own ([`DelayPath`]). A codepoint no stream carries any longer is dropped; one
+    /// their own (`DelayPath`). A codepoint no stream carries any longer is dropped; one
     /// that appears starts fresh.
     fn on_flow_codepoints(&mut self, codepoints: &[(u32, u8)]) {
         self.codepoints = codepoints

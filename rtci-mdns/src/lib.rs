@@ -3,7 +3,7 @@
 //! A sans-I/O implementation of mDNS (Multicast DNS) for Rust.
 //!
 //! This crate provides an mDNS client/server that implements the [`sansio::Protocol`] trait,
-//! allowing it to be integrated with any I/O framework (tokio, async-std, smol, or synchronous I/O).
+//! allowing it to be integrated with any I/O framework (tokio, smol, or synchronous I/O).
 //!
 //! ## What is mDNS?
 //!
@@ -18,7 +18,7 @@
 //!
 //! This crate follows the [sans-I/O](https://sans-io.readthedocs.io/) pattern, which means:
 //!
-//! - **No runtime dependency**: Works with tokio, async-std, smol, or blocking I/O
+//! - **No runtime dependency**: Works with tokio, smol, or blocking I/O
 //! - **Testable**: Protocol logic can be tested without network I/O
 //! - **Predictable**: No hidden threads, timers, or background tasks
 //! - **Composable**: Easy to integrate with existing event loops
@@ -199,6 +199,7 @@
 
 #![warn(rust_2018_idioms)]
 #![warn(missing_docs)]
+#![forbid(unsafe_code)]
 #![allow(dead_code)]
 
 pub(crate) mod config;

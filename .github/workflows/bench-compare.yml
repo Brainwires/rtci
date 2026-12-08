@@ -1,0 +1,124 @@
+name: bench-compare
+
+# The comparison harness (benchmarks/compare/README.md; issues #100 and #101): rtci against
+# str0m, webrtc-rs, rustrtc, Pion and libdatachannel on one runner, over loopback, every stack
+# pinned. Started by hand only (no schedule, no pull request trigger): it builds six programs
+# and runs for about half an hour (quick) to a few hours (full, scale).
+#
+#   profile: quick   every scenario once, short windows (a smoke pass)
+#            full    the published table: five runs of every cell
+#            scale   many connections in one process and fan-out to 1000 subscribers
+#
+# The ref it is started on is the rtci tree measured. The results (results.json, results.md)
+# are an artifact and the job summary; figures from two runs on hosted runners are never
+# compared with each other (docs/performance.md, "Comparison with other stacks").
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: quick (smoke pass), full (the published table) or scale (issue 101)
+        required: false
+        default: quick
+        type: choice
+        options: [ quick, full, scale ]
+      stacks:
+        description: Comma-separated stacks to build and run; empty = all six
+        required: false
+        default: ''
+        type: string
+      scenarios:
+        description: Comma-separated scenarios (throughput, rtt, media, forward, setup, idle); empty = all
+        required: false
+        default: ''
+        type: string
+      runs:
+        description: Runs of every cell; empty = the profile's (quick 1, full 5, scale 1)
+        required: false
+        default: ''
+        type: string
+
+run-name: "bench-compare ${{ inputs.profile || 'quick' }} on ${{ github.ref_name }}"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  ALL_STACKS: rtci,str0m,webrtc-rs,rustrtc,pion,libdatachannel
+
+jobs:
+  compare:
+    name: Compare (${{ inputs.profile || 'quick' }})
+    # runners-first: published comparison figures need a machine type anyone can rent and rerun on, alone on its host; our pools share hosts with other jobs (noise) and differ from each other
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # `git describe` names the rtci revision in the results.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: bench-compare
+          workspaces: |
+            benchmarks/compare/rtci -> target
+            benchmarks/compare/str0m -> target
+            benchmarks/compare/webrtc-rs -> target
+            benchmarks/compare/rustrtc -> target
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: benchmarks/compare/pion/go.mod
+          cache-dependency-path: benchmarks/compare/pion/go.sum
+      - name: libdatachannel's build (fetched sources and objects)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: benchmarks/compare/build/libdatachannel
+          key: ${{ runner.os }}-bench-compare-ldc-${{ hashFiles('benchmarks/compare/libdatachannel/CMakeLists.txt') }}
+      - name: Build tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake libssl-dev
+      - name: The machine
+        run: |
+          lscpu
+          uname -a
+          cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor || true
+          free -m
+          ulimit -Hn
+      - name: Build the drivers
+        env:
+          STACKS: ${{ inputs.stacks }}
+        run: |
+          STACKS=${STACKS:-$ALL_STACKS}
+          case "$STACKS" in *[!a-z0-9,-]*) echo "::error::stacks is a comma-separated list"; exit 2;; esac
+          benchmarks/compare/run.sh build ${STACKS//,/ }
+      - name: Run the matrix
+        env:
+          PROFILE: ${{ inputs.profile || 'quick' }}
+          STACKS: ${{ inputs.stacks }}
+          SCENARIOS: ${{ inputs.scenarios }}
+          RUNS: ${{ inputs.runs }}
+        run: |
+          STACKS=${STACKS:-$ALL_STACKS}
+          args=(--profile "$PROFILE" --stacks "$STACKS" --out "$PWD/bench-compare-results")
+          if [ -n "$SCENARIOS" ]; then
+            case "$SCENARIOS" in *[!a-z,]*) echo "::error::scenarios is a comma-separated list"; exit 2;; esac
+            args+=(--scenarios "$SCENARIOS")
+          fi
+          if [ -n "$RUNS" ]; then
+            case "$RUNS" in *[!0-9]*) echo "::error::runs is a number"; exit 2;; esac
+            args+=(--runs "$RUNS")
+          fi
+          benchmarks/compare/run.sh run "${args[@]}"
+          cat bench-compare-results/results.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bench-compare-${{ inputs.profile || 'quick' }}-${{ github.run_id }}
+          path: bench-compare-results
+          if-no-files-found: warn

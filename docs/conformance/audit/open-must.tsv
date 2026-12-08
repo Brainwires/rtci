@@ -105,7 +105,7 @@ RFC9429-5.2.2-16	E	S	jsep	`conflict`: both forms tested, the governing specifica
 RFC9429-5.5-1	B	S	jsep	Implemented (check_next_signaling_state is a whitelist), no test refuses setLocal(offer) in have-remote-offer or a pranswer state (audit-3 sweep)
 RFC9429-5.5-2	B	S	jsep	Implemented, no test refuses a local answer / pranswer in stable or have-local-offer; needs the last-created answer in a refusing state (e.g. after a rollback) so the 5.4 check does not mask it (audit-3 sweep)
 RFC9429-5.5-3	B	S	jsep	As 5.5-1 / 5.5-2: a test that a local description of the wrong type for the state stops with an error (audit-3 sweep)
-RFC9429-5.3.1-16	A	S	jsep (running)	`setting`: since 0.3.0 the default answers with the offered formats only (jsep-95; the 5.3.1 MAY bullet, every browser); with_answer_offered_formats_only(false) / StrictRfc add the others; closes only if the default changes back or the RFC is corrected (draft erratum handoff/erratum-rfc9429-5.3.1.md)
+RFC9429-5.3.1-16	A	S	jsep (running)	`setting`: since 0.3.0 the default answers with the offered formats only (jsep-95; the 5.3.1 MAY bullet, every browser); with_answer_offered_formats_only(false) / StrictRfc add the others; closes only if the default changes back or the RFC is corrected (an erratum is drafted)
 
 RFC8445-10-1	E	S	jsep (jsep-98)	`conflict` (jsep-98): as RFC8839-4.3.2-3; offers always say `ice2`
 RFC6544-4.5-4	D	M	ice (truth-1)	Write `a=connection` (RFC 4145) when the default candidate is TCP; the answerer's `a=setup` already meets RFC 4145 as the DTLS role

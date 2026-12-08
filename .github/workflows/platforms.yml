@@ -1,0 +1,128 @@
+name: platforms
+
+# Platform builds (roadmap #109, docs/platforms.md, scripts/check-platforms.sh): `cargo check
+# --lib`, no tests, for the targets the other workflows do not build.
+#
+# * Every pull request that touches Rust code or a manifest: one Linux job checks
+#   wasm32-unknown-unknown (the crates that build there), x86_64-unknown-freebsd and
+#   aarch64-linux-android (every crate's own code, without the C crypto providers). Cheap: one
+#   checkout, one dependency graph, `check` only.
+# * The release gate (a push to a train, rel or release branch, or a dispatch) adds the whole
+#   workspace natively on aarch64 Linux and for aarch64-apple-ios / x86_64-apple-ios on macOS
+#   (Xcode's iOS SDK, ring included).
+#
+# Self-hosted runners only take a push, a dispatch or a pull request from a branch of this
+# repository. A pull request from a fork runs `cross_fork` on GitHub's runner and never names our
+# labels (the fork's run still needs a maintainer's approval, and a fork can edit this file:
+# review `runs-on` and `.github/` changes before approving one). No schedule, by the CI rule.
+on:
+  push:
+    branches: [ master, 'train/**', 'rel/**', 'release/**' ]
+    paths: &paths
+      - '**.rs'
+      - '**/Cargo.toml'
+      - 'rust-toolchain*'
+      - 'scripts/check-platforms.sh'
+      - '.github/workflows/platforms.yml'
+  pull_request:
+    branches: [ master, v0.20.x, v0.21.x, v1.x ]
+    paths: *paths
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  runners:
+    name: pick runners
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      plan: ${{ steps.pick.outputs.plan }}
+    steps:
+      - id: pick
+        uses: Brainwires/.github/actions/pick-runners@7475d2c4523faa74d428c3607a8fe195c1f782ac # pick-runners
+        with:
+          jobs: cross=linux-x64 linux_arm64=linux-arm64 ios=macos-arm64
+          vars: ${{ toJSON(vars) }}
+          runner-token: ${{ secrets.RUNNER_STATUS_TOKEN }}
+
+  cross:
+    name: Cross check (wasm32, FreeBSD, Android)
+    needs: runners
+    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').cross || 'ubuntu-latest' }}
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      !cancelled()
+    timeout-minutes: 30
+    steps: &cross-steps
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown, x86_64-unknown-freebsd, aarch64-linux-android
+      - name: wasm32-unknown-unknown
+        run: scripts/check-platforms.sh wasm32
+      - name: x86_64-unknown-freebsd
+        run: scripts/check-platforms.sh freebsd
+      - name: aarch64-linux-android
+        run: scripts/check-platforms.sh android
+
+  # A pull request from a fork: the same checks on GitHub's runner only.
+  cross_fork:
+    name: Cross check (wasm32, FreeBSD, Android) (fork pull request)
+    # runners-first: a fork's pull request must never reach our pools (scripts/check-workflow-pins.py)
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name != github.repository
+    timeout-minutes: 30
+    steps: *cross-steps
+
+  native:
+    name: ${{ matrix.name }}
+    needs: runners
+    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}')[matrix.key] || matrix.github }}
+    # The release gate only: a push to a train, rel or release branch, or a dispatch. Not a pull
+    # request (the train's pull request is covered by the push of its branch, so the train runs
+    # these once) and not a push to master. The same-repository clause is what
+    # scripts/check-workflow-pins.py looks for; with no pull request admitted it always holds.
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && github.ref != 'refs/heads/master')) &&
+      !cancelled()
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: 'aarch64 Linux (workspace, native)', key: linux_arm64, github: ubuntu-24.04-arm, mode: native, targets: '' }
+          - { name: 'iOS (aarch64-apple-ios, x86_64-apple-ios)', key: ios, github: macos-latest, mode: ios, targets: 'aarch64-apple-ios, x86_64-apple-ios' }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.targets }}
+      - name: ${{ matrix.name }}
+        run: scripts/check-platforms.sh ${{ matrix.mode }}

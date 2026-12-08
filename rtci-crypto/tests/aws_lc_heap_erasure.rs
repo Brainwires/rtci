@@ -48,6 +48,7 @@ static WATCHED: AtomicUsize = AtomicUsize::new(0);
 static WATCHED_SIZE: AtomicUsize = AtomicUsize::new(0);
 static WATCHED_NON_ZERO: AtomicUsize = AtomicUsize::new(0);
 
+// SAFETY: the C library's `free` and `malloc` with their C declarations (stdlib.h).
 unsafe extern "C" {
     /// The C library's `free`, which AWS-LC calls when no `sdallocx` is linked.
     fn free(ptr: *mut c_void);
@@ -61,6 +62,8 @@ unsafe extern "C" {
 /// # Safety
 ///
 /// Called by AWS-LC with a block it obtained from `malloc` and `size`, the block's full length.
+// SAFETY: no other symbol of the test binary is named `sdallocx` (jemalloc is not linked),
+// and the signature is jemalloc's.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sdallocx(ptr: *mut c_void, size: usize, _flags: c_int) {
     if !ptr.is_null() {

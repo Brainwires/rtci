@@ -15,7 +15,7 @@
 //!   (`HandleKeyFrameGeneration`, `:1187-1213`).
 //!
 //! The request itself is a PLI (RFC 4585 6.3.1): RFC 5104 4.3.1.2, "FIR SHALL NOT be sent as
-//! a reaction to picture losses -- it is RECOMMENDED to use PLI [RFC4585] instead".
+//! a reaction to picture losses -- it is RECOMMENDED to use PLI \[RFC4585\] instead".
 
 use std::time::{Duration, Instant};
 

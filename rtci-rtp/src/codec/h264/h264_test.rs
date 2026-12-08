@@ -492,8 +492,11 @@ fn annex_b_nal_units_are_those_a_byte_scan_finds() {
             _ => (state >> 8) as u8,
         }
     };
+    // Under Miri (scripts/memory-safety.sh) 16 inputs of each length instead of 2000: every
+    // length and arrangement of start codes is still met.
+    let per_length = if cfg!(miri) { 16 } else { 2_000 };
     for len in 0..48 {
-        for _ in 0..2_000 {
+        for _ in 0..per_length {
             let payload = Bytes::from((0..len).map(|_| byte()).collect::<Vec<u8>>());
             assert_eq!(
                 annex_b_nal_units(&payload),

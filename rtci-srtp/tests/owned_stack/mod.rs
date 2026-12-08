@@ -127,6 +127,8 @@ fn with_moat(work: &mut dyn FnMut()) -> usize {
     floor
 }
 
+// SAFETY: the POSIX declaration of `pthread_attr_setstack` (pthread.h), the same on every
+// Unix this test runs on.
 unsafe extern "C" {
     /// POSIX `pthread_attr_setstack`: the `libc` crate does not declare it for every Unix
     /// (not for Apple's), and the declaration is the same on all of them.

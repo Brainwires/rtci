@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/audit-count.py's README check (`readme_count_errors`): README.md's
-status figures against COUNTS.md and the number of audited specifications; and its check of a
+"""Unit tests for scripts/audit-count.py's status check (`readme_count_errors`):
+docs/conformance-status.md's status figures against COUNTS.md and the number of audited specifications; and its check of a
 `conflict` between two clauses of one specification (`check_internal_conflict`, RULES.md as
 amended 2026-11-29).
 
     python3 scripts/test_audit_count.py
 
-The tree's own README.md and COUNTS.md agree; the same README with one figure changed fails,
+The tree's own status page and COUNTS.md agree; the same page with one figure changed fails,
 naming the line and both figures.
 """
 
@@ -23,7 +23,7 @@ gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 
 COUNTS = (ROOT / "docs/conformance/audit/COUNTS.md").read_text(encoding="utf-8")
-README = (ROOT / "README.md").read_text(encoding="utf-8")
+README = (ROOT / "docs/conformance-status.md").read_text(encoding="utf-8")
 
 
 def specifications() -> int:
@@ -42,13 +42,13 @@ class ReadmeCounts(unittest.TestCase):
     def test_a_changed_open_must_count_is_named(self):
         import re
 
-        m = re.search(r"(\d+) MUST rows are open", README)
-        changed = README.replace(m.group(0), f"{int(m.group(1)) + 5} MUST rows are open", 1)
+        m = re.search(r"Open MUST rows: (\d+)", README)
+        changed = README.replace(m.group(0), f"Open MUST rows: {int(m.group(1)) + 5}", 1)
         errors = self.errors(changed)
         self.assertEqual(len(errors), 1, errors)
-        self.assertRegex(errors[0], r"^README\.md:\d+: ")
-        self.assertIn(f"{int(m.group(1)) + 5} MUST rows are open", errors[0])
-        self.assertIn(f"{m.group(1)} MUST rows are open", errors[0])
+        self.assertRegex(errors[0], r"^docs/conformance-status\.md:\d+: ")
+        self.assertIn(f"Open MUST rows: {int(m.group(1)) + 5}", errors[0])
+        self.assertIn(f"Open MUST rows: {m.group(1)}", errors[0])
 
     def test_a_changed_status_table_figure_is_named(self):
         import re
@@ -70,7 +70,7 @@ class ReadmeCounts(unittest.TestCase):
         self.assertIn(f"{int(m.group(1)) - 2} specifications, the audit has {specifications()}", errors[0])
 
     def test_a_missing_sentence_is_reported(self):
-        changed = README.replace("MUST rows are open", "MUST rows remain")
+        changed = README.replace("Open MUST rows:", "MUST rows remaining:")
         self.assertTrue(any("no open-MUST sentence" in e for e in self.errors(changed)))
 
 

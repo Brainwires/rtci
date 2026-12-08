@@ -266,7 +266,7 @@ struct Run {
 /// highest TSN, anywhere by FSN); with DATA, keyed by TSN, every removal is at an end of its run
 /// (a renege takes the highest TSN, the rest go from the front), and a split counts the
 /// fragments it walks (`walked`). perf-1's regression fix: the cut set and the byte-sum treap
-/// that every DATA fragment paid for (`handoff/sctp-reassembly-regression.md`).
+/// that every DATA fragment paid for.
 #[derive(Debug, Clone, Default)]
 struct Runs {
     frags: BTreeMap<u64, ChunkPayloadData>,
@@ -1458,8 +1458,8 @@ impl ReassemblyQueue {
     fn note_ordered_facts(&mut self, key: u64, noted: Option<SetFacts>) {
         let old = self.ordered_noted.get(&key).copied();
         // Unchanged facts change no index. Every fragment notes its message, and rewriting
-        // every index each time was most of what a fragment cost (the regression after perf-1:
-        // `handoff/sctp-reassembly-regression.md`); only what changed is rewritten.
+        // every index each time was most of what a fragment cost (the regression after
+        // perf-1); only what changed is rewritten.
         if old == noted {
             return;
         }

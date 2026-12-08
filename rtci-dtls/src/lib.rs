@@ -1,5 +1,6 @@
 #![warn(rust_2018_idioms)]
 #![warn(missing_docs)]
+#![forbid(unsafe_code)]
 #![allow(dead_code)]
 
 //! DTLS 1.2 for the Sans-I/O WebRTC stack.

@@ -60,6 +60,7 @@ replay_tests!(
     message_unmarshal_binary,
     message_attributes,
     message_roundtrip,
+    server_handle_datagram,
 );
 
 #[test]

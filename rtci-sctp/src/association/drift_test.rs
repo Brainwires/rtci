@@ -52,7 +52,7 @@ enum Accepted {
 const DIFFERENCES: &[(Accepted, &str)] = &[
     (
         Accepted::ReadableRepeatedByForwardTsn,
-        "perf-1 item 3 (coordinator's decision, 2026-11-30): a FORWARD TSN visits only the streams \
+        "perf-1 item 3 (maintainer's decision, 2026-11-30): a FORWARD TSN visits only the streams \
      whose unordered data it changes, not every stream holding data, so it no longer raises \
      Readable again for a stream it did not touch: that stream was announced when its data \
      became readable, and the repeat told the application nothing. Streams it changes, and \
