@@ -192,6 +192,12 @@ fn round_trip(protocol: TransportProtocol) {
         "{:?}",
         net.events
     );
+    // The peer first, before the client has sent anything: no channel is bound yet, so the
+    // server relays it as a Data indication. (The client binds a channel for every peer it
+    // sends to, after which the server uses ChannelData, RFC 8656 section 12.)
+    net.server.handle_peer(t0, relay, peer(), b"world");
+    net.pump(t0);
+    assert_eq!(net.take_data(), vec![(None, peer(), b"world".to_vec())]);
     net.client
         .relay(relayed())
         .unwrap()
@@ -199,9 +205,6 @@ fn round_trip(protocol: TransportProtocol) {
         .unwrap();
     net.pump(t0);
     assert_eq!(net.to_peers, vec![(peer(), b"hello".to_vec())]);
-    net.server.handle_peer(t0, relay, peer(), b"world");
-    net.pump(t0);
-    assert_eq!(net.take_data(), vec![(None, peer(), b"world".to_vec())]);
 
     // A channel: ChannelData both ways.
     net.client
