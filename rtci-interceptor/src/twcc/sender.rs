@@ -2,12 +2,9 @@
 
 use super::{flow_ssrcs, stream_supports_twcc};
 use crate::cc::feedback::{CongestionFeedbackFormat, negotiated_congestion_feedback};
-use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
-use crate::{Packet, PacketFlags, TaggedPacket};
+use crate::{Context, Interceptor, Interest, PacketFlags, Pass, RtcpCompound, RtpPacket};
 use rtcp::transport_feedbacks::transport_layer_cc::TransportLayerCc;
-use sansio::Protocol;
-use shared::error::Error;
 use shared::marshal::Marshal;
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
@@ -157,12 +154,6 @@ pub struct TwccSenderInterceptor {
     /// Transport-wide sequence number counter, shared across all streams.
     next_sequence_number: u16,
     streams: BTreeMap<u32, LocalStream>,
-    /// Inbound packets ready for the next interceptor, each followed by the
-    /// [`RetransmissionsReported`] it produced.
-    read_queue: crate::control::Outbox,
-    /// Outbound packets ready for the next interceptor: what passed through, plus
-    /// anything this one generated.
-    write_queue: VecDeque<TaggedPacket>,
     /// The retransmission (RTX) SSRCs of the numbered streams.
     repair_flows: BTreeSet<u32>,
     /// The RFC 8627 FlexFEC repair SSRCs of the numbered streams: a retransmission there (R=1,
@@ -217,42 +208,41 @@ impl TwccSenderInterceptor {
     }
 }
 
-impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
-    type Rout = TaggedPacket;
-    type Wout = TaggedPacket;
-    type Eout = ();
-    type Error = Error;
-    type Time = Instant;
+impl Interceptor for TwccSenderInterceptor {
+    /// Outbound RTP, to number it; inbound RTCP, for what transport-wide feedback says of the
+    /// retransmissions numbered here.
+    fn interest(&self) -> Interest {
+        Interest::WRITE_RTP | Interest::READ_RTCP
+    }
 
     /// Transport-wide feedback passes on to the congestion controller's readers as it is; what
     /// it reports on the retransmissions numbered here follows it in a control message
     /// ([`RetransmissionsReported`]).
-    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        let now = msg.now;
+    fn read_rtcp(&mut self, packet: Pass<'_, RtcpCompound>, cx: &mut Context<'_>) {
+        let now = packet.now;
         self.forget_old_retransmissions(now);
+        if self.retransmissions.is_empty() {
+            return;
+        }
         let mut report = RetransmissionsReported::default();
-        if !self.retransmissions.is_empty()
-            && let Packet::Rtcp(ref packets) = msg.message.packet
+        for feedback in packet
+            .packets
+            .iter()
+            .filter_map(|packet| packet.as_any().downcast_ref::<TransportLayerCc>())
         {
-            for feedback in packets
-                .iter()
-                .filter_map(|packet| packet.as_any().downcast_ref::<TransportLayerCc>())
-            {
-                for acknowledgement in crate::rtpfb::convert::convert_twcc(feedback) {
-                    if let Some(key) = self
-                        .retransmissions
-                        .remove(&acknowledgement.sequence_number)
-                    {
-                        if acknowledgement.arrived {
-                            report.received.push(key);
-                        } else {
-                            report.lost.push(key);
-                        }
+            for acknowledgement in crate::rtpfb::convert::convert_twcc(feedback) {
+                if let Some(key) = self
+                    .retransmissions
+                    .remove(&acknowledgement.sequence_number)
+                {
+                    if acknowledgement.arrived {
+                        report.received.push(key);
+                    } else {
+                        report.lost.push(key);
                     }
                 }
             }
         }
-        self.read_queue.push_back(msg);
         if !report.received.is_empty() || !report.lost.is_empty() {
             let retransmissions = &self.retransmissions;
             self.retransmission_order.retain(|(number, sent)| {
@@ -260,23 +250,17 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
                     .get(number)
                     .is_some_and(|entry| entry.sent == *sent)
             });
-            self.read_queue
-                .push_control(crate::ControlMsg::new(now, report));
+            cx.emit_control(crate::Leg::Read, crate::ControlMsg::new(now, report));
         }
-        Ok(())
     }
 
-    fn poll_read(&mut self) -> Option<Self::Rout> {
-        self.read_queue.pop_front()
-    }
-
-    fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
-        let retransmission = msg.message.has_flags(PacketFlags::RETRANSMISSION);
-        let now = msg.now;
+    fn write_rtp(&mut self, mut packet: Pass<'_, RtpPacket>, _cx: &mut Context<'_>) {
+        let retransmission = packet.meta.flags.contains(PacketFlags::RETRANSMISSION);
+        let now = packet.now;
         self.forget_old_retransmissions(now);
-        if let Packet::Rtp(ref mut rtp_packet) = msg.message.packet
-            && let Some(stream) = self.streams.get_mut(&rtp_packet.header.ssrc)
-        {
+        let packet = &mut *packet;
+        let rtp_packet = &mut packet.rtp;
+        if let Some(stream) = self.streams.get_mut(&rtp_packet.header.ssrc) {
             // A packet of this stream with a sequence number that was numbered a moment ago
             // is that packet again: a retransmission sent as it was (no RTX negotiated). It
             // keeps its number. A new number would change its header extension, and the SRTP
@@ -341,34 +325,16 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
                     .is_ok()
                 {
                     // Said beside the packet too, for what reads it wire-ward of here.
-                    msg.message.meta.twcc_seq = Some(seq);
+                    packet.meta.twcc_seq = Some(seq);
                 }
             }
         }
         // Over the count, or the numbering now half a cycle on: the oldest go.
         self.forget_old_retransmissions(now);
-        crate::enqueue(&mut self.write_queue, msg);
-        Ok(())
     }
 
-    fn poll_write(&mut self) -> Option<Self::Wout> {
-        self.write_queue.pop_front()
-    }
-
-    fn handle_timeout(&mut self, now: Instant) -> Result<(), Self::Error> {
+    fn handle_timeout(&mut self, now: Instant, _cx: &mut Context<'_>) {
         self.forget_old_retransmissions(now);
-        Ok(())
-    }
-
-    fn poll_timeout(&mut self) -> Option<Self::Time> {
-        None
-    }
-}
-
-impl Interceptor for TwccSenderInterceptor {
-    /// Its output is queued by the calls into it.
-    fn idle_until_called(&self) -> bool {
-        true
     }
 
     /// The media SSRC and the repair flows that go with it: the retransmission (RTX) SSRC and
@@ -415,23 +381,19 @@ impl Interceptor for TwccSenderInterceptor {
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
 
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
-
-    fn poll_control(&mut self, leg: crate::Leg) -> Option<crate::ControlMsg> {
-        match leg {
-            crate::Leg::Read => self.read_queue.pop_control(),
-            crate::Leg::Write => None,
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::AttributedPacket;
-    use crate::chain::Chain;
+    use crate::chain::{Chain, Solo};
+    use crate::legacy::LegacyInterceptor;
     use crate::stream_info::RTPHeaderExtension;
+    use crate::{Packet, TaggedPacket};
     use sansio::Protocol;
     use shared::TransportContext;
+    use shared::error::Error;
     use shared::marshal::Unmarshal;
     use std::time::{Duration, Instant};
 
@@ -476,9 +438,9 @@ mod tests {
     }
 
     fn chain() -> Chain {
-        let mut chain = Chain::new(vec![crate::IntoInterceptor::into_interceptor(
-            TwccSenderBuilder::new().build(),
-        )]);
+        let mut chain = Chain::new(vec![
+            Box::new(TwccSenderBuilder::new().build()) as Box<dyn crate::Interceptor>
+        ]);
         chain.bind_local_stream(&stream_info(1, 5));
         chain
     }
@@ -627,7 +589,7 @@ mod tests {
 
     /// The reports on retransmissions `sender` passes on for `feedback`.
     fn reports(
-        sender: &mut TwccSenderInterceptor,
+        sender: &mut Solo<TwccSenderInterceptor>,
         feedback: TaggedPacket,
     ) -> Vec<RetransmissionsReported> {
         sender.handle_read(feedback).unwrap();
@@ -651,7 +613,7 @@ mod tests {
     /// engine's clock alone ends them: four seconds after the last, at a timeout, none is left.
     #[test]
     fn the_retransmissions_remembered_are_bounded_and_end_by_the_clock_alone() {
-        let mut sender = TwccSenderBuilder::new().build();
+        let mut sender = Solo::new(TwccSenderBuilder::new().build());
         sender.bind_local_stream(&stream_info(1, 5));
         let base = Instant::now();
         let mut most = 0;
@@ -684,11 +646,11 @@ mod tests {
     /// that has it now.
     #[test]
     fn a_number_kept_by_a_retransmission_is_the_next_packets_once_handed_out_again() {
-        let mut sender = TwccSenderBuilder::new().build();
+        let mut sender = Solo::new(TwccSenderBuilder::new().build());
         sender.bind_local_stream(&stream_info(1, 5));
         sender.bind_local_stream(&stream_info(2, 5));
         let now = Instant::now();
-        let write = |sender: &mut TwccSenderInterceptor, tagged: TaggedPacket| -> u16 {
+        let write = |sender: &mut Solo<TwccSenderInterceptor>, tagged: TaggedPacket| -> u16 {
             sender.handle_write(tagged).unwrap();
             let mut number = None;
             while let Some(out) = sender.poll_write() {
@@ -700,16 +662,17 @@ mod tests {
         original.now = now;
         assert_eq!(0, write(&mut sender, original));
         let mut other = 0u16;
-        let mut on_the_other_stream = |sender: &mut TwccSenderInterceptor, count: u32| -> u16 {
-            let mut number = 0;
-            for _ in 0..count {
-                let mut tagged = packet(other, 2);
-                tagged.now = now;
-                other = other.wrapping_add(1);
-                number = write(sender, tagged);
-            }
-            number
-        };
+        let mut on_the_other_stream =
+            |sender: &mut Solo<TwccSenderInterceptor>, count: u32| -> u16 {
+                let mut number = 0;
+                for _ in 0..count {
+                    let mut tagged = packet(other, 2);
+                    tagged.now = now;
+                    other = other.wrapping_add(1);
+                    number = write(sender, tagged);
+                }
+                number
+            };
         assert_eq!(40_000, on_the_other_stream(&mut sender, 40_000));
         // A retransmission with a number of its own, then packet 7 again as it was.
         assert_eq!(40_001, write(&mut sender, retransmission(500, 1, now)));
@@ -795,7 +758,7 @@ mod tests {
                 None
             }
         }
-        impl Interceptor for Recorder {
+        impl LegacyInterceptor for Recorder {
             fn bind_local_stream(&mut self, _info: &StreamInfo) {}
             fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
             fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
@@ -805,7 +768,7 @@ mod tests {
         let mut chain = Chain::new(vec![
             Box::new(crate::legacy::Legacy::new(Recorder::default()))
                 as Box<dyn crate::Interceptor>,
-            crate::IntoInterceptor::into_interceptor(TwccSenderBuilder::new().build()),
+            Box::new(TwccSenderBuilder::new().build()),
         ]);
         chain.bind_local_stream(&stream_info(1, 5));
 

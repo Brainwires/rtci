@@ -485,7 +485,6 @@ legacy::legacy_stage!(
     PauseResumeInterceptor,
     Rfc8888Interceptor,
     TwccReceiverInterceptor,
-    TwccSenderInterceptor,
     XrReportInterceptor,
     PacerInterceptor,
     RembGeneratorInterceptor,

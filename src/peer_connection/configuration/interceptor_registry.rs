@@ -1468,7 +1468,7 @@ fn with_congestion_feedback_senders(
         (true, false) => registry.with(Slot::TwccSender, TwccSenderBuilder::new().build()),
         (true, true) => registry.with_per_rtp_session(
             Slot::TwccSender,
-            PerRtpSession::new(|| TwccSenderBuilder::new().build()),
+            PerRtpSession::new(|| Solo::new(TwccSenderBuilder::new().build())),
         ),
     }
 }
