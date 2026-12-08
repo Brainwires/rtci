@@ -920,6 +920,14 @@ pub(crate) fn answer_is_from_its_owner(addr: IpAddr, src: IpAddr) -> bool {
     }
 }
 
+impl Mdns {
+    /// Whether a datagram is queued for `poll_write`: `false` means that poll returns `None`
+    /// now and changes nothing.
+    pub fn has_pending_write(&self) -> bool {
+        !self.write_outs.is_empty()
+    }
+}
+
 impl sansio::Protocol<TaggedBytesMut, (), ()> for Mdns {
     type Rout = ();
     type Wout = TaggedBytesMut;

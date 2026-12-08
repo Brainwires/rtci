@@ -53,7 +53,8 @@ merged"; the first definition of a label is the one that counts. -->
   provided methods, `false` by default, by which an interceptor (the chain, from the idle state
   it keeps) says that a poll now would find nothing; the peer connection leaves such a poll out.
   `Agent::may_have_write` and `Agent::has_event` (`rtci-ice`), `Context::has_event`
-  (`rtci-srtp`), `DataChannel::has_pending_write` (`rtci-datachannel`) and
+  (`rtci-srtp`), `DataChannel::has_pending_write` (`rtci-datachannel`),
+  `Mdns::has_pending_write` (`rtci-mdns`) and
   `Candidate::shows_as` (`rtci-ice`: whether two candidates are shown alike, without
   allocating) answer the same for theirs.
 - `Interceptor::idle_until_called` (`rtci-interceptor`): a provided method, `false` by default,

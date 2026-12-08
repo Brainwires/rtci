@@ -240,6 +240,10 @@ thread_local! {
     /// How many of those passes went over the handlers (the rest found nothing due:
     /// `write_pass_due`).
     pub(crate) static WRITE_PASSES_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many read passes with nothing handed in were left out (`read_pass_due`).
+    pub(crate) static READ_PASSES_LEFT_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many event sweeps were left out (`event_pass_due`).
+    pub(crate) static EVENT_PASSES_LEFT_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 impl RTCPeerConnection {
     /*
@@ -1000,6 +1004,8 @@ impl RTCPeerConnection {
     fn pump_reads(&mut self, msg: Option<TaggedRTCMessageInternal>) {
         // Nothing handed in and nothing any handler would hand on: the pass is left out.
         if msg.is_none() && !self.read_pass_due() {
+            #[cfg(test)]
+            READ_PASSES_LEFT_OUT.with(|passes| passes.set(passes.get() + 1));
             return;
         }
         if msg.is_some() || self.pipeline_context.transports.len() == 1 {
@@ -1318,6 +1324,9 @@ impl RTCPeerConnection {
             for id in self.pipeline_context.transports.ids() {
                 raised |= self.with_transport(id, |pc| pc.pump_events_on_active());
             }
+        } else {
+            #[cfg(test)]
+            EVENT_PASSES_LEFT_OUT.with(|passes| passes.set(passes.get() + 1));
         }
         // A handshake that completed may have keyed a transport that carries RTP sections.
         if raised {
@@ -2230,7 +2239,9 @@ mod handler_test {
 
 #[cfg(test)]
 mod write_pass_tests {
-    use super::{FORCE_PASSES, WRITE_PASSES, WRITE_PASSES_RUN};
+    use super::{
+        EVENT_PASSES_LEFT_OUT, FORCE_PASSES, READ_PASSES_LEFT_OUT, WRITE_PASSES, WRITE_PASSES_RUN,
+    };
     use crate::peer_connection::RTCPeerConnection;
     use crate::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent};
     use crate::peer_connection::message::RTCMessage;
@@ -2347,6 +2358,8 @@ mod write_pass_tests {
         let mut sent = 0;
         WRITE_PASSES.with(|passes| passes.set(0));
         WRITE_PASSES_RUN.with(|passes| passes.set(0));
+        READ_PASSES_LEFT_OUT.with(|passes| passes.set(0));
+        EVENT_PASSES_LEFT_OUT.with(|passes| passes.set(0));
         pair.run_until(Duration::from_secs(20), |pair| {
             checked += left_out_passes_find_nothing(&mut pair.offerer);
             checked += left_out_passes_find_nothing(&mut pair.answerer);
@@ -2373,7 +2386,17 @@ mod write_pass_tests {
         let skipped =
             WRITE_PASSES.with(|passes| passes.get()) - WRITE_PASSES_RUN.with(|passes| passes.get());
         assert!(checked > 0, "no pass was ever left out");
+        // In steady state (connected, the channel open, its messages and the timers of
+        // ICE consent and SCTP running) each kind of pass is left out.
         assert!(skipped > 0, "no write pass was ever left out");
+        assert!(
+            READ_PASSES_LEFT_OUT.with(|passes| passes.get()) > 0,
+            "no read pass was ever left out"
+        );
+        assert!(
+            EVENT_PASSES_LEFT_OUT.with(|passes| passes.get()) > 0,
+            "no event sweep was ever left out"
+        );
         assert_eq!(sent, 40, "the channel opened");
         let received = pair
             .answerer_seen
