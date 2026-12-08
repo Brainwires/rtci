@@ -9,9 +9,14 @@
 //! not exist. And a recovered packet must arrive through `inner.handle_read`, indistinguishable
 //! from one that was never lost.
 
+// The test drives interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
+use rtci_interceptor::compat::Legacy;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, FlexFec03Encoder, FlexFec03ReceiveBuilder, Interceptor, Packet, Registry,
-    Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, FlexFec03Encoder, FlexFec03ReceiveBuilder, Packet, Registry, Slot,
+    StreamInfo, TaggedPacket,
 };
 use sansio::Protocol;
 use shared::TransportContext;
@@ -85,11 +90,11 @@ impl Harness {
             .with(
                 // Application-ward of the FEC decoder at 10_300, so it sees recovered packets.
                 Slot::from(10_450),
-                Marker {
+                Legacy::new(Marker {
                     seen: marker_seen,
                     read_queue: VecDeque::new(),
                     write_queue: VecDeque::new(),
-                },
+                }),
             )
             .build();
 

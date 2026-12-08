@@ -3,10 +3,11 @@
 //!
 //! Section numbers are RFC 8627's.
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
     AttributedPacket, FlexFec03ReceiveBuilder, FlexFec03SendBuilder, FlexFecHeader,
-    FlexFecProtection, FlexFecReceiveBuilder, FlexFecSendBuilder, Interceptor, Packet, PacketFlags,
-    Registry, Slot, StreamInfo, TaggedPacket,
+    FlexFecProtection, FlexFecReceiveBuilder, FlexFecSendBuilder, Packet, PacketFlags, Registry,
+    Slot, StreamInfo, TaggedPacket,
 };
 use sansio::Protocol;
 use shared::TransportContext;

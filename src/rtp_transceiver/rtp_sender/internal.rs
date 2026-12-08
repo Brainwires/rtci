@@ -18,7 +18,8 @@ use crate::rtp_transceiver::rtp_sender::rtp_encoding_parameters::RTCRtpEncodingP
 use crate::rtp_transceiver::rtp_sender::rtp_header_extension_capability::RTCRtpHeaderExtensionCapability;
 use crate::rtp_transceiver::rtp_sender::rtp_send_parameters::RTCRtpSendParameters;
 use crate::rtp_transceiver::rtp_sender::set_parameter_options::RTCSetParameterOptions;
-use interceptor::{Interceptor, StreamInfo};
+use interceptor::StreamInfo;
+use interceptor::compat::LegacyInterceptor as Interceptor;
 use shared::error::{Error, Result};
 use shared::util::math_rand_alpha;
 

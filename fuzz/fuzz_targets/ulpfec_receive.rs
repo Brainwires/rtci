@@ -10,9 +10,12 @@
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci::interceptor::{
-    PacketFlags, AttributedPacket, FecSessionSsrcMap, FecSessionStream, Interceptor, Packet,
-    Registry, Slot, StreamInfo, TaggedPacket, ULPFEC_MAX_HELD_FEC, ULPFEC_MEDIA_WINDOW, UlpfecDecoder, UlpfecReceiveBuilder, UlpfecReceiveStats, };
+    AttributedPacket, FecSessionSsrcMap, FecSessionStream, Packet, PacketFlags, Registry, Slot,
+    StreamInfo, TaggedPacket, ULPFEC_MAX_HELD_FEC, ULPFEC_MEDIA_WINDOW, UlpfecDecoder,
+    UlpfecReceiveBuilder, UlpfecReceiveStats,
+};
 use rtci::rtp::header::Header;
 use rtci::shared::TransportContext;
 use rtci::shared::marshal::Unmarshal;
@@ -72,7 +75,10 @@ fn feed(
         assert!(out.message.custom::<UlpfecReceiveStats>().is_none());
         if let Packet::Rtp(delivered) = &out.message.packet {
             if foreign {
-                assert_eq!(packet, delivered, "a foreign packet passes through untouched");
+                assert_eq!(
+                    packet, delivered,
+                    "a foreign packet passes through untouched"
+                );
                 assert!(!out.message.has_flags(PacketFlags::RECOVERED_BY_FEC));
                 continue;
             }

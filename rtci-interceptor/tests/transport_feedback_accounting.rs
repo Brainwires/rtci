@@ -5,10 +5,11 @@
 //! packet no feedback described has no verdict, every packet on the transport is numbered, and
 //! the pacer starts from the estimator's rate.
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Gcc, Interceptor, PacerBuilder,
-    Packet, PacketReport, RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo,
-    TaggedPacket, TwccSenderBuilder,
+    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Gcc, PacerBuilder, Packet,
+    PacketReport, RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo, TaggedPacket,
+    TwccSenderBuilder,
 };
 use rtcp::transport_feedbacks::transport_layer_cc::{
     PacketStatusChunk, RecvDelta, RunLengthChunk, StatusChunkTypeTcc, SymbolTypeTcc,

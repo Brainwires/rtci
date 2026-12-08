@@ -6,9 +6,10 @@
 //! until something else wakes it and they leave that much later.
 
 use bytes::Bytes;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, ControlMsg, Interceptor, Leg, NackResponderBuilder, Packet, ProbeRequest,
-    RTCPFeedback, StreamInfo, TaggedPacket,
+    AttributedPacket, ControlMsg, Leg, NackResponderBuilder, Packet, ProbeRequest, RTCPFeedback,
+    StreamInfo, TaggedPacket,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
 use sansio::Protocol;
@@ -70,7 +71,7 @@ fn nack(now: Instant, sequence_number: u16) -> TaggedPacket {
 /// the interceptor by itself, as an application drives it without a chain (a chain reports what
 /// its read leg made by itself, `tests/read_work_is_due.rs`).
 fn sender(start: Instant) -> impl Interceptor {
-    let mut chain = NackResponderBuilder::new().build();
+    let mut chain = rtci_interceptor::compat::Solo::new(NackResponderBuilder::new().build());
     chain.bind_local_stream(&stream_info());
     for sequence_number in 100..105 {
         chain

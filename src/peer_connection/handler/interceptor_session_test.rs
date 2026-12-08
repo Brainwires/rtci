@@ -3,6 +3,9 @@
 //! connection's CNAME, wraps what the application writes, says BYE on close, and is told what
 //! a retransmission was on the wire.
 
+// A test interceptor written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
 use super::*;
 use crate::media_stream::track::MediaStreamTrack;
 use crate::peer_connection::configuration::interceptor_registry::register_default_interceptors;
@@ -572,7 +575,7 @@ impl sansio::Protocol<interceptor::TaggedPacket, interceptor::TaggedPacket, ()>
     }
 }
 
-impl interceptor::Interceptor for PriorityCapture {
+impl interceptor::compat::LegacyInterceptor for PriorityCapture {
     fn bind_local_stream(&mut self, _info: &StreamInfo) {}
     fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
@@ -608,11 +611,11 @@ fn a_collision_gives_the_pacer_the_new_ssrc_with_the_encodings_priority() {
     let mut chain = registry
         .with(
             interceptor::Slot::from(20_000),
-            PriorityCapture {
+            interceptor::compat::Legacy::new(PriorityCapture {
                 weights: weights.clone(),
                 reads: Default::default(),
                 writes: Default::default(),
-            },
+            }),
         )
         .build();
     chain.bind_local_stream(&StreamInfo {

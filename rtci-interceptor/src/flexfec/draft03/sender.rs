@@ -1,11 +1,11 @@
 //! Send-side FlexFEC draft-03: protects outgoing media with repair packets.
 
 use super::encoder::FlexFec03Encoder;
-use crate::Interceptor;
 use crate::cc::fec_rate::FecRate;
 use crate::cc::probe::{
     FEC_PROBE_FILLER_ANNOUNCE_INTERVAL, FEC_PROBE_MAX_REPAIR_PACKETS, FEC_PROBE_SOURCE_PACKETS,
 };
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use crate::wire_image::{WireImageTap, WireImages, wire_image_tap};
 use crate::{AttributedPacket, Packet, TaggedPacket};
@@ -251,7 +251,7 @@ pub struct FlexFec03SendInterceptor {
     /// Inbound packets ready for the next interceptor.
     read_queue: crate::control::Outbox,
     /// A target read, to be lowered with the packet right behind it
-    /// ([`Interceptor::handle_control`]).
+    /// (the 0.6 interface's `handle_control`).
     pending_target: Option<crate::ControlMsg>,
     /// Outbound packets ready for the next interceptor: what passed through, plus
     /// anything this one generated.
@@ -623,9 +623,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFec03SendInterceptor {
 }
 
 impl Interceptor for FlexFec03SendInterceptor {
-    /// Its output is queued by the calls into it.
+    /// Its output is queued by the calls into it, unless it reads the packets it protects from
+    /// a wire tap ([`wire_tap`](Self::wire_tap)): those arrive as they leave, below it, and it
+    /// is asked for what it made of them whenever the chain is asked for output.
     fn idle_until_called(&self) -> bool {
-        true
+        self.wire.is_none()
     }
 
     fn bind_local_stream(&mut self, info: &StreamInfo) {

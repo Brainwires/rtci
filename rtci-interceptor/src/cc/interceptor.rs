@@ -8,7 +8,6 @@ use super::probe::{
 };
 use super::tmmbr::{self, TmmbrState};
 use super::tmmbr_request::TmmbrRequester;
-use crate::Interceptor;
 use crate::circuit_breaker::CircuitBreakerHandle;
 use crate::never_sent::NeverSent;
 use crate::rtcp_session::RegularTiming;
@@ -17,12 +16,12 @@ use crate::rtpfb::convert::FeedbackTimeline;
 use crate::rtpfb::history::History;
 use crate::stream_info::StreamInfo;
 use crate::twcc::{flow_ssrcs, stream_supports_twcc};
-use crate::{AttributedPacket, Packet, TaggedPacket};
+use crate::{
+    Context, ControlMsg, ControlPass, Interceptor, Interest, Leg, Pass, RtcpCompound, RtpPacket,
+};
 use rtcp::transport_feedbacks::tmmb::{
     TemporaryMaximumBitrateNotification, TemporaryMaximumBitrateRequest,
 };
-use sansio::Protocol;
-use shared::error::Error;
 use shared::marshal::{MarshalSize, Unmarshal};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -348,8 +347,7 @@ impl<E: BandwidthEstimator> CongestionControlBuilder<E> {
                 unnegotiated_tmmbr: self.unnegotiated_tmmbr,
                 circuit_breaker: self.circuit_breaker,
                 shared: shared.clone(),
-                read_queue: crate::control::Outbox::new(),
-                write_queue: crate::control::Outbox::new(),
+                made: Vec::new(),
             },
             CongestionControlHandle { shared },
         )
@@ -588,9 +586,20 @@ pub struct CongestionControlInterceptor<E: BandwidthEstimator> {
     /// [`CongestionControlBuilder::with_leap_second_window`] and its clock.
     leap_second_window: bool,
     wall_clock: Option<shared::time::SystemInstant>,
-    /// Packets and control messages in the order made, per leg.
-    read_queue: crate::control::Outbox,
-    write_queue: crate::control::Outbox,
+    /// What it made during the call it is in, in order, for the chain.
+    made: Vec<Made>,
+}
+
+/// Something the congestion controller made, to hand on when the call that made it returns.
+enum Made {
+    /// RTCP for the write leg (a TMMBN, a TMMBR); `regular` for the RTCP session's next regular
+    /// compound packet ([`RegularTiming`]).
+    Rtcp {
+        packets: Vec<Box<dyn rtcp::Packet>>,
+        regular: bool,
+    },
+    /// A control message for a leg.
+    Control(Leg, ControlMsg),
 }
 
 /// The most departures [`SentWindow`] keeps.
@@ -770,13 +779,13 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
                 }) as Box<dyn rtcp::Packet>
             })
             .collect();
+        let _ = now;
         if notifications.is_empty() {
             return;
         }
-        self.write_queue.push_back(TaggedPacket {
-            now,
-            transport: shared::TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(notifications)),
+        self.made.push(Made::Rtcp {
+            packets: notifications,
+            regular: false,
         });
     }
 
@@ -835,17 +844,12 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
                 })
                 .collect(),
         };
-        let mut message = AttributedPacket::new(Packet::Rtcp(vec![Box::new(request)]));
-        if self.tmmbr_requests.repeats_only() {
+        self.made.push(Made::Rtcp {
+            packets: vec![Box::new(request)],
             // RFC 5104 section 4.2.1.3: "Any repetition of a request message SHOULD use
             // regular RTCP mode for its transmission timing": the RTCP session holds it for
             // its next Regular compound packet.
-            message = message.with_custom(RegularTiming);
-        }
-        self.write_queue.push_back(TaggedPacket {
-            now,
-            transport: shared::TransportContext::default(),
-            message,
+            regular: self.tmmbr_requests.repeats_only(),
         });
     }
 
@@ -1303,7 +1307,8 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
         if let Some(request) = probing.poll(now, target, sending, media_flowing) {
             self.probe_asked = Some((request.cluster, now));
             self.probe_chain_changed = false;
-            self.read_queue.push_control(request.into_control(now));
+            self.made
+                .push(Made::Control(Leg::Read, request.into_control(now)));
         }
     }
 
@@ -1342,9 +1347,10 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
             return;
         }
         self.told_rate = Some(target);
-        self.write_queue.push_control(
+        self.made.push(Made::Control(
+            Leg::Write,
             crate::RtcpSessionControl::SendRate(target.max(0.0) as u64).into_control(now),
-        );
+        ));
     }
 
     /// The estimate as it is, for what application-ward needs the congestion controller's
@@ -1364,7 +1370,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
             if let Some(minimum) = self.minimum_target() {
                 announcement.add(minimum);
             }
-            self.read_queue.push_control(announcement);
+            self.made.push(Made::Control(Leg::Read, announcement));
         }
     }
 
@@ -1386,167 +1392,239 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
     }
 }
 
-impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
-    for CongestionControlInterceptor<E>
-{
-    type Rout = TaggedPacket;
-    type Wout = TaggedPacket;
-    type Eout = ();
-    type Error = Error;
-    type Time = Instant;
-
-    fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
-        // A packet from the wire (a control message never had an address).
-        self.observe_path(msg.now, &msg.transport);
-        if let Packet::Rtp(ref rtp_packet) = msg.message.packet {
-            self.tmmbr_requests.on_rtp(
-                rtp_packet.header.ssrc,
-                rtp_packet
-                    .marshal_size()
-                    .saturating_sub(rtp_packet.payload.len()),
-                msg.transport.peer_addr.is_ipv6(),
-            );
-        }
-        let mut reported = false;
-        if let Packet::Rtcp(rtcp_packets) = &mut msg.message.packet {
-            // Taken out of the packet while `self` reads it, and put back: no copy.
-            let feedback = std::mem::take(rtcp_packets);
-            for rtcp_packet in &feedback {
-                reported |= self.ingest(msg.now, rtcp_packet);
+impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
+    /// Hands on what the call made, in the order made: a control message for the read leg made
+    /// while a packet of the read leg is visited goes right ahead of it (the target ahead of
+    /// the feedback packet that moved it); everything else behind what is visited.
+    fn hand_on(&mut self, visiting: Option<Leg>, cx: &mut Context<'_>) {
+        for made in self.made.drain(..) {
+            match made {
+                Made::Rtcp { packets, regular } => {
+                    let mut packet = cx.alloc_rtcp(packets);
+                    if regular {
+                        packet.meta.extras.add(RegularTiming);
+                    }
+                    cx.emit_write_rtcp(packet);
+                }
+                Made::Control(Leg::Read, msg) if visiting == Some(Leg::Read) => {
+                    cx.emit_control_ahead(Leg::Read, msg)
+                }
+                Made::Control(leg, msg) => cx.emit_control(leg, msg),
             }
-            self.observe_congestion_marks(msg.now, &feedback);
-            *rtcp_packets = feedback;
+        }
+    }
+
+    /// A packet from the wire, after its path was observed: the limits and, for RTCP, the
+    /// feedback in `feedback`. Announces the target when it moved.
+    fn on_read(&mut self, now: Instant, feedback: Option<&[Box<dyn rtcp::Packet>]>) {
+        let mut reported = false;
+        if let Some(feedback) = feedback {
+            for rtcp_packet in feedback {
+                reported |= self.ingest(now, rtcp_packet);
+            }
+            self.observe_congestion_marks(now, feedback);
         }
         let named = std::mem::take(&mut self.tmmbn_from);
         if std::mem::take(&mut self.tmmbn_owed) {
-            self.send_tmmbn(msg.now, named);
+            self.send_tmmbn(now, named);
         }
-        self.send_tmmbr(msg.now);
+        self.send_tmmbr(now);
 
         if reported {
             self.per_packet_feedback = true;
             let reports = self.history.take_reports();
-            self.estimator.on_reports(msg.now, &reports);
+            self.estimator.on_reports(now, &reports);
             if !reports.is_empty() {
                 lock(&self.shared).feedback += 1;
             }
-            self.collect_probe_reports(msg.now, &reports);
+            self.collect_probe_reports(now, &reports);
         }
-        self.apply_bounds(msg.now);
+        self.apply_bounds(now);
 
         // Announced on a change, and once at the start on whatever inbound packet comes first:
         // a pacer that only ever heard about changes would run at its own default until the
         // estimate first moved, which with no feedback yet is exactly when the estimator's
         // cautious starting rate matters.
         //
-        // Right ahead of *this* packet: the pacer is application-ward of here and reads the
-        // target on its way past; an interceptor that reads both (the NACK responder, the FEC
-        // encoders) takes the target with the packet right behind it, as when the target rode
-        // on the packet.
-        self.tell_rtcp(msg.now);
-        self.announce(msg.now);
-        self.read_queue.push_back(msg);
-        Ok(())
+        // Right ahead of *this* packet (`hand_on`): the pacer is application-ward of here and
+        // reads the target on its way past; an interceptor that reads both (the NACK responder,
+        // the FEC encoders) takes the target with the packet right behind it, as when the
+        // target rode on the packet.
+        self.tell_rtcp(now);
+        self.announce(now);
     }
 
-    fn poll_read(&mut self) -> Option<Self::Rout> {
-        self.read_queue.pop_front()
-    }
+    /// An RTP packet on its way out: recorded in the send history at its release instant.
+    fn on_write(&mut self, now: Instant, rtp_packet: &rtp::Packet, meta: &crate::PacketMeta) {
+        // The TWCC sender wire-ward of the pacer said which number it stamped; the extension
+        // is read only for a packet it did not number.
+        let twcc_sequence_number = meta
+            .twcc_seq
+            .or_else(|| self.twcc_sequence_number(rtp_packet));
+        // Only a stream this endpoint is sending is tracked; anything else has no sequence
+        // space the remote will report against.
+        if self.streams.contains_key(&rtp_packet.header.ssrc) {
+            let size = rtp_packet.marshal_size();
+            self.history.add_outgoing(
+                rtp_packet.header.ssrc,
+                rtp_packet.header.sequence_number,
+                twcc_sequence_number.is_some(),
+                twcc_sequence_number.unwrap_or_default(),
+                size,
+                // The release instant. The pacer has already run on this leg — recording the
+                // enqueue instant instead would charge its queueing delay to the network.
+                now,
+            );
+            if !self.per_packet_feedback {
+                self.never_sent
+                    .entry(rtp_packet.header.ssrc)
+                    .or_default()
+                    .on_sent(rtp_packet.header.sequence_number);
+            }
+            self.departures.push_back(now);
+            if self.departures.len() > 4096 {
+                self.departures.pop_front();
+            }
+            // Only a packet that per-packet feedback will report starts the estimator's
+            // wait for feedback: audio without transport-wide sequence numbers, sent
+            // while the video that has them is off, is not "sent and nothing came back".
+            if self
+                .streams
+                .get(&rtp_packet.header.ssrc)
+                .is_some_and(|stream| stream.feedback.is_some())
+            {
+                self.estimator.on_packet_sent(now, size);
+            } else {
+                self.estimator.on_unreported_packet_sent(now, size);
+            }
 
-    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        if let Packet::Rtp(ref rtp_packet) = msg.message.packet {
-            let twcc_sequence_number = self.twcc_sequence_number(rtp_packet);
-            // Only a stream this endpoint is sending is tracked; anything else has no sequence
-            // space the remote will report against.
-            if self.streams.contains_key(&rtp_packet.header.ssrc) {
-                let size = rtp_packet.marshal_size();
-                self.history.add_outgoing(
-                    rtp_packet.header.ssrc,
-                    rtp_packet.header.sequence_number,
-                    twcc_sequence_number.is_some(),
-                    twcc_sequence_number.unwrap_or_default(),
-                    size,
-                    // The release instant. The pacer has already run on this leg — recording the
-                    // enqueue instant instead would charge its queueing delay to the network.
-                    msg.now,
-                );
-                if !self.per_packet_feedback {
-                    self.never_sent
-                        .entry(rtp_packet.header.ssrc)
-                        .or_default()
-                        .on_sent(rtp_packet.header.sequence_number);
-                }
-                self.departures.push_back(msg.now);
-                if self.departures.len() > 4096 {
-                    self.departures.pop_front();
-                }
-                // Only a packet that per-packet feedback will report starts the estimator's
-                // wait for feedback: audio without transport-wide sequence numbers, sent
-                // while the video that has them is off, is not "sent and nothing came back".
-                if self
-                    .streams
-                    .get(&rtp_packet.header.ssrc)
-                    .is_some_and(|stream| stream.feedback.is_some())
-                {
-                    self.estimator.on_packet_sent(msg.now, size);
-                } else {
-                    self.estimator.on_unreported_packet_sent(msg.now, size);
-                }
-
-                if self.probing.is_some() {
-                    // Another stream has started to send: a cluster may be answered now
-                    // where none was (video with its RTX stream after audio alone).
-                    if self.probe_senders.insert(rtp_packet.header.ssrc) {
-                        self.probe_unanswered = false;
-                        self.probe_chain_changed = true;
-                        // A media stream's first packet is the start of its flow (not one of
-                        // a repair stream: RTX, FEC).
-                        if self.local_ssrcs.contains(&rtp_packet.header.ssrc) {
-                            let target = self.estimator.target_bitrate();
-                            if let Some(probing) = self.probing.as_mut() {
-                                probing.on_new_flow(target);
-                            }
+            if self.probing.is_some() {
+                // Another stream has started to send: a cluster may be answered now
+                // where none was (video with its RTX stream after audio alone).
+                if self.probe_senders.insert(rtp_packet.header.ssrc) {
+                    self.probe_unanswered = false;
+                    self.probe_chain_changed = true;
+                    // A media stream's first packet is the start of its flow (not one of
+                    // a repair stream: RTX, FEC).
+                    if self.local_ssrcs.contains(&rtp_packet.header.ssrc) {
+                        let target = self.estimator.target_bitrate();
+                        if let Some(probing) = self.probing.as_mut() {
+                            probing.on_new_flow(target);
                         }
                     }
-                    self.sent.push(msg.now, size);
-                    // The pacer marked it as part of a cluster: its report is the cluster's.
-                    // Only a packet per-packet feedback will report is counted: one of a
-                    // stream without it (audio that negotiated none, leaving while the
-                    // cluster does) would be waited for and never come.
-                    if let Some(cluster) = msg.message.meta.probe_cluster
-                        && self
-                            .streams
-                            .get(&rtp_packet.header.ssrc)
-                            .is_some_and(|stream| stream.feedback.is_some())
-                    {
-                        self.probe_packets.insert(
-                            (rtp_packet.header.ssrc, rtp_packet.header.sequence_number),
-                            cluster,
-                        );
-                        let state = self
-                            .probe_clusters
-                            .entry(cluster)
-                            .or_insert_with(|| ProbeCluster::new(msg.now));
-                        state.sent += 1;
-                        state.last_sent = msg.now;
-                        self.probe_marked = Some(cluster);
-                    }
+                }
+                self.sent.push(now, size);
+                // The pacer marked it as part of a cluster: its report is the cluster's.
+                // Only a packet per-packet feedback will report is counted: one of a
+                // stream without it (audio that negotiated none, leaving while the
+                // cluster does) would be waited for and never come.
+                if let Some(cluster) = meta.probe_cluster
+                    && self
+                        .streams
+                        .get(&rtp_packet.header.ssrc)
+                        .is_some_and(|stream| stream.feedback.is_some())
+                {
+                    self.probe_packets.insert(
+                        (rtp_packet.header.ssrc, rtp_packet.header.sequence_number),
+                        cluster,
+                    );
+                    let state = self
+                        .probe_clusters
+                        .entry(cluster)
+                        .or_insert_with(|| ProbeCluster::new(now));
+                    state.sent += 1;
+                    state.last_sent = now;
+                    self.probe_marked = Some(cluster);
                 }
             }
         }
-        if matches!(msg.message.packet, Packet::Rtp(_)) {
-            self.poll_probe(msg.now);
+        self.poll_probe(now);
+    }
+}
+
+impl<E: BandwidthEstimator> Interceptor for CongestionControlInterceptor<E> {
+    /// Both legs' RTP, the read leg's RTCP (the feedback) and the control messages; outbound
+    /// RTCP passes it without a call.
+    fn interest(&self) -> Interest {
+        Interest::RTP | Interest::READ_RTCP | Interest::CONTROL
+    }
+
+    fn read_rtp(&mut self, packet: Pass<'_, RtpPacket>, cx: &mut Context<'_>) {
+        // A packet from the wire (a control message never had an address).
+        self.observe_path(packet.now, &packet.transport);
+        self.tmmbr_requests.on_rtp(
+            packet.rtp.header.ssrc,
+            packet
+                .rtp
+                .marshal_size()
+                .saturating_sub(packet.rtp.payload.len()),
+            packet.transport.peer_addr.is_ipv6(),
+        );
+        self.on_read(packet.now, None);
+        self.hand_on(Some(Leg::Read), cx);
+    }
+
+    fn read_rtcp(&mut self, packet: Pass<'_, RtcpCompound>, cx: &mut Context<'_>) {
+        self.observe_path(packet.now, &packet.transport);
+        self.on_read(packet.now, Some(&packet.packets));
+        self.hand_on(Some(Leg::Read), cx);
+    }
+
+    fn write_rtp(&mut self, packet: Pass<'_, RtpPacket>, cx: &mut Context<'_>) {
+        self.on_write(packet.now, &packet.rtp, &packet.meta);
+        self.hand_on(Some(Leg::Write), cx);
+    }
+
+    /// The path changed (read leg); on the write leg, a cluster nothing could carry (taken
+    /// out here, where it was asked for), the streams' codepoints and a TMMBR request.
+    fn control(&mut self, leg: Leg, msg: ControlPass<'_>, cx: &mut Context<'_>) {
+        match (&msg.body, leg) {
+            (crate::Control::PathChanged(_), Leg::Read) => {
+                // The peer connection selected another candidate pair. The next inbound
+                // packet's addresses are the new path's, whatever they are: the address-based
+                // detection starts from them and does not count the same change a second time.
+                self.path = None;
+                self.path_candidate = None;
+                let now = msg.now;
+                self.on_new_path(now);
+                // As for a packet read, and the target the new start makes goes right behind
+                // the message.
+                let named = std::mem::take(&mut self.tmmbn_from);
+                if std::mem::take(&mut self.tmmbn_owed) {
+                    self.send_tmmbn(now, named);
+                }
+                self.send_tmmbr(now);
+                self.apply_bounds(now);
+                self.tell_rtcp(now);
+                self.announce(now);
+                self.hand_on(None, cx);
+            }
+            // The codepoints of the streams sent (RFC 8836 section 2, requirement 9): for the
+            // estimator. The message goes on.
+            (crate::Control::FlowCodepoints(codepoints), Leg::Write) => {
+                self.estimator.on_flow_codepoints(&codepoints.codepoints);
+            }
+            (crate::Control::Tmmbr(control), Leg::Write) => {
+                let control = *control;
+                let own_ssrc = self.own_ssrc();
+                self.tmmbr_requests.on_control(control, own_ssrc);
+                // The first TMMBR goes at once (RFC 5104 section 4.2.1.3).
+                self.send_tmmbr(msg.now);
+                self.hand_on(None, cx);
+            }
+            (_, Leg::Write) => {
+                // The NACK responder had nothing to pad a cluster with, and no pacer sent it:
+                // the cluster was never sent.
+                if let Some(unsent) = msg.get::<ProbeUnsent>().copied() {
+                    self.on_probe_unsent(unsent.cluster);
+                    msg.discard();
+                }
+            }
+            _ => {}
         }
-
-        self.write_queue.push_back(msg);
-        Ok(())
     }
 
-    fn poll_write(&mut self) -> Option<Self::Wout> {
-        self.write_queue.pop_front()
-    }
-
-    fn handle_timeout(&mut self, now: Instant) -> Result<(), Self::Error> {
+    fn handle_timeout(&mut self, now: Instant, cx: &mut Context<'_>) {
         self.history
             .prune_before(now.checked_sub(self.prune_horizon).unwrap_or(now));
 
@@ -1572,14 +1650,14 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
         // No packet behind which: the estimate leaves on its own.
         self.tell_rtcp(now);
         self.announce(now);
-        Ok(())
+        self.hand_on(None, cx);
     }
 
     /// Whatever the estimator and the outside limits want, and `None` when they want nothing.
     ///
     /// This interceptor has no timer of its own: pruning is bounded work that can ride any wake-up,
     /// and asking for one on its own account would wake the whole chain on an idle connection.
-    fn poll_timeout(&mut self) -> Option<Self::Time> {
+    fn poll_timeout(&mut self) -> Option<Instant> {
         [
             self.estimator.poll_timeout(),
             self.tmmbr
@@ -1596,13 +1674,6 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
         .into_iter()
         .flatten()
         .min()
-    }
-}
-
-impl<E: BandwidthEstimator> Interceptor for CongestionControlInterceptor<E> {
-    /// Its output is queued by the calls into it.
-    fn idle_until_called(&self) -> bool {
-        true
     }
 
     fn bind_local_stream(&mut self, info: &StreamInfo) {
@@ -1657,67 +1728,6 @@ impl<E: BandwidthEstimator> Interceptor for CongestionControlInterceptor<E> {
 
     fn unbind_remote_stream(&mut self, info: &StreamInfo) {
         self.tmmbr_requests.unbind(info.ssrc);
-    }
-
-    /// The path changed (read leg); on the write leg, a cluster nothing could carry (taken
-    /// out here, where it was asked for), the streams' codepoints and a TMMBR request.
-    fn handle_control(
-        &mut self,
-        leg: crate::Leg,
-        msg: crate::ControlMsg,
-    ) -> Option<crate::ControlMsg> {
-        match (&msg.body, leg) {
-            (crate::Control::PathChanged(_), crate::Leg::Read) => {
-                // The peer connection selected another candidate pair. The next inbound
-                // packet's addresses are the new path's, whatever they are: the address-based
-                // detection starts from them and does not count the same change a second time.
-                self.path = None;
-                self.path_candidate = None;
-                let now = msg.now;
-                self.on_new_path(now);
-                // As for a packet read (`handle_read`), and the target the new start makes
-                // goes right behind the message.
-                let named = std::mem::take(&mut self.tmmbn_from);
-                if std::mem::take(&mut self.tmmbn_owed) {
-                    self.send_tmmbn(now, named);
-                }
-                self.send_tmmbr(now);
-                self.apply_bounds(now);
-                self.tell_rtcp(now);
-                self.read_queue.push_control(msg);
-                self.announce(now);
-                return None;
-            }
-            // The codepoints of the streams sent (RFC 8836 section 2, requirement 9): for the
-            // estimator. The message goes on.
-            (crate::Control::FlowCodepoints(codepoints), crate::Leg::Write) => {
-                self.estimator.on_flow_codepoints(&codepoints.codepoints);
-            }
-            (crate::Control::Tmmbr(control), crate::Leg::Write) => {
-                let control = *control;
-                let own_ssrc = self.own_ssrc();
-                self.tmmbr_requests.on_control(control, own_ssrc);
-                // The first TMMBR goes at once (RFC 5104 section 4.2.1.3).
-                self.send_tmmbr(msg.now);
-            }
-            (_, crate::Leg::Write) => {
-                // The NACK responder had nothing to pad a cluster with, and no pacer sent it:
-                // the cluster was never sent.
-                if let Some(unsent) = msg.get::<ProbeUnsent>().copied() {
-                    self.on_probe_unsent(unsent.cluster);
-                    return None;
-                }
-            }
-            _ => {}
-        }
-        Some(msg)
-    }
-
-    fn poll_control(&mut self, leg: crate::Leg) -> Option<crate::ControlMsg> {
-        match leg {
-            crate::Leg::Read => self.read_queue.pop_control(),
-            crate::Leg::Write => self.write_queue.pop_control(),
-        }
     }
 }
 

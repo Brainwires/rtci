@@ -4,9 +4,10 @@
 //!
 //! Section numbers are those of draft-ietf-payload-flexible-fec-scheme-03.
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, FlexFec03Decoder, FlexFec03Encoder, FlexFec03SendBuilder, Interceptor,
-    Packet, Registry, Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, FlexFec03Decoder, FlexFec03Encoder, FlexFec03SendBuilder, Packet, Registry,
+    Slot, StreamInfo, TaggedPacket,
 };
 use shared::TransportContext;
 use shared::marshal::{Marshal, MarshalSize, Unmarshal};

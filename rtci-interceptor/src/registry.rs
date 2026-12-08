@@ -1,8 +1,9 @@
 //! Building a chain.
 
 use crate::chain::Chain;
+use crate::legacy::{Legacy, LegacyInterceptor};
 use crate::noop::NoopInterceptor;
-use crate::{BoxedInterceptor, Interceptor};
+use crate::{BoxedInterceptor, IntoInterceptor};
 use log::warn;
 use std::collections::BTreeMap;
 
@@ -431,6 +432,22 @@ fn short_type_name<T: ?Sized>() -> String {
     out
 }
 
+/// The name of an interceptor's type, for [`Registry::slots`]: an interceptor in one of the
+/// adapters between the 0.6 and 0.7 interfaces is named by itself (`PacerInterceptor`, not
+/// `Solo<PacerInterceptor>`).
+fn stage_name<T: ?Sized>() -> String {
+    let mut name = short_type_name::<T>();
+    for adapter in ["Legacy<", "Solo<"] {
+        if let Some(inner) = name
+            .strip_prefix(adapter)
+            .and_then(|inner| inner.strip_suffix('>'))
+        {
+            name = inner.to_owned();
+        }
+    }
+    name
+}
+
 impl Registry {
     /// An empty registry.
     pub fn new() -> Self {
@@ -441,8 +458,8 @@ impl Registry {
     ///
     /// Call order does not matter: the slot decides the position. A slot holds one interceptor, so
     /// adding a second at the same position replaces the first and says so in the log.
-    pub fn with<T: Interceptor + 'static>(mut self, slot: Slot, interceptor: T) -> Self {
-        let name = short_type_name::<T>();
+    pub fn with<T: IntoInterceptor + 'static>(mut self, slot: Slot, interceptor: T) -> Self {
+        let name = stage_name::<T>();
 
         // One interceptor per slot: the map key is the position. Replacing rather than stacking is
         // what a map gives, and it is announced rather than done quietly — an interceptor that
@@ -451,7 +468,8 @@ impl Registry {
         if let Some(displaced) = self.names.insert(slot, name.clone()) {
             warn!("{slot:?} already held {displaced}; {name} replaced it");
         }
-        self.interceptors.insert(slot, Box::new(interceptor));
+        self.interceptors
+            .insert(slot, interceptor.into_interceptor());
         self
     }
 
@@ -459,16 +477,17 @@ impl Registry {
     /// `slot`. [`slots`](Self::slots) names it by the interceptor it holds.
     ///
     /// [`PerRtpSession`]: crate::PerRtpSession
-    pub fn with_per_rtp_session<T: Interceptor + 'static>(
+    pub fn with_per_rtp_session<T: LegacyInterceptor + 'static>(
         mut self,
         slot: Slot,
         interceptor: crate::PerRtpSession<T>,
     ) -> Self {
-        let name = short_type_name::<T>();
+        let name = stage_name::<T>();
         if let Some(displaced) = self.names.insert(slot, name.clone()) {
             warn!("{slot:?} already held {displaced}; {name} replaced it");
         }
-        self.interceptors.insert(slot, Box::new(interceptor));
+        self.interceptors
+            .insert(slot, Box::new(Legacy::new(interceptor)));
         self
     }
 
@@ -503,7 +522,7 @@ impl Registry {
     /// [`PacketFlags::DELIVER_TO_APPLICATION`](crate::PacketFlags::DELIVER_TO_APPLICATION) on the ones it
     /// vouches for — the component that knows which packets an application can act on is the one
     /// that makes the call, rather than a switch here that could only say "all of it or none".
-    pub fn build(self) -> impl Interceptor {
+    pub fn build(self) -> Chain {
         // No sort: a `BTreeMap` is already in key order, and `Slot` orders by distance from the
         // wire, which is the order the chain runs in.
         let mut interceptors: Vec<BoxedInterceptor> = self.interceptors.into_values().collect();
@@ -517,12 +536,10 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::StreamInfo;
     use crate::{AttributedPacket, Packet, TaggedPacket};
+    use crate::{Context, Interceptor, Pass, RtcpCompound, RtpPacket};
     use sansio::Protocol;
     use shared::TransportContext;
-    use shared::error::Error;
-    use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
@@ -532,62 +549,31 @@ mod tests {
     struct Marker {
         name: &'static str,
         log: Log,
-        read_queue: VecDeque<TaggedPacket>,
-        write_queue: VecDeque<TaggedPacket>,
     }
 
     impl Marker {
         fn new(name: &'static str, log: Log) -> Self {
-            Self {
-                name,
-                log,
-                read_queue: VecDeque::new(),
-                write_queue: VecDeque::new(),
-            }
+            Self { name, log }
         }
-    }
 
-    impl Protocol<TaggedPacket, TaggedPacket, ()> for Marker {
-        type Rout = TaggedPacket;
-        type Wout = TaggedPacket;
-        type Eout = ();
-        type Error = Error;
-        type Time = Instant;
-
-        fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        fn mark(&self) {
             self.log.0.lock().unwrap().push(self.name);
-            self.read_queue.push_back(msg);
-            Ok(())
-        }
-
-        fn poll_read(&mut self) -> Option<Self::Rout> {
-            self.read_queue.pop_front()
-        }
-
-        fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-            self.log.0.lock().unwrap().push(self.name);
-            self.write_queue.push_back(msg);
-            Ok(())
-        }
-
-        fn poll_write(&mut self) -> Option<Self::Wout> {
-            self.write_queue.pop_front()
-        }
-
-        fn handle_timeout(&mut self, _now: Instant) -> Result<(), Self::Error> {
-            Ok(())
-        }
-
-        fn poll_timeout(&mut self) -> Option<Self::Time> {
-            None
         }
     }
 
     impl Interceptor for Marker {
-        fn bind_local_stream(&mut self, _info: &StreamInfo) {}
-        fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
-        fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
-        fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+        fn read_rtp(&mut self, _packet: Pass<'_, RtpPacket>, _cx: &mut Context<'_>) {
+            self.mark();
+        }
+        fn write_rtp(&mut self, _packet: Pass<'_, RtpPacket>, _cx: &mut Context<'_>) {
+            self.mark();
+        }
+        fn read_rtcp(&mut self, _packet: Pass<'_, RtcpCompound>, _cx: &mut Context<'_>) {
+            self.mark();
+        }
+        fn write_rtcp(&mut self, _packet: Pass<'_, RtcpCompound>, _cx: &mut Context<'_>) {
+            self.mark();
+        }
     }
 
     fn packet() -> TaggedPacket {
@@ -598,7 +584,7 @@ mod tests {
         }
     }
 
-    fn chain(log: &Log) -> impl Interceptor {
+    fn chain(log: &Log) -> Chain {
         Registry::new()
             .with(Slot::TwccSender, Marker::new("wire", log.clone()))
             .with(Slot::NackGenerator, Marker::new("middle", log.clone()))

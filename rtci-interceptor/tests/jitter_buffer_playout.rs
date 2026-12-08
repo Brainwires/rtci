@@ -9,9 +9,13 @@
 //! matters: released packets must arrive through `inner.handle_read`, so a downstream interceptor
 //! sees them exactly as it would a live packet (the chain contract's rule 2).
 
+// The test drives interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
+use rtci_interceptor::compat::Legacy;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, JitterBufferBuilder, Packet, Registry, Slot, StreamInfo,
-    TaggedPacket,
+    AttributedPacket, JitterBufferBuilder, Packet, Registry, Slot, StreamInfo, TaggedPacket,
 };
 use sansio::Protocol;
 use shared::TransportContext;
@@ -107,12 +111,12 @@ impl Harness {
             .with(
                 // Application-ward of the jitter buffer at 13_000, so it records playout.
                 Slot::from(13_500),
-                Marker {
+                Legacy::new(Marker {
                     released: marker_released,
                     epoch,
                     read_queue: VecDeque::new(),
                     write_queue: VecDeque::new(),
-                },
+                }),
             )
             .build();
 

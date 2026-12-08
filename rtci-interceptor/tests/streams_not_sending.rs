@@ -6,9 +6,10 @@
 //! One media packet here is 1500 octets on the wire: 12 000 bits.
 
 use bytes::Bytes;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, Leg, NackResponderBuilder, PacerBuilder, Packet, PacketFlags,
-    ProbeRequest, RTCPFeedback, StreamInfo, StreamsNotSending, TaggedPacket,
+    AttributedPacket, Leg, NackResponderBuilder, PacerBuilder, Packet, PacketFlags, ProbeRequest,
+    RTCPFeedback, StreamInfo, StreamsNotSending, TaggedPacket,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
 use sansio::Protocol;
@@ -95,7 +96,8 @@ fn left(interceptor: &mut impl Interceptor) -> Vec<(u32, u16)> {
 #[test]
 fn the_pacer_drops_what_it_holds_of_a_stream_that_may_not_send() {
     let start = Instant::now();
-    let mut pacer = PacerBuilder::new().with_target_bitrate(RATE).build();
+    let mut pacer =
+        rtci_interceptor::compat::Solo::new(PacerBuilder::new().with_target_bitrate(RATE).build());
     pacer.bind_local_stream(&stream_info(VIDEO, Some(RTX)));
     pacer.bind_local_stream(&stream_info(OTHER, None));
     for seq in 0..10 {
@@ -181,7 +183,8 @@ fn nack(media_ssrc: u32, packet_id: u16) -> TaggedPacket {
 fn the_nack_responder_repairs_and_pads_nothing_of_a_stream_that_may_not_send() {
     let start = Instant::now();
     let make = || {
-        let mut responder = NackResponderBuilder::new().build();
+        let mut responder =
+            rtci_interceptor::compat::Solo::new(NackResponderBuilder::new().build());
         responder.bind_local_stream(&stream_info(VIDEO, Some(RTX)));
         for seq in 0..5 {
             responder.handle_write(media(start, VIDEO, seq)).unwrap();

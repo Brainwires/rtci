@@ -3,9 +3,10 @@
 //! assess whether the retransmitted packet would still be useful at the time it is
 //! received"): packets older than the horizon are not asked for, newer ones still are.
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, Leg, NackControl, NackGeneratorBuilder, Packet, RTCPFeedback,
-    Registry, Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, Leg, NackControl, NackGeneratorBuilder, Packet, RTCPFeedback, Registry, Slot,
+    StreamInfo, TaggedPacket,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack;
 use sansio::Protocol;

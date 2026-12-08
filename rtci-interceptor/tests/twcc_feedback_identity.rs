@@ -5,9 +5,10 @@
 mod rtcp_session_common;
 
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, Packet, RTCPFeedback, RTPHeaderExtension, Registry,
-    RtcpSessionControl, Slot, StreamInfo, TaggedPacket, TwccReceiverBuilder,
+    AttributedPacket, Packet, RTCPFeedback, RTPHeaderExtension, Registry, RtcpSessionControl, Slot,
+    StreamInfo, TaggedPacket, TwccReceiverBuilder,
 };
+
 use rtcp::transport_feedbacks::transport_layer_cc::TransportLayerCc;
 use rtcp_session_common::*;
 use sansio::Protocol;

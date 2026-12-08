@@ -11,9 +11,9 @@ mod common;
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci::interceptor::{
-    AttributedPacket, Interceptor, Packet, RTCPFeedback, RTPHeaderExtension, Registry, StreamInfo,
-    TaggedPacket,
+    AttributedPacket, Packet, RTCPFeedback, RTPHeaderExtension, Registry, StreamInfo, TaggedPacket,
 };
 use rtci::peer_connection::configuration::interceptor_registry::{
     configure_twcc, register_default_interceptors,

@@ -10,11 +10,12 @@
 //! feedback message is sent for every frame received, but in cases of low uplink bandwidth it
 //! is acceptable to send them less frequently".
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, CongestionControlBuilder, CongestionFeedbackCadence, ControlMsg, Gcc,
-    Interceptor, Leg, PER_FRAME_MAX_INTERVAL, Packet, RTCPFeedback, RTPHeaderExtension, Registry,
-    Rfc8888Builder, RtcpBandwidthShare, SendEstimate, Slot, StreamInfo, TaggedPacket,
-    TwccReceiverBuilder, TwccSenderBuilder,
+    AttributedPacket, CongestionControlBuilder, CongestionFeedbackCadence, ControlMsg, Gcc, Leg,
+    PER_FRAME_MAX_INTERVAL, Packet, RTCPFeedback, RTPHeaderExtension, Registry, Rfc8888Builder,
+    RtcpBandwidthShare, SendEstimate, Slot, StreamInfo, TaggedPacket, TwccReceiverBuilder,
+    TwccSenderBuilder,
 };
 use sansio::Protocol;
 use shared::TransportContext;

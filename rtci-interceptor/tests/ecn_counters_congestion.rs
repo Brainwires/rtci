@@ -3,9 +3,10 @@
 //! estimator as congestion, counted from one report to the next, for a stream that is not
 //! reported in RFC 8888 (whose per-packet reports carry the marks themselves).
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Interceptor, Packet,
-    PacketReport, RTCPFeedback, Registry, Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Packet, PacketReport,
+    RTCPFeedback, Registry, Slot, StreamInfo, TaggedPacket,
 };
 use rtcp::extended_report::{EcnSummaryReport, EcnSummaryReportBlock, ExtendedReport};
 use rtcp::transport_feedbacks::ecn_feedback::{EcnCounters, EcnFeedback};

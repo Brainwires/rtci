@@ -50,6 +50,12 @@
 //!
 //! # Required Imports
 //!
+//! Since 0.7 the derive is for the 0.6 interface: the trait it implements is
+//! `rtci_interceptor::compat::LegacyInterceptor` (feature `compat-0_6`), which the generated code
+//! names `Interceptor`, so bring it into scope under that name
+//! (`use rtci_interceptor::compat::LegacyInterceptor as Interceptor;`). `#[next]` nesting has no
+//! meaning in the 0.7 chain, which is flat; the derive goes with the 0.6 interface at 1.0.
+//!
 //! The generated code names `Interceptor`, `TaggedPacket`, `StreamInfo`, the control lane's
 //! `Leg`, `ControlMsg` and `ChainEvent` (since 0.7: the wrapper hands control messages to the
 //! interceptor it wraps and asks it for its own), `Error` and the `sansio` crate unqualified,

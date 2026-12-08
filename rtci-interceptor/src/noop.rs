@@ -1,11 +1,7 @@
 //! Where the inbound RTCP path ends.
 
-use crate::Interceptor;
-use crate::{Packet, PacketFlags, StreamInfo, TaggedPacket};
-use sansio::Protocol;
-use shared::error::Error;
-use std::collections::VecDeque;
-use std::time::Instant;
+use crate::PacketFlags;
+use crate::{Context, Interceptor, Interest, Pass, RtcpCompound};
 
 /// Decides what becomes of inbound RTCP once the interceptors have had it, and passes everything
 /// else through.
@@ -38,9 +34,9 @@ use std::time::Instant;
 /// a local `poll_read` queue was *terminal*: the copy bypassed everything below and escaped this
 /// one.
 ///
-/// On the belt it does not. What an interceptor emits from `poll_read` rejoins the belt **behind
-/// itself**, so it arrives here like any other packet and is dropped like any other packet — the
-/// original *and* the copy, twice over. Since this is always the last interceptor, no position
+/// In a flat chain it does not. What an interceptor emits continues from **its own place**, so it
+/// arrives here like any other packet and is dropped like any other packet — the original *and*
+/// the copy, twice over. Since this is always the last interceptor, no position
 /// exists from which to forward past it. Marking the packet works precisely because it does not try
 /// to get around this one: the packet travels the whole chain as normal, and this reads the mark
 /// when it arrives.
@@ -48,35 +44,24 @@ use std::time::Instant;
 /// # Naming
 ///
 /// It was a no-op in the nested chain, where its job was to terminate the recursion and hand
-/// packets back. The belt needs no terminator, so all that is left is the one decision it always
-/// quietly made.
+/// packets back. A flat chain needs no terminator, so all that is left is the one decision it
+/// always quietly made. It is interested in inbound RTCP only: nothing else visits it.
 #[derive(Default)]
-pub struct NoopInterceptor {
-    read_queue: VecDeque<TaggedPacket>,
-    write_queue: VecDeque<TaggedPacket>,
-}
+pub struct NoopInterceptor;
 
 impl NoopInterceptor {
     /// A terminus
     pub fn new() -> Self {
-        Self::default()
+        Self
     }
 }
 
-impl Protocol<TaggedPacket, TaggedPacket, ()> for NoopInterceptor {
-    type Rout = TaggedPacket;
-    type Wout = TaggedPacket;
-    type Eout = ();
-    type Error = Error;
-    type Time = Instant;
+impl Interceptor for NoopInterceptor {
+    fn interest(&self) -> Interest {
+        Interest::READ_RTCP
+    }
 
-    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        // RTP is media the application asked for; it always passes.
-        if matches!(msg.message.packet, Packet::Rtp(_)) {
-            crate::enqueue(&mut self.read_queue, msg);
-            return Ok(());
-        }
-
+    fn read_rtcp(&mut self, packet: Pass<'_, RtcpCompound>, _cx: &mut Context<'_>) {
         // Inbound RTCP is for the interceptors. One way past this point: an interceptor judged
         // this particular packet worth forwarding, by attaching
         // `PacketFlags::DELIVER_TO_APPLICATION` — the per-packet judgement, made by whichever
@@ -84,47 +69,23 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NoopInterceptor {
         //
         // Anything else ends here, whatever it carries in its metadata: what an interceptor
         // has to tell the application travels the control lane (`ControlMsg`), which passes
-        // this terminus untouched.
-        if msg.message.has_flags(PacketFlags::DELIVER_TO_APPLICATION) {
-            crate::enqueue(&mut self.read_queue, msg);
+        // this terminus untouched. RTP is media the application asked for: it never stops here.
+        if !packet
+            .meta
+            .flags
+            .contains(PacketFlags::DELIVER_TO_APPLICATION)
+        {
+            packet.discard();
         }
-        Ok(())
     }
-
-    fn poll_read(&mut self) -> Option<Self::Rout> {
-        self.read_queue.pop_front()
-    }
-
-    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        crate::enqueue(&mut self.write_queue, msg);
-        Ok(())
-    }
-
-    fn poll_write(&mut self) -> Option<Self::Wout> {
-        self.write_queue.pop_front()
-    }
-}
-
-impl Interceptor for NoopInterceptor {
-    /// Its output is queued by the calls into it.
-    fn idle_until_called(&self) -> bool {
-        true
-    }
-
-    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
-    fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
-    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
-    fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AttributedPacket, Registry, Slot, StreamInfo};
+    use crate::{AttributedPacket, Packet, Registry, Slot, TaggedPacket};
     use sansio::Protocol;
     use shared::TransportContext;
-    use shared::error::Error;
-    use std::collections::VecDeque;
     use std::time::Instant;
 
     fn packet(message: Packet) -> TaggedPacket {
@@ -169,50 +130,11 @@ mod tests {
         #[derive(Default)]
         struct Counter {
             seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-            read_queue: VecDeque<TaggedPacket>,
-            write_queue: VecDeque<TaggedPacket>,
-        }
-        impl Protocol<TaggedPacket, TaggedPacket, ()> for Counter {
-            type Rout = TaggedPacket;
-            type Wout = TaggedPacket;
-            type Eout = ();
-            type Error = Error;
-            type Time = Instant;
-
-            fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-                if matches!(msg.message.packet, Packet::Rtcp(_)) {
-                    self.seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                self.read_queue.push_back(msg);
-                Ok(())
-            }
-
-            fn poll_read(&mut self) -> Option<Self::Rout> {
-                self.read_queue.pop_front()
-            }
-
-            fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-                self.write_queue.push_back(msg);
-                Ok(())
-            }
-
-            fn poll_write(&mut self) -> Option<Self::Wout> {
-                self.write_queue.pop_front()
-            }
-
-            fn handle_timeout(&mut self, _now: Instant) -> Result<(), Self::Error> {
-                Ok(())
-            }
-
-            fn poll_timeout(&mut self) -> Option<Self::Time> {
-                None
-            }
         }
         impl Interceptor for Counter {
-            fn bind_local_stream(&mut self, _info: &StreamInfo) {}
-            fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
-            fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
-            fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+            fn read_rtcp(&mut self, _packet: Pass<'_, RtcpCompound>, _cx: &mut Context<'_>) {
+                self.seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         let counter = Counter::default();
         let seen = counter.seen.clone();
@@ -228,7 +150,10 @@ mod tests {
 #[cfg(test)]
 mod metadata_tests {
     use super::*;
-    use crate::{AttributedPacket, ControlMsg, Leg, PacketMeta, Registry, TargetBitrateChanged};
+    use crate::{
+        AttributedPacket, ControlMsg, Leg, Packet, PacketMeta, Registry, TaggedPacket,
+        TargetBitrateChanged,
+    };
     use sansio::Protocol;
     use shared::TransportContext;
     use std::time::Instant;

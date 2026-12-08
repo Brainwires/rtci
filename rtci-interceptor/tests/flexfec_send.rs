@@ -6,9 +6,13 @@
 //! transport-wide sequence number, and a place in the send history congestion control reads. A
 //! repair packet returned from a local queue would skip all of that.
 
+// The test drives interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
+use rtci_interceptor::compat::Legacy;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, FlexFec03SendBuilder, Interceptor, Packet, Registry, Slot, StreamInfo,
-    TaggedPacket,
+    AttributedPacket, FlexFec03SendBuilder, Packet, Registry, Slot, StreamInfo, TaggedPacket,
 };
 use sansio::Protocol;
 use shared::TransportContext;
@@ -89,11 +93,11 @@ impl Harness {
             .with(
                 // Wire-ward of the FEC encoder at 5_000, so it sees the repair packets it emits.
                 Slot::from(4_500),
-                Marker {
+                Legacy::new(Marker {
                     sent: marker_sent,
                     read_queue: VecDeque::new(),
                     write_queue: VecDeque::new(),
-                },
+                }),
             )
             .with(
                 Slot::FecEncoder,

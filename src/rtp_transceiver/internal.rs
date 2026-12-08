@@ -16,7 +16,7 @@ use crate::rtp_transceiver::{
     PayloadType, RTCFecGroupSemantics, RTCRemoteBandwidth, RTCRtpTransceiverDirection,
     RTCRtpTransceiverInit,
 };
-use interceptor::Interceptor;
+use interceptor::compat::LegacyInterceptor as Interceptor;
 use log::trace;
 use sdp::MediaDescription;
 use shared::error::{Error, Result};

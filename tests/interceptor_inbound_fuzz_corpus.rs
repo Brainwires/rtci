@@ -10,9 +10,9 @@
 //! congestion controller's target stays a finite number that is not negative.
 
 use bytes::Bytes;
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci::interceptor::{
-    AttributedPacket, Interceptor, Packet, RTCPFeedback, RTPHeaderExtension, Registry, StreamInfo,
-    TaggedPacket,
+    AttributedPacket, Packet, RTCPFeedback, RTPHeaderExtension, Registry, StreamInfo, TaggedPacket,
 };
 use rtci::peer_connection::configuration::interceptor_registry::{
     CongestionFeedback, DefaultInterceptorOptions, register_default_interceptors_with_options,

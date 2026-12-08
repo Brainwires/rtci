@@ -4,10 +4,15 @@
 //! behind a real pacer and a real TWCC sender rather than in isolation. A recording estimator
 //! stands in for an algorithm, so what is asserted is the interceptor's behaviour and not GCC's.
 
+// The test drives interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
+use rtci_interceptor::compat::Legacy;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Interceptor, PacerBuilder,
-    Packet, PacketFlags, PacketReport, RTCPFeedback, RTPHeaderExtension, Registry, Slot,
-    StreamInfo, TaggedPacket, TargetBitrateChanged, TwccSenderBuilder,
+    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, PacerBuilder, Packet,
+    PacketFlags, PacketReport, RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo,
+    TaggedPacket, TargetBitrateChanged, TwccSenderBuilder,
 };
 use sansio::Protocol;
 use shared::TransportContext;
@@ -64,7 +69,7 @@ fn chain(estimator: Recorder) -> impl Interceptor {
     Registry::new()
         // So a test can see the feedback packet the estimate rides out on. The real consumer is
         // the pacer, which reads the attribute mid-chain and needs no such thing.
-        .with(Slot::from(14_000), DeliverRtcp::new())
+        .with(Slot::from(14_000), Legacy::new(DeliverRtcp::new()))
         .with(
             Slot::CongestionControl,
             CongestionControlBuilder::new(estimator).build(),
@@ -399,7 +404,7 @@ fn a_retransmission_is_recorded_as_a_separate_departure() {
     let estimator = Recorder::new(BITRATE);
 
     let mut chain = Registry::new()
-        .with(Slot::from(14_000), DeliverRtcp::new())
+        .with(Slot::from(14_000), Legacy::new(DeliverRtcp::new()))
         .with(
             Slot::CongestionControl,
             CongestionControlBuilder::new(estimator.clone()).build(),
@@ -528,7 +533,7 @@ fn the_handle_says_whether_the_target_comes_from_feedback() {
         .with_bandwidth_probing(false)
         .build_with_handle();
     let mut chain = Registry::new()
-        .with(Slot::from(14_000), DeliverRtcp::new())
+        .with(Slot::from(14_000), Legacy::new(DeliverRtcp::new()))
         .with(Slot::CongestionControl, controller)
         .with(Slot::TwccSender, TwccSenderBuilder::new().build())
         .build();
@@ -609,7 +614,7 @@ fn a_receiver_reports_loss_counts_as_feedback_without_per_packet_feedback() {
         .with_bandwidth_probing(false)
         .build_with_handle();
     let mut chain = Registry::new()
-        .with(Slot::from(14_000), DeliverRtcp::new())
+        .with(Slot::from(14_000), Legacy::new(DeliverRtcp::new()))
         .with(Slot::CongestionControl, controller)
         .with(Slot::TwccSender, TwccSenderBuilder::new().build())
         .build();

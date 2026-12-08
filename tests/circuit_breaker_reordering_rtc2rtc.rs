@@ -8,11 +8,15 @@
 //! loses nothing, so none of them may fire on a lossless link, and the receiver's cumulative
 //! loss (RFC 3550 6.4.1, A.3) returns to zero.
 
+// Interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
 use anyhow::{Result, bail};
 use bytes::{Bytes, BytesMut};
+use rtci::interceptor::compat::Legacy;
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci::interceptor::{
-    CircuitBreakerPacketSize, Interceptor, Packet, PassThroughInterceptor, Slot, StreamInfo,
-    TaggedPacket,
+    CircuitBreakerPacketSize, Packet, PassThroughInterceptor, Slot, StreamInfo, TaggedPacket,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -336,11 +340,11 @@ impl Peer {
         if let Some(wire) = wire {
             registry = registry.with(
                 Slot::Custom(250),
-                WireTap {
+                Legacy::new(WireTap {
                     wire,
                     read_queue: VecDeque::new(),
                     write_queue: VecDeque::new(),
-                },
+                }),
             );
         }
         let pc = RTCPeerConnectionBuilder::new()

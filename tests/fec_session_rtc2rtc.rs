@@ -8,11 +8,15 @@
 //! Accepted, the FEC travels between the second pair of addresses, each FEC packet with the
 //! SSRC of the media stream it protects, and repairs what the media path lost.
 
+// Interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
+use rtci::interceptor::compat::Legacy;
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci::interceptor::{
-    Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket, UlpfecReceiveBuilder,
-    UlpfecSendBuilder,
+    Packet, Registry, Slot, StreamInfo, TaggedPacket, UlpfecReceiveBuilder, UlpfecSendBuilder,
 };
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
 use rtci::peer_connection::configuration::interceptor_registry::{
@@ -237,11 +241,11 @@ impl Peer {
         let feedback = Arc::new(Mutex::new(FeedbackSeen::default()));
         let registry = registry.with(
             Slot::from(400),
-            FeedbackRecorder {
+            Legacy::new(FeedbackRecorder {
                 seen: feedback.clone(),
                 read_queue: VecDeque::new(),
                 write_queue: VecDeque::new(),
-            },
+            }),
         );
         let pc = RTCPeerConnectionBuilder::new()
             .with_configuration(RTCConfigurationBuilder::new().build())

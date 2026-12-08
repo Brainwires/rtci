@@ -12,10 +12,11 @@
 //! of the rate before it (1.7 Mbit/s) and end five seconds after it.
 
 use rtci_interceptor::{
-    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Interceptor,
-    NackResponderBuilder, PacerBuilder, Packet, PacketReport, ProbeRequest, RTCPFeedback,
-    RTPHeaderExtension, Registry, Slot, StreamInfo, TaggedPacket, TwccSenderBuilder, Usage,
+    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, NackResponderBuilder,
+    PacerBuilder, Packet, PacketReport, ProbeRequest, RTCPFeedback, RTPHeaderExtension, Registry,
+    Slot, StreamInfo, TaggedPacket, TwccSenderBuilder, Usage,
 };
+
 use sansio::Protocol;
 use shared::TransportContext;
 use std::sync::atomic::{AtomicBool, Ordering};

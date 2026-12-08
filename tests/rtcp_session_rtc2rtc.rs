@@ -3,11 +3,16 @@
 //! from the connection's own SSRC in a compound packet (RFC 4585 3.1, RFC 8108 5.4.1), RTCP
 //! kept to a few packets a second (RFC 3550 6.2), and BYE on close (RFC 3550 6.6).
 
+// Interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
 use anyhow::{Result, bail};
 use bytes::Bytes;
+use rtci::interceptor::compat::Legacy;
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci::interceptor::{
-    FlexFec03ReceiveBuilder, FlexFec03SendBuilder, Interceptor, Packet, PacketFlags, Registry,
-    Slot, StreamInfo, TaggedPacket,
+    FlexFec03ReceiveBuilder, FlexFec03SendBuilder, Packet, PacketFlags, Registry, Slot, StreamInfo,
+    TaggedPacket,
 };
 use rtci::media_stream::MediaStreamTrack;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
@@ -280,11 +285,11 @@ impl Peer {
         let tap = Tap::default();
         let registry = registry.with(
             Slot::Custom(100),
-            TapInterceptor {
+            Legacy::new(TapInterceptor {
                 tap: tap.clone(),
                 read_queue: VecDeque::new(),
                 write_queue: VecDeque::new(),
-            },
+            }),
         );
         let peer = Self::built(
             addr,
@@ -1146,8 +1151,10 @@ impl Interceptor for DeliverExtendedReports {
 /// ([`DeliverExtendedReports`], application-most).
 fn reading_extended_reports(addr: &str) -> Result<Peer> {
     let mut media_engine = Peer::media_engine(false)?;
-    let registry = register_default_interceptors(Registry::new(), &mut media_engine)?
-        .with(Slot::Custom(20_000), DeliverExtendedReports::default());
+    let registry = register_default_interceptors(Registry::new(), &mut media_engine)?.with(
+        Slot::Custom(20_000),
+        Legacy::new(DeliverExtendedReports::default()),
+    );
     Peer::built(
         addr,
         media_engine,
@@ -3161,12 +3168,12 @@ fn a_sender_without_a_track_says_bye_for_an_ssrc_that_collided() -> Result<()> {
     let mut media_engine = Peer::media_engine(false)?;
     let registry = register_default_interceptors(Registry::new(), &mut media_engine)?.with(
         Slot::Custom(100),
-        Impersonator {
+        Legacy::new(Impersonator {
             target: target.clone(),
             rewritten: rewritten.clone(),
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
-        },
+        }),
     );
     let answerer = Peer::built(
         "10.0.0.2:5000",

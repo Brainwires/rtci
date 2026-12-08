@@ -9,8 +9,13 @@
 //! the point, since everything below the pacer must observe the release instant rather than the
 //! instant the application enqueued.
 
+// The test drives interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
+use rtci_interceptor::compat::Legacy;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, CircuitBreakerNotice, CircuitBreakerReason, ControlMsg, Interceptor, Leg,
+    AttributedPacket, CircuitBreakerNotice, CircuitBreakerReason, ControlMsg, Leg,
     LocalKeyFrameRequest, MinimumTarget, PacerBuilder, PacerDiscard, PacerPause, PacerPriorities,
     PacerQueueOverflow as QueueOverflow, Packet, PacketFlags, Registry, RetransmissionsLeft, Slot,
     StreamInfo, TaggedPacket, TargetBitrateChanged,
@@ -152,12 +157,12 @@ impl Harness {
             .with(
                 // Wire-ward of the pacer at 3_000, so it sees what the pacer released.
                 Slot::from(2_500),
-                Marker {
+                Legacy::new(Marker {
                     released: marker_released,
                     epoch,
                     read_queue: VecDeque::new(),
                     write_queue: VecDeque::new(),
-                },
+                }),
             )
             .with(
                 Slot::Pacer,
@@ -972,12 +977,12 @@ fn with_drain_a_full_queue_releases_its_oldest_and_refuses_nothing() {
     let mut chain = Registry::new()
         .with(
             Slot::from(2_500),
-            Marker {
+            Legacy::new(Marker {
                 released: Arc::clone(&released),
                 epoch,
                 read_queue: VecDeque::new(),
                 write_queue: VecDeque::new(),
-            },
+            }),
         )
         .with(
             Slot::Pacer,

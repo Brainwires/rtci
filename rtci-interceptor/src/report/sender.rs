@@ -1,7 +1,7 @@
 //! Sender Report Interceptor - Filters hop-by-hop RTCP feedback.
 
 use super::sender_stream::SenderStream;
-use crate::Interceptor;
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use crate::{AttributedPacket, Packet, TaggedPacket};
 use rtcp::header::PacketType;

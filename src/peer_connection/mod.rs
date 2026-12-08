@@ -378,7 +378,8 @@ use ::sdp::description::session::{ATTR_KEY_CANDIDATE, ATTR_KEY_END_OF_CANDIDATES
 use ::sdp::util::ConnectionRole;
 use ice::AgentConfig;
 use ice::candidate::{Candidate, unmarshal_candidate};
-use interceptor::{Interceptor, Registry};
+use interceptor::Registry;
+use interceptor::compat::LegacyInterceptor as Interceptor;
 use shared::error::{Error, Result};
 use shared::util::math_rand_alpha;
 use std::time::Instant;

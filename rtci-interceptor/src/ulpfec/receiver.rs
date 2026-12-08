@@ -3,7 +3,7 @@
 use super::decoder::{UlpfecDecoder, UlpfecDecoderStats};
 use super::red::depacketize_red;
 use super::sender::{Carriage, StreamFilter, negotiated_carriage, video_streams};
-use crate::Interceptor;
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use crate::{AttributedPacket, Packet, PacketFlags, TaggedPacket};
 use bytes::Bytes;

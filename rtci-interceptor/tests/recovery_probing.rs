@@ -18,10 +18,10 @@
 //! Run with `--nocapture` to read the figures.
 
 use rtci_interceptor::{
-    AttributedPacket, CongestionControlBuilder, Gcc, Interceptor, NackResponderBuilder,
-    PacerBuilder, Packet, RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo,
-    TaggedPacket, TwccSenderBuilder,
+    AttributedPacket, CongestionControlBuilder, Gcc, NackResponderBuilder, PacerBuilder, Packet,
+    RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo, TaggedPacket, TwccSenderBuilder,
 };
+
 use rtcp::transport_feedbacks::transport_layer_cc::{
     PacketStatusChunk, RecvDelta, RunLengthChunk, StatusChunkTypeTcc, SymbolTypeTcc,
     TransportLayerCc,

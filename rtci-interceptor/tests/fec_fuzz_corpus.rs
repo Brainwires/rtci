@@ -9,10 +9,11 @@
 //! the decoders' tables stay inside their bounds.
 
 use bytes::Bytes;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, FlexFec03ReceiveBuilder, FlexFecReceiveBuilder, Interceptor, Packet,
-    PacketFlags, Registry, Slot, StreamInfo, TaggedPacket, ULPFEC_MAX_HELD_FEC,
-    ULPFEC_MEDIA_WINDOW, UlpfecDecoder, UlpfecReceiveBuilder, UlpfecReceiveStats,
+    AttributedPacket, FlexFec03ReceiveBuilder, FlexFecReceiveBuilder, Packet, PacketFlags,
+    Registry, Slot, StreamInfo, TaggedPacket, ULPFEC_MAX_HELD_FEC, ULPFEC_MEDIA_WINDOW,
+    UlpfecDecoder, UlpfecReceiveBuilder, UlpfecReceiveStats,
 };
 use rtp::header::Header;
 use sansio::Protocol;

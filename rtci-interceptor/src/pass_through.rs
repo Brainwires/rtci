@@ -1,8 +1,8 @@
 //! The inner end of a nested interceptor placed in a registry slot.
 
-use crate::Interceptor;
 use crate::TaggedPacket;
 use crate::control::{ControlMsg, Leg, Outbox};
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use sansio::Protocol;
 use shared::error::Error;
@@ -26,9 +26,10 @@ use std::time::Instant;
 ///
 /// ```
 /// use rtci_interceptor::{
-///     GccInterceptorBuilder, Interceptor, PassThroughInterceptor, Registry, Slot,
-///     TwccSenderBuilder,
+///     GccInterceptorBuilder, PassThroughInterceptor, Registry, Slot, TwccSenderBuilder,
 /// };
+/// // `with` nests 0.6 interceptors (`compat-0_6`).
+/// use rtci_interceptor::compat::LegacyInterceptor as _;
 ///
 /// let (gcc_builder, _gcc_handle) = GccInterceptorBuilder::new();
 /// let chain = Registry::new()

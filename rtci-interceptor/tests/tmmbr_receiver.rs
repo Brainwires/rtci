@@ -2,9 +2,10 @@
 //! control chains: the receiver asks a limit with `TmmbrControl`, the sender obeys it and
 //! answers with a TMMBN, and the receiver goes quiet once acknowledged.
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    CongestionControlBuilder, CongestionControlHandle, ConstantBitrate, Interceptor, Leg, Packet,
-    RTCPFeedback, Registry, Slot, StreamInfo, TMMBR_REPEAT_INTERVAL, TaggedPacket, TmmbrControl,
+    CongestionControlBuilder, CongestionControlHandle, ConstantBitrate, Leg, Packet, RTCPFeedback,
+    Registry, Slot, StreamInfo, TMMBR_REPEAT_INTERVAL, TaggedPacket, TmmbrControl,
 };
 use rtcp::transport_feedbacks::tmmb::{
     TemporaryMaximumBitrateNotification, TemporaryMaximumBitrateRequest,

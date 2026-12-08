@@ -252,7 +252,7 @@ sansio.workspace = true
 datachannel.workspace = true
 dtls.workspace = true
 ice.workspace = true
-interceptor.workspace = true
+interceptor = { workspace = true, features = ["compat-0_6"] }
 mdns.workspace = true
 media.workspace = true
 rtcp.workspace = true

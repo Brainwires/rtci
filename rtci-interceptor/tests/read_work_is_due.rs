@@ -9,10 +9,11 @@ mod rtcp_session_common;
 mod wakeup_common;
 
 use bytes::Bytes;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, ControlMsg, Interceptor, NackResponderBuilder, PAUSE_MEDIA_BOUNDARY_MAX_WAIT,
-    Packet, PauseResumeBuilder, ProbeRequest, RTCPFeedback, Registry, RtcpBandwidth,
-    RtcpSessionControl, Slot, StreamInfo, TaggedPacket, TargetBitrateChanged,
+    AttributedPacket, ControlMsg, NackResponderBuilder, PAUSE_MEDIA_BOUNDARY_MAX_WAIT, Packet,
+    PauseResumeBuilder, ProbeRequest, RTCPFeedback, Registry, RtcpBandwidth, RtcpSessionControl,
+    Slot, StreamInfo, TaggedPacket, TargetBitrateChanged,
 };
 use rtcp::sender_report::SenderReport;
 use rtcp::transport_feedbacks::pause_resume::{PauseResume, PauseResumeEntry};

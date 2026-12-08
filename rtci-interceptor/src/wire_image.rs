@@ -13,16 +13,14 @@
 //! them from its [`WireImages`] handle the next time the chain polls it, and its repair packets
 //! travel the whole chain: paced, numbered and recorded like any other packet.
 
-use crate::Interceptor;
-use crate::stream_info::StreamInfo;
-use crate::{Packet, PacketFlags, TaggedPacket};
+use crate::{
+    AttributedPacket, Context, Interceptor, Interest, Packet, PacketFlags, Pass, RtpPacket,
+    TaggedPacket,
+};
 use bytes::Bytes;
-use sansio::Protocol;
-use shared::error::Error;
 use shared::marshal::Marshal;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
 
 /// The most wire images held for an encoder that is not taking them.
 ///
@@ -102,8 +100,6 @@ pub fn wire_image_tap() -> (WireImageTap, WireImages) {
     (
         WireImageTap {
             shared: shared.clone(),
-            read_queue: VecDeque::new(),
-            write_queue: VecDeque::new(),
         },
         WireImages { shared },
     )
@@ -162,92 +158,63 @@ impl WireImages {
     }
 }
 
-/// Copies departing RTP packets of the watched streams, as they leave. Changes nothing: every
-/// packet passes through as it came.
+/// Copies departing RTP packets of the watched streams, as they leave. Changes nothing but the
+/// payload of a FlexFEC retransmission on a registered repair stream
+/// ([`WireImages::retransmit_on`]); every packet passes on.
+///
+/// Interested in outbound RTP only. The encoder that reads the images (a 0.6 interceptor
+/// application-ward of it) is asked for what it made of them whenever the chain is asked for
+/// output; and since the chain walks one packet to the wire before the next one reaches the
+/// encoder, the encoder has the image of every packet that left before it sees the next.
 pub struct WireImageTap {
     shared: Arc<Mutex<Shared>>,
-    read_queue: VecDeque<TaggedPacket>,
-    write_queue: VecDeque<TaggedPacket>,
-}
-
-impl Protocol<TaggedPacket, TaggedPacket, ()> for WireImageTap {
-    type Rout = TaggedPacket;
-    type Wout = TaggedPacket;
-    type Eout = ();
-    type Error = Error;
-    type Time = Instant;
-
-    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        crate::enqueue(&mut self.read_queue, msg);
-        Ok(())
-    }
-
-    fn poll_read(&mut self) -> Option<Self::Rout> {
-        self.read_queue.pop_front()
-    }
-
-    fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
-        let retransmission = msg.message.has_flags(PacketFlags::RETRANSMISSION);
-        if let Packet::Rtp(rtp_packet) = &mut msg.message.packet {
-            let mut shared = lock(&self.shared);
-            if let Some(image) = shared.retransmitted_image(rtp_packet) {
-                rtp_packet.payload = image;
-            }
-            if shared.watched.contains(&rtp_packet.header.ssrc)
-                && !shared.retransmission_streams.is_empty()
-                && !retransmission
-            {
-                shared.keep(rtp_packet);
-            }
-        }
-        if let Packet::Rtp(rtp_packet) = &msg.message.packet {
-            let mut shared = lock(&self.shared);
-            if shared.watched.contains(&rtp_packet.header.ssrc) {
-                if shared.images.len() >= MAX_HELD_WIRE_IMAGES {
-                    shared.images.pop_front();
-                    shared.dropped += 1;
-                }
-                shared.images.push_back(TaggedPacket {
-                    now: msg.now,
-                    transport: msg.transport,
-                    message: msg.message.clone(),
-                });
-            }
-        }
-        crate::enqueue(&mut self.write_queue, msg);
-        Ok(())
-    }
-
-    fn poll_write(&mut self) -> Option<Self::Wout> {
-        self.write_queue.pop_front()
-    }
-
-    fn handle_timeout(&mut self, _now: Instant) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
-    fn poll_timeout(&mut self) -> Option<Self::Time> {
-        None
-    }
 }
 
 impl Interceptor for WireImageTap {
-    /// Its output is queued by the calls into it.
-    fn idle_until_called(&self) -> bool {
-        true
+    fn interest(&self) -> Interest {
+        Interest::WRITE_RTP
     }
 
-    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
-    fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
-    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
-    fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+    fn write_rtp(&mut self, mut packet: Pass<'_, RtpPacket>, _cx: &mut Context<'_>) {
+        let retransmission = packet.meta.flags.contains(PacketFlags::RETRANSMISSION);
+        let packet = &mut *packet;
+        let mut shared = lock(&self.shared);
+        if let Some(image) = shared.retransmitted_image(&packet.rtp) {
+            packet.rtp.payload = image;
+        }
+        if !shared.watched.contains(&packet.rtp.header.ssrc) {
+            return;
+        }
+        if !shared.retransmission_streams.is_empty() && !retransmission {
+            shared.keep(&packet.rtp);
+        }
+        if shared.images.len() >= MAX_HELD_WIRE_IMAGES {
+            shared.images.pop_front();
+            shared.dropped += 1;
+        }
+        shared.images.push_back(TaggedPacket {
+            now: packet.now,
+            transport: packet.transport,
+            message: AttributedPacket {
+                meta: packet.meta.clone(),
+                packet: Packet::Rtp(packet.rtp.clone()),
+            },
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::AttributedPacket;
+    use crate::chain::Solo;
+    use sansio::Protocol;
     use shared::TransportContext;
+    use std::time::Instant;
+
+    fn tap_and_images() -> (Solo<WireImageTap>, WireImages) {
+        let (tap, images) = wire_image_tap();
+        (Solo::new(tap), images)
+    }
 
     fn rtp(ssrc: u32, sequence_number: u16) -> TaggedPacket {
         TaggedPacket {
@@ -277,7 +244,7 @@ mod tests {
 
     #[test]
     fn only_watched_streams_are_copied_and_every_packet_passes_through() {
-        let (mut tap, images) = wire_image_tap();
+        let (mut tap, images) = tap_and_images();
         images.watch(1);
 
         tap.handle_write(rtp(1, 10)).unwrap();
@@ -295,7 +262,7 @@ mod tests {
 
     #[test]
     fn an_unwatched_stream_is_no_longer_copied() {
-        let (mut tap, images) = wire_image_tap();
+        let (mut tap, images) = tap_and_images();
         images.watch(1);
         images.unwatch(1);
 
@@ -312,7 +279,7 @@ mod tests {
     /// repair stream, and packets of a repair stream not registered, pass unchanged.
     #[test]
     fn a_flexfec_retransmission_leaves_with_the_wire_image_of_its_packet() {
-        let (mut tap, images) = wire_image_tap();
+        let (mut tap, images) = tap_and_images();
         images.watch(1);
         images.retransmit_on(9);
         // The source packet as it left: the TWCC sender wrote its extension.
@@ -364,7 +331,7 @@ mod tests {
 
     #[test]
     fn images_nothing_takes_are_bounded() {
-        let (mut tap, images) = wire_image_tap();
+        let (mut tap, images) = tap_and_images();
         images.watch(1);
 
         for sequence_number in 0..(MAX_HELD_WIRE_IMAGES as u16 + 5) {

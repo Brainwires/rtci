@@ -5,9 +5,8 @@
 
 mod rtcp_session_common;
 
-use rtci_interceptor::{
-    Interceptor, RTCP_FB_NACK_ECN, RTCP_FB_XR, RTCP_XR_ECN_SUMMARY, RtcpSessionControl,
-};
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
+use rtci_interceptor::{RTCP_FB_NACK_ECN, RTCP_FB_XR, RTCP_XR_ECN_SUMMARY, RtcpSessionControl};
 use rtcp::extended_report::{EcnSummaryReportBlock, ExtendedReport};
 use rtcp::transport_feedbacks::ecn_feedback::{EcnCounters, EcnFeedback};
 use rtcp_session_common::*;

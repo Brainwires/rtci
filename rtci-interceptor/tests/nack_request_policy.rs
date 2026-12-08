@@ -2,8 +2,9 @@
 //! 6.2.1, RFC 4588 6.3 and Appendix A), and how long the sender keeps a packet to answer
 //! with (`rtx-time`, RFC 4588 8.1).
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, ControlMsg, Interceptor, Leg, NACK_SUGGESTED_MAX_NACKS_PER_PACKET,
+    AttributedPacket, ControlMsg, Leg, NACK_SUGGESTED_MAX_NACKS_PER_PACKET,
     NACK_SUGGESTED_MAX_PACKET_AGE, NackControl, NackGeneratorBuilder, NackResponderBuilder, Packet,
     RTCPFeedback, Registry, Retransmitted, RtcpSessionEvent, Slot, StreamInfo, TaggedPacket,
 };

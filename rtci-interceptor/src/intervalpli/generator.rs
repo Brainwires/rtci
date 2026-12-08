@@ -1,7 +1,7 @@
 //! Periodic Picture Loss Indication for bound remote streams.
 
 use super::stream_supports_pli;
-use crate::Interceptor;
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use crate::{AttributedPacket, Packet, TaggedPacket};
 use sansio::Protocol;
@@ -250,7 +250,9 @@ mod tests {
     }
 
     fn chain(interval: Duration) -> Chain {
-        Chain::new(vec![Box::new(IntervalPliInterceptor::new(interval))])
+        Chain::new(vec![crate::IntoInterceptor::into_interceptor(
+            IntervalPliInterceptor::new(interval),
+        )])
     }
 
     #[test]

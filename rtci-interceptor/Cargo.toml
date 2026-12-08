@@ -25,8 +25,16 @@ log.workspace = true
 interceptor-derive.workspace = true
 bytes.workspace = true
 
+[features]
+# The 0.6 interceptor interface and the adapters between it and the 0.7 one (`compat`):
+# `LegacyInterceptor`, `Legacy` (a 0.6 interceptor in a 0.7 chain) and `Solo` (one 0.7
+# interceptor driven through the 0.6 interface). Deprecated; removed at 1.0.
+compat-0_6 = []
+
 [dev-dependencies]
 criterion.workspace = true
+# The tests drive 0.6-style interceptors of their own through `compat`.
+rtci-interceptor = { path = ".", features = ["compat-0_6"] }
 
 [[bench]]
 name = "congestion_control"

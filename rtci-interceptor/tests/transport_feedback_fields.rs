@@ -4,9 +4,10 @@
 //! the media source SSRC, one arrival per sequence number) and RFC 8888 section 3.1 (a report
 //! of a lost packet is not a request to retransmit it).
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, CongestionControlBuilder, ConstantBitrate, Interceptor, NackResponderBuilder,
-    Packet, RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, CongestionControlBuilder, ConstantBitrate, NackResponderBuilder, Packet,
+    RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo, TaggedPacket,
     TwccReceiverBuilder, convert_twcc,
 };
 use rtcp::transport_feedbacks::cc_feedback_report::{

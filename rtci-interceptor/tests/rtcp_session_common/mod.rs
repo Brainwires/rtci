@@ -2,9 +2,10 @@
 //! packets to feed it, and a way to run it over virtual time.
 #![allow(dead_code)]
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, Leg, Packet, RTCPFeedback, Registry, RtcpRandom,
-    RtcpSessionBuilder, RtcpSessionControl, RtcpSessionEvent, Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, Leg, Packet, RTCPFeedback, Registry, RtcpRandom, RtcpSessionBuilder,
+    RtcpSessionControl, RtcpSessionEvent, Slot, StreamInfo, TaggedPacket,
 };
 use rtcp::goodbye::Goodbye;
 use rtcp::receiver_report::ReceiverReport;

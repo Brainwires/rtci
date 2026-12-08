@@ -9,7 +9,10 @@ use rtci::interceptor::{UlpfecPacket, depacketize_red_for_ulpfec};
 fuzz_target!(|data: &[u8]| {
     if let Ok(packet) = UlpfecPacket::parse(data) {
         let wire = packet.marshal();
-        assert!(wire.len() <= data.len(), "marshal never grows a parsed packet");
+        assert!(
+            wire.len() <= data.len(),
+            "marshal never grows a parsed packet"
+        );
         let again = UlpfecPacket::parse(&wire).expect("what was marshalled parses");
         assert_eq!(packet, again);
     }

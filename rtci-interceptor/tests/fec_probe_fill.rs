@@ -14,10 +14,11 @@
 //! fills it all.
 
 use bytes::Bytes;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
     AttributedPacket, FecSessionStream, FlexFec03SendBuilder, FlexFecHeader, FlexFecSendBuilder,
-    Interceptor, Leg, NackResponderBuilder, PROBE_MIN_PACKETS, Packet, ProbeFill, ProbeRequest,
-    RTCPFeedback, RedPlacement, Registry, Slot, StreamInfo, TaggedPacket, UlpfecSendBuilder,
+    Leg, NackResponderBuilder, PROBE_MIN_PACKETS, Packet, ProbeFill, ProbeRequest, RTCPFeedback,
+    RedPlacement, Registry, Slot, StreamInfo, TaggedPacket, UlpfecSendBuilder,
 };
 use sansio::Protocol;
 use shared::TransportContext;

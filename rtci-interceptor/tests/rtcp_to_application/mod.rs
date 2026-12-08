@@ -11,7 +11,8 @@
 
 #![allow(dead_code)]
 
-use rtci_interceptor::{Interceptor, Packet, PacketFlags, StreamInfo, TaggedPacket};
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
+use rtci_interceptor::{Packet, PacketFlags, StreamInfo, TaggedPacket};
 use sansio::Protocol;
 use shared::error::Error;
 use std::collections::VecDeque;

@@ -3,11 +3,11 @@
 use super::encoder::{ProtectionLevel, RTP_FIXED_HEADER, UlpfecEncoder, wire_image};
 use super::header::LONG_MASK_BITS;
 use super::red;
-use crate::Interceptor;
 use crate::cc::fec_rate::FecRate;
 use crate::cc::probe::{
     FEC_PROBE_FILLER_ANNOUNCE_INTERVAL, FEC_PROBE_MAX_REPAIR_PACKETS, FEC_PROBE_SOURCE_PACKETS,
 };
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use crate::wire_image::{WireImageTap, WireImages, wire_image_tap};
 use crate::{AttributedPacket, FecSent, Packet, TaggedPacket};
@@ -489,7 +489,7 @@ pub struct UlpfecSendInterceptor {
     /// Packets and control messages in the order made, per leg.
     read_queue: crate::control::Outbox,
     /// A target read, to be lowered with the packet right behind it
-    /// ([`Interceptor::handle_control`]).
+    /// (the 0.6 interface's `handle_control`).
     pending_target: Option<crate::ControlMsg>,
     write_queue: crate::control::Outbox,
 }
@@ -1453,9 +1453,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
 }
 
 impl Interceptor for UlpfecSendInterceptor {
-    /// Its output is queued by the calls into it.
+    /// Its output is queued by the calls into it, unless it reads the packets it protects from
+    /// a wire tap ([`wire_tap`](Self::wire_tap)): those arrive as they leave, below it, and it
+    /// is asked for what it made of them whenever the chain is asked for output.
     fn idle_until_called(&self) -> bool {
-        true
+        self.wire.is_none()
     }
 
     fn bind_local_stream(&mut self, info: &StreamInfo) {

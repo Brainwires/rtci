@@ -7,8 +7,12 @@
 //! 1. webrtc (offerer sending video) + sansio RTC (answerer receiving RTCP)
 //! 2. sansio RTC (offerer receiving video) + webrtc (answerer sending video)
 
+// Interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
 use anyhow::Result;
 use bytes::BytesMut;
+use rtci::interceptor::compat::Legacy;
 use sansio::Protocol;
 use shared::{TaggedBytesMut, TransportContext, TransportProtocol};
 use std::collections::VecDeque;
@@ -18,7 +22,8 @@ use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
 use rtci::interceptor::Registry as RtcRegistry;
-use rtci::interceptor::{Interceptor, Packet, PacketFlags, Slot, StreamInfo, TaggedPacket};
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
+use rtci::interceptor::{Packet, PacketFlags, Slot, StreamInfo, TaggedPacket};
 use rtci::media_stream::MediaStreamTrack;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
 use rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors;
@@ -282,9 +287,12 @@ fn create_rtc_peer_config_with_rtcp_forwarder(
     // in what they are willing to vouch for. Application-most either way, so every interceptor has
     // already seen the whole of the inbound RTCP before it is narrowed.
     let registry = if keyframe_requests_only {
-        registry.with(Slot::from(14_000), RtcpForwarderBuilder::new().build())
+        registry.with(
+            Slot::from(14_000),
+            Legacy::new(RtcpForwarderBuilder::new().build()),
+        )
     } else {
-        registry.with(Slot::from(14_000), DeliverAllRtcp::default())
+        registry.with(Slot::from(14_000), Legacy::new(DeliverAllRtcp::default()))
     };
 
     let config = RTCConfigurationBuilder::new()

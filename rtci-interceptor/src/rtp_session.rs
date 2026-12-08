@@ -25,8 +25,9 @@
 //! instance and changes nothing.
 
 use crate::control::{ChainEvent, Control, ControlMsg, Leg, Outbox};
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
-use crate::{AttributedPacket, Interceptor, Packet, TaggedPacket};
+use crate::{AttributedPacket, Packet, TaggedPacket};
 use sansio::Protocol;
 use shared::error::Error;
 use std::collections::{BTreeMap, VecDeque};

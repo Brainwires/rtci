@@ -2,11 +2,16 @@
 //! and answer negotiate `a=rtcp-fb:<pt> ccm pause` (section 9), the receiver asks the sender to
 //! pause a stream and to resume it, and the sender's media stops and starts again on the wire.
 
+// Interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
 use anyhow::{Result, bail};
 use bytes::Bytes;
+use rtci::interceptor::compat::Legacy;
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci::interceptor::{
-    Interceptor, Packet, PauseResumeBuilder, PauseResumeHandle, PauseState, Registry,
-    RemotePauseState, Slot, StreamInfo, TaggedPacket,
+    Packet, PauseResumeBuilder, PauseResumeHandle, PauseState, Registry, RemotePauseState, Slot,
+    StreamInfo, TaggedPacket,
 };
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
 use rtci::peer_connection::configuration::interceptor_registry::{
@@ -124,11 +129,11 @@ impl Peer {
         let written = Written::default();
         let registry = configure_rtcp_reports(Registry::new()).with(
             Slot::Custom(250),
-            WireTap {
+            Legacy::new(WireTap {
                 written: written.clone(),
                 read_queue: VecDeque::new(),
                 write_queue: VecDeque::new(),
-            },
+            }),
         );
         let (registry, handle) = match pause {
             Pause::Off => (registry, None),

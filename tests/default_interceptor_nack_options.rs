@@ -8,9 +8,10 @@
 //! builders would build the builders' defaults, and the counts would be those of the default.
 
 use bytes::Bytes;
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci::interceptor::{
-    AttributedPacket, Interceptor, PacerQueueOverflow, Packet, RTCPFeedback, Registry,
-    RetransmissionRateLimit, RtcpSessionControl, StreamInfo, TaggedPacket,
+    AttributedPacket, PacerQueueOverflow, Packet, RTCPFeedback, Registry, RetransmissionRateLimit,
+    RtcpSessionControl, StreamInfo, TaggedPacket,
 };
 use rtci::peer_connection::configuration::interceptor_registry::{
     DefaultInterceptorOptions, register_default_interceptors_with_options,

@@ -29,11 +29,16 @@
 //! had a repair packet at all: the test failed most runs on the first loss. It is about recovery,
 //! so it sends one repair packet per block throughout (`with_adaptive_rate(false)`).
 
+// Interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
 use anyhow::Result;
 use bytes::BytesMut;
+use rtci::interceptor::compat::Legacy;
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci::interceptor::{
     FlexFec03ReceiveBuilder, FlexFec03SendBuilder, FlexFecProtection, FlexFecReceiveBuilder,
-    FlexFecSendBuilder, Interceptor, Packet, PacketFlags, Registry, Slot, StreamInfo, TaggedPacket,
+    FlexFecSendBuilder, Packet, PacketFlags, Registry, Slot, StreamInfo, TaggedPacket,
 };
 use rtci::media_stream::MediaStreamTrack;
 use rtci::peer_connection::RTCPeerConnectionBuilder;
@@ -410,7 +415,7 @@ async fn run_fec(fec: Fec, drop_on_the_wire: bool) -> Result<()> {
     let mut answerer_media_engine = media_engine(fec)?;
     let answerer_registry = fec.decoder(Registry::new()).with(
         Slot::from(RECOVERY_RECORDER_SLOT),
-        RecoveryRecorder::new(arrivals_tx),
+        Legacy::new(RecoveryRecorder::new(arrivals_tx)),
     );
 
     let mut answerer_pc = RTCPeerConnectionBuilder::new()
@@ -445,7 +450,7 @@ async fn run_fec(fec: Fec, drop_on_the_wire: bool) -> Result<()> {
     } else {
         fec.encoder(Registry::new()).with(
             Slot::from(DROP_FILTER_SLOT),
-            DropFilter::new(dropped_tx.clone()),
+            Legacy::new(DropFilter::new(dropped_tx.clone())),
         )
     };
 

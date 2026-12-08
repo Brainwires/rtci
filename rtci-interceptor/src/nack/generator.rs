@@ -2,7 +2,7 @@
 
 use super::receive_log::ReceiveLog;
 use super::{older_than, stream_supports_nack};
-use crate::Interceptor;
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use crate::{AttributedPacket, Packet, PacketFlags, TaggedPacket};
 use sansio::Protocol;

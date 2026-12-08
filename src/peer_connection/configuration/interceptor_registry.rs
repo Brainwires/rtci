@@ -143,6 +143,7 @@ use crate::rtp_transceiver::rtp_sender::{
     RTCRtpHeaderExtensionEncryption, RTCRtpHeaderExtensionParameters, RtpCodecKind,
 };
 use crate::rtp_transceiver::{PayloadType, RTCRtpTransceiverDirection, SSRC};
+use interceptor::compat::Solo;
 use interceptor::{
     BandwidthEstimator, CircuitBreakerBuilder, CircuitBreakerHandle, CongestionControlBuilder,
     CongestionControlHandle, Gcc, KeyFrameRequestInterceptor, NackGeneratorBuilder,
@@ -1114,13 +1115,13 @@ pub fn register_default_interceptors_with_options(
     let registry = registry
         .with_per_rtp_session(
             Slot::CongestionControl,
-            PerRtpSession::with_first_for_sessions(congestion_control, {
+            PerRtpSession::with_first_for_sessions(Solo::new(congestion_control), {
                 let transports = transports.clone();
                 move |session| {
                     let (controller, handle) =
                         congestion_control_builder(session).build_with_handle();
                     transports.insert_congestion_control(session, handle);
-                    controller
+                    Solo::new(controller)
                 }
             }),
         )
@@ -1129,18 +1130,22 @@ pub fn register_default_interceptors_with_options(
         // applied.
         .with_per_rtp_session(
             Slot::Custom(REMOTE_BITRATE_LIMIT_SLOT),
-            PerRtpSession::new(move || RemoteBitrateLimitInterceptor::new(initial_target)),
+            PerRtpSession::new(move || {
+                Solo::new(RemoteBitrateLimitInterceptor::new(initial_target))
+            }),
         )
         .with_per_rtp_session(
             Slot::Pacer,
             PerRtpSession::new(move || {
-                PacerBuilder::new()
-                    .with_target_bitrate(initial_target)
-                    .with_immediate_release(pacer_immediate_release)
-                    .with_queue_overflow(pacer_queue_overflow)
-                    .with_backlog(pacer_backlog)
-                    .with_audio_in_share(pacer_audio_in_share)
-                    .build()
+                Solo::new(
+                    PacerBuilder::new()
+                        .with_target_bitrate(initial_target)
+                        .with_immediate_release(pacer_immediate_release)
+                        .with_queue_overflow(pacer_queue_overflow)
+                        .with_backlog(pacer_backlog)
+                        .with_audio_in_share(pacer_audio_in_share)
+                        .build(),
+                )
             }),
         );
 
@@ -1465,7 +1470,7 @@ fn with_congestion_feedback_senders(
         (true, false) => registry.with(Slot::TwccSender, TwccSenderBuilder::new().build()),
         (true, true) => registry.with_per_rtp_session(
             Slot::TwccSender,
-            PerRtpSession::new(|| TwccSenderBuilder::new().build()),
+            PerRtpSession::new(|| Solo::new(TwccSenderBuilder::new().build())),
         ),
     }
 }

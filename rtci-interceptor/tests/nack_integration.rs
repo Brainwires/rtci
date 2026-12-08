@@ -7,9 +7,10 @@
 //! - Properly tracks stream binding/unbinding
 
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, NackGeneratorBuilder, NackResponderBuilder, Packet,
-    RTCPFeedback, Registry, Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, NackGeneratorBuilder, NackResponderBuilder, Packet, RTCPFeedback, Registry,
+    Slot, StreamInfo, TaggedPacket,
 };
+
 use sansio::Protocol;
 use shared::TransportContext;
 use std::time::{Duration, Instant};

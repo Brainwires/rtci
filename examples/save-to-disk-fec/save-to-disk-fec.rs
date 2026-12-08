@@ -25,14 +25,18 @@
 //!
 //! [`RecoveryCounter`] adds nothing to that — it only reports, so you can see the recovery happen.
 
+// Interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
 use anyhow::Result;
 use bytes::BytesMut;
 use clap::Parser;
 use env_logger::Target;
 use log::{error, trace};
+use rtci::interceptor::compat::Legacy;
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci::interceptor::{
-    FlexFec03ReceiveBuilder, Interceptor, Packet, PacketFlags, Registry, Slot, StreamInfo,
-    TaggedPacket,
+    FlexFec03ReceiveBuilder, Packet, PacketFlags, Registry, Slot, StreamInfo, TaggedPacket,
 };
 use rtci::media::io::Writer;
 use rtci::media::io::ivf_reader::IVFFileHeader;
@@ -368,7 +372,10 @@ async fn run(
     //   …             everything `register_default_interceptors` adds
     let registry = Registry::new()
         .with(Slot::FecDecoder, FlexFec03ReceiveBuilder::new().build())
-        .with(Slot::from(RECOVERY_COUNTER_SLOT), RecoveryCounter::new());
+        .with(
+            Slot::from(RECOVERY_COUNTER_SLOT),
+            Legacy::new(RecoveryCounter::new()),
+        );
 
     // Use the default set of Interceptors
     let registry = register_default_interceptors(registry, &mut media_engine)?;

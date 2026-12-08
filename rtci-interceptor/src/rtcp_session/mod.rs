@@ -5,12 +5,12 @@
 mod ecn;
 pub(crate) mod identity;
 pub(crate) mod scheduler;
-
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::nack::{NackControl, older_than};
 use crate::report::receiver_stream::ReceiverStream;
 use crate::report::sender_stream::SenderStream;
 use crate::stream_info::StreamInfo;
-use crate::{AttributedPacket, Interceptor, Packet, TaggedPacket};
+use crate::{AttributedPacket, Packet, TaggedPacket};
 use identity::{RtcpRandom, SharedRandom, ThreadRandom, choose_ssrc, generate_cname};
 use rtcp::extended_report::{
     DLRRReport, DLRRReportBlock, EcnSummaryReport, EcnSummaryReportBlock, ExtendedReport,

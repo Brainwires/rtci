@@ -287,10 +287,12 @@ fn the_engines_own_requests_are_told_as_local_with_their_reason() {
 fn the_pacers_flush_requests_are_told_as_local() {
     let (mut pc, video) = connection();
     let epoch = Instant::now();
-    let mut pacer = PacerBuilder::new()
-        .with_target_bitrate(1_200_000.0)
-        .with_backlog(PacerBacklog::Flush)
-        .build();
+    let mut pacer = interceptor::compat::Solo::new(
+        PacerBuilder::new()
+            .with_target_bitrate(1_200_000.0)
+            .with_backlog(PacerBacklog::Flush)
+            .build(),
+    );
     for ssrc in [HIGH, LOW] {
         pacer.bind_local_stream(&StreamInfo {
             ssrc,

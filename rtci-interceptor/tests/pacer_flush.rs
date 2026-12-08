@@ -10,15 +10,19 @@
 //!
 //! One media packet here is 1500 octets on the wire: 12 000 bits.
 
+// The test drives interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
 mod alone;
 use alone::Alone;
 
 use bytes::Bytes;
+use rtci_interceptor::compat::Legacy;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, ControlMsg, Interceptor, Leg, LocalKeyFrameRequest, NackResponderBuilder,
-    PacerBacklog, PacerBuilder, PacerDiscard, PacerFlush, PacerPause, Packet, PacketFlags,
-    RTCPFeedback, Registry, RetransmissionsLeft, Slot, StreamInfo, TaggedPacket,
-    TargetBitrateChanged,
+    AttributedPacket, ControlMsg, Leg, LocalKeyFrameRequest, NackResponderBuilder, PacerBacklog,
+    PacerBuilder, PacerDiscard, PacerFlush, PacerPause, Packet, PacketFlags, RTCPFeedback,
+    Registry, RetransmissionsLeft, Slot, StreamInfo, TaggedPacket, TargetBitrateChanged,
 };
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
@@ -99,10 +103,12 @@ fn target(now: Instant, bits_per_second: f64) -> ControlMsg {
 /// The pacer, driven alone as a chain drives it (the targets it hands on are kept for
 /// `poll_control` beside the notices it makes).
 fn pacer(backlog: PacerBacklog) -> impl Interceptor {
-    let mut pacer = PacerBuilder::new()
-        .with_target_bitrate(HIGH)
-        .with_backlog(backlog)
-        .build();
+    let mut pacer = rtci_interceptor::compat::Solo::new(
+        PacerBuilder::new()
+            .with_target_bitrate(HIGH)
+            .with_backlog(backlog)
+            .build(),
+    );
     pacer.bind_local_stream(&stream_info());
     Alone::new(pacer)
 }
@@ -620,7 +626,7 @@ fn with_keep_a_collapse_pauses_the_source_and_delivers_the_queue() {
 #[test]
 fn after_a_flush_the_responder_repairs_only_what_was_written_since() {
     let epoch = Instant::now();
-    let mut responder = NackResponderBuilder::new().build();
+    let mut responder = rtci_interceptor::compat::Solo::new(NackResponderBuilder::new().build());
     responder.bind_local_stream(&stream_info());
     for sequence_number in 1..=5u16 {
         responder
@@ -644,7 +650,10 @@ fn after_a_flush_the_responder_repairs_only_what_was_written_since() {
                 .collect(),
         })])),
     };
-    let repaired = |responder: &mut rtci_interceptor::NackResponderInterceptor, now: Instant| {
+    let repaired = |responder: &mut rtci_interceptor::compat::Solo<
+        rtci_interceptor::NackResponderInterceptor,
+    >,
+                    now: Instant| {
         responder.handle_timeout(now).unwrap();
         let mut repaired = Vec::new();
         while let Some(packet) = responder.poll_write() {
@@ -756,11 +765,11 @@ fn the_target_that_collapses_the_queue_goes_on_behind_the_flush() {
         )
         .with(
             Slot::from(usize::from(Slot::Pacer) + 1),
-            ReadControls {
+            Legacy::new(ReadControls {
                 seen: seen.clone(),
                 reads: Default::default(),
                 writes: Default::default(),
-            },
+            }),
         )
         .build();
     chain.bind_local_stream(&stream_info());

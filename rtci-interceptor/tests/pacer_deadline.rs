@@ -37,7 +37,9 @@ fn media(now: Instant, sequence_number: u16) -> TaggedPacket {
 fn every_deadline_the_pacer_names_releases_a_packet_and_the_next_is_later() {
     for bitrate in [840_000.0, 333_333.0, 123_457.3, 1_200_000.0, 2_499_999.0] {
         let epoch = Instant::now();
-        let mut pacer = PacerBuilder::new().with_target_bitrate(bitrate).build();
+        let mut pacer = rtci_interceptor::compat::Solo::new(
+            PacerBuilder::new().with_target_bitrate(bitrate).build(),
+        );
         for sequence_number in 0..60u16 {
             pacer.handle_write(media(epoch, sequence_number)).unwrap();
         }

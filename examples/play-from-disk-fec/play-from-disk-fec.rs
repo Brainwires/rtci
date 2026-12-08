@@ -14,14 +14,17 @@
 //! recover nothing; above the NACK responder, dropped packets would never enter the retransmission
 //! buffer; above congestion control, the estimator would not count the bytes that were sent.
 
+// Interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
 use anyhow::Result;
 use bytes::BytesMut;
 use clap::Parser;
 use env_logger::Target;
 use log::{error, trace};
-use rtci::interceptor::{
-    FlexFec03SendBuilder, Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket,
-};
+use rtci::interceptor::compat::Legacy;
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
+use rtci::interceptor::{FlexFec03SendBuilder, Packet, Registry, Slot, StreamInfo, TaggedPacket};
 use rtci::media::io::ivf_reader::IVFReader;
 use rtci::media_stream::MediaStreamTrack;
 use rtci::peer_connection::RTCPeerConnectionBuilder;
@@ -394,7 +397,10 @@ async fn run(
                 .with_num_fec_packets(NUM_FEC_PACKETS)
                 .build(),
         )
-        .with(Slot::from(DROP_FILTER_SLOT), DropFilter::new(drop_one_in));
+        .with(
+            Slot::from(DROP_FILTER_SLOT),
+            Legacy::new(DropFilter::new(drop_one_in)),
+        );
 
     // Use the default set of Interceptors
     let registry = register_default_interceptors(registry, &mut media_engine)?;

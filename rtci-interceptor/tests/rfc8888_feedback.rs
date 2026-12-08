@@ -5,9 +5,10 @@
 //! long before the report each one did. The reports are also round-tripped through the wire codec
 //! from PRE-01, since a report that cannot be encoded and decoded is worth nothing.
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, Packet, RTCPFeedback, Registry, Retransmitted, Rfc8888Builder,
-    Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, Packet, RTCPFeedback, Registry, Retransmitted, Rfc8888Builder, Slot,
+    StreamInfo, TaggedPacket,
 };
 use rtcp::transport_feedbacks::cc_feedback_report::CcFeedbackReport;
 use rtcp::transport_feedbacks::cc_feedback_report::Ecn;

@@ -8,10 +8,11 @@
 //! `rtx_payload_type_map_.find(packet.PayloadType())`.
 
 use bytes::Bytes;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, ControlMsg, Interceptor, Leg, NackControl, NackResponderBuilder, Packet,
-    PacketFlags, RTCPFeedback, RedPlacement, Registry, RetransmissionRateLimit, Slot, StreamInfo,
-    TaggedPacket, TargetBitrateChanged, UlpfecReceiveBuilder, UlpfecSendBuilder,
+    AttributedPacket, ControlMsg, Leg, NackControl, NackResponderBuilder, Packet, PacketFlags,
+    RTCPFeedback, RedPlacement, Registry, RetransmissionRateLimit, Slot, StreamInfo, TaggedPacket,
+    TargetBitrateChanged, UlpfecReceiveBuilder, UlpfecSendBuilder,
 };
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtcp::transport_feedbacks::transport_layer_nack::{

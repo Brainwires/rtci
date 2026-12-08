@@ -13,10 +13,11 @@
 //! application-limited sender ask for twice the target (600 kbit/s after the drop).
 
 use rtci_interceptor::{
-    AfterDropProbe, AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Interceptor,
+    AfterDropProbe, AttributedPacket, BandwidthEstimator, CongestionControlBuilder,
     NackResponderBuilder, PacerBuilder, Packet, PacketReport, ProbeRequest, RTCPFeedback,
     RTPHeaderExtension, Registry, Slot, StreamInfo, TaggedPacket, TwccSenderBuilder, Usage,
 };
+
 use sansio::Protocol;
 use shared::TransportContext;
 use std::sync::{Arc, Mutex};

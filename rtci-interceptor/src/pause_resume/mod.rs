@@ -29,10 +29,10 @@
 
 #[cfg(test)]
 mod pause_resume_test;
-
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::rtcp_session::{RepeatInRegularReports, RtcpSessionControl, RtcpSessionEvent};
 use crate::stream_info::StreamInfo;
-use crate::{AttributedPacket, Interceptor, Packet, PacketFlags, TaggedPacket};
+use crate::{AttributedPacket, Packet, PacketFlags, TaggedPacket};
 use rtcp::goodbye::Goodbye;
 use rtcp::receiver_report::ReceiverReport;
 use rtcp::reception_report::ReceptionReport;

@@ -3,9 +3,10 @@
 //! the remote sender no longer keeps, and the responder keeps a sent packet for as long as
 //! this endpoint announced.
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, Leg, NackControl, NackGeneratorBuilder, NackResponderBuilder,
-    Packet, RTCPFeedback, Registry, Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, Leg, NackControl, NackGeneratorBuilder, NackResponderBuilder, Packet,
+    RTCPFeedback, Registry, Slot, StreamInfo, TaggedPacket,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
 use sansio::Protocol;

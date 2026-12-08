@@ -17,8 +17,9 @@
 //! sender SSRC 0). Audio is declined by age and never asked for a key frame. See
 //! `docs/capacity-collapse.md`.
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, ControlMsg, Interceptor, Leg, LocalKeyFrameRequest, NACK_MAX_REPAIR_AGE,
+    AttributedPacket, ControlMsg, Leg, LocalKeyFrameRequest, NACK_MAX_REPAIR_AGE,
     NackResponderBuilder, Packet, PacketFlags, ProbeRequest, RTCPFeedback, Registry,
     RetransmissionRateLimit, RetransmissionReserve, Slot, StreamInfo, TaggedPacket,
     TargetBitrateChanged,

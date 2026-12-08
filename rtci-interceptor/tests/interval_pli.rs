@@ -4,9 +4,8 @@
 //! ever ask for a keyframe, so it asks on a timer. The properties worth pinning are which streams
 //! it asks for, when it stops, and that an idle chain is not woken for nothing.
 
-use rtci_interceptor::{
-    Interceptor, IntervalPliInterceptor, Packet, RTCPFeedback, Registry, Slot, StreamInfo,
-};
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
+use rtci_interceptor::{IntervalPliInterceptor, Packet, RTCPFeedback, Registry, Slot, StreamInfo};
 use sansio::Protocol;
 use std::time::{Duration, Instant};
 

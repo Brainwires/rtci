@@ -17,14 +17,17 @@
 //! terminus is still ahead of it. Marking also keeps the choice per-packet — this example takes
 //! everything, but a real application usually wants one kind of packet and not the rest.
 
+// Interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
 use anyhow::Result;
 use bytes::BytesMut;
 use clap::Parser;
 use env_logger::Target;
 use log::{error, trace};
-use rtci::interceptor::{
-    Interceptor, Packet, PacketFlags, Registry, Slot, StreamInfo, TaggedPacket,
-};
+use rtci::interceptor::compat::Legacy;
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
+use rtci::interceptor::{Packet, PacketFlags, Registry, Slot, StreamInfo, TaggedPacket};
 use rtci::peer_connection::RTCPeerConnectionBuilder;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
 use rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors;
@@ -215,7 +218,7 @@ async fn run(input_sdp_file: String) -> Result<()> {
     // Inbound RTCP is for the interceptors unless something marks it for the application. This
     // example is about reading it, so it marks all of it — application-ward of everything the
     // default chain registers, so those have already acted on the packet by the time it is marked.
-    let registry = Registry::new().with(Slot::from(14_000), DeliverRtcp::default());
+    let registry = Registry::new().with(Slot::from(14_000), Legacy::new(DeliverRtcp::default()));
 
     // Register default interceptors (NACK, reports, etc.)
     let registry = register_default_interceptors(registry, &mut media_engine)?;

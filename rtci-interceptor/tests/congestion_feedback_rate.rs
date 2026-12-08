@@ -11,11 +11,11 @@
 //!
 //! Run with `--nocapture` to read the table.
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, CongestionFeedbackFormat, Interceptor, Leg, Packet, RTCPFeedback,
-    RTPHeaderExtension, Registry, Rfc8888Builder, RtcpRandom, RtcpSessionBuilder,
-    RtcpSessionControl, Slot, StreamInfo, TaggedPacket, TwccReceiverBuilder, TwccSenderBuilder,
-    convert_ccfb, convert_twcc,
+    AttributedPacket, CongestionFeedbackFormat, Leg, Packet, RTCPFeedback, RTPHeaderExtension,
+    Registry, Rfc8888Builder, RtcpRandom, RtcpSessionBuilder, RtcpSessionControl, Slot, StreamInfo,
+    TaggedPacket, TwccReceiverBuilder, TwccSenderBuilder, convert_ccfb, convert_twcc,
 };
 use rtcp::transport_feedbacks::cc_feedback_report::CcFeedbackReport;
 use rtcp::transport_feedbacks::transport_layer_cc::TransportLayerCc;

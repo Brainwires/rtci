@@ -5,7 +5,8 @@
 
 #![allow(dead_code)]
 
-use rtci_interceptor::{ControlMsg, Interceptor, Leg, TaggedPacket};
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
+use rtci_interceptor::{ControlMsg, Leg, TaggedPacket};
 use std::time::Instant;
 
 /// Reads `packet` as a driver does (`handle_read`, then `poll_read` until empty), then checks

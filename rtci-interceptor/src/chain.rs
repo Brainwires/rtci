@@ -1,8 +1,8 @@
-//! The interceptor chain: a flat list walked directionally over a shared belt.
+//! The interceptor chain: a flat list of visitors, driven from a work queue.
 //!
 //! # The model
 //!
-//! Interceptors are held in one list ordered by **distance from the wire** — index 0 is closest to
+//! Interceptors are held in one list ordered by **distance from the wire**: index 0 is closest to
 //! the network, the last index closest to the application. Direction is a property of the walk,
 //! not of the structure:
 //!
@@ -11,14 +11,36 @@
 //! write  (application → network)   walk reverse:  N → … → 2 → 1 → 0
 //! ```
 //!
-//! Each interceptor is fed from a belt and its output is collected back onto it, so **what an
-//! interceptor emits is seen by every interceptor still ahead of it in the walk**. That is the
-//! whole point: a retransmission emitted mid-chain still gets paced, tagged and recorded, because
-//! there is no way out of the chain except through the interceptors that follow.
+//! # The walk
 //!
-//! The same list serves both directions, so "closest to the wire" means one thing rather than
-//! opposite things per direction — the send history and FEC decode both sit near index 0, one
-//! being the last thing on the way out and the other the first on the way in.
+//! A packet is boxed once, when it enters the chain, and the chain visits each interceptor
+//! interested in it ([`Interest`]) with a `&mut` borrow of the box ([`Pass`]). After each visit
+//! the packet goes on while the interceptor left it in place; one that took it holds it (a
+//! pacer, a jitter buffer) or ended it. A packet that passes the last interceptor of its leg
+//! leaves the chain. The chain works from a FIFO queue of items (a packet or a control message,
+//! the leg it travels and where on the leg it is), so the walk is the same whatever the
+//! interceptors are: the interested ones of each leg and kind are worked out once, when the
+//! chain is built.
+//!
+//! **What an interceptor emits continues.** An item emitted through the [`Context`] starts at the
+//! emitting interceptor's place and passes every interceptor still ahead of it on its leg, so a
+//! retransmission emitted mid-chain is still paced, numbered and recorded: there is no way out of
+//! the chain except through the interceptors that follow. An item emitted on the other leg (a
+//! retransmission answering a NACK that was read) starts at the emitter's place on that leg.
+//!
+//! **The ordering rule.** The item being visited finishes its walk before anything emitted
+//! during that visit starts, and emitted items run in the order emitted. Each interceptor
+//! therefore sees the packets in the order they reached it; what differs from the 0.6 belt is
+//! only the interleaving across interceptors (the 0.6 belt carried every packet of a pass one
+//! interceptor further before any went on; now one packet goes to the end first). An
+//! interceptor that has to hand something on ahead of the packet that caused it emits it with
+//! a `*_ahead` method of [`Context`]: it runs first, then the visited packet goes on.
+//!
+//! **Timeouts.** [`Chain::handle_timeout`] calls every interceptor, wire-most first, then runs
+//! what they emitted in the order a 0.6 pass left it, where an interceptor's own output went
+//! ahead of what passed through it: the write leg's items first, the wire-most interceptor's
+//! first, then the read leg's, the application-most interceptor's first. Each interceptor sees
+//! what the others made in the order it saw it in 0.6.
 //!
 //! # Ordering
 //!
@@ -51,285 +73,676 @@
 //! arrival times, and the remote's congestion controller would read this endpoint's buffering
 //! depth as network delay variation.
 
-use crate::Interceptor;
-use crate::TaggedPacket;
 use crate::control::{ChainEvent, ControlMsg, Leg};
+use crate::legacy::LegacyInterceptor;
+use crate::packet::TaggedPacket;
+use crate::stage::{
+    Boxed, Context, ControlPass, Emissions, Interceptor, Interest, Item, PacketBox, Pass,
+    RtcpCompound, RtpPacket, Slot, Work,
+};
 use crate::stream_info::StreamInfo;
-use sansio::Protocol;
 use shared::error::Error;
 use std::collections::VecDeque;
 use std::time::Instant;
 
-/// What travels the belt: a packet, or a control message of the control lane.
-enum Item {
-    Packet(TaggedPacket),
-    Control(ControlMsg),
+/// A packet that left a chain ([`Chain::poll_read_packet`], [`Chain::poll_write_packet`]).
+/// Give its box back with [`Chain::recycle`] once done with it.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ChainOut {
+    /// An RTP packet.
+    Rtp(PacketBox<RtpPacket>),
+    /// A compound RTCP packet.
+    Rtcp(PacketBox<RtcpCompound>),
 }
 
-/// A flat list of interceptors, driven as one [`Protocol`].
-///
-/// The chain is the interceptor too; the interceptors are interceptors inside it.
-///
-/// # Control messages
-///
-/// A control message ([`ControlMsg`]) travels the belt among the packets. Each interceptor is
-/// handed the belt's items in order, a control message through
-/// [`Interceptor::handle_control`]; before it is, what the interceptor has ready on that leg
-/// is taken off it, so the message goes on behind what came before it. What an interceptor
-/// hands on is taken in turn: [`Interceptor::poll_control`], then `poll_read` /
-/// `poll_write`, until both have nothing. An interceptor hands out a control message only
-/// while no packet it queued before it waits (and a packet whatever waits before it), so what
-/// it queued in one queue leaves in that order. A control
-/// message that passes the last interceptor of the read leg is handed out from
-/// [`Interceptor::poll_chain_event`]; one that passes the last of the write leg (the one
-/// closest to the wire) leaves from [`Interceptor::poll_control`] for the write leg, for a
-/// chain around this one, and is otherwise dropped by its driver: it was for the interceptors.
+const KINDS: usize = 3;
+const CONTROL: usize = 2;
+
+fn leg_index(leg: Leg) -> usize {
+    match leg {
+        Leg::Read => 0,
+        Leg::Write => 1,
+    }
+}
+
+/// The interceptors interested in each leg and kind, ascending, and those with external input.
 #[derive(Default)]
-pub(crate) struct Chain {
-    /// Ordered by distance from the wire: index 0 is closest to the network.
-    interceptors: Vec<Box<dyn Interceptor>>,
-    read_outs: VecDeque<TaggedPacket>,
-    write_outs: VecDeque<TaggedPacket>,
-    /// Control messages that passed every interceptor of the read leg.
-    read_controls: VecDeque<ControlMsg>,
-    /// Control messages that passed every interceptor of the write leg.
-    write_controls: VecDeque<ControlMsg>,
-    /// While packets the read leg made wait in `write_outs`: the earliest instant one of them
-    /// was made, which `poll_timeout` reports (see [`Chain::collect_read_writes`]).
-    read_made_due: Option<Instant>,
-    /// Every interceptor is [`Interceptor::idle_until_called`]: a pass that found nothing
-    /// finds nothing again until the chain is handed something.
-    skips_idle_passes: bool,
-    /// A read pass found nothing, and nothing was handed to the chain since.
-    read_idle: bool,
-    /// A write pass found nothing, and nothing was handed to the chain since.
-    write_idle: bool,
-    /// The last thing that happened on the read leg was a walk of it: nothing was handed to
-    /// the chain since. A `poll_control` for the read leg (`poll_chain_event`) after a
-    /// `poll_read` that walked takes what that walk left and does not walk again.
-    read_fresh: bool,
-    /// As `read_fresh`, for the write leg.
-    write_fresh: bool,
-    /// The belt a pass carries packets and control messages on, kept between passes so that
-    /// a pass does not allocate one.
-    belt: VecDeque<Item>,
-    /// Where an interceptor's output is collected while the belt still holds what it is fed.
-    spare: VecDeque<Item>,
+struct Routes {
+    lists: [[Vec<u16>; KINDS]; 2],
+    external: Vec<u16>,
 }
 
-impl Chain {
-    /// Build a chain from interceptors already in wire-to-application order.
+impl Routes {
+    fn new<I: Interceptor>(stages: &[I]) -> Self {
+        assert!(
+            stages.len() < usize::from(u16::MAX),
+            "a chain holds fewer than 65535 interceptors"
+        );
+        let mut routes = Self::default();
+        let wants = [
+            [
+                Interest::READ_RTP,
+                Interest::READ_RTCP,
+                Interest::READ_CONTROL,
+            ],
+            [
+                Interest::WRITE_RTP,
+                Interest::WRITE_RTCP,
+                Interest::WRITE_CONTROL,
+            ],
+        ];
+        for (index, stage) in stages.iter().enumerate() {
+            let interest = stage.interest();
+            let index = index as u16;
+            for (leg, kinds) in wants.iter().enumerate() {
+                for (kind, want) in kinds.iter().enumerate() {
+                    if interest.contains(*want) {
+                        routes.lists[leg][kind].push(index);
+                    }
+                }
+            }
+            if interest.contains(Interest::EXTERNAL) {
+                routes.external.push(index);
+            }
+        }
+        routes
+    }
+
+    fn list(&self, leg: Leg, kind: usize) -> &[u16] {
+        &self.lists[leg_index(leg)][kind]
+    }
+}
+
+/// The interested interceptors an item still has to pass, in the order of its leg.
+struct Order<'a> {
+    list: &'a [u16],
+    lo: usize,
+    hi: usize,
+    leg: Leg,
+}
+
+impl<'a> Order<'a> {
+    fn new(list: &'a [u16], leg: Leg, bound: usize) -> Self {
+        let split = list.partition_point(|&stage| usize::from(stage) < bound);
+        let (lo, hi) = match leg {
+            Leg::Read => (split, list.len()),
+            Leg::Write => (0, split),
+        };
+        Self { list, lo, hi, leg }
+    }
+}
+
+impl Iterator for Order<'_> {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        if self.lo >= self.hi {
+            return None;
+        }
+        let stage = match self.leg {
+            Leg::Read => {
+                self.lo += 1;
+                self.list[self.lo - 1]
+            }
+            Leg::Write => {
+                self.hi -= 1;
+                self.list[self.hi]
+            }
+        };
+        Some(usize::from(stage))
+    }
+}
+
+/// Where an item emitted by interceptor `stage` on `leg`, or going on after it, starts.
+fn after(leg: Leg, stage: usize) -> usize {
+    match leg {
+        Leg::Read => stage + 1,
+        Leg::Write => stage,
+    }
+}
+
+#[derive(Default)]
+struct State {
+    out: Emissions,
+    queue: VecDeque<Work>,
+    read_outs: VecDeque<ChainOut>,
+    write_outs: VecDeque<ChainOut>,
+    write_controls: VecDeque<ControlMsg>,
+    /// What a batch of calls (a timeout, external input, a close) emitted, per leg (the read
+    /// leg's with the interceptor that emitted it).
+    batch_write: Vec<Work>,
+    batch_read: Vec<(usize, Work)>,
+    /// The last instant the chain was handed: the time of a call that has none of its own.
+    last_now: Option<Instant>,
+    /// A stream was bound or unbound since the interceptors were last asked for what they
+    /// have: the next poll asks every one (`external_input`), as a 0.6 chain's next pass
+    /// polled every interceptor.
+    flush_pending: bool,
+    /// The run in progress was started on the read leg.
+    from_read: bool,
+    /// While packets the read leg made wait in `write_outs`: the earliest instant one of them
+    /// was made, which `poll_timeout` reports.
+    read_made_due: Option<Instant>,
+}
+
+impl State {
+    fn finish(&mut self, leg: Leg, out: ChainOut) {
+        match leg {
+            Leg::Read => self.read_outs.push_back(out),
+            Leg::Write => {
+                if self.from_read {
+                    let made = match &out {
+                        ChainOut::Rtp(packet) => packet.now,
+                        ChainOut::Rtcp(packet) => packet.now,
+                    };
+                    self.read_made_due = Some(self.read_made_due.map_or(made, |due| due.min(made)));
+                }
+                self.write_outs.push_back(out);
+            }
+        }
+    }
+
+    /// After a visit: emitted items go behind everything queued; items emitted ahead go first,
+    /// then the visited item (`rest`), which then stops walking here. Whether it stopped.
+    fn after_visit(&mut self, rest: impl FnOnce() -> Option<Work>) -> bool {
+        self.queue.extend(self.out.emitted.drain(..));
+        if self.out.ahead.is_empty() {
+            return false;
+        }
+        if let Some(rest) = rest() {
+            self.queue.push_front(rest);
+        }
+        while let Some(work) = self.out.ahead.pop() {
+            self.queue.push_front(work);
+        }
+        true
+    }
+}
+
+fn walk<T: Boxed, I: Interceptor>(
+    stages: &mut [I],
+    routes: &Routes,
+    st: &mut State,
+    leg: Leg,
+    bound: usize,
+    packet: PacketBox<T>,
+) {
+    let mut slot = Slot::full(packet);
+    for stage in Order::new(routes.list(leg, T::KIND), leg, bound) {
+        let Some(packet) = slot.packet.as_ref() else {
+            return;
+        };
+        let (now, session) = (packet.now(), packet.meta().session());
+        let mut cx = Context::new(now, stage, session, &mut st.out);
+        T::visit(&mut stages[stage], leg, Pass::new(&mut slot), &mut cx);
+        if let Some(spent) = slot.spent.take() {
+            let now = spent.now();
+            T::pool(&mut st.out).recycle(spent, T::blank(now));
+        }
+        let stopped = st.after_visit(|| {
+            slot.packet.take().map(|packet| Work {
+                leg,
+                bound: after(leg, stage),
+                item: T::item(packet),
+            })
+        });
+        if stopped || slot.packet.is_none() {
+            return;
+        }
+    }
+    if let Some(packet) = slot.packet.take() {
+        st.finish(leg, T::out(packet));
+    }
+}
+
+fn walk_control<I: Interceptor>(
+    stages: &mut [I],
+    routes: &Routes,
+    st: &mut State,
+    leg: Leg,
+    bound: usize,
+    msg: ControlMsg,
+) {
+    let mut slot = Some(msg);
+    for stage in Order::new(routes.list(leg, CONTROL), leg, bound) {
+        let Some(msg) = slot.as_ref() else {
+            return;
+        };
+        let (now, session) = (msg.now, msg.session);
+        let mut cx = Context::new(now, stage, session, &mut st.out);
+        stages[stage].control(leg, ControlPass::new(&mut slot), &mut cx);
+        let stopped = st.after_visit(|| {
+            slot.take().map(|msg| Work {
+                leg,
+                bound: after(leg, stage),
+                item: Item::Control(msg),
+            })
+        });
+        if stopped || slot.is_none() {
+            return;
+        }
+    }
+    if let Some(msg) = slot.take() {
+        match leg {
+            Leg::Read => st.out.events.push_back(ChainEvent::Control(msg)),
+            Leg::Write => st.write_controls.push_back(msg),
+        }
+    }
+}
+
+fn run<I: Interceptor>(stages: &mut [I], routes: &Routes, st: &mut State) {
+    while let Some(work) = st.queue.pop_front() {
+        match work.item {
+            Item::Rtp(packet) => walk(stages, routes, st, work.leg, work.bound, packet),
+            Item::Rtcp(packet) => walk(stages, routes, st, work.leg, work.bound, packet),
+            Item::Control(msg) => walk_control(stages, routes, st, work.leg, work.bound, msg),
+        }
+    }
+}
+
+/// A flat list of interceptors, driven as one.
+///
+/// Built by [`Registry::build`](crate::Registry::build), which appends the terminus that ends
+/// the inbound RTCP path. Hand it packets with [`read_rtp`](Self::read_rtp) /
+/// [`write_rtp`](Self::write_rtp) (and the RTCP variants) and control messages with
+/// [`handle_control`](Self::handle_control); take what left it with
+/// [`poll_read_packet`](Self::poll_read_packet), [`poll_write_packet`](Self::poll_write_packet)
+/// and [`poll_event`](Self::poll_event); drive its timers with
+/// [`handle_timeout`](Self::handle_timeout) and [`poll_timeout`](Self::poll_timeout).
+///
+/// It also keeps the 0.6 interface (`sansio::Protocol` over `TaggedPacket`, which the peer
+/// connection drives): a `TaggedPacket` handed in is boxed (in a kept box) and one handed out is
+/// unboxed (its box kept), so that interface costs a move in and out and no allocation.
+///
+/// What enters the chain is walked at once: by the time a call returns, everything it caused is
+/// waiting to be taken. A control message that passes every interceptor of the read leg leaves
+/// as a [`ChainEvent`]; one that passes the write leg leaves from
+/// [`poll_control`](Self::poll_control) for the write leg (it was for the interceptors; a
+/// driver drops it).
+pub struct Chain<I: Interceptor = Box<dyn Interceptor>> {
+    /// Ordered by distance from the wire: index 0 is closest to the network.
+    stages: Vec<I>,
+    routes: Routes,
+    state: State,
+}
+
+impl<I: Interceptor> Chain<I> {
+    /// A chain of `stages`, already in wire-to-application order.
     ///
     /// Crate-private: a chain is built by [`Registry`](crate::Registry), which also appends the
-    /// terminus that ends the inbound RTCP path. A caller assembling the vector directly could
-    /// leave it out, and the omission would look like working code.
-    pub(crate) fn new(interceptors: Vec<Box<dyn Interceptor>>) -> Self {
-        let skips_idle_passes = interceptors
-            .iter()
-            .all(|interceptor| interceptor.idle_until_called());
+    /// terminus that ends the inbound RTCP path.
+    pub(crate) fn new(stages: Vec<I>) -> Self {
+        let routes = Routes::new(&stages);
         Self {
-            interceptors,
-            skips_idle_passes,
-            ..Self::default()
+            stages,
+            routes,
+            state: State::default(),
         }
     }
 
     /// How many interceptors the chain has.
-    pub(crate) fn len(&self) -> usize {
-        self.interceptors.len()
+    pub fn len(&self) -> usize {
+        self.stages.len()
     }
 
     /// Whether the chain has no interceptors.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.interceptors.is_empty()
+    pub fn is_empty(&self) -> bool {
+        self.stages.is_empty()
     }
 
-    /// Something was handed to the chain (a packet, a control message, a timeout, a stream):
-    /// the next pass in either direction may find something.
-    fn called(&mut self) {
-        self.read_idle = false;
-        self.write_idle = false;
-        self.read_fresh = false;
-        self.write_fresh = false;
-    }
-
-    /// One pass over `interceptors` along `leg`, feeding each from the belt and collecting
-    /// what it hands on back onto the belt; whether any interceptor handed on anything.
-    ///
-    /// The iterator picks the direction. A packet an interceptor emits lands on the belt
-    /// *behind* the ones it passed through, and is then carried to every interceptor still
-    /// ahead — which is what makes injected packets impossible to bypass with. A control
-    /// message is handed to an interceptor after what that interceptor had ready was taken
-    /// off it, so it goes on in its place among the packets.
-    fn walk<'a>(
-        interceptors: impl Iterator<Item = &'a mut Box<dyn Interceptor>>,
-        leg: Leg,
-        belt: &mut VecDeque<Item>,
-        spare: &mut VecDeque<Item>,
-    ) -> bool {
-        let mut moved = false;
-        for interceptor in interceptors {
-            let interceptor = interceptor.as_mut();
-            while let Some(next) = belt.pop_front() {
-                match next {
-                    // An interceptor takes the packet and decides what becomes of it: hold
-                    // it, drop it, or put it on its own queue to be collected below.
-                    Item::Packet(packet) => {
-                        let handled = match leg {
-                            Leg::Read => interceptor.handle_read(packet),
-                            Leg::Write => interceptor.handle_write(packet),
-                        };
-                        if let Err(err) = handled {
-                            log::warn!("interceptor handle failed: {err}");
-                        }
-                    }
-                    Item::Control(msg) => {
-                        moved |= Self::collect(interceptor, leg, spare);
-                        if let Some(msg) = interceptor.handle_control(leg, msg) {
-                            moved = true;
-                            spare.push_back(Item::Control(msg));
-                        }
-                    }
-                }
-            }
-            // Whatever it has ready — passed through, transformed, generated, or released — is
-            // what the next interceptor in the walk receives.
-            moved |= Self::collect(interceptor, leg, spare);
-            std::mem::swap(belt, spare);
-        }
-        moved
-    }
-
-    /// Takes what `interceptor` has ready on `leg` onto `out`: a control message, then a
-    /// packet, in turn until it has neither; whether there was anything. (An interceptor hands
-    /// out a control message only when no packet it queued earlier waits, so this is the order
-    /// it queued them in.)
-    fn collect(interceptor: &mut dyn Interceptor, leg: Leg, out: &mut VecDeque<Item>) -> bool {
-        let mut moved = false;
+    /// Works the queue until it is empty, then calls back the interceptors that asked to be
+    /// once it is (`Context::defer`), and works what they hand on, until none asks.
+    fn run(&mut self) {
         loop {
-            if let Some(msg) = interceptor.poll_control(leg) {
-                moved = true;
-                out.push_back(Item::Control(msg));
-                continue;
+            run(&mut self.stages, &self.routes, &mut self.state);
+            if self.state.out.deferred.is_empty() {
+                return;
             }
-            let packet = match leg {
-                Leg::Read => interceptor.poll_read(),
-                Leg::Write => interceptor.poll_write(),
+            let Some(now) = self.state.last_now else {
+                self.state.out.deferred.clear();
+                return;
             };
-            match packet {
-                Some(packet) => {
-                    moved = true;
-                    out.push_back(Item::Packet(packet));
-                }
-                None => return moved,
+            let mut deferred = std::mem::take(&mut self.state.out.deferred);
+            deferred.sort_unstable();
+            deferred.dedup();
+            let from_read = self.state.from_read;
+            self.batch_calls(now, deferred.iter().copied(), |stage, cx| {
+                stage.external_input(cx)
+            });
+            self.state.from_read = from_read;
+            deferred.clear();
+            if self.state.out.deferred.is_empty() {
+                self.state.out.deferred = deferred;
             }
         }
     }
 
-    /// Moves what is on the belt behind what `outs` and `controls` hold, leaving the belt
-    /// empty (and keeping its buffer).
-    fn unload(
-        belt: &mut VecDeque<Item>,
-        outs: &mut VecDeque<TaggedPacket>,
-        controls: &mut VecDeque<ControlMsg>,
+    /// The chain is handed something at `now`.
+    fn note(&mut self, now: Instant) {
+        self.state.last_now = Some(now);
+    }
+
+    fn enter(&mut self, leg: Leg, item: Item, now: Instant) {
+        self.note(now);
+        self.state.from_read = leg == Leg::Read;
+        let bound = match leg {
+            Leg::Read => 0,
+            Leg::Write => self.stages.len(),
+        };
+        self.state.queue.push_back(Work { leg, bound, item });
+        self.run();
+    }
+
+    /// Calls `call` on the interceptors `which`, wire-most first, then runs what they emitted,
+    /// in the order a 0.6 pass left it (an interceptor's own output ahead of what passed
+    /// through it): the write leg's first, wire-most interceptor's first, then the read leg's,
+    /// application-most interceptor's first; each interceptor's in the order it emitted them.
+    fn batch(
+        &mut self,
+        now: Instant,
+        from_read: bool,
+        which: impl Iterator<Item = usize>,
+        call: impl FnMut(&mut I, &mut Context<'_>),
     ) {
-        for item in belt.drain(..) {
-            match item {
-                Item::Packet(packet) => outs.push_back(packet),
-                Item::Control(msg) => controls.push_back(msg),
+        self.batch_calls(now, which, call);
+        self.state.from_read = from_read;
+        self.run();
+    }
+
+    /// The calls of [`batch`](Self::batch), and what they emitted queued in order, not run.
+    fn batch_calls(
+        &mut self,
+        now: Instant,
+        which: impl Iterator<Item = usize>,
+        mut call: impl FnMut(&mut I, &mut Context<'_>),
+    ) {
+        let st = &mut self.state;
+        for stage in which {
+            let mut cx = Context::new(now, stage, None, &mut st.out);
+            call(&mut self.stages[stage], &mut cx);
+            for work in st.out.ahead.drain(..).chain(st.out.emitted.drain(..)) {
+                match work.leg {
+                    Leg::Write => st.batch_write.push(work),
+                    Leg::Read => st.batch_read.push((stage, work)),
+                }
+            }
+        }
+        st.batch_read.reverse();
+        let mut start = 0;
+        while start < st.batch_read.len() {
+            let stage = st.batch_read[start].0;
+            let end = start
+                + st.batch_read[start..]
+                    .iter()
+                    .take_while(|(of, _)| *of == stage)
+                    .count();
+            st.batch_read[start..end].reverse();
+            start = end;
+        }
+        st.queue.extend(st.batch_write.drain(..));
+        st.queue
+            .extend(st.batch_read.drain(..).map(|(_, work)| work));
+    }
+
+    /// Asks the interceptors with external input for it.
+    fn external(&mut self, from_read: bool) {
+        let Some(now) = self.state.last_now else {
+            return;
+        };
+        if self.state.flush_pending {
+            self.state.flush_pending = false;
+            let stages = self.stages.len();
+            self.batch(now, from_read, 0..stages, |stage, cx| {
+                stage.external_input(cx)
+            });
+            return;
+        }
+        if self.routes.external.is_empty() {
+            return;
+        }
+        let external = std::mem::take(&mut self.routes.external);
+        self.batch(
+            now,
+            from_read,
+            external.iter().map(|&s| usize::from(s)),
+            |stage, cx| stage.external_input(cx),
+        );
+        self.routes.external = external;
+    }
+
+    /// After a stream was bound or unbound: what binding made an interceptor queue is taken
+    /// at the next poll, not now. A 0.6 chain asked for it on its next pass, and an
+    /// interceptor relies on that: a stream unbound and bound again before then (a
+    /// renegotiation re-binding it) says no goodbye.
+    fn bound(&mut self) {
+        self.state.flush_pending = true;
+    }
+
+    /// An RTP packet arrived from the network.
+    pub fn read_rtp(&mut self, packet: PacketBox<RtpPacket>) {
+        let now = packet.now;
+        self.enter(Leg::Read, Item::Rtp(packet), now);
+    }
+
+    /// A compound RTCP packet arrived from the network.
+    pub fn read_rtcp(&mut self, packet: PacketBox<RtcpCompound>) {
+        let now = packet.now;
+        self.enter(Leg::Read, Item::Rtcp(packet), now);
+    }
+
+    /// The application sends an RTP packet.
+    pub fn write_rtp(&mut self, packet: PacketBox<RtpPacket>) {
+        let now = packet.now;
+        self.enter(Leg::Write, Item::Rtp(packet), now);
+    }
+
+    /// The application sends a compound RTCP packet.
+    pub fn write_rtcp(&mut self, packet: PacketBox<RtcpCompound>) {
+        let now = packet.now;
+        self.enter(Leg::Write, Item::Rtcp(packet), now);
+    }
+
+    /// Walks `msg` along `leg` at once, as a packet; the chain keeps it (`None`, as the 0.6
+    /// chain answered): what passes every interceptor of the read leg leaves as an event
+    /// ([`poll_event`](Self::poll_event)), what passes the write leg from
+    /// [`poll_control`](Self::poll_control).
+    pub fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
+        let now = msg.now;
+        self.enter(leg, Item::Control(msg), now);
+        None
+    }
+
+    /// The next packet that left toward the application.
+    pub fn poll_read_packet(&mut self) -> Option<ChainOut> {
+        if self.state.read_outs.is_empty() {
+            self.external(true);
+        }
+        self.state.read_outs.pop_front()
+    }
+
+    /// The next packet that left toward the wire.
+    pub fn poll_write_packet(&mut self) -> Option<ChainOut> {
+        if self.state.write_outs.is_empty() {
+            self.external(false);
+        }
+        let packet = self.state.write_outs.pop_front();
+        if self.state.write_outs.is_empty() {
+            self.state.read_made_due = None;
+        }
+        packet
+    }
+
+    /// The next event for the application: a control message that passed every interceptor of
+    /// the read leg, or one an interceptor handed the application directly.
+    pub fn poll_event(&mut self) -> Option<ChainEvent> {
+        if self.state.out.events.is_empty() {
+            self.external(true);
+        }
+        self.state.out.events.pop_front()
+    }
+
+    /// A control message that passed every interceptor of `leg`: on the read leg, the next
+    /// event's ([`poll_event`](Self::poll_event)).
+    pub fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
+        match leg {
+            Leg::Read => self.poll_event().map(ChainEvent::into_control),
+            Leg::Write => {
+                if self.state.write_controls.is_empty() {
+                    self.external(false);
+                }
+                self.state.write_controls.pop_front()
             }
         }
     }
 
-    fn walk_read(&mut self) -> bool {
-        let moved = Self::walk(
-            self.interceptors.iter_mut(),
-            Leg::Read,
-            &mut self.belt,
-            &mut self.spare,
-        );
-        Self::unload(&mut self.belt, &mut self.read_outs, &mut self.read_controls);
-        self.read_fresh = true;
-        moved
+    /// The same as [`poll_event`](Self::poll_event), by its 0.6 name.
+    pub fn poll_chain_event(&mut self) -> Option<ChainEvent> {
+        self.poll_event()
     }
 
-    fn walk_write(&mut self) -> bool {
-        let moved = Self::walk(
-            self.interceptors.iter_mut().rev(),
-            Leg::Write,
-            &mut self.belt,
-            &mut self.spare,
-        );
-        Self::unload(
-            &mut self.belt,
-            &mut self.write_outs,
-            &mut self.write_controls,
-        );
-        self.write_fresh = true;
-        moved
+    /// The time is `now`: every interceptor acts on what is due, and what they emit is walked.
+    pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
+        self.note(now);
+        let stages = self.stages.len();
+        self.batch(now, false, 0..stages, |stage, cx| {
+            stage.handle_timeout(now, cx)
+        });
+        // Every interceptor was called and handed on what it had.
+        self.state.flush_pending = false;
+        Ok(())
     }
 
-    fn drain_read(&mut self) {
-        // A pass that moved nothing made nothing for the write leg either, and is the common
-        // case (every `poll_read` that finds the chain idle); it also leaves the chain idle on
-        // the read leg until something is handed to it.
-        if self.walk_read() {
-            self.called();
-            self.collect_read_writes();
-            self.read_fresh = true;
-        } else {
-            self.read_idle = true;
+    /// The earliest deadline of the interceptors, and at once (the instant it was made) while a
+    /// packet the read leg made waits to be taken from the write leg. What a write put there is
+    /// not counted: a driver takes the write leg's packets after writing.
+    pub fn poll_timeout(&mut self) -> Option<Instant> {
+        let waiting = self.state.read_made_due;
+        self.stages
+            .iter_mut()
+            .filter_map(|stage| stage.poll_timeout())
+            .chain(waiting)
+            .min()
+    }
+
+    /// Closes every interceptor and walks what they hand on (an RTCP BYE). A chain that was
+    /// never handed anything has nothing to say and closes nothing.
+    pub fn close(&mut self) -> Result<(), Error> {
+        if let Some(now) = self.state.last_now {
+            let stages = self.stages.len();
+            self.batch(now, false, 0..stages, |stage, cx| stage.close(cx));
         }
+        Ok(())
     }
 
-    /// What the read leg made for the write leg (a retransmission a NACK asks for, a probe
-    /// cluster's padding, an Early RTCP packet, a PAUSED answer, a setting for the RTCP
-    /// session) goes down the write leg now, into `write_outs`, where
-    /// [`Protocol::poll_timeout`] reports it as due.
-    ///
-    /// A driver reads after it writes (`poll_write`, `poll_event`, `poll_read`, then
-    /// `poll_timeout` and sleep): left in the interceptor that made it, a packet would wait
-    /// for whatever wakes the driver next, since no interceptor's own deadline covers what it
-    /// has queued for `poll_write`.
-    fn collect_read_writes(&mut self) {
-        let moved = Self::walk(
-            self.interceptors.iter_mut().rev(),
-            Leg::Write,
-            &mut self.belt,
-            &mut self.spare,
-        );
-        self.write_fresh = true;
-        if moved {
-            let made = self
-                .belt
-                .iter()
-                .filter_map(|item| match item {
-                    Item::Packet(packet) => Some(packet.now),
-                    Item::Control(_) => None,
-                })
-                .min();
-            if let Some(made) = made {
-                self.read_made_due = Some(self.read_made_due.map_or(made, |due| due.min(made)));
+    /// A local stream this endpoint now sends: bound on every interceptor.
+    pub fn bind_local_stream(&mut self, info: &StreamInfo) {
+        for stage in self.stages.iter_mut() {
+            stage.bind_local_stream(info);
+        }
+        self.bound();
+    }
+
+    /// A local stream this endpoint no longer sends.
+    pub fn unbind_local_stream(&mut self, info: &StreamInfo) {
+        for stage in self.stages.iter_mut() {
+            stage.unbind_local_stream(info);
+        }
+        self.bound();
+    }
+
+    /// A local stream moving to another RTP session: it leaves every interceptor without
+    /// ending.
+    pub fn move_local_stream_out(&mut self, info: &StreamInfo) {
+        for stage in self.stages.iter_mut() {
+            stage.move_local_stream_out(info);
+        }
+        self.bound();
+    }
+
+    /// A remote stream this endpoint now receives.
+    pub fn bind_remote_stream(&mut self, info: &StreamInfo) {
+        for stage in self.stages.iter_mut() {
+            stage.bind_remote_stream(info);
+        }
+        self.bound();
+    }
+
+    /// A remote stream this endpoint no longer receives.
+    pub fn unbind_remote_stream(&mut self, info: &StreamInfo) {
+        for stage in self.stages.iter_mut() {
+            stage.unbind_remote_stream(info);
+        }
+        self.bound();
+    }
+
+    /// A box for an RTP packet to hand in, from the chain's kept boxes.
+    pub fn alloc_rtp(&mut self, now: Instant, rtp: rtp::Packet) -> PacketBox<RtpPacket> {
+        self.state.out.rtp_pool.alloc(RtpPacket::new(now, rtp))
+    }
+
+    /// A box for a compound RTCP packet to hand in, from the chain's kept boxes.
+    pub fn alloc_rtcp(
+        &mut self,
+        now: Instant,
+        packets: Vec<Box<dyn rtcp::Packet>>,
+    ) -> PacketBox<RtcpCompound> {
+        self.state
+            .out
+            .rtcp_pool
+            .alloc(RtcpCompound::new(now, packets))
+    }
+
+    /// Gives a packet's box back to the chain, for the next packet.
+    pub fn recycle(&mut self, packet: ChainOut) {
+        match packet {
+            ChainOut::Rtp(packet) => {
+                let now = packet.now;
+                self.state
+                    .out
+                    .rtp_pool
+                    .recycle(packet, RtpPacket::blank(now));
             }
-            Self::unload(
-                &mut self.belt,
-                &mut self.write_outs,
-                &mut self.write_controls,
-            );
+            ChainOut::Rtcp(packet) => {
+                let now = packet.now;
+                self.state
+                    .out
+                    .rtcp_pool
+                    .recycle(packet, RtcpCompound::blank(now));
+            }
         }
     }
 
-    fn drain_write(&mut self) {
-        if self.walk_write() {
-            self.called();
-            self.write_fresh = true;
-        } else {
-            self.write_idle = true;
-        }
+    /// Whether nothing waits to be taken from the read leg and nothing can appear there
+    /// without a call: every interceptor's output comes from what the chain hands it.
+    fn read_quiet(&self) -> bool {
+        self.state.read_outs.is_empty()
+            && self.state.out.events.is_empty()
+            && self.routes.external.is_empty()
+            && !self.state.flush_pending
+    }
+
+    /// As `read_quiet`, for the write leg.
+    fn write_quiet(&self) -> bool {
+        self.state.write_outs.is_empty()
+            && self.state.write_controls.is_empty()
+            && self.routes.external.is_empty()
+            && !self.state.flush_pending
+    }
+
+    /// The interceptor at `index` (wire-most is 0).
+    pub(crate) fn stage(&self, index: usize) -> &I {
+        &self.stages[index]
+    }
+
+    /// The interceptor at `index` (wire-most is 0).
+    pub(crate) fn stage_mut(&mut self, index: usize) -> &mut I {
+        &mut self.stages[index]
     }
 }
 
-impl Protocol<TaggedPacket, TaggedPacket, ()> for Chain {
+/// The chain's 0.6 interface: a `TaggedPacket` handed in is boxed and walked at once; one
+/// handed out is unboxed.
+impl<I: Interceptor> sansio::Protocol<TaggedPacket, TaggedPacket, ()> for Chain<I> {
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;
     type Eout = ();
@@ -337,595 +750,248 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Chain {
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.called();
-        self.belt.push_back(Item::Packet(msg));
-        self.walk_read();
-        self.collect_read_writes();
+        let now = msg.now;
+        let item = self.state.out.boxed(msg);
+        self.enter(Leg::Read, item, now);
         Ok(())
     }
 
-    /// Walks with an **empty belt** when nothing is pending, because a jitter buffer may have
-    /// released a packet on `handle_timeout` with no inbound packet since to carry it forward.
-    /// A chain whose interceptors are all [`Interceptor::idle_until_called`] does not walk
-    /// again while nothing was handed to it since a walk that found nothing.
     fn poll_read(&mut self) -> Option<Self::Rout> {
-        if self.read_outs.is_empty() && !(self.skips_idle_passes && self.read_idle) {
-            self.drain_read();
-        }
-        self.read_outs.pop_front()
+        let packet = self.poll_read_packet()?;
+        Some(self.state.out.unbox(packet))
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.called();
-        self.belt.push_back(Item::Packet(msg));
-        self.walk_write();
+        let now = msg.now;
+        let item = self.state.out.boxed(msg);
+        self.enter(Leg::Write, item, now);
         Ok(())
     }
 
-    /// Same reason as [`poll_read`](Self::poll_read): the pacer releases on a timeout, and
-    /// generated RTCP appears with no outbound packet to ride along with.
     fn poll_write(&mut self) -> Option<Self::Wout> {
-        if self.write_outs.is_empty() && !(self.skips_idle_passes && self.write_idle) {
-            self.drain_write();
-        }
-        let packet = self.write_outs.pop_front();
-        if self.write_outs.is_empty() {
-            self.read_made_due = None;
-        }
-        packet
+        let packet = self.poll_write_packet()?;
+        Some(self.state.out.unbox(packet))
     }
 
     fn handle_timeout(&mut self, now: Self::Time) -> Result<(), Self::Error> {
-        self.called();
-        for interceptor in self.interceptors.iter_mut() {
-            interceptor.handle_timeout(now)?;
-        }
-        Ok(())
+        Chain::handle_timeout(self, now)
     }
 
-    /// The earliest deadline of the interceptors, and at once (the instant it was made) while
-    /// a packet the read leg made waits in `write_outs` for `poll_write`. What `handle_write`
-    /// put there is not counted: a driver calls `poll_write` after writing.
     fn poll_timeout(&mut self) -> Option<Self::Time> {
-        let waiting = self.read_made_due;
-        self.interceptors
-            .iter_mut()
-            .filter_map(|interceptor| interceptor.poll_timeout())
-            .chain(waiting)
-            .min()
+        Chain::poll_timeout(self)
     }
 
     fn close(&mut self) -> Result<(), Self::Error> {
-        self.called();
-        for interceptor in self.interceptors.iter_mut() {
-            interceptor.close()?;
-        }
-        Ok(())
+        Chain::close(self)
     }
 }
 
-/// A chain is itself an interceptor: it implements the same `Protocol`, and binding a stream
-/// on it binds that stream on every interceptor inside it.
-impl Interceptor for Chain {
-    /// A local stream this endpoint is now sending.
+impl<I: Interceptor> LegacyInterceptor for Chain<I> {
     fn bind_local_stream(&mut self, info: &StreamInfo) {
-        self.called();
-        for interceptor in self.interceptors.iter_mut() {
-            interceptor.bind_local_stream(info);
-        }
+        Chain::bind_local_stream(self, info)
     }
-
-    /// A local stream this endpoint has stopped sending.
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
-        self.called();
-        for interceptor in self.interceptors.iter_mut() {
-            interceptor.unbind_local_stream(info);
-        }
+        Chain::unbind_local_stream(self, info)
     }
-
-    /// A local stream moving to another RTP session: it leaves every interceptor in the chain
-    /// without ending.
     fn move_local_stream_out(&mut self, info: &StreamInfo) {
-        self.called();
-        for interceptor in self.interceptors.iter_mut() {
-            interceptor.move_local_stream_out(info);
-        }
+        Chain::move_local_stream_out(self, info)
     }
-
-    /// A remote stream this endpoint is now receiving.
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
-        self.called();
-        for interceptor in self.interceptors.iter_mut() {
-            interceptor.bind_remote_stream(info);
-        }
+        Chain::bind_remote_stream(self, info)
     }
-
-    /// A remote stream this endpoint has stopped receiving.
     fn unbind_remote_stream(&mut self, info: &StreamInfo) {
-        self.called();
-        for interceptor in self.interceptors.iter_mut() {
-            interceptor.unbind_remote_stream(info);
-        }
+        Chain::unbind_remote_stream(self, info)
     }
-
-    /// Walks `msg` along `leg` at once, as `handle_read` / `handle_write` do a packet; the
-    /// chain keeps it (`None`): what passes every interceptor leaves from
-    /// [`poll_control`](Interceptor::poll_control) and, on the read leg,
-    /// [`poll_chain_event`](Interceptor::poll_chain_event).
     fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
-        self.called();
-        self.belt.push_back(Item::Control(msg));
-        match leg {
-            Leg::Read => {
-                self.walk_read();
-                self.collect_read_writes();
-            }
-            Leg::Write => {
-                self.walk_write();
-            }
-        }
-        None
+        Chain::handle_control(self, leg, msg)
     }
-
-    /// A control message that passed every interceptor of `leg`; with none queued, walks the
-    /// leg first as `poll_read` / `poll_write` do (what an interceptor made on a timeout),
-    /// unless the leg was walked with nothing handed to the chain since: a driver that reads
-    /// the events after `poll_read` returned `None` takes what that walk left.
     fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
-        match leg {
-            Leg::Read => {
-                if self.read_controls.is_empty()
-                    && !self.read_fresh
-                    && !(self.skips_idle_passes && self.read_idle)
-                {
-                    self.drain_read();
-                }
-                self.read_controls.pop_front()
-            }
-            Leg::Write => {
-                if self.write_controls.is_empty()
-                    && !self.write_fresh
-                    && !(self.skips_idle_passes && self.write_idle)
-                {
-                    self.drain_write();
-                }
-                self.write_controls.pop_front()
-            }
+        Chain::poll_control(self, leg)
+    }
+    fn poll_chain_event(&mut self) -> Option<ChainEvent> {
+        Chain::poll_event(self)
+    }
+    /// Whether no interceptor in it has external input.
+    fn idle_until_called(&self) -> bool {
+        self.routes.external.is_empty()
+    }
+    fn read_quiescent(&self) -> bool {
+        self.read_quiet()
+    }
+    fn write_quiescent(&self) -> bool {
+        self.write_quiet()
+    }
+}
+
+/// One interceptor driven alone, through the 0.6 interface: a chain of one, which hands what
+/// the interceptor lets through or emits out of its ends. For tests written against 0.6 that
+/// drive one interceptor by hand (`handle_write`, then `poll_write`), and for a 0.7 interceptor
+/// that has to sit where a 0.6 one is expected (inside a `PerRtpSession`, or as the `#[next]`
+/// of a derived interceptor). It dereferences to the interceptor.
+///
+/// A control message handed in comes out of the end of its leg like a packet: read it with
+/// [`poll_control`](Self::poll_control) (or [`poll_chain_event`](Self::poll_chain_event) on the
+/// read leg); [`handle_control`](Self::handle_control) returns `None`.
+pub struct Solo<I: Interceptor> {
+    chain: Chain<I>,
+}
+
+impl<I: Interceptor> Solo<I> {
+    /// Drives `interceptor` alone.
+    pub fn new(interceptor: I) -> Self {
+        Self {
+            chain: Chain::new(vec![interceptor]),
         }
     }
 
+    /// The interceptor, taking ownership.
+    pub fn into_inner(self) -> I {
+        self.chain
+            .stages
+            .into_iter()
+            .next()
+            .expect("a Solo holds one interceptor")
+    }
+
+    /// The chain of one it is driven in.
+    pub fn chain(&mut self) -> &mut Chain<I> {
+        &mut self.chain
+    }
+
+    /// See [`Chain::handle_control`].
+    pub fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
+        self.chain.handle_control(leg, msg)
+    }
+
+    /// See [`Chain::poll_control`].
+    pub fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
+        self.chain.poll_control(leg)
+    }
+
+    /// See [`Chain::poll_event`].
+    pub fn poll_chain_event(&mut self) -> Option<ChainEvent> {
+        self.chain.poll_event()
+    }
+
+    /// See [`Chain::handle_timeout`].
+    pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
+        self.chain.handle_timeout(now)
+    }
+
+    /// See [`Chain::poll_timeout`].
+    pub fn poll_timeout(&mut self) -> Option<Instant> {
+        self.chain.poll_timeout()
+    }
+
+    /// See [`Chain::close`].
+    pub fn close(&mut self) -> Result<(), Error> {
+        self.chain.close()
+    }
+
+    /// See [`Chain::bind_local_stream`].
+    pub fn bind_local_stream(&mut self, info: &StreamInfo) {
+        self.chain.bind_local_stream(info)
+    }
+
+    /// See [`Chain::unbind_local_stream`].
+    pub fn unbind_local_stream(&mut self, info: &StreamInfo) {
+        self.chain.unbind_local_stream(info)
+    }
+
+    /// See [`Chain::move_local_stream_out`].
+    pub fn move_local_stream_out(&mut self, info: &StreamInfo) {
+        self.chain.move_local_stream_out(info)
+    }
+
+    /// See [`Chain::bind_remote_stream`].
+    pub fn bind_remote_stream(&mut self, info: &StreamInfo) {
+        self.chain.bind_remote_stream(info)
+    }
+
+    /// See [`Chain::unbind_remote_stream`].
+    pub fn unbind_remote_stream(&mut self, info: &StreamInfo) {
+        self.chain.unbind_remote_stream(info)
+    }
+}
+
+impl<I: Interceptor> std::ops::Deref for Solo<I> {
+    type Target = I;
+    fn deref(&self) -> &I {
+        self.chain.stage(0)
+    }
+}
+
+impl<I: Interceptor> std::ops::DerefMut for Solo<I> {
+    fn deref_mut(&mut self) -> &mut I {
+        self.chain.stage_mut(0)
+    }
+}
+
+impl<I: Interceptor> sansio::Protocol<TaggedPacket, TaggedPacket, ()> for Solo<I> {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = Error;
+    type Time = Instant;
+
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        self.chain.handle_read(msg)
+    }
+    fn poll_read(&mut self) -> Option<Self::Rout> {
+        self.chain.poll_read()
+    }
+    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        self.chain.handle_write(msg)
+    }
+    fn poll_write(&mut self) -> Option<Self::Wout> {
+        self.chain.poll_write()
+    }
+    fn handle_timeout(&mut self, now: Self::Time) -> Result<(), Self::Error> {
+        self.chain.handle_timeout(now)
+    }
+    fn poll_timeout(&mut self) -> Option<Self::Time> {
+        self.chain.poll_timeout()
+    }
+    fn close(&mut self) -> Result<(), Self::Error> {
+        self.chain.close()
+    }
+}
+
+impl<I: Interceptor> LegacyInterceptor for Solo<I> {
+    fn bind_local_stream(&mut self, info: &StreamInfo) {
+        self.chain.bind_local_stream(info)
+    }
+    fn unbind_local_stream(&mut self, info: &StreamInfo) {
+        self.chain.unbind_local_stream(info)
+    }
+    fn move_local_stream_out(&mut self, info: &StreamInfo) {
+        self.chain.move_local_stream_out(info)
+    }
+    fn bind_remote_stream(&mut self, info: &StreamInfo) {
+        self.chain.bind_remote_stream(info)
+    }
+    fn unbind_remote_stream(&mut self, info: &StreamInfo) {
+        self.chain.unbind_remote_stream(info)
+    }
+    fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
+        self.chain.handle_control(leg, msg)
+    }
+    fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
+        self.chain.poll_control(leg)
+    }
     fn poll_chain_event(&mut self) -> Option<ChainEvent> {
-        self.poll_control(Leg::Read).map(ChainEvent::Control)
+        self.chain.poll_event()
     }
-
-    /// Whether every interceptor in it is.
     fn idle_until_called(&self) -> bool {
-        self.skips_idle_passes
+        self.chain.routes.external.is_empty()
     }
-
-    /// Nothing queued, and a read pass found nothing with nothing handed in since: the pass a
-    /// `poll_read` would make is skipped ([`Protocol::poll_read`]).
     fn read_quiescent(&self) -> bool {
-        self.read_outs.is_empty()
-            && self.read_controls.is_empty()
-            && self.skips_idle_passes
-            && self.read_idle
+        self.chain.read_quiet()
     }
-
-    /// As [`Interceptor::read_quiescent`], for `poll_write` (which, with nothing queued,
-    /// has nothing made by the read leg waiting either).
     fn write_quiescent(&self) -> bool {
-        self.write_outs.is_empty()
-            && self.write_controls.is_empty()
-            && self.skips_idle_passes
-            && self.write_idle
+        self.chain.write_quiet()
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{AttributedPacket, Packet};
-    use shared::TransportContext;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// Passes packets through, queues one of its own on each timeout, and counts its polls.
-    struct Counting {
-        idle_until_called: bool,
-        polls: Arc<AtomicUsize>,
-        reads: VecDeque<TaggedPacket>,
-        writes: VecDeque<TaggedPacket>,
-    }
-
-    impl Protocol<TaggedPacket, TaggedPacket, ()> for Counting {
-        type Rout = TaggedPacket;
-        type Wout = TaggedPacket;
-        type Eout = ();
-        type Error = Error;
-        type Time = Instant;
-
-        fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Error> {
-            self.reads.push_back(msg);
-            Ok(())
-        }
-        fn poll_read(&mut self) -> Option<TaggedPacket> {
-            self.polls.fetch_add(1, Ordering::Relaxed);
-            self.reads.pop_front()
-        }
-        fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Error> {
-            self.writes.push_back(msg);
-            Ok(())
-        }
-        fn poll_write(&mut self) -> Option<TaggedPacket> {
-            self.polls.fetch_add(1, Ordering::Relaxed);
-            self.writes.pop_front()
-        }
-        fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
-            self.writes.push_back(packet(now));
-            Ok(())
-        }
-    }
-
-    impl Interceptor for Counting {
-        fn bind_local_stream(&mut self, _: &StreamInfo) {}
-        fn unbind_local_stream(&mut self, _: &StreamInfo) {}
-        fn bind_remote_stream(&mut self, _: &StreamInfo) {}
-        fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
-        fn idle_until_called(&self) -> bool {
-            self.idle_until_called
-        }
-    }
-
-    fn packet(now: Instant) -> TaggedPacket {
-        TaggedPacket {
-            now,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])),
-        }
-    }
-
-    fn chain(idle: [bool; 3]) -> (Chain, Arc<AtomicUsize>) {
-        let polls = Arc::new(AtomicUsize::new(0));
-        let interceptors = idle
-            .into_iter()
-            .map(|idle_until_called| {
-                Box::new(Counting {
-                    idle_until_called,
-                    polls: polls.clone(),
-                    reads: VecDeque::new(),
-                    writes: VecDeque::new(),
-                }) as Box<dyn Interceptor>
-            })
-            .collect();
-        (Chain::new(interceptors), polls)
-    }
-
-    #[test]
-    fn an_idle_chain_is_not_walked_again_until_it_is_handed_something() {
-        let (mut chain, polls) = chain([true; 3]);
-        assert!(chain.idle_until_called());
-        let now = Instant::now();
-        assert!(chain.poll_write().is_none());
-        assert!(chain.poll_read().is_none());
-        let walked = polls.load(Ordering::Relaxed);
-        assert!(walked > 0, "the first passes walk");
-        for _ in 0..5 {
-            assert!(chain.poll_write().is_none());
-            assert!(chain.poll_read().is_none());
-        }
-        assert_eq!(
-            polls.load(Ordering::Relaxed),
-            walked,
-            "idle: no more passes"
-        );
-
-        // What a timeout queues is found by the next pass, as before.
-        chain.handle_timeout(now).unwrap();
-        let written = std::iter::from_fn(|| chain.poll_write()).count();
-        assert_eq!(written, 3, "one packet from each interceptor");
-        assert!(polls.load(Ordering::Relaxed) > walked);
-
-        // A packet handed in goes through as it did.
-        chain.handle_read(packet(now)).unwrap();
-        assert!(chain.poll_read().is_some());
-        assert!(chain.poll_read().is_none());
-        let walked = polls.load(Ordering::Relaxed);
-        assert!(chain.poll_read().is_none());
-        assert_eq!(polls.load(Ordering::Relaxed), walked);
-    }
-
-    /// What a stage of the order tests saw, by its name: `p<n>` a packet whose `now` is the
-    /// epoch plus `n` ms, `c<n>` a control message with `Mark(n)`.
-    type Seen = Arc<std::sync::Mutex<Vec<String>>>;
-
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    struct Mark(u64);
-
-    /// Queues what it is handed (packets and control messages in one queue) and hands it on
-    /// in that order; logs what it is handed; on a timeout, as `source`, queues `p1`, `c2`,
-    /// `p3`; keeps
-    /// control messages marked `keep`.
-    struct Fifo {
-        name: &'static str,
-        epoch: Instant,
-        seen: Seen,
-        keep: Option<u64>,
-        reads: crate::control::Outbox,
-        writes: crate::control::Outbox,
-        /// A control message for the write leg, made while reading.
-        write_control_on_read: bool,
-    }
-
-    impl Fifo {
-        fn new(name: &'static str, epoch: Instant, seen: &Seen) -> Self {
-            Self {
-                name,
-                epoch,
-                seen: seen.clone(),
-                keep: None,
-                reads: Default::default(),
-                writes: Default::default(),
-                write_control_on_read: false,
-            }
-        }
-
-        fn log_packet(&self, packet: &TaggedPacket) {
-            let n = packet.now.duration_since(self.epoch).as_millis();
-            self.seen
-                .lock()
-                .unwrap()
-                .push(format!("{}:p{n}", self.name));
-        }
-    }
-
-    impl Protocol<TaggedPacket, TaggedPacket, ()> for Fifo {
-        type Rout = TaggedPacket;
-        type Wout = TaggedPacket;
-        type Eout = ();
-        type Error = Error;
-        type Time = Instant;
-
-        fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Error> {
-            self.log_packet(&msg);
-            if self.write_control_on_read {
-                self.writes
-                    .push_control(ControlMsg::custom(msg.now, Mark(99)));
-            }
-            self.reads.push_back(msg);
-            Ok(())
-        }
-        fn poll_read(&mut self) -> Option<TaggedPacket> {
-            self.reads.pop_front()
-        }
-        fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Error> {
-            self.log_packet(&msg);
-            self.writes.push_back(msg);
-            Ok(())
-        }
-        fn poll_write(&mut self) -> Option<TaggedPacket> {
-            self.writes.pop_front()
-        }
-        fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
-            if self.name != "source" {
-                return Ok(());
-            }
-            let at = |ms| self.epoch + std::time::Duration::from_millis(ms);
-            self.reads.push_back(packet(at(1)));
-            self.reads.push_control(ControlMsg::custom(now, Mark(2)));
-            self.reads.push_back(packet(at(3)));
-            Ok(())
-        }
-    }
-
-    impl Interceptor for Fifo {
-        fn bind_local_stream(&mut self, _: &StreamInfo) {}
-        fn unbind_local_stream(&mut self, _: &StreamInfo) {}
-        fn bind_remote_stream(&mut self, _: &StreamInfo) {}
-        fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
-        fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
-            let mark = msg.get::<Mark>().map_or(0, |mark| mark.0);
-            self.seen
-                .lock()
-                .unwrap()
-                .push(format!("{}:c{mark}", self.name));
-            if self.keep == Some(mark) {
-                return None;
-            }
-            match leg {
-                Leg::Read => self.reads.push_control(msg),
-                Leg::Write => self.writes.push_control(msg),
-            }
-            None
-        }
-        fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
-            match leg {
-                Leg::Read => self.reads.pop_control(),
-                Leg::Write => self.writes.pop_control(),
-            }
-        }
-        fn idle_until_called(&self) -> bool {
-            true
-        }
-    }
-
-    /// A stage that leaves the control lane to its defaults: it hands every message on and
-    /// makes none.
-    struct Silent {
-        reads: VecDeque<TaggedPacket>,
-        writes: VecDeque<TaggedPacket>,
-    }
-
-    impl Protocol<TaggedPacket, TaggedPacket, ()> for Silent {
-        type Rout = TaggedPacket;
-        type Wout = TaggedPacket;
-        type Eout = ();
-        type Error = Error;
-        type Time = Instant;
-        fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Error> {
-            self.reads.push_back(msg);
-            Ok(())
-        }
-        fn poll_read(&mut self) -> Option<TaggedPacket> {
-            self.reads.pop_front()
-        }
-        fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Error> {
-            self.writes.push_back(msg);
-            Ok(())
-        }
-        fn poll_write(&mut self) -> Option<TaggedPacket> {
-            self.writes.pop_front()
-        }
-    }
-
-    impl Interceptor for Silent {
-        fn bind_local_stream(&mut self, _: &StreamInfo) {}
-        fn unbind_local_stream(&mut self, _: &StreamInfo) {}
-        fn bind_remote_stream(&mut self, _: &StreamInfo) {}
-        fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
-    }
-
-    fn silent() -> Box<dyn Interceptor> {
-        Box::new(Silent {
-            reads: VecDeque::new(),
-            writes: VecDeque::new(),
-        })
-    }
-
-    /// A control message keeps its place among the packets through every stage: one that
-    /// queues both in one queue, one that leaves the lane to its defaults (and so hands a
-    /// message on as soon as it has handed on what it had ready), and the chain's end.
-    #[test]
-    fn a_control_message_keeps_its_place_among_the_packets() {
-        let epoch = Instant::now();
-        let seen: Seen = Arc::default();
-        let mut chain = Chain::new(vec![
-            Box::new(Fifo::new("source", epoch, &seen)),
-            silent(),
-            Box::new(Fifo::new("reader", epoch, &seen)),
-        ]);
-        chain.handle_timeout(epoch).unwrap();
-        let packets: Vec<u128> = std::iter::from_fn(|| chain.poll_read())
-            .map(|packet| packet.now.duration_since(epoch).as_millis())
-            .collect();
-        assert_eq!(packets, [1, 3]);
-        assert_eq!(
-            *seen.lock().unwrap(),
-            ["reader:p1", "reader:c2", "reader:p3"],
-            "the reader is handed them in the order the source made them"
-        );
-        let event = chain
-            .poll_chain_event()
-            .expect("the control message leaves");
-        assert_eq!(event.control().get::<Mark>(), Some(&Mark(2)));
-        assert!(chain.poll_chain_event().is_none());
-    }
-
-    /// A control message handed to the chain passes every stage of its leg, in the leg's
-    /// order, and leaves at the leg's end: the read leg's as an event for the application,
-    /// the write leg's from `poll_control`. A stage that keeps one ends it there.
-    #[test]
-    fn a_control_message_handed_in_passes_every_stage_of_its_leg() {
-        let epoch = Instant::now();
-        let seen: Seen = Arc::default();
-        let mut wire = Fifo::new("wire", epoch, &seen);
-        wire.keep = Some(7);
-        let mut chain = Chain::new(vec![
-            Box::new(wire),
-            silent(),
-            Box::new(Fifo::new("app", epoch, &seen)),
-        ]);
-        assert!(
-            chain
-                .handle_control(Leg::Read, ControlMsg::custom(epoch, Mark(1)))
-                .is_none(),
-            "the chain takes it"
-        );
-        assert!(
-            chain
-                .handle_control(Leg::Write, ControlMsg::custom(epoch, Mark(2)))
-                .is_none()
-        );
-        assert!(
-            chain
-                .handle_control(Leg::Write, ControlMsg::custom(epoch, Mark(7)))
-                .is_none()
-        );
-        assert_eq!(
-            *seen.lock().unwrap(),
-            [
-                "wire:c1", "app:c1", "app:c2", "wire:c2", "app:c7", "wire:c7"
-            ]
-        );
-        let event = chain.poll_chain_event().expect("read leg: an event");
-        assert_eq!(event.control().get::<Mark>(), Some(&Mark(1)));
-        assert!(chain.poll_chain_event().is_none());
-        let written = chain.poll_control(Leg::Write).expect("write leg: out");
-        assert_eq!(written.get::<Mark>(), Some(&Mark(2)));
-        assert!(
-            chain.poll_control(Leg::Write).is_none(),
-            "the wire-most stage kept the other"
-        );
-        assert!(chain.poll_read().is_none() && chain.poll_write().is_none());
-    }
-
-    /// A control message a stage makes for the write leg while it reads goes down the write
-    /// leg at once, through the stages wire-ward of it, as a packet it makes for the write
-    /// leg does.
-    #[test]
-    fn a_control_message_made_for_the_write_leg_while_reading_goes_down_it() {
-        let epoch = Instant::now();
-        let seen: Seen = Arc::default();
-        let mut maker = Fifo::new("maker", epoch, &seen);
-        maker.write_control_on_read = true;
-        let mut chain = Chain::new(vec![
-            Box::new(Fifo::new("wire", epoch, &seen)),
-            Box::new(maker),
-            Box::new(Fifo::new("app", epoch, &seen)),
-        ]);
-        chain.handle_read(packet(epoch)).unwrap();
-        assert_eq!(
-            *seen.lock().unwrap(),
-            ["wire:p0", "maker:p0", "app:p0", "wire:c99"],
-            "the stage application-ward of the maker does not see it"
-        );
-        assert!(chain.poll_read().is_some());
-        assert_eq!(
-            chain
-                .poll_control(Leg::Write)
-                .and_then(|msg| msg.get::<Mark>().copied()),
-            Some(Mark(99))
-        );
-    }
-
-    /// A chain inside a chain passes control messages on as a stage does: what leaves its
-    /// end goes on through the stages beyond it.
-    #[test]
-    fn a_chain_inside_a_chain_hands_control_messages_on() {
-        let epoch = Instant::now();
-        let seen: Seen = Arc::default();
-        let inner = Chain::new(vec![Box::new(Fifo::new("inner", epoch, &seen))]);
-        let mut chain = Chain::new(vec![
-            Box::new(inner),
-            Box::new(Fifo::new("outer", epoch, &seen)),
-        ]);
-        chain.handle_control(Leg::Read, ControlMsg::custom(epoch, Mark(5)));
-        chain.handle_control(Leg::Write, ControlMsg::custom(epoch, Mark(6)));
-        assert_eq!(
-            *seen.lock().unwrap(),
-            ["inner:c5", "outer:c5", "outer:c6", "inner:c6"]
-        );
-        assert!(chain.poll_chain_event().is_some());
-        assert!(chain.poll_control(Leg::Write).is_some());
-    }
-
-    #[test]
-    fn a_chain_with_an_interceptor_that_is_not_idle_until_called_walks_every_time() {
-        let (mut chain, polls) = chain([true, false, true]);
-        assert!(!chain.idle_until_called());
-        assert!(chain.poll_write().is_none());
-        let walked = polls.load(Ordering::Relaxed);
-        assert!(chain.poll_write().is_none());
-        assert!(polls.load(Ordering::Relaxed) > walked);
-    }
-}
+mod chain_tests;

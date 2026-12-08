@@ -2,9 +2,9 @@
 
 use super::recorder::Recorder;
 use super::{flow_ssrcs, stream_supports_twcc};
-use crate::Interceptor;
 use crate::cc::feedback::{CongestionFeedbackFormat, negotiated_congestion_feedback};
 use crate::cc::feedback_cadence::{CongestionFeedbackCadence, FeedbackCadence};
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use crate::{AttributedPacket, Packet, TaggedPacket};
 use sansio::Protocol;

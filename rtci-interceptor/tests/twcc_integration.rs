@@ -7,9 +7,10 @@
 //! - Properly tracks stream binding/unbinding
 
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, Packet, RTCPFeedback, RTPHeaderExtension, Registry, Slot,
-    StreamInfo, TaggedPacket, TwccReceiverBuilder, TwccSenderBuilder,
+    AttributedPacket, Packet, RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo,
+    TaggedPacket, TwccReceiverBuilder, TwccSenderBuilder,
 };
+
 use sansio::Protocol;
 use shared::TransportContext;
 use shared::marshal::{Marshal, Unmarshal};

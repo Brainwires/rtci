@@ -7,10 +7,11 @@
 //! requirement 10).
 
 use bytes::Bytes;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
     AttributedPacket, BandwidthEstimator, CongestionControlBuilder, CongestionControlHandle, Gcc,
-    Interceptor, Leg, Packet, PacketReport, RTCPFeedback, RTPHeaderExtension, Registry, Slot,
-    StreamInfo, TaggedPacket, TargetBitrateChanged, TwccSenderBuilder,
+    Leg, Packet, PacketReport, RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo,
+    TaggedPacket, TargetBitrateChanged, TwccSenderBuilder,
 };
 use rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
 use rtcp::raw_packet::RawPacket;

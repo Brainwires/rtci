@@ -4,9 +4,10 @@
 
 mod rtcp_session_common;
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    Interceptor, Packet, Retransmitted, RtcpBandwidth, RtcpProfile, RtcpSessionControl,
-    RtcpSessionEvent, StreamInfo,
+    Packet, Retransmitted, RtcpBandwidth, RtcpProfile, RtcpSessionControl, RtcpSessionEvent,
+    StreamInfo,
 };
 use rtcp::extended_report::{DLRRReportBlock, ExtendedReport, ReceiverReferenceTimeReportBlock};
 use rtcp::goodbye::Goodbye;

@@ -18,10 +18,10 @@
 //! Browser cell: "ULPFEC in RED to the browser" in `scripts/test-env/interop/scenarios.spec.mjs`.
 
 use bytes::Bytes;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, Packet, RTCPFeedback, RTPHeaderExtension, RedPlacement,
-    Registry, Slot, StreamInfo, TaggedPacket, TwccSenderBuilder, UlpfecReceiveBuilder,
-    UlpfecSendBuilder,
+    AttributedPacket, Packet, RTCPFeedback, RTPHeaderExtension, RedPlacement, Registry, Slot,
+    StreamInfo, TaggedPacket, TwccSenderBuilder, UlpfecReceiveBuilder, UlpfecSendBuilder,
 };
 use sansio::Protocol;
 use shared::TransportContext;

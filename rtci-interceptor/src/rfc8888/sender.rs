@@ -1,8 +1,8 @@
 //! Emits RFC 8888 congestion control feedback for the streams being received.
 
 use super::recorder::CcFeedbackRecorder;
-use crate::Interceptor;
 use crate::cc::feedback_cadence::{CongestionFeedbackCadence, FeedbackCadence};
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use crate::twcc::flow_ssrcs;
 use crate::{AttributedPacket, Packet, TaggedPacket};
