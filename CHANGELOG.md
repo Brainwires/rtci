@@ -11,7 +11,8 @@ the released sections below stay byte for byte what their tags have
 definitions at the end of the file belong to the upstream entries under "Upstream changes
 merged"; the first definition of a label is the one that counts. -->
 
-[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.12...HEAD
+[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.13...HEAD
+[0.6.13]: https://github.com/Brainwires/rtci/compare/v0.6.12...v0.6.13
 [0.6.12]: https://github.com/Brainwires/rtci/compare/v0.6.11...v0.6.12
 [0.6.11]: https://github.com/Brainwires/rtci/compare/v0.6.10...v0.6.11
 [0.6.10]: https://github.com/Brainwires/rtci/compare/v0.6.9...v0.6.10
@@ -130,6 +131,31 @@ travel a control lane of their own instead of empty RTCP "carrier" packets. Migr
   and `TransportContext` (68) to their limits at compile time; `benchmarks/compare/profile.sh
   --heap` and the `bench-profile` workflow's `media_heap` input list where each media packet's
   allocations are made (heaptrack, calls per packet sent).
+
+### Performance
+
+- **Fewer allocations per packet: typed packet metadata** (#123, 0.7 phase 1). The session tag
+  every packet carries through a per-session wrapper was an `Arc` in a `Vec` (one or two
+  allocations per packet, each end), and every clone of an annotated packet (the FEC wire-image
+  tap's) cloned the `Vec`; the tag is now a field of `PacketMeta`, and the flags and the
+  retransmission, probe and transport-wide numbers are fields too. Counted, not measured: about 1
+  allocation fewer per media packet at each end (2 at a receiver on a connection with several
+  transports, where the peer connection tags each read), plus 1 per clone of an annotated
+  packet; a target announcement (`TargetBitrateChanged`, a few a second) takes 1 more. To be
+  measured by `tests/alloc_budget.rs`. `TaggedPacket` grows from 224 to 248 bytes.
+  Performance: packet-meta
+
+### Fixed
+
+- `rtci-interceptor`: a stream moving to another RTP session (`move_local_stream_out`) reached
+  an interceptor inside a `PerRtpSession` as a plain unbind, so RTCP-sending interceptors said
+  goodbye (RTCP BYE) for a stream that had not ended. `PerRtpSession` now passes the move on to
+  the instance of the session the stream is bound in, which it then forgets.
+
+## [0.6.13] - 2026-12-08
+
+### Added
+
 - `Interceptor::read_quiescent` and `Interceptor::write_quiescent` (`rtci-interceptor`):
   provided methods, `false` by default, by which an interceptor (the chain, from the idle state
   it keeps) says that a poll now would find nothing; the peer connection leaves such a poll out.
@@ -177,17 +203,6 @@ travel a control lane of their own instead of empty RTCP "carrier" packets. Migr
   Performance: pc-pipeline-passes-when-due, pc-poll-allocations
 
 ### Performance
-
-- **Fewer allocations per packet: typed packet metadata** (#123, 0.7 phase 1). The session tag
-  every packet carries through a per-session wrapper was an `Arc` in a `Vec` (one or two
-  allocations per packet, each end), and every clone of an annotated packet (the FEC wire-image
-  tap's) cloned the `Vec`; the tag is now a field of `PacketMeta`, and the flags and the
-  retransmission, probe and transport-wide numbers are fields too. Counted, not measured: about 1
-  allocation fewer per media packet at each end (2 at a receiver on a connection with several
-  transports, where the peer connection tags each read), plus 1 per clone of an annotated
-  packet; a target announcement (`TargetBitrateChanged`, a few a second) takes 1 more. To be
-  measured by `tests/alloc_budget.rs`. `TaggedPacket` grows from 224 to 248 bytes.
-  Performance: packet-meta
 
 - **rtci-stream-driver: work the connection wants done now is done now** (#121).
   When the connection asked to be called back at once (a connectivity check after a candidate
@@ -241,10 +256,9 @@ travel a control lane of their own instead of empty RTCP "carrier" packets. Migr
 ### Fixed
 
 - `rtci-interceptor`: a stream moving to another RTP session (`move_local_stream_out`) reached
-  an interceptor held in a `Box`, behind a `&mut`, inside a `Chain` or inside a `PerRtpSession`
-  as a plain unbind, so RTCP-sending interceptors said goodbye (RTCP BYE) for a stream that had
-  not ended. All four now pass the move on (`PerRtpSession` to the instance of the session the
-  stream is bound in, which it then forgets).
+  an interceptor held in a `Box`, behind a `&mut` or inside a `Chain` as a plain unbind, so
+  RTCP-sending interceptors said goodbye (RTCP BYE) for a stream that had not ended. All three
+  now pass the move on.
 
 ## [0.6.12] - 2026-12-08
 
