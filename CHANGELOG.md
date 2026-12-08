@@ -125,6 +125,10 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Documentation
 
+- Post-quantum with browsers (#106), measured: in the 0.6.11 release gate's interop run Chromium
+  156 and Firefox 157 negotiate DTLS 1.3 with X25519MLKEM768 with rtci in both DTLS roles, and
+  WebKit 27.2 DTLS 1.3 with a classical group (secp256r1 or x25519). `docs/interop.md` gives the
+  table and the README's limitations and feature list say so.
 - README, for newcomers: badges; an install block that works (clone and run, or the
   dependencies for a crate of your own: `rtci`, `rtci-stream-driver`, `tokio` with `macros` and
   `rt`, `base64`); the quick start as numbered steps with the output to expect, what to do when

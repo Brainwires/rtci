@@ -213,27 +213,28 @@ From the round's `DTLS and SRTP: *`, `DTLS 1.3: *` and `RTCP: *` cells (both sid
 ## Browsers: DTLS version and key exchange group
 
 What the browser cells of the test environment (`scripts/test-env/interop/webrtc.spec.mjs`,
-Playwright 1.64.1 on Linux) negotiate with rtci in its default configuration. The version and
-suites are from that 0.6.10 release gate run (each browser's own transport stats and rtci's); the key
-exchange group is rtci's `RTCStatsReport::tls_group`, which the browsers' stats do not report.
+Playwright 1.64.1 on Linux) negotiate with rtci in its default configuration, from the 0.6.11
+release gate run (test-env run 47959465410). The version and suites are each browser's own
+transport stats and rtci's; the key exchange group is rtci's `RTCStatsReport::tls_group`, which
+the browsers' stats do not report.
 
-| | Chromium 156.0.8078.4 | Firefox 157.0 | WebKit 27.2 (Linux) |
+| | Chromium 156.0.8078.80 | Firefox 157.0 | WebKit 27.2 (Linux) |
 |---|---|---|---|
 | DTLS version | 1.3 (`FEFC`) | 1.3 (`FEFC`) | 1.3 (`FEFC`) |
 | DTLS suite | TLS_AES_128_GCM_SHA256 | TLS_AES_128_GCM_SHA256 | TLS_AES_128_GCM_SHA256 |
 | SRTP profile | SRTP_AES128_CM_HMAC_SHA1_80 | SRTP_AEAD_AES_128_GCM | SRTP_AES128_CM_HMAC_SHA1_80 |
-| Key exchange group | not yet recorded | not yet recorded | not yet recorded |
+| Key exchange, the browser offers (rtci is the DTLS client) | **X25519MLKEM768** | **X25519MLKEM768** | secp256r1 |
+| Key exchange, rtci offers (rtci is the DTLS server) | **X25519MLKEM768** | **X25519MLKEM768** | x25519 |
 
-The key exchange group was not logged before release 0.6.11. From that release, the cells `DTLS and
-SRTP are negotiated` (the browser offers, rtci is the DTLS client and sends key shares for
-X25519MLKEM768 and secp256r1) and `DTLS key exchange group, Rust offers` (the browser is the DTLS
-client and rtci, the server, picks from its key shares) record the group and the browser build in
-the interop matrix (the gate job's step summary and `interop-matrix.md`), and fail on a missing
-or unknown group. Until that run's figures are entered here, do not assume a browser call is
-post-quantum: rtci offers X25519MLKEM768 first, and whether a browser takes it depends on that
-browser's build and configuration. Between rtci peers over DTLS 1.3 the group is X25519MLKEM768
-by default (`tests/dtls13_peer_connections.rs`). Authentication is classical (ECDSA certificates)
-in every case.
+So a call between rtci and Chromium or Firefox (these builds, default settings) is keyed by the
+hybrid X25519MLKEM768 of RFC 10024: the SRTP keys and the data channel do not rest on the
+elliptic curve alone. A call with WebKit is classical: this WebKit build offers no hybrid group
+for WebRTC. The cells `DTLS and SRTP are negotiated` and `DTLS key exchange group, Rust offers`
+record the group and the browser build in the interop matrix on every run (the gate job's step
+summary and `interop-matrix.md`) and fail on a missing or unknown group; a browser build that
+changes its groups shows there. Between rtci peers over DTLS 1.3 the group is X25519MLKEM768 by
+default (`tests/dtls13_peer_connections.rs`). Authentication is classical (ECDSA certificates) in
+every case.
 
 ## Findings
 

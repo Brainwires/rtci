@@ -70,6 +70,13 @@ miri() {
                 'test(=codec::h264::interleaved_test::the_buffer_holds_the_deint_buf_cap_it_states)'
                 'test(=codec::h265::rfc7798_test::the_depacketization_buffer_is_bounded)'
                 'test(=codec::h265::rfc7798_test::the_multi_stream_receiver_is_bounded)'
+                # Past the 10-minute cut-off as well (job 147118191572, 590 of 593 passing): the
+                # SVC pattern tests that walk every scalability mode, and the VP9 payloader test,
+                # whose 32,768 payloads check the picture ID's wrap from 0x7FFF to 0. The other
+                # svc_pattern_test and vp9_test tests run the same code.
+                'test(=codec::svc::svc_pattern_test::every_mode_is_carried_by_the_dependency_descriptor)'
+                'test(=codec::svc::svc_pattern_test::the_indications_and_chains_of_every_mode_hold)'
+                'test(=codec::vp9::vp9_test::test_vp9_payloader_payload)'
             )
             run "${nextest[@]}" -p rtci-rtp --lib -E "not ($(IFS='|'; echo "${bounds[*]}"))"
             # The header codec (RFC 9605 section 4.3) and its vectors; the AEAD and the key

@@ -58,8 +58,8 @@ In use in two Brainwires applications ([Built with rtci](#built-with-rtci)).
   UDP, TCP, TLS and DTLS.
 - **DTLS 1.3 and 1.2** (1.3 preferred, 1.2 fallback), DTLS-SRTP, SRTP / SRTCP with AES-GCM and
   Cryptex. Hybrid post-quantum key exchange (X25519MLKEM768, SecP384r1MLKEM1024, RFC 10024) in
-  DTLS 1.3 and TURN over TLS: between rtci peers it is the default (see [Limitations](#limitations)
-  for browsers).
+  DTLS 1.3 and TURN over TLS: the default between rtci peers, and what Chromium and Firefox
+  negotiate with rtci (see [Limitations](#limitations) for WebKit).
 - **Data channels** over SCTP (RFC 8831, RFC 8832), reliable and partially reliable, with I-DATA
   interleaving.
 - **RTP / RTCP**: NACK and RTX, transport-wide and RFC 8888 congestion feedback, GCC congestion
@@ -90,10 +90,11 @@ results are published yet.
   bundle-only sections). The bare
   `RTCPeerConnectionBuilder::new()` has no congestion control either:
   `register_default_interceptors` adds NACK, TWCC, GCC and the pacer.
-- **Post-quantum with browsers is being measured.** Chromium, Firefox and WebKit negotiate DTLS 1.3
-  with rtci in CI; which key exchange group each one settles on is recorded from release 0.6.11
-  ([docs/interop.md](docs/interop.md#browsers-dtls-version-and-key-exchange-group)). Until then,
-  assume a browser call is classical. Authentication is classical (ECDSA certificates) everywhere.
+- **Post-quantum with browsers: Chromium and Firefox yes, WebKit not yet.** In CI, Chromium 156 and
+  Firefox 157 negotiate DTLS 1.3 with the hybrid X25519MLKEM768 with rtci in both DTLS roles;
+  WebKit 27.2 negotiates DTLS 1.3 with a classical group. Every run records the group per browser
+  build ([docs/interop.md](docs/interop.md#browsers-dtls-version-and-key-exchange-group)).
+  Authentication is classical (ECDSA certificates) everywhere.
 - **API churn.** The 0.x line has moved fast; see [Semantic Versioning](#semantic-versioning).
 
 ## Built with rtci
