@@ -504,15 +504,6 @@ legacy::legacy_stage!(
     JitterBufferInterceptor,
 );
 
-impl<E: BandwidthEstimator + 'static> IntoInterceptor for CongestionControlInterceptor<E>
-where
-    Self: legacy::LegacyInterceptor,
-{
-    fn into_interceptor(self) -> Box<dyn Interceptor> {
-        Box::new(legacy::Legacy::new(self))
-    }
-}
-
 impl<P: legacy::LegacyInterceptor + 'static> IntoInterceptor for GccInterceptor<P> {
     fn into_interceptor(self) -> Box<dyn Interceptor> {
         Box::new(legacy::Legacy::new(self))

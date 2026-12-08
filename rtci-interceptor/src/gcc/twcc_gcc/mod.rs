@@ -313,7 +313,7 @@ impl<P> GccInterceptorBuilder<P> {
                 .build_with_handle();
             GccInterceptor {
                 inner,
-                control,
+                control: crate::chain::Solo::new(control),
                 handle,
                 min_bitrate_bps: self.min_bitrate_bps,
                 fed_back: false,
@@ -336,8 +336,9 @@ pub struct GccInterceptor<P> {
     #[next]
     inner: P,
 
-    /// The send history, the feedback ingest and the estimator.
-    control: CongestionControlInterceptor<Gcc>,
+    /// The send history, the feedback ingest and the estimator, driven alone through the 0.6
+    /// interface this interceptor is written against.
+    control: crate::chain::Solo<CongestionControlInterceptor<Gcc>>,
     handle: CongestionControlHandle,
     /// The estimator's floor.
     min_bitrate_bps: u32,
@@ -377,9 +378,9 @@ impl<P: Interceptor> GccInterceptor<P> {
             shared.retransmission_reserve_bps = reserve.bits_per_second.max(0.0);
             shared.update_target(self.min_bitrate_bps);
         }
-        if let Some(msg) = self.control.handle_control(leg, msg) {
-            self.hand_inner(leg, msg);
-        }
+        // The message comes out of the controller's end of its leg, in its place among what
+        // the controller made; `forward` hands it on with them.
+        self.control.handle_control(leg, msg);
         if let Err(err) = self.forward() {
             log::warn!("gcc: forward failed: {err}");
         }

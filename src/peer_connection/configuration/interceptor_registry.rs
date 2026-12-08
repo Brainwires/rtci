@@ -1115,13 +1115,13 @@ pub fn register_default_interceptors_with_options(
     let registry = registry
         .with_per_rtp_session(
             Slot::CongestionControl,
-            PerRtpSession::with_first_for_sessions(congestion_control, {
+            PerRtpSession::with_first_for_sessions(Solo::new(congestion_control), {
                 let transports = transports.clone();
                 move |session| {
                     let (controller, handle) =
                         congestion_control_builder(session).build_with_handle();
                     transports.insert_congestion_control(session, handle);
-                    controller
+                    Solo::new(controller)
                 }
             }),
         )
