@@ -2,7 +2,7 @@ use crate::peer_connection::event::{RTCEventInternal, TaggedRTCEventInternal};
 use crate::peer_connection::message::internal::{
     DTLSMessage, RTCMessageInternal, TaggedRTCMessageInternal,
 };
-use crate::peer_connection::transport::sctp::{SctpPath, SctpTransport};
+use crate::peer_connection::transport::sctp::{SctpPath, SctpRoute, SctpTransport};
 use bytes::BytesMut;
 use datachannel::data_channel::DataChannelMessage;
 use datachannel::message::Message;
@@ -123,9 +123,11 @@ pub(crate) struct SctpHandlerContext {
     /// ([`SctpHandlerContext::take_path_refresh`], [`SctpHandler::apply_path`]).
     path_dirty: bool,
 
-    /// ICE selected a candidate pair since the path was last applied: the associations are
-    /// told that their packets take another path (RFC 8831 section 5).
-    path_changed: bool,
+    /// The route of the selected candidate pair the path was last applied for. When ICE
+    /// selects a pair over another route the associations are told that their packets take
+    /// another path (RFC 8831 section 5); a pair over the same route (an ICE restart that
+    /// keeps the addresses) is the same path.
+    route: Option<SctpRoute>,
 
     /// The ICE handler's count of selected-pair changes when the path was last asked for
     /// (`IceHandlerContext::selected_pair_changes`).
@@ -162,7 +164,7 @@ impl SctpHandlerContext {
             unannounced: BTreeSet::new(),
             association_transport: BTreeMap::new(),
             path_dirty: false,
-            path_changed: false,
+            route: None,
             selected_pair_changes: 0,
             reassembly: InboundReassembly::default(),
             now,
@@ -174,13 +176,15 @@ impl SctpHandlerContext {
     ///
     /// `selected_pair_changes` is how many times ICE has selected another candidate pair so
     /// far. RFC 8831 section 5: "SCTP SHOULD be notified when an address change has
-    /// happened." The association runs on a placeholder address and the selected-pair event
-    /// ends at the DTLS handler, so a count that moved is how this handler learns of it.
+    /// happened." The association's datagrams carry a placeholder 5-tuple (the ICE handler
+    /// replaces theirs, since DTLS is bound to the ICE transport rather than to an address,
+    /// RFC 8842 section 5), and the selected-pair event ends at the DTLS handler, so a count
+    /// that moved is how this handler learns of it. Whether the pair took another route is
+    /// for [`SctpHandler::apply_path`] to tell.
     pub(crate) fn take_path_refresh(&mut self, selected_pair_changes: u64) -> bool {
         if selected_pair_changes != self.selected_pair_changes {
             self.selected_pair_changes = selected_pair_changes;
             self.path_dirty = true;
-            self.path_changed = true;
         }
         std::mem::take(&mut self.path_dirty)
     }
@@ -1057,19 +1061,28 @@ impl<'a> SctpHandler<'a> {
     }
 
     /// Takes what the peer connection worked out about the path under the associations, after
-    /// [`SctpHandlerContext::take_path_refresh`] asked for it. `None`: no candidate pair is
-    /// selected.
+    /// [`SctpHandlerContext::take_path_refresh`] asked for it, with the selected pair's route.
+    /// `None`: no candidate pair is selected.
     ///
     /// RFC 8831 section 5: "SCTP SHOULD be notified when an address change has happened. In
     /// this case, SCTP SHOULD retest the Path MTU and reset the congestion state to the
     /// initial state." The association's path MTU is set again from what is known of the
     /// new path (the address family, the transport and whether it is
     /// relayed, and the DTLS record overhead), first, since the initial congestion window is
-    /// counted in packets of that size; then, when ICE selected another pair, the congestion
-    /// control and the RTO start over, and so does path MTU discovery, from that size
-    /// ([`Association::on_path_change`]).
-    pub(crate) fn apply_path(&mut self, path: Option<SctpPath>) {
+    /// counted in packets of that size; then, when ICE selected a pair over another route
+    /// than the one before ([`SctpRoute`]), the congestion control and the RTO start over, and
+    /// so does path MTU discovery, from that size ([`Association::on_path_change`]). The first
+    /// route, and a pair selected again over the same route, start nothing over. A pair lost
+    /// (`None`) forgets nothing: the next one is compared with the last route used.
+    pub(crate) fn apply_path(&mut self, path: Option<(SctpPath, SctpRoute)>) {
         let now = self.ctx.now;
+        let path_changed = path.is_some_and(|(_, route)| {
+            self.ctx
+                .route
+                .replace(route)
+                .is_some_and(|before| before != route)
+        });
+        let path = path.map(|(path, _)| path);
         let transport = &mut self.ctx.sctp_transport;
         if let Some(path) = path {
             transport.path_mtu = Some(path.packet_budget());
@@ -1079,7 +1092,6 @@ impl<'a> SctpHandler<'a> {
         }
         let packet_budget = transport.packet_budget();
         let max_packet_budget = transport.max_packet_budget();
-        let path_changed = std::mem::take(&mut self.ctx.path_changed) && path.is_some();
         for association in transport.sctp_associations.values_mut() {
             if association.is_ended() {
                 continue;
@@ -1432,35 +1444,14 @@ impl<'a>
                 });
             }
 
+            // Remembered for the messages a resumed drain stamps (`association_transport`).
+            // Not a path: the ICE handler hands DTLS and SCTP one placeholder 5-tuple for every
+            // pair (DTLS is bound to the ICE transport, RFC 8842 section 5), so a path change
+            // is learned from ICE's selected pair instead ([`Self::apply_path`]).
             if let Some((ch, transport)) = inbound_transport
-                && let Some(conn) = self.ctx.sctp_transport.sctp_associations.get_mut(&ch)
+                && self.ctx.sctp_transport.sctp_associations.contains_key(&ch)
             {
-                // The association's packets arrive over another 5-tuple than before: the
-                // transport underneath moved (ICE selected another candidate pair), and what
-                // the association learned about the old path says nothing about this one
-                // (RFC 9260 section 7.2.5): its congestion control and RTO start over.
-                if self
-                    .ctx
-                    .association_transport
-                    .insert(ch, transport)
-                    .is_some_and(|before| {
-                        (
-                            before.local_addr,
-                            before.peer_addr,
-                            before.transport_protocol,
-                        ) != (
-                            transport.local_addr,
-                            transport.peer_addr,
-                            transport.transport_protocol,
-                        )
-                    })
-                {
-                    debug!(
-                        "sctp association {} moved to {:?}",
-                        ch.0, transport.peer_addr
-                    );
-                    conn.on_path_change(now);
-                }
+                self.ctx.association_transport.insert(ch, transport);
             }
 
             // The application may have drained while this packet was in flight, so retry
@@ -3302,99 +3293,6 @@ mod tests {
         assert_eq!(raw[13] & 1, 1, "T bit");
         // Back the way the packet came.
         assert_eq!(sent[0].transport.peer_addr, server_addr());
-    }
-
-    /// RFC 9260 section 7.2.5 as `Association::on_path_change` implements it: when the
-    /// association's packets start to arrive over another 5-tuple (ICE selected another
-    /// candidate pair), the congestion window goes back to its initial value. Packets that
-    /// keep arriving over the same 5-tuple leave it alone.
-    #[test]
-    fn an_association_whose_packets_arrive_over_another_path_starts_congestion_control_over() {
-        let now = Instant::now();
-        let mut e = establish();
-        let initial = e.client_conn.congestion_window();
-
-        // The client sends enough for slow start to open the window, and the server
-        // acknowledges it.
-        {
-            let mut stream = e
-                .client_conn
-                .open_stream(1, PayloadProtocolIdentifier::Binary)
-                .expect("open client stream");
-            for _ in 0..24 {
-                stream
-                    .write_sctp(
-                        now,
-                        &Bytes::from(vec![7u8; 1000]),
-                        PayloadProtocolIdentifier::Binary,
-                    )
-                    .expect("client write");
-            }
-        }
-        let mut sacks = vec![];
-        let mut at = now;
-        for _ in 0..40 {
-            let out = drain_transmits(&mut e.client_conn, at);
-            for dgram in out {
-                if let Some((_, DatagramEvent::AssociationEvent(event))) =
-                    e.server_ep.handle(at, client_addr(), None, dgram)
-                {
-                    e.server_conn.handle_event(event);
-                }
-            }
-            while e.server_conn.poll().is_some() {}
-            at += Duration::from_millis(250);
-            e.server_conn.handle_timeout(at);
-            let acks = drain_transmits(&mut e.server_conn, at);
-            if acks.is_empty() {
-                break;
-            }
-            for dgram in &acks {
-                if let Some((_, DatagramEvent::AssociationEvent(event))) =
-                    e.client_ep.handle(at, server_addr(), None, dgram.clone())
-                {
-                    e.client_conn.handle_event(event);
-                }
-            }
-            sacks = acks;
-        }
-        let opened = e.client_conn.congestion_window();
-        assert!(
-            opened > initial,
-            "slow start opened the window: {initial} -> {opened}"
-        );
-        assert!(!sacks.is_empty());
-
-        // One more datagram from the server, over the path every packet took so far.
-        let same_path = server_datagrams_carrying(&mut e, 3, 1, at);
-        let other_path = server_datagrams_carrying(&mut e, 5, 1, at);
-        let ch = e.client_ch;
-        let mut ctx = client_ctx(at, e.client_ep, e.client_ch, e.client_conn);
-        let mut handler = SctpHandler::new(&mut ctx, 0);
-        // The first datagram the handler sees records the path; the second confirms it.
-        handler
-            .handle_read(raw_read(at, sacks[0].clone()))
-            .expect("read");
-        for dgram in same_path {
-            handler.handle_read(raw_read(at, dgram)).expect("read");
-        }
-        assert_eq!(
-            handler.ctx.sctp_transport.sctp_associations[&ch].congestion_window(),
-            opened,
-            "the same path: nothing starts over"
-        );
-
-        let moved = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5556);
-        for dgram in other_path {
-            let mut read = raw_read(at, dgram);
-            read.transport.peer_addr = moved;
-            handler.handle_read(read).expect("read");
-        }
-        assert_eq!(
-            handler.ctx.sctp_transport.sctp_associations[&ch].congestion_window(),
-            initial,
-            "another path: the congestion window is the initial one again"
-        );
     }
 
     // C4-04 replaced `last_now: Option<Instant>` + `unwrap_or_else(Instant::now)` with a
@@ -6196,7 +6094,8 @@ mod tests {
     /// initial values." When the ICE handler's count of selected pairs moves the handler asks
     /// for the path, takes the packet size that fits it (here from IPv4 to IPv6: 1135 to 1195
     /// bytes) and has the association start its congestion control over. A DTLS handshake
-    /// that completes changes what is known of the path (the cipher suite) and nothing else.
+    /// that completes changes what is known of the path (the cipher suite) and nothing else,
+    /// and so does a pair selected again over the route of the one before (#118).
     #[test]
     fn a_selected_pair_change_sets_the_path_mtu_and_restarts_congestion_control() {
         let now = Instant::now();
@@ -6207,6 +6106,16 @@ mod tests {
             dtls_record_overhead: SctpPath::DEFAULT_DTLS_RECORD_OVERHEAD,
         };
         let ipv6 = SctpPath { ipv6: true, ..ipv4 };
+        let v4_route = SctpRoute {
+            local: "10.0.0.1:5000".parse().unwrap(),
+            remote: "10.0.0.2:5000".parse().unwrap(),
+            tcp: false,
+        };
+        let v6_route = SctpRoute {
+            local: "[2001:db8::1]:5000".parse().unwrap(),
+            remote: "[2001:db8::2]:5000".parse().unwrap(),
+            tcp: false,
+        };
 
         let mut a = negotiated_ctx(now, 5000, 5001);
         let mut b = negotiated_ctx(now, 5001, 5000);
@@ -6218,10 +6127,10 @@ mod tests {
                 "ICE selected a pair: the path is asked for"
             );
             assert!(!ctx.take_path_refresh(1), "once");
-            SctpHandler::new(ctx, 0).apply_path(Some(ipv4));
+            SctpHandler::new(ctx, 0).apply_path(Some((ipv4, v4_route)));
             dtls_connects(ctx, now);
             assert!(ctx.take_path_refresh(1), "the cipher suite is known now");
-            SctpHandler::new(ctx, 0).apply_path(Some(ipv4));
+            SctpHandler::new(ctx, 0).apply_path(Some((ipv4, v4_route)));
         }
         assert_eq!(exchange(&mut a, &mut b, now, |_, _| false), (true, true));
         for ctx in [&a, &b] {
@@ -6261,7 +6170,7 @@ mod tests {
         // A DTLS handshake that completes again: the path is looked at, nothing restarts.
         dtls_connects(&mut a, at);
         assert!(a.take_path_refresh(1));
-        SctpHandler::new(&mut a, 0).apply_path(Some(ipv4));
+        SctpHandler::new(&mut a, 0).apply_path(Some((ipv4, v4_route)));
         assert_eq!(live_association(&a).congestion_window(), grown);
 
         // ICE selects another pair.
@@ -6269,7 +6178,7 @@ mod tests {
             .handle_timeout(at)
             .expect("timeout");
         assert!(a.take_path_refresh(2));
-        SctpHandler::new(&mut a, 0).apply_path(Some(ipv6));
+        SctpHandler::new(&mut a, 0).apply_path(Some((ipv6, v6_route)));
         let association = live_association(&a);
         assert_eq!(
             association.path_mtu(),
@@ -6289,6 +6198,33 @@ mod tests {
             association.slow_start_threshold() >= grown,
             "and the slow start threshold is high again"
         );
+
+        // ICE selects a pair again over the same route (an ICE restart that keeps the
+        // addresses): no address changed, nothing starts over (RFC 8831 section 5).
+        let restarted = association.congestion_window();
+        client_write(
+            &mut a,
+            at,
+            ch,
+            4,
+            PayloadProtocolIdentifier::Binary,
+            &[3u8; 1000],
+        );
+        let (_, at) = pump(&mut a, &mut b, at, 8);
+        assert_eq!(take_received(&mut b), vec![(4, 1000)]);
+        let before = live_association(&a).congestion_window();
+        assert!(before >= restarted);
+        assert!(a.take_path_refresh(3));
+        SctpHandler::new(&mut a, 0).apply_path(Some((ipv6, v6_route)));
+        assert_eq!(
+            live_association(&a).congestion_window(),
+            before,
+            "the same route: the congestion control goes on"
+        );
+        // The selected pair is lost: nothing to apply, nothing forgotten.
+        assert!(a.take_path_refresh(4));
+        SctpHandler::new(&mut a, 0).apply_path(None);
+        assert_eq!(live_association(&a).congestion_window(), before);
 
         // The association goes on over the new path.
         client_write(

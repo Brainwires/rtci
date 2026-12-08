@@ -36,7 +36,7 @@ use crate::peer_connection::observability::CapturePoint;
 use crate::peer_connection::state::peer_connection_state::RTCPeerConnectionState;
 use crate::peer_connection::state::signaling_state::RTCSignalingState;
 use crate::peer_connection::transport::dtls::SrtpRekeying;
-use crate::peer_connection::transport::sctp::SctpPath;
+use crate::peer_connection::transport::sctp::{SctpPath, SctpRoute};
 use crate::peer_connection::transport::{RTCDtlsRole, RTCDtlsTransportState};
 use crate::statistics::accumulator::RTCStatsAccumulator;
 use ::interceptor::Packet;
@@ -353,8 +353,9 @@ impl RTCPeerConnection {
 
     /// What lies under the SCTP association: the selected candidate pair (its address
     /// family, its transport, whether this side's candidate is relayed) and what the DTLS
-    /// version and cipher suite add to a record. `None` while no pair is selected.
-    fn sctp_path(&self) -> Option<SctpPath> {
+    /// version and cipher suite add to a record, with the pair's route, which tells one path
+    /// from another. `None` while no pair is selected.
+    fn sctp_path(&self) -> Option<(SctpPath, SctpRoute)> {
         let data = self.pipeline_context.transports.data_transport();
         let (local, remote) = data
             .ice_handler_context
@@ -372,12 +373,20 @@ impl RTCPeerConnection {
                 endpoint.record_overhead(shared::TransportContext::default().peer_addr)
             })
             .unwrap_or(SctpPath::DEFAULT_DTLS_RECORD_OVERHEAD);
-        Some(SctpPath {
-            ipv6: remote.addr().is_ipv6(),
-            tcp: local.network_type().is_tcp(),
-            relayed: local.candidate_type() == ::ice::candidate::CandidateType::Relay,
-            dtls_record_overhead,
-        })
+        let tcp = local.network_type().is_tcp();
+        Some((
+            SctpPath {
+                ipv6: remote.addr().is_ipv6(),
+                tcp,
+                relayed: local.candidate_type() == ::ice::candidate::CandidateType::Relay,
+                dtls_record_overhead,
+            },
+            SctpRoute {
+                local: local.base_addr(),
+                remote: remote.addr(),
+                tcp,
+            },
+        ))
     }
 
     pub(crate) fn get_datachannel_handler(&mut self) -> DataChannelHandler<'_> {

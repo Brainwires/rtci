@@ -46,6 +46,16 @@ merged"; the first definition of a label is the one that counts. -->
 
 ## [Unreleased]
 
+### Fixed
+
+- SCTP path changes (#118): the SCTP handler's per-packet path-change check compared 5-tuples
+  that are always the ICE handler's placeholder (DTLS is bound to the ICE transport, not to an
+  address), so it never fired; it is gone. The association now learns of a path change from the
+  selected candidate pair's route alone (local base, remote address, transport): a pair over
+  another route resets its congestion window, ssthresh, RTO and path MTU discovery (RFC 8831
+  section 5, RFC 9260 section 7.2.5), and a pair selected again over the same route (an ICE
+  restart that keeps the addresses) no longer resets them.
+
 ## [0.6.11] - 2026-12-07
 
 ### Security

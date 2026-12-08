@@ -42,6 +42,21 @@ pub(crate) const DEFAULT_INBOUND_REASSEMBLY_LIMIT: usize = 64 * 1024 * 1024;
 /// every browser uses.
 pub(crate) const DEFAULT_SCTP_PORT: u16 = 5000;
 
+/// Where the selected ICE candidate pair's packets travel: the local candidate's base (the
+/// address they leave from, RFC 8445 section 5.1.1; a relayed candidate's own address, which
+/// names its allocation), the remote candidate's address, and the transport.
+///
+/// RFC 8831 section 5: "SCTP SHOULD be notified when an address change has happened." Two
+/// selected pairs with the same route are one path to SCTP: an ICE restart whose new
+/// generation selects a pair over the same addresses (the same sockets, new credentials)
+/// changes no address, and the association keeps what it learned of the path.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct SctpRoute {
+    pub(crate) local: std::net::SocketAddr,
+    pub(crate) remote: std::net::SocketAddr,
+    pub(crate) tcp: bool,
+}
+
 /// What lies under the SCTP association, as far as the size of its packets goes: the selected
 /// ICE candidate pair and the DTLS record protection.
 ///
