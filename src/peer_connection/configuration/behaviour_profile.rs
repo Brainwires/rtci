@@ -395,7 +395,8 @@ macro_rules! governed_behaviours {
 use crate::rtp_transceiver::rtp_sender::RTCRtpHeaderExtensionEncryption;
 use ice::{ConsentResponseWait, FailedNomination, NominationAcceptance};
 use interceptor::{
-    CongestionFeedbackCadence, EcnInitiation, EcnMarking, ReceivedRateBound, ThresholdTimeBase,
+    CongestionFeedbackCadence, EcnInitiation, EcnMarking, LossBasedEstimator, ReceivedRateBound,
+    ThresholdTimeBase,
 };
 
 governed_behaviours! {
@@ -1333,6 +1334,18 @@ governed_behaviours! {
         evidence: Source,
         apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.gcc_received_rate_bound = v,
         read: |o: &DefaultInterceptorOptions| o.gcc_received_rate_bound,
+    },
+    {
+        id: "gcc.loss-based-estimator",
+        setting: "DefaultInterceptorOptions::gcc_loss_based_estimator",
+        clause: "draft-ietf-rmcat-gcc-02 6",
+        rfc: LossBasedEstimator::Draft => "Draft",
+        chrome: LossBasedEstimator::LossBasedBweV2 => "LossBasedBweV2",
+        strict_rfc: LossBasedEstimator::Draft => "Draft",
+        chrome_source: "libwebrtc modules/congestion_controller/goog_cc/loss_based_bwe_v2.cc::LossBasedBweV2::CreateConfig @ a222406d: the WebRTC-Bwe-LossBasedBweV2 trial's Enabled parameter defaults to true (line 408), so every GoogCC runs it; send_side_bandwidth_estimation.cc::SendSideBandwidthEstimation::UpdateEstimate (lines 450-456) takes its result as the target once IsReady (three observations of 250 ms of send time), the section 6 controller (2 % / 10 %) before that. rtci's LossBasedBweV2 is a reimplementation from that file (BSD-3, attributed in rtci-interceptor/src/gcc/loss_based_v2.rs) with its defaults; docs/congestion-control.md. Performance: same as Rfc",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.gcc_loss_based_estimator = v,
+        read: |o: &DefaultInterceptorOptions| o.gcc_loss_based_estimator,
     },
     {
         id: "pacer.queue-overflow",

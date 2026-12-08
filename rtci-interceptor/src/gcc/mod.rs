@@ -17,6 +17,7 @@ pub(crate) mod arrival_group;
 pub(crate) mod estimator;
 pub(crate) mod kalman;
 pub(crate) mod loss;
+pub(crate) mod loss_based_v2;
 pub(crate) mod overuse;
 pub(crate) mod queue_limit;
 pub(crate) mod rate_calc;

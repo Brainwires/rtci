@@ -1,6 +1,9 @@
 //! `Gcc`: the delay half and the loss half, combined.
 
 use super::loss::LossController;
+use super::loss_based_v2::{
+    LossBasedBweV2, LossBasedBweV2Config, LossBasedEstimator, LossBasedState,
+};
 use super::overuse::{OveruseDetector, Usage};
 use super::queue_limit::QueueLimitDetector;
 use super::rate_calc::RateCalculator;
@@ -63,6 +66,12 @@ pub const PAUSE_KEEPS_SHARE: Duration = Duration::from_secs(2);
 /// at (requirement 5a: less aggressively the longer the interruption).
 pub const PAUSE_HALVING: Duration = Duration::from_secs(10);
 
+/// The share of the target below which the sender is application limited, for the
+/// loss-based estimator's `in_alr` (libwebrtc's `AlrDetectorConfig::bandwidth_usage_ratio`,
+/// `modules/congestion_controller/goog_cc/alr_detector.h:60` at a222406d; the same share
+/// rtci's probe controller counts a sender application limited by).
+pub const APPLICATION_LIMITED_SHARE: f64 = 0.65;
+
 /// Google Congestion Control.
 ///
 /// # The two halves
@@ -74,6 +83,7 @@ pub const PAUSE_HALVING: Duration = Duration::from_secs(10);
 ///          ├─▶ RateCalculator ────────────────────────────────────▶─┘
 ///          │   what is actually arriving
 ///          └─▶ LossController ────────────────────────────────────▶─┘
+///              or LossBasedBweV2 (bounded by the delay-based estimate)
 /// ```
 ///
 /// The two are combined by **`min`**: whichever signal is more pessimistic wins. A path can be
@@ -87,6 +97,17 @@ pub const PAUSE_HALVING: Duration = Duration::from_secs(10);
 ///   controller to a hard-coded 100 kb/s–100 Mb/s *and* again in the rate controller to the
 ///   configured range, and the two disagree.
 /// - **D4 — loss may move the target alone.** See [`LossController`].
+///
+/// # The loss-based half
+///
+/// Two loss-based estimators are available ([`with_loss_based_estimator`](Self::with_loss_based_estimator)):
+/// the draft's ([`LossController`], section 6, the default) and libwebrtc's `LossBasedBweV2`
+/// ([`LossBasedBweV2`], the `Chrome` behaviour profile's). With the second the target is, as in
+/// libwebrtc's `SendSideBandwidthEstimation::UpdateEstimate`, the draft's controller's until
+/// `LossBasedBweV2` has its first observations, and `min(delay-based, LossBasedBweV2)` from
+/// then on (its estimate is itself held at or below the delay-based one). Receiver reports
+/// without per-packet feedback and ECN counts run the draft's controller in either case;
+/// docs/congestion-control.md maps the two to libwebrtc's GoogCC.
 /// - **No hidden headroom.** [`target_bitrate`](Self::target_bitrate) is what the pacer is asked
 ///   for. Upstream's pacer silently multiplies by 1.5, so its reported target and its wire rate
 ///   differ by half again.
@@ -101,8 +122,12 @@ pub struct Gcc {
     /// The DSCP of each sent stream, by SSRC; a stream not named is DSCP 0.
     codepoints: std::collections::BTreeMap<u32, u8>,
     rate: RateCalculator,
+    /// What was sent, for whether the sender is application limited.
+    sent_rate: RateCalculator,
     delay_control: RateController,
     loss_control: LossController,
+    /// libwebrtc's loss-based estimator, when it is the loss-based half.
+    loss_v2: Option<LossBasedBweV2>,
     min: f64,
     max: f64,
     target: f64,
@@ -219,8 +244,10 @@ impl Gcc {
             )]),
             codepoints: std::collections::BTreeMap::new(),
             rate: RateCalculator::default(),
+            sent_rate: RateCalculator::default(),
             delay_control: RateController::new(initial, min, max),
             loss_control: LossController::new(initial, min, max),
+            loss_v2: None,
             min,
             max,
             target: initial,
@@ -309,6 +336,56 @@ impl Gcc {
         self
     }
 
+    /// Which loss-based estimator bounds the delay-based estimate: the draft's
+    /// ([`LossBasedEstimator::Draft`], the default) or libwebrtc's `LossBasedBweV2` with
+    /// libwebrtc's configuration ([`LossBasedEstimator::LossBasedBweV2`]). See the type's
+    /// "The loss-based half".
+    pub fn with_loss_based_estimator(self, estimator: LossBasedEstimator) -> Self {
+        match estimator {
+            LossBasedEstimator::Draft => self.with_loss_based_bwe_v2(None),
+            LossBasedEstimator::LossBasedBweV2 => {
+                self.with_loss_based_bwe_v2(LossBasedBweV2::new(LossBasedBweV2Config::default()))
+            }
+        }
+    }
+
+    /// `LossBasedBweV2` as the loss-based half, with a configuration of the caller's
+    /// ([`LossBasedBweV2::new`]); `None` is the draft's controller.
+    pub fn with_loss_based_bwe_v2(mut self, estimator: Option<LossBasedBweV2>) -> Self {
+        self.loss_v2 = estimator.map(|mut estimator| {
+            estimator.set_min_max_bitrate(self.min, self.max);
+            estimator
+        });
+        self
+    }
+
+    /// Which loss-based estimator is the loss-based half.
+    pub fn loss_based_estimator(&self) -> LossBasedEstimator {
+        if self.loss_v2.is_some() {
+            LossBasedEstimator::LossBasedBweV2
+        } else {
+            LossBasedEstimator::Draft
+        }
+    }
+
+    /// Where `LossBasedBweV2` stands, when it is the loss-based half.
+    pub fn loss_based_state(&self) -> Option<LossBasedState> {
+        self.loss_v2.as_ref().map(LossBasedBweV2::state)
+    }
+
+    /// The bound the loss-based half puts on the target: `LossBasedBweV2`'s estimate once it is
+    /// ready (none while it is not loss-limited: its estimate is then the delay-based one, or
+    /// above it by the acknowledged rate), the draft's controller's target otherwise.
+    fn loss_bound(&self) -> f64 {
+        match &self.loss_v2 {
+            Some(v2) if v2.is_ready() => match v2.state() {
+                LossBasedState::DelayBasedEstimate => f64::INFINITY,
+                _ => v2.bandwidth_estimate(),
+            },
+            _ => self.loss_control.target(),
+        }
+    }
+
     /// See [`ThresholdTimeBase`]: the time step of the adaptive threshold (draft-ietf-rmcat-gcc-02
     /// section 5.4), the arrival gaps by default.
     pub fn threshold_time_base(&self) -> ThresholdTimeBase {
@@ -347,6 +424,9 @@ impl Gcc {
     fn apply_range(&mut self) {
         self.delay_control.set_bounds(self.min, self.max);
         self.loss_control.set_bounds(self.min, self.max);
+        if let Some(v2) = self.loss_v2.as_mut() {
+            v2.set_min_max_bitrate(self.min, self.max);
+        }
         self.target = self.target.clamp(self.min, self.max);
     }
 
@@ -370,9 +450,13 @@ impl Gcc {
         self.delay_control.target()
     }
 
-    /// The loss-based half's current target, in bits per second.
+    /// The loss-based half's current target, in bits per second: `LossBasedBweV2`'s estimate
+    /// once it is ready, the draft's controller's otherwise.
     pub fn loss_based_bitrate(&self) -> f64 {
-        self.loss_control.target()
+        match &self.loss_v2 {
+            Some(v2) if v2.is_ready() => v2.bandwidth_estimate(),
+            _ => self.loss_control.target(),
+        }
     }
 }
 
@@ -455,7 +539,21 @@ impl BandwidthEstimator for Gcc {
         if self.loss_capped_by_delay {
             self.loss_control.cap(delay_target);
         }
-        let loss_target = self.loss_control.target();
+        // libwebrtc's order (`GoogCcNetworkController::OnTransportPacketsFeedback`): the
+        // acknowledged rate first, then the feedback with the delay-based estimate.
+        if self.loss_v2.is_some() {
+            let in_alr = self
+                .sent_rate
+                .rate_bits_per_second(now)
+                .is_some_and(|sent| sent < APPLICATION_LIMITED_SHARE * self.target);
+            if let Some(v2) = self.loss_v2.as_mut() {
+                if let Some(received) = received {
+                    v2.set_acknowledged_bitrate(received);
+                }
+                v2.update(reports, delay_target, in_alr);
+            }
+        }
+        let loss_target = self.loss_bound();
         log::debug!(
             "gcc: feedback of {} packets, {lost} lost; loss average {:?}, delay target {delay_target:.0}, loss target {loss_target:.0}",
             reports.len(),
@@ -464,6 +562,13 @@ impl BandwidthEstimator for Gcc {
 
         // Whichever half is more pessimistic wins, clamped once (D3).
         self.target = delay_target.min(loss_target).clamp(self.min, self.max);
+        // With `LossBasedBweV2` deciding, the draft's controller (still the half for receiver
+        // reports and ECN counts) goes on from the target, not from where its own reading of
+        // this feedback would have left it.
+        if self.loss_v2.as_ref().is_some_and(LossBasedBweV2::is_ready) {
+            self.loss_control.cap(self.target);
+            self.loss_control.raise(self.target);
+        }
 
         // Feedback arrived: the missing-feedback clock starts again when the next packet
         // leaves.
@@ -480,7 +585,8 @@ impl BandwidthEstimator for Gcc {
 
     /// A packet that no per-packet feedback will report: the flow is not paused, and its
     /// feedback is not awaited.
-    fn on_unreported_packet_sent(&mut self, now: Instant, _size: usize) {
+    fn on_unreported_packet_sent(&mut self, now: Instant, size: usize) {
+        self.sent_rate.add(now, size);
         if let Some(last) = self.last_sent {
             self.resume_after(now.saturating_duration_since(last));
         }
@@ -574,7 +680,7 @@ impl BandwidthEstimator for Gcc {
         self.target = self
             .delay_control
             .target()
-            .min(self.loss_control.target())
+            .min(self.loss_bound())
             .clamp(self.min, self.max);
     }
 
@@ -596,6 +702,16 @@ impl BandwidthEstimator for Gcc {
             *path = DelayPath::new(time_base);
         }
         self.rate = RateCalculator::default();
+        self.sent_rate = RateCalculator::default();
+        // libwebrtc restarts its loss-based estimator with the rest of the estimate
+        // (`SendSideBandwidthEstimation::OnRouteChange`,
+        // `send_side_bandwidth_estimation.cc:209-236` at a222406d).
+        if let Some(v2) = self.loss_v2.take() {
+            self.loss_v2 = LossBasedBweV2::new(v2.config().clone()).map(|mut fresh| {
+                fresh.set_min_max_bitrate(self.min, self.max);
+                fresh
+            });
+        }
         self.arrival_anchor = None;
         self.newest_arrival = None;
         self.queue_limit = QueueLimitDetector::new();
@@ -641,7 +757,7 @@ impl BandwidthEstimator for Gcc {
     fn stats(&self) -> EstimatorStats {
         EstimatorStats {
             delay_based_bitrate: Some(self.delay_control.target()),
-            loss_based_bitrate: Some(self.loss_control.target()),
+            loss_based_bitrate: Some(self.loss_based_bitrate()),
             packet_loss: self.loss_control.average_loss(),
             round_trip_time: self.round_trip_time,
         }

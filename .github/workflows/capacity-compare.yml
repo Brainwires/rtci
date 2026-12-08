@@ -16,6 +16,12 @@ name: capacity-compare
 # both. Fewer seeds lose power, never confidence: the rule's family-wise level (1 %) holds at any
 # seed count, so a quick run that breaks the rule is as real as a full one, and a quick run that
 # holds it says less. `seeds` and `star_seeds` override the scope when given.
+#
+# `loss_cells` adds eight loss-dominated cells at the star seeds (docs/congestion-control.md):
+# random loss of 2, 5 and 10 % and bursty loss of 5 % on the open path, where the delay-based
+# estimate sees nothing, for the default chain (draft-ietf-rmcat-gcc-02 section 6's loss
+# controller) and the `Chrome` profile (libwebrtc's LossBasedBweV2 from #102 on). A head with
+# LossBasedBweV2 against a base without it compares the two loss-based halves cell by cell.
 on:
   workflow_dispatch:
     inputs:
@@ -44,6 +50,11 @@ on:
         required: false
         default: ''
         type: string
+      loss_cells:
+        description: Also the loss-dominated cells (random and bursty loss, default chain and Chrome profile) at the star seeds
+        required: false
+        default: false
+        type: boolean
 
 run-name: "capacity-compare ${{ inputs.head }} against ${{ inputs.base }} (${{ inputs.scope || 'quick' }})"
 
@@ -54,6 +65,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   GATE_CELLS: cap/paced/gap300/up/q300/rl0,cap/paced/gap0/up/q300/rl0
+  LOSS_CELLS: fl2/paced/gap300/up/q300/rl0,fl5/paced/gap300/up/q300/rl0,fl10/paced/gap300/up/q300/rl0,bl5/paced/gap300/up/q300/rl0,fl2/chrome/gap300/up/q300/rl0,fl5/chrome/gap300/up/q300/rl0,fl10/chrome/gap300/up/q300/rl0,bl5/chrome/gap300/up/q300/rl0
   STAR_CELLS: cap/nopacer/gap300/up/q300/rl0,cap/nopacer/gap0/up/q300/rl0,cap/paced/gap300/both/q300/rl0,cap/nopacer/gap300/both/q300/rl0,cap/paced/gap300/up/q100/rl0,cap/paced/gap300/up/q1000/rl0,cap/paced/gap300/up/q300/rl5,cap/nopacer/gap300/up/q100/rl0,cap/nopacer/gap300/up/q1000/rl0,cap/nopacer/gap300/up/q300/rl5,outage/paced/gap300/up/q300/rl0,outage/nopacer/gap300/up/q300/rl0
 
 jobs:
@@ -112,13 +124,27 @@ jobs:
           RTC_INSTR_CELLS="$STAR_CELLS" RTC_INSTR_SEEDS="1-$SEEDS" \
             cargo test --release --package rtci --test capacity_instrument -- --ignored --nocapture --exact measure > star.log
           grep -c 'IROW ' star.log
+      - name: Loss cells
+        if: ${{ inputs.loss_cells }}
+        env:
+          SCOPE: ${{ inputs.scope || 'quick' }}
+          SEEDS: ${{ inputs.star_seeds }}
+        run: |
+          case "$SCOPE" in quick) default=30 ;; full) default=100 ;; *) echo "::error::scope is quick or full"; exit 2;; esac
+          SEEDS=${SEEDS:-$default}
+          case "$SEEDS" in ''|*[!0-9]*) echo "::error::star_seeds is a number"; exit 2;; esac
+          RTC_INSTR_CELLS="$LOSS_CELLS" RTC_INSTR_SEEDS="1-$SEEDS" \
+            cargo test --release --package rtci --test capacity_instrument -- --ignored --nocapture --exact measure > loss.log
+          grep -c 'IROW ' loss.log
       - name: Keep the rows
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: rows-${{ matrix.side }}
+          if-no-files-found: ignore
           path: |
             gate.log
             star.log
+            loss.log
 
   compare:
     name: The merge-point rule
@@ -143,9 +169,16 @@ jobs:
         run: |
           status=0
           echo "Scope: $SCOPE (a quick run that holds the rule is not a release gate's verdict; docs/performance.md)" >> "$GITHUB_STEP_SUMMARY"
+          base_rows="rows-base/gate.log rows-base/star.log"
+          head_rows="rows-head/gate.log rows-head/star.log"
+          if [ -f rows-base/loss.log ] && [ -f rows-head/loss.log ]; then
+            base_rows="$base_rows rows-base/loss.log"
+            head_rows="$head_rows rows-head/loss.log"
+          fi
+          # shellcheck disable=SC2086
           python3 scripts/capacity-instrument.py compare \
-            --base rows-base/gate.log rows-base/star.log --base-label "$BASE_REF" \
-            --head rows-head/gate.log rows-head/star.log --head-label "$HEAD_REF" > comparison.md || status=$?
+            --base $base_rows --base-label "$BASE_REF" \
+            --head $head_rows --head-label "$HEAD_REF" > comparison.md || status=$?
           cat comparison.md
           cat comparison.md >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
