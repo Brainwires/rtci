@@ -49,8 +49,9 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Breaking changes
 
-`rtci-interceptor` 0.7, phase 1 of the packet-path redesign (#123): typed packet metadata
-(`PacketMeta`) replaces the attribute list carried with every packet. Migration:
+`rtci-interceptor` 0.7, phases 1 and 2 of the packet-path redesign (#123): typed packet metadata
+(`PacketMeta`) replaces the attribute list carried with every packet, and control messages
+travel a control lane of their own instead of empty RTCP "carrier" packets. Migration:
 [`docs/migrating-0.7.md`](docs/migrating-0.7.md).
 
 - **interceptor**: `AttributedPacket::attributes` (`Vec<Attribute>`) is replaced by
@@ -79,6 +80,42 @@ merged"; the first definition of a label is the one that counts. -->
   key-frame interceptor) is dropped there when nothing else rides on it; the RTP session tag no
   longer counts as something riding on it (`PacketMeta::is_empty`). Before, such a carrier went
   on to the end of the chain and was dropped there, so what leaves the chain is unchanged.
+- **interceptor**: control messages leave the empty RTCP carriers (phase 2). A `ControlMsg`
+  (`now`, `session`, `body: Control`, and `extras` for companions attached on the way) travels
+  the chain beside the packets: `Interceptor::handle_control(leg, msg)` (by default hands it on;
+  an interceptor may change it or keep it) and `Interceptor::poll_control(leg)` (what an
+  interceptor made), with `Leg::{Read, Write}`. `Control` is `#[non_exhaustive]`, one variant per
+  built-in control type (`TargetBitrate`, `Probe`, `PacerFlush`, `RtcpSession`, `Nack`,
+  `SessionAssignment`, `PathChanged`, ...) and `Custom` for an application's own; read a value
+  with `ControlMsg::get::<T>()`. A control message that passes every interceptor of the read
+  leg leaves the chain as a `ChainEvent` (`Interceptor::poll_chain_event`); one that passes the
+  write leg leaves from `poll_control(Leg::Write)` and is dropped by the peer connection.
+  `SessionId` names an RTP session (`usize`). The new provided methods are forwarded by `Box`,
+  `&mut`, the chain, `PerRtpSession` and the `Interceptor` derive (whose generated code now
+  names `Leg`, `ControlMsg` and `ChainEvent`, which must be in scope).
+- **interceptor**: `into_packet` is removed from `RtcpSessionControl`, `NackControl`,
+  `TmmbrControl`, `FlowCodepoints`, `ProbeRequest`, `PacerPriorities`, `StreamsNotSending`,
+  `PauseResumeControl`, `JitterBufferControl` and `RtpSessionAssignment`; `into_control(now)`
+  returns the `ControlMsg` (`PathChanged::into_control(now, session)` with the session). Each
+  type also converts into `Control` (`ControlMsg::new(now, value)`).
+- **interceptor**: the targets, probe requests and fills, pacer discards, flushes, pauses and
+  retransmission notices, circuit breaker notices, RTCP session events, reporting interval and
+  bandwidth share, ULPFEC receive totals and the other built-in control messages are no longer
+  attached to packets (`Extras`); a chain hands them out as events. The congestion controller
+  sends a target right ahead of the feedback packet that moved it, and the NACK responder and
+  the FEC encoders apply a target with the packet right behind it, as when it rode on that
+  packet.
+- **interceptor**: `Packet::Rtcp(vec![])` is no longer reserved. The chain's terminus
+  (`NoopInterceptor`) ends every inbound RTCP packet not marked `DELIVER_TO_APPLICATION`, whatever
+  its metadata carries; it no longer strips an annotated report down to an empty carrier.
+- **interceptor**: an interceptor that queues packets and control messages in one queue hands
+  a control message out from `poll_control` only while no packet queued before it waits, and a
+  packet from `poll_read` / `poll_write` whatever waits before it; the chain takes
+  `poll_control` first, so they leave in the order queued. A test driving one interceptor by hand
+  takes its packets and its control messages each with their own poll.
+- **rtci**: `RemoteBitrateLimit::into_packet` is `into_control` (a `Control::Custom` message).
+  The peer connection writes its settings with `handle_control` and reads what the chain tells
+  it with `poll_chain_event`.
 
 ### Added
 
