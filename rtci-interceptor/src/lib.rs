@@ -603,6 +603,10 @@ impl<P: Interceptor + ?Sized> Interceptor for Box<P> {
         (**self).unbind_local_stream(info)
     }
 
+    fn move_local_stream_out(&mut self, info: &StreamInfo) {
+        (**self).move_local_stream_out(info)
+    }
+
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         (**self).bind_remote_stream(info)
     }
@@ -635,6 +639,10 @@ impl<P: Interceptor + ?Sized> Interceptor for &mut P {
         (**self).unbind_local_stream(info)
     }
 
+    fn move_local_stream_out(&mut self, info: &StreamInfo) {
+        (**self).move_local_stream_out(info)
+    }
+
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         (**self).bind_remote_stream(info)
     }
@@ -645,6 +653,66 @@ impl<P: Interceptor + ?Sized> Interceptor for &mut P {
 
     fn idle_until_called(&self) -> bool {
         (**self).idle_until_called()
+    }
+}
+
+#[cfg(test)]
+mod forward_test {
+    use super::*;
+
+    /// Records which stream calls it received; a move must not arrive as an unbind.
+    #[derive(Default)]
+    struct Calls {
+        moved: usize,
+        unbound: usize,
+    }
+
+    impl sansio::Protocol<TaggedPacket, TaggedPacket, ()> for Calls {
+        type Rout = TaggedPacket;
+        type Wout = TaggedPacket;
+        type Eout = ();
+        type Error = shared::error::Error;
+        type Time = std::time::Instant;
+        fn handle_read(&mut self, _msg: TaggedPacket) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn poll_read(&mut self) -> Option<Self::Rout> {
+            None
+        }
+        fn handle_write(&mut self, _msg: TaggedPacket) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn poll_write(&mut self) -> Option<Self::Wout> {
+            None
+        }
+    }
+
+    impl Interceptor for Calls {
+        fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+        fn unbind_local_stream(&mut self, _info: &StreamInfo) {
+            self.unbound += 1;
+        }
+        fn move_local_stream_out(&mut self, _info: &StreamInfo) {
+            self.moved += 1;
+        }
+        fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+        fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+    }
+
+    /// A stream moving out reaches the interceptor as a move through a `Box` and a `&mut`, not
+    /// as the default unbind (which would send an RTCP BYE for a stream that did not end).
+    #[test]
+    fn a_move_reaches_the_interceptor_through_box_and_reference() {
+        let info = StreamInfo::default();
+        let mut boxed: Box<Calls> = Box::default();
+        boxed.move_local_stream_out(&info);
+        assert_eq!((boxed.moved, boxed.unbound), (1, 0));
+        let mut inner = Calls::default();
+        {
+            let mut by_ref = &mut inner;
+            Interceptor::move_local_stream_out(&mut by_ref, &info);
+        }
+        assert_eq!((inner.moved, inner.unbound), (1, 0));
     }
 }
 

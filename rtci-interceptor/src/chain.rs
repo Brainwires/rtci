@@ -319,6 +319,15 @@ impl Interceptor for Chain {
         }
     }
 
+    /// A local stream moving to another RTP session: it leaves every interceptor in the chain
+    /// without ending.
+    fn move_local_stream_out(&mut self, info: &StreamInfo) {
+        self.called();
+        for interceptor in self.interceptors.iter_mut() {
+            interceptor.move_local_stream_out(info);
+        }
+    }
+
     /// A remote stream this endpoint is now receiving.
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         self.called();

@@ -124,6 +124,13 @@ merged"; the first definition of a label is the one that counts. -->
     places once a burst of events (a connection's start) is handed out.
   Performance: interceptor-state-boxed, interceptor-queues-one-place, idle-memory-events-and-buffers
 
+### Fixed
+
+- `rtci-interceptor`: a stream moving to another RTP session (`move_local_stream_out`) reached
+  an interceptor held in a `Box`, behind a `&mut` or inside a `Chain` as a plain unbind, so
+  RTCP-sending interceptors said goodbye (RTCP BYE) for a stream that had not ended. All three
+  now pass the move on.
+
 ## [0.6.12] - 2026-12-08
 
 ### Added
