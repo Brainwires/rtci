@@ -146,6 +146,22 @@ impl NtpTimestampInterceptor {
     }
 
     /// Whether the packet of RTP timestamp `timestamp` of `stream` sent at `now` carries it.
+    /// `false` where [`Self::wanted`] would say no and change nothing: past the initial
+    /// window, a frame other than the last one stamped, within the interval of it.
+    fn may_want(&self, stream: &Stamped, timestamp: u32, now: Instant) -> bool {
+        let Some(first) = stream.first_packet else {
+            return true;
+        };
+        if now.saturating_duration_since(first) < self.initial_window {
+            return true;
+        }
+        !matches!(
+            stream.last_frame,
+            Some((frame, at)) if frame != timestamp
+                && now.saturating_duration_since(at) < self.interval
+        )
+    }
+
     fn wanted(&self, stream: &mut Stamped, timestamp: u32, now: Instant) -> bool {
         let first = *stream.first_packet.get_or_insert(now);
         if now.saturating_duration_since(first) < self.initial_window {
@@ -206,6 +222,9 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NtpTimestampInterceptor {
                         .header
                         .set_extension_upgrading(stream.id, value.clone());
                 }
+            } else if !self.may_want(&stream, packet.header.timestamp, msg.now) {
+                // Not stamped, and nothing learned: the wall clock is not read.
+                self.first.remember(ssrc, sequence_number, None);
             } else {
                 let mut written = None;
                 let ntp = self

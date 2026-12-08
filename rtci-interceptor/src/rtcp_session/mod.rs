@@ -733,6 +733,7 @@ impl RtcpSessionBuilder {
             reduced_minimum: self.reduced_minimum,
             reduced_size: self.reduced_size,
             mtu: self.mtu,
+            cname_text: bytes::Bytes::from(cname.clone()),
             cname,
             point_to_point: self.point_to_point,
             report_from_every_ssrc: self.report_from_every_ssrc,
@@ -1017,6 +1018,8 @@ pub struct RtcpSessionInterceptor {
     reduced_size: bool,
     mtu: usize,
     cname: String,
+    /// `cname` as the SDES item's text, so that a report clones a reference, not the string.
+    cname_text: bytes::Bytes,
     point_to_point: Option<bool>,
     report_from_every_ssrc: bool,
     /// [`RtcpSessionBuilder::with_report_aggregation_limit`]: at least one.
@@ -2472,10 +2475,25 @@ impl RtcpSessionInterceptor {
     /// MUST be sent every reporting interval, other items SHOULD only be sent every third
     /// reporting interval"; RFC 9143 and RFC 8852 define the identifiers as SDES items and set
     /// no other frequency.
+    /// `self.sdes_chunk(ssrc, identifiers).marshal_size()`, without building the chunk: the
+    /// SSRC, each item's type, length and text, the terminating null octet, padded to 32 bits
+    /// (RFC 3550 section 6.5).
+    fn sdes_chunk_size(&self, ssrc: u32, identifiers: bool) -> usize {
+        let item = |text: usize| 2 + text;
+        let mut raw = 4 + item(self.cname_text.len()) + 1;
+        if identifiers && let Some(identifiers) = self.identifiers.get(&ssrc) {
+            raw += identifiers
+                .iter()
+                .map(|identifier| item(identifier.text.len()))
+                .sum::<usize>();
+        }
+        raw.next_multiple_of(4)
+    }
+
     fn sdes_chunk(&self, ssrc: u32, identifiers: bool) -> SourceDescriptionChunk {
         let mut items = vec![SourceDescriptionItem {
             sdes_type: SdesType::SdesCname,
-            text: self.cname.clone().into(),
+            text: self.cname_text.clone(),
         }];
         if identifiers && let Some(identifiers) = self.identifiers.get(&ssrc) {
             items.extend(identifiers.iter().cloned());
@@ -2868,9 +2886,9 @@ impl RtcpSessionInterceptor {
         let chunk = self
             .locals
             .iter()
-            .map(|local| self.sdes_chunk(local.ssrc, full).marshal_size())
+            .map(|local| self.sdes_chunk_size(local.ssrc, full))
             .max()
-            .unwrap_or_else(|| self.sdes_chunk(0, full).marshal_size());
+            .unwrap_or_else(|| self.sdes_chunk_size(0, full));
         let block = 24;
 
         let reporter = self.reporter();
@@ -3427,7 +3445,10 @@ impl RtcpSessionInterceptor {
                 }
                 self.start_given = true;
             }
-            RtcpSessionControl::Cname(cname) => self.cname = cname.clone(),
+            RtcpSessionControl::Cname(cname) => {
+                self.cname = cname.clone();
+                self.cname_text = bytes::Bytes::from(cname.clone());
+            }
             RtcpSessionControl::Bandwidth(bandwidth) => self.bandwidth = *bandwidth,
             RtcpSessionControl::SendRate(bits_per_second) => {
                 self.send_rate = Some(*bits_per_second as f64);
@@ -3823,6 +3844,39 @@ mod tests {
             ssrc,
             ..Default::default()
         })
+    }
+
+    /// The SDES chunk's size, worked out without building the chunk, is the built chunk's:
+    /// for CNAMEs of every length modulo four, with and without stream identifiers.
+    #[test]
+    fn the_sdes_chunk_size_is_the_built_chunks() {
+        for length in 1..=9 {
+            let mut session = RtcpSessionBuilder::new()
+                .with_cname("c".repeat(length))
+                .build();
+            assert_eq!(
+                session.sdes_chunk(7, false).marshal_size(),
+                session.sdes_chunk_size(7, false)
+            );
+            session.identifiers.insert(
+                7,
+                vec![SourceDescriptionItem {
+                    sdes_type: SdesType::SdesCname,
+                    text: bytes::Bytes::from("m".repeat(length + 2)),
+                }],
+            );
+            for identifiers in [false, true] {
+                assert_eq!(
+                    session.sdes_chunk(7, identifiers).marshal_size(),
+                    session.sdes_chunk_size(7, identifiers),
+                    "CNAME of {length}, identifiers {identifiers}"
+                );
+            }
+            assert_eq!(
+                session.sdes_chunk(9, true).marshal_size(),
+                session.sdes_chunk_size(9, true)
+            );
+        }
     }
 
     /// RFC 8108 5.3.1: the size that goes into avg_rtcp_size is the packet's divided by "the
