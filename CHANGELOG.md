@@ -65,6 +65,13 @@ merged"; the first definition of a label is the one that counts. -->
   allocation and one copy of up to the packet size (1191 bytes, more with path MTU discovery)
   fewer per packet sent.
   Performance: sctp-send-no-packet-copy
+- **A peer connection's SCTP receive window is 5 MiB** (#115), libwebrtc's (dcSCTP
+  `max_receiver_window_buffer_size`), where it was the rtci-sctp default of 1 MiB. A sender has
+  at most one window unacknowledged, so a data channel carried at most 1 MiB a round trip:
+  about 170 Mbit/s over a 50 ms path whatever the link; now about 840 Mbit/s. The memory is
+  held only while the application leaves messages unread. `with_sctp_max_receive_buffer_size`
+  sets another; the rtci-sctp crate's own default is unchanged.
+  Performance: sctp-receive-window-5mib
 
 ## [0.6.11] - 2026-12-07
 
