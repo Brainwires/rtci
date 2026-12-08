@@ -99,6 +99,28 @@ merged"; the first definition of a label is the one that counts. -->
 - A fuzz target, `server_handle_inputs` (rtci-turn): raw and harness-signed requests, peer
   datagrams, relay sockets and the clock, checking that nothing is relayed to a denied peer or
   to the server itself.
+- **A frame-level media API** (#103): encoded frames in and out of a peer connection, for
+  applications with an encoder of their own. `rtci_media::frame` (re-exported as `rtci::frame`):
+  `FramePacketizer` turns one `EncodedFrame` into the RTP packets of one stream (Opus RFC 7587,
+  VP8 RFC 7741, VP9 RFC 9628, AV1 with the Dependency Descriptor, H.264 RFC 6184, H.265 RFC
+  7798: payload descriptors, sequence numbers, the timestamp on the codec's clock, the marker
+  bit), and `FrameAssembler` gives a received stream's frames back whole and in order, waiting
+  for retransmissions, dropping what a loss broke and asking for a key frame. `rtci::frame::
+  FrameSender` binds to a negotiated `RTCRtpSender` (codec, payload type, encodings, RIDs, the
+  Dependency Descriptor id, `scalabilityMode`) and `FrameReceiver` to an `RTCRtpReceiver`
+  (sending PLI, or FIR where only that was negotiated). `docs/media.md` has the design and the
+  stability promise (issue 119).
+- **Simulcast and SVC sending** through the frame API: a frame per RID encoding (RFC 8853; the
+  engine stamps MID and RtpStreamId), key-frame requests mapped to the encoding they name;
+  `set_scalability_mode` with every webrtc-svc mode a codec carries: VP8 temporal layers (`TID`,
+  `Y`, `TL0PICIDX`), VP9 flexible mode with the scalability structure, the Dependency Descriptor
+  with its structure (layer resolutions) on key pictures and active decode targets; the mode
+  configured is reported to `getParameters()`.
+- **`rtci-video` is publishable**: `publish = false` removed; it is the twentieth crate of the
+  release order (after `rtci-stream-driver`; `docs/releasing.md`, release.yml). The default
+  build has no codec and no C of its own; every codec is an opt-in feature, documented in its
+  README's feature table, and docs.rs documents all of them (each system-library backend loads
+  its library at run time, so none is needed to build).
 
 ### Fixed
 
@@ -136,6 +158,12 @@ merged"; the first definition of a label is the one that counts. -->
   batch sends what a sender answering each SACK at once would; cwnd is left as the RFC 9260
   7.2 rules set it.
   Performance: sctp-max-burst-per-sack
+
+### Documentation
+
+- `docs/media.md`: the frame API, what each codec gets on the wire, simulcast, SVC, the
+  receive side's waits and key-frame policy, moving from `write_rtp` / `SampleBuilder`, and
+  stability.
 
 ## [0.6.11] - 2026-12-07
 

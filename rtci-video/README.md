@@ -18,8 +18,9 @@ target is 0 (the pacer's pause) and starts again with a key frame, serves key-fr
 5104 3.5.1), and lowers resolution or frame rate when the target falls under what the format
 needs, as the W3C `degradationPreference` says (default `balanced`), never above the size the
 peer's `a=imageattr` permits (RFC 7742 section 6). `SendConfig::chrome()`
-has libwebrtc's choices where they differ. Simulcast, SVC and the rate allocators are not built
-yet.
+has libwebrtc's choices where they differ. Encoder-driven simulcast, SVC and the rate allocators
+are not built yet: an application with its own encoder sends simulcast and SVC through the
+engine's frame-level API (`rtci::frame`, `docs/media.md`), which this crate does not need.
 
 Codecs (phase two), all opt-in; the default build decodes no video:
 
@@ -42,6 +43,23 @@ Codecs (phase two), all opt-in; the default build decodes no video:
   For AV1 from untrusted peers, `dav1d` is the robust decoder.
 - `isolation`: runs a decoder in a child process, so a decoder that aborts, crashes or hangs
   costs one frame instead of the application.
+
+## Feature flags
+
+| Feature | Default | What it adds | What it needs |
+|---|---|---|---|
+| `engine` | yes | `engine::VideoReceiver` / `engine::VideoSender`, the glue to an `rtci` peer connection | `rtci` (pure Rust apart from its default crypto provider, ring) |
+| `vp8` | no | `codec::vp8`: VP8 decode and encode in pure Rust (`vp8-decoder` / `vp8-encoder`, `=0.1.3`) | nothing |
+| `av1` | no | `codec::av1`: AV1 decode (`rav1d`) and encode (`rav1e`), no assembly | nothing; see the warning above |
+| `isolation` | no | `codec::isolated`: a decoder in a child process | nothing (starts a process when asked) |
+| `libvpx` | no | `codec::libvpx`: VP8 / VP9 with libvpx, loaded at run time | libvpx 1.12 to 1.17 installed, at run time only |
+| `dav1d` | no | `codec::dav1d`: AV1 decode with libdav1d, loaded at run time | libdav1d installed, at run time only |
+| `openh264` | no | `codec::openh264`: H.264 with Cisco's OpenH264 binary, loaded at run time | Cisco's binary (checked against Cisco's SHA-256 list), at run time only |
+
+No feature of this crate compiles C or links a system library, so docs.rs documents every
+feature; the only C in the build is what `rtci` itself brings with `engine` (its default crypto
+provider, ring, builds its own C and assembly and needs no system library). Without `engine` the crate does not depend on
+`rtci` at all (the pipelines take and give plain RTP packets).
 
 See `docs/video-pipeline.md` in the repository for the design, the phases and what was
 measured.
