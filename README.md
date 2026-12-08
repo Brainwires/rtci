@@ -70,7 +70,7 @@ In use in two Brainwires applications ([Built with rtci](#built-with-rtci)).
 
 How it is checked: about 8,300 tests; interop in CI against Chromium, Firefox and WebKit
 (Playwright, Linux) and against Pion, str0m and aiortc ([docs/interop.md](docs/interop.md));
-168 fuzz targets; and a clause-by-clause self-audit against 114 specifications, each row naming its
+169 fuzz targets; and a clause-by-clause self-audit against 114 specifications, each row naming its
 code and test ([docs/conformance-status.md](docs/conformance-status.md)). The audit is the
 project's own, not a certification. Performance: a harness that compares rtci with str0m,
 webrtc-rs, Pion and libdatachannel is in [benchmarks/compare](benchmarks/compare/README.md); no
@@ -78,9 +78,11 @@ results are published yet.
 
 ## Limitations
 
-- **No codecs.** rtci is the transport: encoding, decoding, capture and playout are the
-  application's. The receive-side video pipeline (`rtci-video`) is in development and not
-  published.
+- **No codecs in the engine.** rtci is the transport: encoding, decoding, capture and playout
+  are the application's. Its frame-level API (`rtci::frame`, [docs/media.md](docs/media.md))
+  takes and gives whole encoded frames; `rtci-video` adds a full video receiver and sender with
+  opt-in codecs. Its sender has no encoder-driven simulcast, SVC or rate allocator yet (the
+  frame API sends application-encoded simulcast and SVC).
 - **Rust API only.** A C / C++ API is planned ([#112](https://github.com/Brainwires/rtci/issues/112)).
 - **Browser coverage** is Playwright's Linux builds of Chromium, Firefox and WebKit: not Safari on
   Apple platforms, not mobile browsers, not H.264 with Firefox.
@@ -136,10 +138,11 @@ copyright notice (WebRTC.rs).
   (and NASM on Windows); see aws-lc-rs's platform requirements.
 - **To run the quick start:** a desktop browser (Chrome, Firefox or Safari) on the same machine or
   LAN. Connecting across NATs needs a STUN server on both sides, and some networks need TURN.
-  rtci is the client side of both; a STUN server ships as an example
-  ([`examples/stun-server`](examples/stun-server/README.md)), a TURN server not yet
-  ([#117](https://github.com/Brainwires/rtci/issues/117)). Any standard server works, for
-  example [coturn](https://github.com/coturn/coturn) for STUN and TURN.
+  rtci is the client side of both, and ships both servers as examples:
+  [`examples/stun-server`](examples/stun-server/README.md) and
+  [`examples/turn-server`](examples/turn-server/README.md) (on `rtci_turn::server`; not yet
+  production-proven, [#117](https://github.com/Brainwires/rtci/issues/117)). Any standard server
+  works too, for example [coturn](https://github.com/coturn/coturn) for STUN and TURN.
 
 ### Dependencies
 
@@ -427,7 +430,7 @@ What can be checked in this repository:
   the stack ([docs/key-erasure.md](docs/key-erasure.md)). An application that requires
   post-quantum key exchange sets `SettingEngineBuilder::with_require_post_quantum_key_exchange`:
   DTLS 1.3 with a hybrid group, or no handshake.
-- **Fuzzing.** 168 cargo-fuzz targets in 16 fuzz crates, among them stateful targets for DTLS,
+- **Fuzzing.** 169 cargo-fuzz targets in 16 fuzz crates, among them stateful targets for DTLS,
   SCTP, ICE, TURN, mDNS, SRTP, SFrame, data channels and a whole peer connection. The release
   gate of `.github/workflows/fuzz.yml` builds and runs every target; `scripts/check-fuzz-registry.py`
   fails CI when a target is not built or not run; committed crash inputs are replayed by
@@ -867,9 +870,16 @@ that ported code trips over first:
 - **SDP** (Session Description Protocol) - Offer/answer negotiation, Unified Plan
 - **Data Channels** - Bidirectional peer-to-peer data transfer, in-band (DCEP) and out-of-band
 - **Media Tracks** - Audio/video RTP transport (encoding, decoding, capture and playout are the application's)
-- **Video pipeline** (`rtci-video`, in development, not published) - the receive side beside the engine: frame
-  assembly for VP8, VP9, AV1, H.264 and H.265, the frame reference finder, a jitter buffer with libwebrtc's playout
-  timing, key-frame requests (PLI) and the W3C video statistics; decoders behind a trait. See
+- **Frame-level media API** (`rtci::frame`, types in `rtci_media::frame`) - encoded frames in and out of a
+  negotiated sender / receiver: the payload formats of Opus, VP8, VP9, AV1, H.264 and H.265 with their descriptors,
+  RTP timestamps on the codec's clock, marker bits, simulcast (a frame per RID encoding) and SVC (VP8 temporal
+  layers, VP9 and AV1 spatial and temporal layers with the Dependency Descriptor, `scalabilityMode`), and on receive
+  frame assembly with reordering, a NACK wait and key-frame requests (PLI / FIR). Bring your own encoder. See
+  [docs/media.md](docs/media.md)
+- **Video pipeline** (`rtci-video`) - beside the engine: frame assembly for VP8, VP9, AV1, H.264 and H.265, the
+  frame reference finder, a jitter buffer with libwebrtc's playout timing, key-frame requests (PLI) and the W3C
+  video statistics; a send pipeline with rate control and degradation; decoders and encoders behind traits, with
+  opt-in codec features (pure-Rust VP8 and AV1; libvpx, libdav1d and OpenH264 loaded at run time). See
   [docs/video-pipeline.md](docs/video-pipeline.md)
 - **Trickle ICE** - Progressive candidate gathering, and ICE restart
 - **ICE over TCP** - Active, passive and simultaneous-open, built into the engine (it gathers the TCP candidates,
@@ -882,6 +892,9 @@ that ported code trips over first:
   verifier from the application, Mozilla roots with feature `turn-tls-webpki-roots`), relayed candidates with
   `relayProtocol`; TURN over DTLS (RFC 7350) and over plain UDP on the application's socket as well (who gathers
   from `turn:` servers over UDP: `with_relay_gathering`)
+- **A TURN server** - `rtci_turn::server`, a sans-I/O TURN server (RFC 8656: UDP relaying, long-term and coturn REST
+  credentials, quotas, a bandwidth limit, special-purpose peer ranges denied by default), and `examples/turn-server` on
+  tokio ([docs/turn-server.md](docs/turn-server.md))
 - **NAT-assisted candidates in the reference driver** - `rtci_stream_driver::nat_mapping` (opt-in, no dependency): a
   PCP (RFC 6887) MAP request with a NAT-PMP (RFC 6886) fallback to the gateway the application names; the mapping is
   added as a server-reflexive candidate with type preference 105 (RFC 6544 section 5.3)
@@ -891,6 +904,9 @@ that ported code trips over first:
   check, `UfragMux`, `accept_by_ufrag`, `RTCPeerConnection::ice_username_fragment`); 1:1 NAT addresses
   (`with_nat_1to1_ips`) apply to every host candidate, the engine's TCP ones included
 - **Simulcast** - RID-based simulcast, sending and receiving
+- **SFU building blocks** - WHIP (RFC 9725) and WHEP for any HTTP stack (`rtci-whip`), the video layers allocation
+  extension, and `examples/sfu`: a layer-switching SFU with every peer connection on one UDP port
+  ([docs/sfu.md](docs/sfu.md))
 - **SVC signalling in `rtci-rtp`** - the W3C scalability modes and their layer structures, VP8 / VP9 layer descriptors, the AV1 Dependency Descriptor, and forwarder-side layer selectors (`scalabilityMode` on an encoding, `RTCRtpSender::set_configured_scalability_mode`)
 - **RTX & FEC** - RFC 4588 retransmission; FlexFEC through opt-in interceptors, both as browsers send it
   (draft-ietf-payload-flexible-fec-scheme-03, `video/flexfec-03`) and as published (RFC 8627, `video/flexfec`: masks,
@@ -1009,6 +1025,8 @@ The repository has examples for the common cases (they are not part of the publi
   PeerConnection
 - [stun-server](examples/stun-server/README.md) - A STUN server (UDP and TCP, IPv4 and IPv6)
   for your clients' `iceServers`
+- [turn-server](examples/turn-server/README.md) - A TURN server (UDP and TCP listeners, REST
+  credentials, coturn's hardening defaults) on `rtci_turn::server`
 
 Run one with its registered example name. `data-channels-offer` and `data-channels-answer` are
 the two halves of one connection: start the answer side, then the offer side in a second
@@ -1032,7 +1050,7 @@ The engine is the root crate, `rtci`; each protocol is a crate of its own, usabl
 | [`rtci-shared`](rtci-shared/README.md) | Marshalling traits, transport context, replay detection, the stream transport interface |
 | [`rtci-ice`](rtci-ice/README.md) | The ICE agent (RFC 8445), trickle ICE, ICE-TCP, consent freshness |
 | [`rtci-stun`](rtci-stun/README.md) | STUN messages, integrity, a client and a Binding server (RFC 8489) |
-| [`rtci-turn`](rtci-turn/README.md) | The TURN client (RFC 8656, RFC 6062) |
+| [`rtci-turn`](rtci-turn/README.md) | The TURN client (RFC 8656, RFC 6062) and a sans-I/O TURN server |
 | [`rtci-mdns`](rtci-mdns/README.md) | mDNS querier and responder (RFC 6762) |
 | [`rtci-dtls`](rtci-dtls/README.md) | DTLS 1.2 and 1.3, DTLS-SRTP key export |
 | [`rtci-srtp`](rtci-srtp/README.md) | SRTP and SRTCP, AES-GCM, Cryptex |
@@ -1043,13 +1061,15 @@ The engine is the root crate, `rtci`; each protocol is a crate of its own, usabl
 | [`rtci-interceptor`](rtci-interceptor/README.md) | The RTP / RTCP pipeline: RTCP session, NACK, TWCC, GCC, pacing, FEC |
 | [`rtci-interceptor-derive`](rtci-interceptor-derive/README.md) | Macros for writing interceptors |
 | [`rtci-sdp`](rtci-sdp/README.md) | SDP parsing and serialization |
-| [`rtci-media`](rtci-media/README.md) | Media samples and container readers and writers |
+| [`rtci-media`](rtci-media/README.md) | Media samples, container readers and writers, and the frame-level API (`frame`) |
 | [`rtci-sframe`](rtci-sframe/README.md) | SFrame end-to-end media encryption (RFC 9605) |
 | [`rtci-stream-driver`](examples/stream-driver/README.md) | The tokio driver for the engine's stream transports (it does I/O) |
+| [`rtci-video`](rtci-video/README.md) | The video pipeline: frame assembly, playout timing, send pipeline, opt-in codecs |
 
 These are the crates published to crates.io ([docs/releasing.md](docs/releasing.md) has the order). Not published:
-`rtci-signal`, the examples' signalling helper; `rtci-video`, the video pipeline (in development, not
-published); the fuzz crates, the benchmark and the test environment's peers.
+`rtci-signal`, the examples' signalling helper; `rtci-video-interop`, the video interop peer;
+[`rtci-whip`](rtci-whip/README.md), WHIP and WHEP over `http` types (not on the release list yet);
+`rtci-sfu-example` ([docs/sfu.md](docs/sfu.md)); the fuzz crates, the benchmark and the test environment's peers.
 
 ## Common Use Cases
 
@@ -1222,7 +1242,10 @@ Which sections of each are implemented, and which are not, is in [docs/conforman
 - [Streams](docs/streams.md) - What the engine runs over its stream interface (ICE-TCP, TURN and STUN over TCP and
   TLS, name resolution) and the reference driver's socket choices for servers
 - [TURN re-allocation](docs/turn-reallocation.md) - Releasing a TURN allocation and allocating again from the same socket
+- [Building an SFU](docs/sfu.md) - One UDP port for every connection, layer switching rules, WHIP and WHEP, and the
+  SFU example
 - [STUN server](examples/stun-server/README.md) - Running the STUN server example, and what it answers
+- [TURN server](docs/turn-server.md) - The sans-I/O TURN server and its driver: deploying, hardening defaults, coturn option mapping, REST secret
 - [Examples](examples/) - Working code examples
 - [Sans-I/O Pattern](https://sans-io.readthedocs.io/) - The sans-I/O design
 - [FORK.md](FORK.md) - What this code base carries over upstream, and why
@@ -1268,7 +1291,8 @@ This project follows [Semantic Versioning](https://semver.org/):
   add to it (0.6.6 added `RTCStatsReport::tls_group`, 0.6.7 `with_prefer_post_quantum_1024`, 0.6.8
   `MockRuntime::deterministic` and `NackGeneratorBuilder::with_repeat_interval`, 0.6.9
   `with_require_post_quantum_key_exchange`, 0.6.10 `dtls::rustls_provider::require_post_quantum_key_exchange`,
-  0.6.11 `rtci_stun::server` and `rtci::observability`). Each release's CHANGELOG
+  0.6.11 `rtci_stun::server` and `rtci::observability`, 0.6.12 `rtci::frame`, the TURN server and the
+  loss-based estimator). Each release's CHANGELOG
   entry says which it is, and the SemVer Check job compares every published crate with the last tag.
 - **From `1.0.0`**: a patch (`x.y.Z`) is fixes only, a minor (`x.Y.0`) backwards-compatible additions or
   deprecations, a major (`X.0.0`) breaking changes.

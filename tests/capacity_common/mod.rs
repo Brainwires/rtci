@@ -81,6 +81,41 @@ impl Rng {
     }
 }
 
+/// Loss in bursts (a two-state Gilbert model): in the good state nothing is lost, in the bad
+/// state everything is; each datagram the state turns bad with probability `p` or good again
+/// with `r`, so a burst lasts `1 / r` datagrams on average and `p / (p + r)` of the datagrams
+/// are lost. Probabilities in parts per million, drawn from the world's loss generator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BurstLoss {
+    to_bad_ppm: u64,
+    to_good_ppm: u64,
+    bad: bool,
+}
+
+impl BurstLoss {
+    /// `per_cent` of the datagrams lost on average (1 to 99), in bursts of `mean_length`.
+    pub fn new(per_cent: u32, mean_length: u32) -> Self {
+        let per_cent = u64::from(per_cent.clamp(1, 99));
+        let to_good_ppm = 1_000_000 / u64::from(mean_length.max(1));
+        Self {
+            to_bad_ppm: to_good_ppm * per_cent / (100 - per_cent),
+            to_good_ppm,
+            bad: false,
+        }
+    }
+
+    /// Whether the next datagram is lost.
+    pub fn lose(&mut self, rng: &mut Rng) -> bool {
+        let draw = rng.next_u64() % 1_000_000;
+        self.bad = if self.bad {
+            draw >= self.to_good_ppm
+        } else {
+            draw < self.to_bad_ppm
+        };
+        self.bad
+    }
+}
+
 /// The built-in crypto provider with its random source replaced by a seeded [`Rng`] (ICE,
 /// DTLS, SCTP), and the RTCP session's report times drawn from the same seed.
 pub struct SeededProvider {
@@ -1309,6 +1344,9 @@ pub struct World {
     /// Per cent of the datagrams the caller sends that are lost while this is not zero (the
     /// instrument's forward-loss scenario), drawn from the same generator.
     pub forward_loss: u32,
+    /// Loss in bursts of the datagrams the caller sends while set (the instrument's `blN`
+    /// scenario), drawn from the same generator.
+    pub forward_burst_loss: Option<BurstLoss>,
     /// A peer connection that fails does not end the run ([`Peer::failed`] records it): for
     /// a measurement that reports the failure as a figure. Off: the run ends with an error.
     pub tolerate_failure: bool,
@@ -1367,7 +1405,12 @@ impl World {
                         || in_outage
                         || (i == 0
                             && self.forward_loss > 0
-                            && self.loss_rng.next_u64() % 100 < u64::from(self.forward_loss));
+                            && self.loss_rng.next_u64() % 100 < u64::from(self.forward_loss))
+                        || (i == 0
+                            && self
+                                .forward_burst_loss
+                                .as_mut()
+                                .is_some_and(|burst| burst.lose(&mut self.loss_rng)));
                     let arrives = if lost {
                         None
                     } else {
@@ -1804,6 +1847,7 @@ impl World {
             samples: Vec::new(),
             reverse_loss: setup.reverse_loss,
             forward_loss: 0,
+            forward_burst_loss: None,
             tolerate_failure: false,
             loss_rng: Rng(setup.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xfeed_beef),
         };

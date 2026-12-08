@@ -10,9 +10,15 @@ repository.workspace = true
 keywords = ["webrtc", "video", "jitter-buffer", "rtp", "sans-io"]
 categories = ["multimedia::video", "network-programming"]
 readme = "README.md"
-# Not part of the 0.1.0 release: the pipeline is in development (docs/video-pipeline.md, phases).
-publish = false
+# Published with the workspace (docs/releasing.md: the twentieth crate, after `rtci`). The
+# default build is pure Rust and has no codec; every codec is an opt-in feature (README, "Feature
+# flags").
 
+# docs.rs builds with no system library installed. Every feature here builds that way: the
+# pure-Rust codecs (`vp8`, `av1` without assembly) compile no C, and the system-library backends
+# (`libvpx`, `dav1d`, `openh264`) load their library at run time (dlopen through `libloading`;
+# `openh264` without its `source` feature compiles no C), so documenting them needs none. CI's
+# `cargo check --workspace --all-features` on a runner without those libraries is the evidence.
 [package.metadata.docs.rs]
 features = ["engine", "vp8", "av1", "isolation", "libvpx", "dav1d", "openh264"]
 
@@ -62,7 +68,7 @@ log.workspace = true
 thiserror.workspace = true
 
 # The engine with its default crypto backend (ring); `rtci` has no build without one.
-rtci = { version = "0.6.11", path = "..", optional = true }
+rtci = { version = "0.6.12", path = "..", optional = true }
 
 vp8-decoder = { version = "=0.1.3", optional = true }
 vp8-encoder = { version = "=0.1.3", optional = true }
@@ -75,7 +81,7 @@ libloading = { version = "0.9.1", optional = true }
 openh264 = { version = "0.9.10", default-features = false, features = ["libloading"], optional = true }
 
 [dev-dependencies]
-rtci = { version = "0.6.11", path = ".." }
+rtci = { version = "0.6.12", path = ".." }
 media.workspace = true
 anyhow.workspace = true
 

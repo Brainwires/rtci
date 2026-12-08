@@ -19,7 +19,8 @@ A name built with ``format!`` is checked by its literal start; its placeholders 
 when it runs, so two such names of one crate that come out alike are caught by the gate itself,
 which refuses a name printed twice in a comparison (each crate's benchmarks run in one shard).
 
-The bench targets are the ``[[bench]]`` entries of each workspace member's `Cargo.toml` (a target
+The bench targets are the ``[[bench]]`` entries of the root package's and of each workspace
+member's `Cargo.toml` (a target
 without criterion's ``bench_function`` is skipped: `congestion_control` prints a table). Names:
 ``<group>/<id>`` for a function called on a benchmark group (any receiver other than ``c`` or
 ``criterion``, the `Criterion` itself), ``<id>`` otherwise.
@@ -80,12 +81,14 @@ def strip_comments(text: str) -> str:
 
 
 def bench_targets(root: Path) -> list[tuple[str, Path]]:
-    """``(package name, bench source)`` for each ``[[bench]]`` of the workspace members."""
+    """``(package name, bench source)`` for each ``[[bench]]`` of the root package (``rtci``,
+    whose benchmarks are named ``RTCI/...``) and of the workspace members."""
     workspace = tomllib.loads((root / "Cargo.toml").read_text())
     members = workspace.get("workspace", {}).get("members", [])
     out = []
-    for member in members:
-        for manifest in sorted(root.glob(f"{member}/Cargo.toml")):
+    manifests = [[root / "Cargo.toml"]] + [sorted(root.glob(f"{member}/Cargo.toml")) for member in members]
+    for found in manifests:
+        for manifest in found:
             data = tomllib.loads(manifest.read_text())
             package = data.get("package", {}).get("name")
             for bench in data.get("bench", []):

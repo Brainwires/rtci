@@ -2,7 +2,11 @@
 # dependencies of the published workspace crates, every feature, no dev-dependencies (so no
 # interop tests or examples) and no `publish = false` member (rtci-video, its interop peer, the
 # examples' signalling helper, fuzz: deny.toml checks those, with every feature). Nothing is
-# ignored here, by design: an advisory reachable from a published crate fails CI.
+# ignored here, by design: a vulnerability reachable from a published crate fails CI.
+# "Unmaintained" notices count only for the workspace's direct dependencies (`unmaintained =
+# "workspace"` below): those we choose and can replace. A transitive one (today paste,
+# RUSTSEC-2024-0436, via rav1d/rav1e under rtci-video's opt-in AV1 features) is the direct
+# dependency's to replace, and deny.toml lists it.
 # See deny.toml for the whole-workspace check and its documented exceptions.
 
 [graph]
@@ -12,3 +16,4 @@ exclude-unpublished = true
 
 [advisories]
 version = 2
+unmaintained = "workspace"

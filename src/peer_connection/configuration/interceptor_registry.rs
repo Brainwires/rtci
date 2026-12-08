@@ -480,6 +480,15 @@ pub struct DefaultInterceptorOptions {
     /// estimate keeps it) or bring it down to the bound. See
     /// [`Gcc::with_received_rate_bound`](interceptor::Gcc::with_received_rate_bound).
     pub gcc_received_rate_bound: interceptor::ReceivedRateBound,
+    /// The congestion controller's loss-based half: draft-ietf-rmcat-gcc-02 section 6's
+    /// controller ([`LossBasedEstimator::Draft`](interceptor::LossBasedEstimator::Draft), the
+    /// default) or libwebrtc's `LossBasedBweV2`
+    /// ([`LossBasedEstimator::LossBasedBweV2`](interceptor::LossBasedEstimator::LossBasedBweV2),
+    /// the `Chrome` profile's): a maximum-likelihood model of the path's loss whose estimate
+    /// bounds the delay-based one. See
+    /// [`Gcc::with_loss_based_estimator`](interceptor::Gcc::with_loss_based_estimator) and
+    /// docs/congestion-control.md.
+    pub gcc_loss_based_estimator: interceptor::LossBasedEstimator,
     /// The congestion controller's start, in bits per second: its target before any
     /// congestion feedback, what the pacer first releases media at and what the start-up
     /// probes are a multiple of (three and six times), on every transport and again from a
@@ -730,6 +739,7 @@ impl std::fmt::Debug for DefaultInterceptorOptions {
                 &self.gcc_one_decrease_per_round_trip,
             )
             .field("gcc_received_rate_bound", &self.gcc_received_rate_bound)
+            .field("gcc_loss_based_estimator", &self.gcc_loss_based_estimator)
             .field("congestion_start_bitrate", &self.congestion_start_bitrate)
             .field("congestion_min_bitrate", &self.congestion_min_bitrate)
             .field("congestion_max_bitrate", &self.congestion_max_bitrate)
@@ -831,6 +841,7 @@ impl DefaultInterceptorOptions {
             gcc_threshold_time_base: interceptor::ThresholdTimeBase::Arrival,
             gcc_one_decrease_per_round_trip: false,
             gcc_received_rate_bound: interceptor::ReceivedRateBound::LimitsIncrease,
+            gcc_loss_based_estimator: interceptor::LossBasedEstimator::Draft,
             congestion_start_bitrate: interceptor::GCC_INITIAL_BITRATE,
             congestion_min_bitrate: interceptor::GCC_MIN_BITRATE,
             congestion_max_bitrate: interceptor::GCC_MAX_BITRATE,
@@ -1070,6 +1081,7 @@ pub fn register_default_interceptors_with_options(
         let threshold_time_base = options.gcc_threshold_time_base;
         let one_decrease_per_round_trip = options.gcc_one_decrease_per_round_trip;
         let received_rate_bound = options.gcc_received_rate_bound;
+        let loss_based_estimator = options.gcc_loss_based_estimator;
         let send_rate_told_to_rtcp = options.rtcp_share_follows_send_rate;
         let leap_second_window = options.rfc8888_leap_second_window;
         let wall_clock = options.wall_clock;
@@ -1077,7 +1089,8 @@ pub fn register_default_interceptors_with_options(
             let estimator = Gcc::new(start, min, max)
                 .with_threshold_time_base(threshold_time_base)
                 .with_one_decrease_per_round_trip(one_decrease_per_round_trip)
-                .with_received_rate_bound(received_rate_bound);
+                .with_received_rate_bound(received_rate_bound)
+                .with_loss_based_estimator(loss_based_estimator);
             let builder = CongestionControlBuilder::new(estimator)
                 .with_circuit_breaker(transports.breaker_for(session))
                 .with_unnegotiated_tmmbr(unnegotiated_tmmbr)

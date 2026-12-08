@@ -11,7 +11,8 @@ the released sections below stay byte for byte what their tags have
 definitions at the end of the file belong to the upstream entries under "Upstream changes
 merged"; the first definition of a label is the one that counts. -->
 
-[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.11...HEAD
+[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.12...HEAD
+[0.6.12]: https://github.com/Brainwires/rtci/compare/v0.6.11...v0.6.12
 [0.6.11]: https://github.com/Brainwires/rtci/compare/v0.6.10...v0.6.11
 [0.6.10]: https://github.com/Brainwires/rtci/compare/v0.6.9...v0.6.10
 [0.6.9]: https://github.com/Brainwires/rtci/compare/v0.6.8...v0.6.9
@@ -45,6 +46,192 @@ merged"; the first definition of a label is the one that counts. -->
 [0.21.1+brainwires.1]: https://github.com/Brainwires/rtci/releases/tag/v0.21.1+brainwires.1
 
 ## [Unreleased]
+
+## [0.6.12] - 2026-12-08
+
+### Added
+
+- Congestion control against libwebrtc (#102, `docs/congestion-control.md`):
+  - `LossBasedBweV2` (`rtci-interceptor`): a loss-based bandwidth estimator reimplemented from
+    libwebrtc's `loss_based_bwe_v2.cc` (BSD-3, attributed; libwebrtc's default loss-based half):
+    a maximum-likelihood model of the path's loss-limited bandwidth and inherent loss over
+    observations of 250 ms of send time, candidate bandwidths with one Newton step each, the
+    instant upper bound (100 kbit/s over loss above 5 %), the acknowledged rate as lower bound,
+    the hold and the delayed increase. Sans-I/O and deterministic; every default is libwebrtc's
+    (`LossBasedBweV2Config`). The unit tests replay libwebrtc's `loss_based_bwe_v2_test.cc` with
+    the outcomes it asserts.
+  - `Gcc::with_loss_based_estimator(LossBasedEstimator)` / `with_loss_based_bwe_v2` and
+    `DefaultInterceptorOptions::gcc_loss_based_estimator` (governed row
+    `gcc.loss-based-estimator`): the target is `min(delay-based, LossBasedBweV2)` once it has
+    three observations, as libwebrtc's `SendSideBandwidthEstimation` does; `Gcc::loss_based_state`.
+    Default `Draft` (draft-ietf-rmcat-gcc-02 section 6, unchanged); the `Chrome` profile is
+    `LossBasedBweV2`.
+  - `rtci-interceptor/tests/goog_cc_scenarios.rs`: libwebrtc's GoogCC scenario tests (link
+    capacity steps, 10 % and 20 % random loss, a loss burst) in virtual time, asserting the bounds
+    libwebrtc's tests assert.
+  - The capacity instrument's `blN` scenario (bursty loss, a Gilbert model) and
+    `capacity-compare.yml`'s `loss_cells` input: random loss of 2, 5 and 10 % and bursty loss of
+    5 % on the open path, for the default chain and the `Chrome` profile.
+  Performance: chrome-loss-based-bwe-v2
+- `rtci_turn::server` (feature `server`, on by default): a sans-I/O TURN server (RFC 8656), roadmap
+  #117 phases 1 and 2. Allocate (REQUESTED-TRANSPORT UDP, IPv4 or IPv6 by
+  REQUESTED-ADDRESS-FAMILY, LIFETIME clamped to 600..=3600 s, retransmissions answered again,
+  437 for another Allocate on the 5-tuple), Refresh (0 deletes), CreatePermission (all or
+  nothing), ChannelBind, Send and Data indications, ChannelData (padded towards TCP clients),
+  Binding requests on the same port under a per-source limit. Long-term credentials: 401 with
+  REALM and a stateless NONCE (HMAC over its expiry and the client's 5-tuple), 438 for a stale or
+  forged nonce, MESSAGE-INTEGRITY or MESSAGE-INTEGRITY-SHA256 checked and answered in kind,
+  FINGERPRINT on everything, 441 for another user on an allocation; static users by password or
+  coturn `turnadmin -k` key, and coturn's `use-auth-secret` REST credentials (`<expiry>:<id>`,
+  base64(HMAC-SHA1(secret, username))) refused once expired against a wall clock the driver
+  passes in. Hardening: special-purpose IPv4 and IPv6 peer ranges denied by default (403;
+  IPv4-mapped, NAT64 and 6to4 addresses judged by their IPv4 address) with an allow-list
+  override, nothing relayed to the server's own addresses, per-user (a REST user counted by its
+  id) and total allocation quotas (486), a per-allocation, per-direction bandwidth limit, a cap
+  on permissions per allocation. The I/O boundary: client and relay datagrams in, transmits,
+  relay socket open / close requests and metrics events out, timers and time passed in.
+  `stream_frame_len` frames TURN over TCP. Not yet: TLS / DTLS listeners, RFC 6062 TCP relaying
+  (442), dual-stack allocations, EVEN-PORT and reservations (420), USERHASH.
+- Profiling the comparison harness (#121): `benchmarks/compare/profile.sh` runs the rtci
+  driver under `perf record` per scenario (folded stacks, flame graphs, perf's self-time report)
+  and `profile_summary.py` splits the samples by component and by driver and engine path; the
+  `bench-profile` workflow (dispatch only) runs it on GitHub with the harness's quick figures
+  and the engine's own benchmarks on the same runner. `benches/peer_connection.rs` (`RTCI/...`):
+  the engine's per-packet paths through two peer connections in memory, without the driver
+  (an RTP packet written and read, data channel messages of 1 KiB and 16 KiB, an idle wake,
+  `poll_timeout`). `scripts/check-bench-names.py` reads the root package's benchmarks too.
+- `rtci_turn::rest::rest_password`: the REST password for a username and shared secret.
+- `examples/turn-server`: the server on tokio, UDP and TCP listeners, a relay port range,
+  relay and external addresses, coturn option names on the command line or in a `name=value`
+  file (`denied-peer-ip` ranges as coturn writes them), the REST secret from a file or
+  `RTCI_TURN_STATIC_AUTH_SECRET` (never logged), periodic metrics in the log.
+  [docs/turn-server.md](docs/turn-server.md) covers deploying it, the hardening defaults and the
+  coturn option mapping.
+- A fuzz target, `server_handle_inputs` (rtci-turn): raw and harness-signed requests, peer
+  datagrams, relay sockets and the clock, checking that nothing is relayed to a denied peer or
+  to the server itself.
+- **A frame-level media API** (#103): encoded frames in and out of a peer connection, for
+  applications with an encoder of their own. `rtci_media::frame` (re-exported as `rtci::frame`):
+  `FramePacketizer` turns one `EncodedFrame` into the RTP packets of one stream (Opus RFC 7587,
+  VP8 RFC 7741, VP9 RFC 9628, AV1 with the Dependency Descriptor, H.264 RFC 6184, H.265 RFC
+  7798: payload descriptors, sequence numbers, the timestamp on the codec's clock, the marker
+  bit), and `FrameAssembler` gives a received stream's frames back whole and in order, waiting
+  for retransmissions, dropping what a loss broke and asking for a key frame. `rtci::frame::
+  FrameSender` binds to a negotiated `RTCRtpSender` (codec, payload type, encodings, RIDs, the
+  Dependency Descriptor id, `scalabilityMode`) and `FrameReceiver` to an `RTCRtpReceiver`
+  (sending PLI, or FIR where only that was negotiated). `docs/media.md` has the design and the
+  stability promise (issue 119).
+- **Simulcast and SVC sending** through the frame API: a frame per RID encoding (RFC 8853; the
+  engine stamps MID and RtpStreamId), key-frame requests mapped to the encoding they name;
+  `set_scalability_mode` with every webrtc-svc mode a codec carries: VP8 temporal layers (`TID`,
+  `Y`, `TL0PICIDX`), VP9 flexible mode with the scalability structure, the Dependency Descriptor
+  with its structure (layer resolutions) on key pictures and active decode targets; the mode
+  configured is reported to `getParameters()`.
+- **`rtci-video` is publishable**: `publish = false` removed; it is the twentieth crate of the
+  release order (after `rtci-stream-driver`; `docs/releasing.md`, release.yml). The default
+  build has no codec and no C of its own; every codec is an opt-in feature, documented in its
+  README's feature table, and docs.rs documents all of them (each system-library backend loads
+  its library at run time, so none is needed to build).
+- SFU building blocks (roadmap #107, `docs/sfu.md`):
+  - `rtci-whip`: WHIP (RFC 9725) and WHEP (draft-ietf-wish-whep-05) for any HTTP stack, as pure
+    functions over `http::Request` / `http::Response`. `server::Endpoint` reads requests and
+    answers what it can alone (CORS `OPTIONS` with `Accept-Post`, WHEP `HEAD` discovery with the
+    `urn:ietf:params:whep` profile link, `GET`, 404 / 405 / 415 / 400, a bearer token hook with
+    401 and `WWW-Authenticate: Bearer`) and builds the protocol's responses (`201 Created` with
+    `Location`, `ETag` and ICE server and extension `Link`s; `204` for trickle ICE; `200` with the
+    new fragment and `ETag` for an ICE restart; `428` / `412` for `If-Match`; `422` with problem
+    details; the WHEP `406` counter-offer and `409` with `Retry-After`; `307`; `503`).
+    `client::Client` / `client::Session` build the POST, PATCH (`If-Match` the ETag, or `"*"` for a
+    restart) and DELETE and read the responses (redirects, counter-offers, retries, the ETag kept
+    current). `sdpfrag::SdpFrag` parses and writes `application/trickle-ice-sdpfrag` (RFC 8840
+    section 9). Examples: an axum WHIP ingest server and a hyper WHEP player on rtci. Not on the
+    release list yet (`publish = false`).
+  - `rtci-rtp`: the video layers allocation header extension (libwebrtc's
+    `video-layers-allocation00`, `VideoLayersAllocation`, `VIDEO_LAYERS_ALLOCATION_URI`): parse and
+    write as libwebrtc does, negotiated by its URI; every case of libwebrtc's unittest (vector set
+    `libwebrtc-vla`); the header extension fuzz target round-trips it.
+  - `examples/sfu` (`rtci-sfu-example`): a layer-switching SFU. One publisher over WHIP, subscribers
+    over WHEP, every peer connection on one UDP port (`UfragMux`), a sans-I/O core driven on an
+    `rtci-stream-driver` runtime. Each subscriber's simulcast layer comes from its GCC estimate
+    (with headroom and a hold before going up) or a knob (`POST /layer/<session>?rid=`); switches
+    happen at a key frame of the new layer, asked of the publisher by PLI; sequence numbers,
+    timestamps and VP8 PictureIDs are rewritten into one stream; SVC streams go through the
+    dependency descriptor's `DecodeTargetSelector`. Virtual-time tests on `MockRuntime` (feature
+    `virtual-time`, a CI step of its own).
+
+### Fixed
+
+- The comparison harness's allocation figures (#121): the "allocations per message / packet"
+  cells were empty for the four Rust stacks. Every driver stops counting right after the
+  window's second snapshot and before the metrics are computed, and the metrics asked the
+  allocator whether it was counting at that point; each snapshot now records whether it was
+  taken while counting (`benchmarks/compare/common`, `Snapshot::counting`).
+- SCTP path changes (#118): the SCTP handler's per-packet path-change check compared 5-tuples
+  that are always the ICE handler's placeholder (DTLS is bound to the ICE transport, not to an
+  address), so it never fired; it is gone. The association now learns of a path change from the
+  selected candidate pair's route alone (local base, remote address, transport): a pair over
+  another route resets its congestion window, ssthresh, RTO and path MTU discovery (RFC 8831
+  section 5, RFC 9260 section 7.2.5), and a pair selected again over the same route (an ICE
+  restart that keeps the addresses) no longer resets them.
+
+### Performance
+
+- **rtci-stream-driver: an idle `PeerTask` sleeps until it has something to do** (#121). A
+  step waited at most 20 ms, so every connection run as a task woke 50 times a second however
+  idle; the comparison harness measured about 30 times the idle CPU of the best stack. The
+  default is now 1 s (`task::DEFAULT_STEP_WAIT`); the connection's timers, the driver's own,
+  datagrams and commands wake it as before. `PeerTask::with_step_wait` sets another.
+  Performance: driver-task-step-wait-1s
+- **rtci-stream-driver: no second flush between a task's rounds** (#121). Each round of the
+  `PeerTask` loop ends flushed (a step flushes last, a command is followed by a flush), and the
+  next step flushed again first: a pass of the connection's write pipeline and event sweep
+  that found nothing. The loop now skips it unless the round read messages from the connection.
+  Performance: driver-task-no-double-flush
+- **rtci-stream-driver: a received datagram is copied once** (#121), into the buffer the
+  engine is handed, instead of into a `Vec` and then again into a `BytesMut`.
+  Performance: driver-receive-one-copy
+- **rtci-stream-driver: the connection's timers run when due** (#121). `PeerDriver::step`
+  called the connection's `handle_timeout` after every wake, a pass over every timer of the
+  pipeline for each datagram received. It now calls it when the connection's `poll_timeout` is
+  due (the timer that woke the step, or one that came due meanwhile), as the sans-I/O contract
+  asks. The driver's deadline for closing a retired socket is part of the wait.
+  Performance: driver-timeout-when-due
+- **`poll_write` runs the write pipeline once per drain** (#121). Every call ran the whole
+  write pipeline (endpoint, interceptor chain, SRTP, data channels, SCTP, DTLS, ICE, demuxer)
+  before handing out the next queued datagram, so a caller draining N datagrams ran it N + 1
+  times, N of them for nothing new. It now runs when the queue is empty: twice per drain. What
+  leaves, and its order, are unchanged.
+  Performance: pc-poll-write-one-pass
+- **SCTP packets go to DTLS without a copy** (#115). The SCTP handler copied every packet an
+  association sent (DATA, SACK, control and the endpoint's own answers) into a new `BytesMut`
+  before DTLS, which reads it as a slice and builds its record from it anyway; it now hands the
+  association's buffer on (`BytesMut::from(Bytes)` takes over a buffer it holds alone). One
+  allocation and one copy of up to the packet size (1191 bytes, more with path MTU discovery)
+  fewer per packet sent.
+  Performance: sctp-send-no-packet-copy
+- **A peer connection's SCTP receive window is 5 MiB** (#115), libwebrtc's (dcSCTP
+  `max_receiver_window_buffer_size`), where it was the rtci-sctp default of 1 MiB. A sender has
+  at most one window unacknowledged, so a data channel carried at most 1 MiB a round trip:
+  about 170 Mbit/s over a 50 ms path whatever the link; now about 840 Mbit/s. The memory is
+  held only while the application leaves messages unread. `with_sctp_max_receive_buffer_size`
+  sets another; the rtci-sctp crate's own default is unchanged.
+  Performance: sctp-receive-window-5mib
+- **rtci-sctp: Max.Burst no longer cuts the congestion window** (#115). Before new DATA was
+  sent, cwnd was set to what was outstanding plus Max.Burst (4) packets and stayed there, which
+  RFC 9260 6.1 D allows only "temporarily" ("cwnd SHOULD NOT be changed permanently"). The
+  peer connection takes every datagram of a read before it sends (one flush a batch), so after
+  a batch of SACKs little was outstanding and cwnd was cut to a few packets on every round of
+  reads, so a bulk data channel could run well under its window (not yet measured). The limit is now the sending pass's
+  alone, one burst for each SACK taken since the last pass (each is a time to transmit), so a
+  batch sends what a sender answering each SACK at once would; cwnd is left as the RFC 9260
+  7.2 rules set it.
+  Performance: sctp-max-burst-per-sack
+
+### Documentation
+
+- `docs/media.md`: the frame API, what each codec gets on the wire, simulcast, SVC, the
+  receive side's waits and key-frame policy, moving from `write_rtp` / `SampleBuilder`, and
+  stability.
 
 ## [0.6.11] - 2026-12-07
 

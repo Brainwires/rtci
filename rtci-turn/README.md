@@ -2,7 +2,11 @@
 
 A TURN client: allocations for UDP relayed addresses of either family or both,
 permissions, channels, refreshes, the long-term credential mechanism, and TCP allocations
-(`Connect`, `ConnectionAttempt`, a data connection per peer). There is no TURN server.
+(`Connect`, `ConnectionAttempt`, a data connection per peer); and a TURN server
+(`server`, feature `server`, on by default): allocations, permissions, channels, long-term
+and coturn-style REST credentials, quotas, a bandwidth limit and a peer address policy that
+keeps the relay out of private and special-purpose networks
+([docs/turn-server.md](../docs/turn-server.md)).
 
 ## Specifications
 
@@ -17,6 +21,9 @@ Clause-by-clause status, with the test that proves each clause: [rfc8656](../doc
 `client::Client` runs allocations against a server; the root crate (`rtci`) uses it to
 gather relayed candidates over UDP, TCP, TLS and DTLS, so most applications only configure a
 `turn:` / `turns:` URL on the peer connection.
+
+`server::Server` is the other side: the repository's `examples/turn-server` runs it on tokio
+sockets.
 
 ## Sans-I/O
 

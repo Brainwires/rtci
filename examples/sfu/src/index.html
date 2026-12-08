@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rtci SFU</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 16px; background: #fff; color: #111; }
+  video { width: 100%; max-width: 480px; background: #000; display: block; margin: 8px 0; }
+  section { margin-bottom: 24px; }
+  button { margin: 2px; }
+  pre { background: #f3f3f3; padding: 8px; max-width: 640px; overflow-x: auto; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #111; color: #eee; } pre { background: #222; }
+  }
+</style>
+</head>
+<body>
+<h1>rtci SFU</h1>
+<section>
+  <h2>Publish (WHIP, three simulcast layers)</h2>
+  <button id="publish">Publish camera</button>
+  <video id="local" autoplay muted playsinline></video>
+</section>
+<section>
+  <h2>Play (WHEP)</h2>
+  <button id="play">Play</button>
+  <span id="session"></span>
+  <div>Layer: <button data-rid="q">q</button><button data-rid="h">h</button><button data-rid="f">f</button><button data-rid="">auto</button></div>
+  <video id="remote" autoplay muted playsinline controls></video>
+</section>
+<pre id="layers"></pre>
+<script>
+// WHIP and WHEP as the browser does them: an offer POSTed as application/sdp, the answer in
+// the 201, the session URL in Location. Candidates are gathered before the POST (no trickle
+// needed: the answer carries the server's one candidate).
+async function exchange(pc, endpoint) {
+  await pc.setLocalDescription(await pc.createOffer());
+  await new Promise(done => {
+    if (pc.iceGatheringState === "complete") return done();
+    pc.onicegatheringstatechange = () => pc.iceGatheringState === "complete" && done();
+    setTimeout(done, 2000);
+  });
+  for (;;) {
+    const r = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/sdp" }, body: pc.localDescription.sdp });
+    if (r.status === 409) { await new Promise(t => setTimeout(t, 1000 * (+r.headers.get("Retry-After") || 1))); continue; }
+    if (r.status !== 201) throw new Error(endpoint + ": " + r.status + " " + await r.text());
+    await pc.setRemoteDescription({ type: "answer", sdp: await r.text() });
+    return new URL(r.headers.get("Location"), location.href);
+  }
+}
+document.getElementById("publish").onclick = async () => {
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 }, audio: true });
+  document.getElementById("local").srcObject = stream;
+  const pc = new RTCPeerConnection();
+  pc.addTransceiver(stream.getAudioTracks()[0], { direction: "sendonly" });
+  pc.addTransceiver(stream.getVideoTracks()[0], { direction: "sendonly", sendEncodings: [
+    { rid: "q", scaleResolutionDownBy: 4, maxBitrate: 150000 },
+    { rid: "h", scaleResolutionDownBy: 2, maxBitrate: 500000 },
+    { rid: "f", maxBitrate: 1500000 },
+  ] });
+  await exchange(pc, "/whip");
+};
+let session = null;
+document.getElementById("play").onclick = async () => {
+  const pc = new RTCPeerConnection();
+  pc.addTransceiver("video", { direction: "recvonly" });
+  pc.addTransceiver("audio", { direction: "recvonly" });
+  const media = new MediaStream();
+  pc.ontrack = e => { media.addTrack(e.track); document.getElementById("remote").srcObject = media; };
+  const url = await exchange(pc, "/whep");
+  session = url.pathname.split("/").pop();
+  document.getElementById("session").textContent = "session " + session;
+};
+for (const b of document.querySelectorAll("button[data-rid]")) {
+  b.onclick = () => session && fetch("/layer/" + session + "?rid=" + b.dataset.rid, { method: "POST" });
+}
+setInterval(async () => {
+  document.getElementById("layers").textContent = await (await fetch("/layers")).text();
+}, 1000);
+</script>
+</body>
+</html>

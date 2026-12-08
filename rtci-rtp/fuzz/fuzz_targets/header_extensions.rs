@@ -1,7 +1,8 @@
 #![no_main]
 //! Parser target: the RTP header extensions a peer sends (RFC 8285 one-byte and two-byte forms)
 //! and the parsers of each extension the engine reads: audio level (RFC 6464), absolute send
-//! time, transport-wide sequence number, video orientation and playout delay. Each parser runs
+//! time, transport-wide sequence number, video orientation, playout delay and the video layers
+//! allocation (libwebrtc's video-layers-allocation00). Each parser runs
 //! on every extension element of a parsed packet and on the raw input; a parsed packet is
 //! marshalled back, converted to the two-byte form and marshalled again. The RFC 3550 Appendix
 //! A.1 validity check runs on the raw input.
@@ -16,6 +17,7 @@ use rtci_rtp::header::validity::check_rtp_validity;
 use rtci_rtp::extension::audio_level_extension::AudioLevelExtension;
 use rtci_rtp::extension::playout_delay_extension::PlayoutDelayExtension;
 use rtci_rtp::extension::transport_cc_extension::TransportCcExtension;
+use rtci_rtp::extension::video_layers_allocation_extension::VideoLayersAllocation;
 use rtci_rtp::extension::video_orientation_extension::VideoOrientationExtension;
 use rtci_rtp::packet::Packet;
 use rtci_shared::marshal::{Marshal, MarshalSize, Unmarshal};
@@ -46,6 +48,14 @@ fn parse_all(data: &[u8]) {
         assert_eq!(data, &value.marshal().expect("a parsed value marshals")[..]);
     }
     let _ = RepairedRtpStreamId::unmarshal(&mut &data[..]);
+    // A parsed allocation is valid, writes at its declared size and reads back the same (the
+    // writer may pick the shorter bitmask form, so the bytes can differ).
+    if let Ok(value) = VideoLayersAllocation::unmarshal(&mut &data[..]) {
+        assert!(value.is_valid());
+        let raw = value.marshal().expect("a parsed allocation marshals");
+        assert_eq!(raw.len(), value.marshal_size());
+        assert_eq!(value, VideoLayersAllocation::unmarshal(&mut &raw[..]).unwrap());
+    }
 }
 
 fuzz_target!(|data: &[u8]| {

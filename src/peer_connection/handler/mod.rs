@@ -36,7 +36,7 @@ use crate::peer_connection::observability::CapturePoint;
 use crate::peer_connection::state::peer_connection_state::RTCPeerConnectionState;
 use crate::peer_connection::state::signaling_state::RTCSignalingState;
 use crate::peer_connection::transport::dtls::SrtpRekeying;
-use crate::peer_connection::transport::sctp::SctpPath;
+use crate::peer_connection::transport::sctp::{SctpPath, SctpRoute};
 use crate::peer_connection::transport::{RTCDtlsRole, RTCDtlsTransportState};
 use crate::statistics::accumulator::RTCStatsAccumulator;
 use ::interceptor::Packet;
@@ -205,6 +205,12 @@ pub(crate) const SRTP_REKEYING_SERVER_WAIT: std::time::Duration =
 /// checks and a DTLS handshake may not fit (seconds through TURN or with loss).
 const SRTP_REKEYING_TIGHT_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
 
+#[cfg(test)]
+thread_local! {
+    /// How many passes of the write pipeline this thread ran (`flush_writes`), for the test
+    /// that a caller draining `poll_write` does not run one per datagram.
+    pub(crate) static WRITE_PASSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 impl RTCPeerConnection {
     /*
      Pipeline Flow (Read Path):
@@ -353,8 +359,9 @@ impl RTCPeerConnection {
 
     /// What lies under the SCTP association: the selected candidate pair (its address
     /// family, its transport, whether this side's candidate is relayed) and what the DTLS
-    /// version and cipher suite add to a record. `None` while no pair is selected.
-    fn sctp_path(&self) -> Option<SctpPath> {
+    /// version and cipher suite add to a record, with the pair's route, which tells one path
+    /// from another. `None` while no pair is selected.
+    fn sctp_path(&self) -> Option<(SctpPath, SctpRoute)> {
         let data = self.pipeline_context.transports.data_transport();
         let (local, remote) = data
             .ice_handler_context
@@ -372,12 +379,20 @@ impl RTCPeerConnection {
                 endpoint.record_overhead(shared::TransportContext::default().peer_addr)
             })
             .unwrap_or(SctpPath::DEFAULT_DTLS_RECORD_OVERHEAD);
-        Some(SctpPath {
-            ipv6: remote.addr().is_ipv6(),
-            tcp: local.network_type().is_tcp(),
-            relayed: local.candidate_type() == ::ice::candidate::CandidateType::Relay,
-            dtls_record_overhead,
-        })
+        let tcp = local.network_type().is_tcp();
+        Some((
+            SctpPath {
+                ipv6: remote.addr().is_ipv6(),
+                tcp,
+                relayed: local.candidate_type() == ::ice::candidate::CandidateType::Relay,
+                dtls_record_overhead,
+            },
+            SctpRoute {
+                local: local.base_addr(),
+                remote: remote.addr(),
+                tcp,
+            },
+        ))
     }
 
     pub(crate) fn get_datachannel_handler(&mut self) -> DataChannelHandler<'_> {
@@ -460,6 +475,8 @@ impl RTCPeerConnection {
 
     pub(crate) fn flush_writes(&mut self) {
         use sansio::Protocol;
+        #[cfg(test)]
+        WRITE_PASSES.with(|passes| passes.set(passes.get() + 1));
 
         // The stages above SRTP are the connection's: they run once.
         let mut intermediate_wouts = VecDeque::new();
@@ -1505,15 +1522,25 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
     /// are already wrapped: they leave from a host address to the TURN server.
     fn poll_write(&mut self) -> Option<Self::Wout> {
         crate::observability::enter_connection_span!(self);
-        self.flush_writes();
-        // A datagram for one of the engine's own TCP candidates goes on its connection
-        // (`poll_stream_transmit`), not to the application.
-        while let Some(msg) = self.pipeline_context.write_outs.pop_front() {
-            if let Some(msg) = self.route_stream_write(msg) {
-                return Some(msg);
+        // What an earlier pass of the write pipeline left goes first; the pipeline runs again
+        // only once it is out. A pass appends behind what is queued, so the order is the one
+        // a pass at every call gave, without a pass over every handler for each datagram a
+        // caller drains (issue #121).
+        let mut flushed = false;
+        loop {
+            // A datagram for one of the engine's own TCP candidates goes on its connection
+            // (`poll_stream_transmit`), not to the application.
+            while let Some(msg) = self.pipeline_context.write_outs.pop_front() {
+                if let Some(msg) = self.route_stream_write(msg) {
+                    return Some(msg);
+                }
             }
+            if flushed {
+                return None;
+            }
+            self.flush_writes();
+            flushed = true;
         }
-        None
     }
 
     fn handle_event(&mut self, evt: TaggedRTCEvent) -> Result<(), Self::Error> {
@@ -2036,6 +2063,53 @@ mod handler_test {
             event,
             RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnOpen(42))
         ));
+    }
+}
+
+#[cfg(test)]
+mod write_pass_tests {
+    use super::WRITE_PASSES;
+    use crate::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent};
+    use crate::peer_connection::util_test::{Pair, new_pair, signal_pair};
+    use bytes::BytesMut;
+    use sansio::Protocol;
+    use std::time::Duration;
+
+    /// Draining `poll_write` runs the write pipeline once for what is queued and once more to
+    /// find nothing, not once per datagram (issue #121): twenty data channel messages written
+    /// at once leave as several datagrams after two passes.
+    #[test]
+    fn draining_writes_runs_the_write_pipeline_once_per_drain() -> shared::error::Result<()> {
+        let (mut offerer, mut answerer) = new_pair()?;
+        let id = offerer.create_data_channel("passes", None)?.id();
+        signal_pair(&mut offerer, &mut answerer)?;
+        let mut pair = Pair::new(offerer, answerer);
+        let open = pair.run_until(Duration::from_secs(30), |pair| {
+            pair.offerer_seen.events.iter().any(|event| {
+                matches!(
+                    event,
+                    RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnOpen(open))
+                        if *open == id
+                )
+            })
+        })?;
+        assert!(open, "the channel opens");
+        // Whatever the open left to send goes first.
+        while pair.offerer.poll_write().is_some() {}
+
+        let now = pair.now;
+        let mut channel = pair.offerer.data_channel(id).expect("the channel");
+        for _ in 0..20 {
+            channel.send(now, BytesMut::from(&[7u8; 1000][..]))?;
+        }
+        WRITE_PASSES.with(|passes| passes.set(0));
+        let mut datagrams = 0;
+        while pair.offerer.poll_write().is_some() {
+            datagrams += 1;
+        }
+        assert!(datagrams >= 2, "{datagrams} datagrams");
+        assert_eq!(WRITE_PASSES.with(|passes| passes.get()), 2);
+        Ok(())
     }
 }
 
