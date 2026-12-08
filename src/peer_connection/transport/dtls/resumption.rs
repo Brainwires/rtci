@@ -1201,9 +1201,16 @@ mod tests {
         assert!(ticket.is_valid_at(late), "the server's lifetime");
         let store = GroupSessionStore::new();
         store.put("peer", ticket);
+        // The store caps the lifetime from when it is stored (it reads the clock in `put`), so
+        // "too late" counts from after the put: on a slow, loaded runner (ASan) more than a
+        // second can pass between `before` and the put.
+        let after = Instant::now();
         let kept = store.take("peer").expect("kept");
         assert!(kept.is_valid_at(before + SESSION_LIFETIME - Duration::from_secs(10)));
-        assert!(!kept.is_valid_at(late), "at most the session lifetime");
+        assert!(
+            !kept.is_valid_at(after + SESSION_LIFETIME + Duration::from_secs(1)),
+            "at most the session lifetime"
+        );
         assert!(store.take_dtls12("peer").is_none());
     }
 
