@@ -11,7 +11,8 @@ the released sections below stay byte for byte what their tags have
 definitions at the end of the file belong to the upstream entries under "Upstream changes
 merged"; the first definition of a label is the one that counts. -->
 
-[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.11...HEAD
+[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.12...HEAD
+[0.6.12]: https://github.com/Brainwires/rtci/compare/v0.6.11...v0.6.12
 [0.6.11]: https://github.com/Brainwires/rtci/compare/v0.6.10...v0.6.11
 [0.6.10]: https://github.com/Brainwires/rtci/compare/v0.6.9...v0.6.10
 [0.6.9]: https://github.com/Brainwires/rtci/compare/v0.6.8...v0.6.9
@@ -45,6 +46,8 @@ merged"; the first definition of a label is the one that counts. -->
 [0.21.1+brainwires.1]: https://github.com/Brainwires/rtci/releases/tag/v0.21.1+brainwires.1
 
 ## [Unreleased]
+
+## [0.6.12] - 2026-12-08
 
 ### Added
 
