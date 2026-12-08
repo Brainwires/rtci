@@ -1,6 +1,8 @@
 target/
 /build/
 /results/
+# profile.sh's default output.
+/profile/
 # The competitor drivers pin their dependency trees (the repository ignores Cargo.lock).
 !Cargo.lock
 # The rtci driver builds the tree it sits in, resolved like the workspace; the shared crate is

@@ -89,6 +89,14 @@ merged"; the first definition of a label is the one that counts. -->
   relay socket open / close requests and metrics events out, timers and time passed in.
   `stream_frame_len` frames TURN over TCP. Not yet: TLS / DTLS listeners, RFC 6062 TCP relaying
   (442), dual-stack allocations, EVEN-PORT and reservations (420), USERHASH.
+- Profiling the comparison harness (#121): `benchmarks/compare/profile.sh` runs the rtci
+  driver under `perf record` per scenario (folded stacks, flame graphs, perf's self-time report)
+  and `profile_summary.py` splits the samples by component and by driver and engine path; the
+  `bench-profile` workflow (dispatch only) runs it on GitHub with the harness's quick figures
+  and the engine's own benchmarks on the same runner. `benches/peer_connection.rs` (`RTCI/...`):
+  the engine's per-packet paths through two peer connections in memory, without the driver
+  (an RTP packet written and read, data channel messages of 1 KiB and 16 KiB, an idle wake,
+  `poll_timeout`). `scripts/check-bench-names.py` reads the root package's benchmarks too.
 - `rtci_turn::rest::rest_password`: the REST password for a username and shared secret.
 - `examples/turn-server`: the server on tokio, UDP and TCP listeners, a relay port range,
   relay and external addresses, coturn option names on the command line or in a `name=value`
@@ -150,6 +158,11 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Fixed
 
+- The comparison harness's allocation figures (#121): the "allocations per message / packet"
+  cells were empty for the four Rust stacks. Every driver stops counting right after the
+  window's second snapshot and before the metrics are computed, and the metrics asked the
+  allocator whether it was counting at that point; each snapshot now records whether it was
+  taken while counting (`benchmarks/compare/common`, `Snapshot::counting`).
 - SCTP path changes (#118): the SCTP handler's per-packet path-change check compared 5-tuples
   that are always the ICE handler's placeholder (DTLS is bound to the ICE transport, not to an
   address), so it never fired; it is gone. The association now learns of a path change from the
@@ -160,6 +173,32 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Performance
 
+- **rtci-stream-driver: an idle `PeerTask` sleeps until it has something to do** (#121). A
+  step waited at most 20 ms, so every connection run as a task woke 50 times a second however
+  idle; the comparison harness measured about 30 times the idle CPU of the best stack. The
+  default is now 1 s (`task::DEFAULT_STEP_WAIT`); the connection's timers, the driver's own,
+  datagrams and commands wake it as before. `PeerTask::with_step_wait` sets another.
+  Performance: driver-task-step-wait-1s
+- **rtci-stream-driver: no second flush between a task's rounds** (#121). Each round of the
+  `PeerTask` loop ends flushed (a step flushes last, a command is followed by a flush), and the
+  next step flushed again first: a pass of the connection's write pipeline and event sweep
+  that found nothing. The loop now skips it unless the round read messages from the connection.
+  Performance: driver-task-no-double-flush
+- **rtci-stream-driver: a received datagram is copied once** (#121), into the buffer the
+  engine is handed, instead of into a `Vec` and then again into a `BytesMut`.
+  Performance: driver-receive-one-copy
+- **rtci-stream-driver: the connection's timers run when due** (#121). `PeerDriver::step`
+  called the connection's `handle_timeout` after every wake, a pass over every timer of the
+  pipeline for each datagram received. It now calls it when the connection's `poll_timeout` is
+  due (the timer that woke the step, or one that came due meanwhile), as the sans-I/O contract
+  asks. The driver's deadline for closing a retired socket is part of the wait.
+  Performance: driver-timeout-when-due
+- **`poll_write` runs the write pipeline once per drain** (#121). Every call ran the whole
+  write pipeline (endpoint, interceptor chain, SRTP, data channels, SCTP, DTLS, ICE, demuxer)
+  before handing out the next queued datagram, so a caller draining N datagrams ran it N + 1
+  times, N of them for nothing new. It now runs when the queue is empty: twice per drain. What
+  leaves, and its order, are unchanged.
+  Performance: pc-poll-write-one-pass
 - **SCTP packets go to DTLS without a copy** (#115). The SCTP handler copied every packet an
   association sent (DATA, SACK, control and the endpoint's own answers) into a new `BytesMut`
   before DTLS, which reads it as a slice and builds its record from it anyway; it now hands the

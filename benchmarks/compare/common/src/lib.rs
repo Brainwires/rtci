@@ -301,6 +301,10 @@ pub struct Snapshot {
     pub msgs: u64,
     pub allocs: u64,
     pub alloc_bytes: u64,
+    /// Whether allocations were being counted when it was taken. A window reports allocations
+    /// when both its snapshots were: drivers stop counting right after the second snapshot,
+    /// before the metrics are computed, so the allocator's state at that point says nothing.
+    pub counting: bool,
 }
 
 impl Snapshot {
@@ -315,6 +319,7 @@ impl Snapshot {
             msgs: c.msgs.load(Ordering::Relaxed),
             allocs,
             alloc_bytes,
+            counting: alloc::enabled(),
         }
     }
 }
@@ -332,7 +337,7 @@ fn window_metrics(a: &Snapshot, b: &Snapshot, units: u64, per: &str) -> Map<Stri
     m.insert("window_s".into(), json!(round(wall, 3)));
     m.insert("cpu_s".into(), json!(round(cpu, 3)));
     m.insert("cpu_cores".into(), json!(round(cpu / wall, 3)));
-    if alloc::enabled() && units > 0 {
+    if a.counting && b.counting && units > 0 {
         m.insert(
             format!("allocs_per_{per}"),
             json!(round((b.allocs - a.allocs) as f64 / units as f64, 2)),
@@ -581,6 +586,24 @@ mod tests {
         let sdp = "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\na=rtpmap:96 VP8/90000\r\na=rtpmap:97 rtx/90000\r\n";
         assert_eq!(payload_type_of(sdp, "vp8"), Some(96));
         assert_eq!(payload_type_of(sdp, "H264"), None);
+    }
+
+    #[test]
+    fn allocations_are_reported_after_counting_stops() {
+        // The drivers' order: enable, snapshot, window, snapshot, disable, then the metrics.
+        let c = Counters::default();
+        alloc::enable(true);
+        let a = Snapshot::take(&c);
+        c.add(100);
+        let mut b = Snapshot::take(&c);
+        alloc::enable(false);
+        b.allocs = a.allocs + 7;
+        b.alloc_bytes = a.alloc_bytes + 700;
+        let m = window_metrics(&a, &b, 1, "msg");
+        assert_eq!(m["allocs_per_msg"], json!(7.0));
+        assert_eq!(m["alloc_bytes_per_msg"], json!(700.0));
+        let uncounted = Snapshot::take(&c);
+        assert!(!window_metrics(&uncounted, &uncounted, 1, "msg").contains_key("allocs_per_msg"));
     }
 
     #[test]

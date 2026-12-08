@@ -158,13 +158,14 @@ use std::time::{Duration, Instant};
 /// A datagram a socket of the driver received: its local address, the sender, the bytes, and
 /// when the reader took it off the socket (the runtime's clock; RFC 8888 section 3: "the
 /// arrival time at the receiver needs to be recorded at the earliest available opportunity").
+#[cfg_attr(test, derive(Clone))]
 struct Received {
     /// The local address it arrived at (the group's, for mDNS, where the socket reports it).
     local: SocketAddr,
     /// The sender.
     peer: SocketAddr,
-    /// The datagram.
-    data: Vec<u8>,
+    /// The datagram (copied once off the reader's buffer, then handed to the engine as is).
+    data: BytesMut,
     /// When the reader took it off the socket.
     at: Instant,
     /// The ECN codepoint of its IP header, where the socket reports it.
@@ -1050,23 +1051,34 @@ impl PeerDriver {
         Ok(())
     }
 
-    /// One round: flushes, then waits up to `wait` (less when a timer of the connection is due
-    /// first) for a datagram, a stream input, a socket ready for a datagram that waited for it
-    /// (one not ready when the connection wrote it, as before the first send after the bind)
-    /// or the timer, hands it over, and flushes again.
+    /// One round: flushes, then waits up to `wait` (less when a timer of the connection or
+    /// of the driver is due first) for a datagram, a stream input, a socket ready for a
+    /// datagram that waited for it (one not ready when the connection wrote it, as before the
+    /// first send after the bind) or the timer, hands it over, runs the connection's timers if
+    /// they are due, and flushes again.
+    ///
+    /// The connection's `handle_timeout` runs only when its `poll_timeout` is due (the
+    /// sans-I/O contract): a datagram that arrives before then is read, not followed by a
+    /// pass over every timer of the pipeline.
     ///
     /// # Errors
     ///
     /// As [`flush`](Self::flush).
     pub async fn step(&mut self, wait: Duration) -> Result<()> {
         self.flush()?;
+        self.step_flushed(wait).await
+    }
+
+    /// [`step`](Self::step) for a caller that flushed already and has not touched the
+    /// connection since (the task loop: every round of it ends with a flush).
+    pub(crate) async fn step_flushed(&mut self, wait: Duration) -> Result<()> {
         let now = self.runtime.now();
-        let deadline = self
-            .pc
-            .poll_timeout()
+        let engine_deadline = self.pc.poll_timeout();
+        let deadline = engine_deadline
             .into_iter()
             .chain(self.mdns_egress.next_ready(now))
             .chain(self.next_interface_check)
+            .chain(self.next_socket_close())
             .fold(now + wait, Instant::min)
             .max(now);
         let woke = {
@@ -1104,6 +1116,7 @@ impl PeerDriver {
             })
             .await
         };
+        let timer_fired = matches!(woke, Woke::Timer);
         match woke {
             Woke::Datagram(received) => {
                 self.feed(received);
@@ -1130,10 +1143,15 @@ impl PeerDriver {
             }
             Woke::Timer => {}
         }
-        // The engine's timers; one that fails is the connection's to report (its states).
+        // The engine's timers, when one is due: the one the wait was for (the timer fired),
+        // or one that came due while something else woke the step. One that fails is the
+        // connection's to report (its states).
         let now = self.runtime.now();
-        self.engine_time = self.engine_time.max(now);
-        let _ = self.pc.handle_timeout(now);
+        let due_by = if timer_fired { deadline.max(now) } else { now };
+        if engine_deadline.is_some_and(|at| at <= due_by) {
+            self.engine_time = self.engine_time.max(now);
+            let _ = self.pc.handle_timeout(now);
+        }
         self.close_due_sockets(now);
         self.check_interfaces(now, false);
         self.flush()
@@ -1150,7 +1168,7 @@ impl PeerDriver {
         self.engine_time = now;
         // A datagram the engine cannot take (a stray, a late one) is its business, not the
         // driver's: it goes on.
-        let _ = self.pc.handle_read(tagged(&received, now));
+        let _ = self.pc.handle_read(tagged(received, now));
     }
 
     fn feed_stream(&mut self, input: DriverInput) {
@@ -2189,6 +2207,11 @@ impl PeerDriver {
 
     /// Closes the sockets whose time has come ([`HostSocket::close_at`]) and that the engine's
     /// TURN client no longer uses.
+    /// When the next retired socket is due to close ([`Self::close_due_sockets`]).
+    fn next_socket_close(&self) -> Option<Instant> {
+        self.sockets.iter().filter_map(|s| s.close_at).min()
+    }
+
     fn close_due_sockets(&mut self, now: Instant) {
         if !self
             .sockets
@@ -2308,7 +2331,7 @@ enum Woke {
 
 /// What the engine is given for a received datagram at `now`: its addresses, its bytes and the
 /// ECN codepoint the socket reported (Not-ECT and an unreported field are both `None`).
-fn tagged(received: &Received, now: Instant) -> TaggedBytesMut {
+fn tagged(received: Received, now: Instant) -> TaggedBytesMut {
     TaggedBytesMut {
         now,
         transport: TransportContext {
@@ -2317,7 +2340,7 @@ fn tagged(received: &Received, now: Instant) -> TaggedBytesMut {
             ecn: received.ecn.and_then(EcnCodepoint::from_bits),
             transport_protocol: TransportProtocol::UDP,
         },
-        message: BytesMut::from(&received.data[..]),
+        message: received.data,
     }
 }
 
@@ -2384,7 +2407,7 @@ async fn read_loop(
                 let received = Received {
                     local: to,
                     peer: meta.addr,
-                    data: buf[..meta.len].to_vec(),
+                    data: BytesMut::from(&buf[..meta.len]),
                     at: runtime.now(),
                     ecn: meta.ecn,
                 };
@@ -2450,7 +2473,7 @@ mod tests {
         assert_eq!(got[0].at, sent_at, "stamped when taken off the socket");
         assert_eq!(got[0].ecn, Some(0b01), "ECT(1) as sent");
         assert_eq!(got[0].peer, a);
-        assert_eq!(got[0].data, b"ect1");
+        assert_eq!(&got[0].data[..], b"ect1");
     }
 
     /// RFC 6679 section 7.2.1, the driver's hand-over: the ECN field the socket reported
@@ -2462,7 +2485,7 @@ mod tests {
         let mut received = Received {
             local: "10.0.0.2:4000".parse().unwrap(),
             peer: "10.0.0.1:4000".parse().unwrap(),
-            data: vec![0x80, 0, 0, 1],
+            data: BytesMut::from(&[0x80, 0, 0, 1][..]),
             at: now,
             ecn: None,
         };
@@ -2474,7 +2497,7 @@ mod tests {
             (None, None),
         ] {
             received.ecn = field;
-            let tagged = tagged(&received, now);
+            let tagged = tagged(received.clone(), now);
             assert_eq!(tagged.transport.ecn, expected, "{field:?}");
             assert_eq!(tagged.transport.peer_addr, received.peer);
             assert_eq!(&tagged.message[..], &received.data[..]);

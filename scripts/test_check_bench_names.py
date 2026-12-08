@@ -105,6 +105,23 @@ class Names(unittest.TestCase):
         crates = {"rtci-interceptor": "fn main() { println!(\"a table\"); }\n", "rtci-rtp": 'c.bench_function("RTP/x", |b| {});\n'}
         self.assertEqual([], problems(crates))
 
+    def test_the_root_packages_benches_are_read_with_its_prefix(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = tree(Path(d), {"rtci-rtp": 'c.bench_function("RTP/x", |b| {});\n'})
+            manifest = root / "Cargo.toml"
+            manifest.write_text(
+                '[package]\nname = "rtci"\n\n[[bench]]\nname = "pc"\nharness = false\n\n'
+                + manifest.read_text()
+            )
+            (root / "benches").mkdir()
+            (root / "benches" / "pc.rs").write_text(
+                'let mut g = c.benchmark_group("RTCI");\ng.bench_function("media", |b| {});\n'
+                'g.bench_function("media", |b| {});\n'
+            )
+            benches, found = cbn.check(root)
+        self.assertIn("RTCI/media", [b.name for b in benches])
+        self.assertTrue(any("is named again" in p and "RTCI/media" in p for p in found), found)
+
 
 class Repository(unittest.TestCase):
     def test_this_repository_passes(self):
