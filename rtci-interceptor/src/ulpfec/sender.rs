@@ -1453,9 +1453,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
 }
 
 impl Interceptor for UlpfecSendInterceptor {
-    /// Its output is queued by the calls into it.
+    /// Its output is queued by the calls into it, unless it reads the packets it protects from
+    /// a wire tap ([`wire_tap`](Self::wire_tap)): those arrive as they leave, below it, and it
+    /// is asked for what it made of them whenever the chain is asked for output.
     fn idle_until_called(&self) -> bool {
-        true
+        self.wire.is_none()
     }
 
     fn bind_local_stream(&mut self, info: &StreamInfo) {

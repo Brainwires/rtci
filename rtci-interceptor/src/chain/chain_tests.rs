@@ -520,6 +520,163 @@ fn what_timeouts_make_on_the_read_leg_keeps_the_belt_order_per_stage() {
     );
 }
 
+/// Puts a control message `Mark(1)` right ahead of every packet it reads, as the congestion
+/// controller puts its target ahead of the feedback packet that moved it.
+#[derive(Default)]
+struct Announcer {
+    reads: crate::control::Outbox,
+    writes: VecDeque<TaggedPacket>,
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for Announcer {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = Error;
+    type Time = Instant;
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+        self.reads
+            .push_control(ControlMsg::custom(msg.now, Mark(1)));
+        self.reads.push_back(msg);
+        Ok(())
+    }
+    fn poll_read(&mut self) -> Option<TaggedPacket> {
+        self.reads.pop_front()
+    }
+    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+        self.writes.push_back(msg);
+        Ok(())
+    }
+    fn poll_write(&mut self) -> Option<TaggedPacket> {
+        self.writes.pop_front()
+    }
+}
+
+impl LegacyInterceptor for Announcer {
+    fn bind_local_stream(&mut self, _: &StreamInfo) {}
+    fn unbind_local_stream(&mut self, _: &StreamInfo) {}
+    fn bind_remote_stream(&mut self, _: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
+    fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
+        match leg {
+            Leg::Read => self.reads.pop_control(),
+            Leg::Write => None,
+        }
+    }
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+}
+
+/// Holds a control message until the packet right behind it and applies it with that packet,
+/// as the FEC encoders and the NACK responder hold a target; applied alone when it is asked
+/// for its output first.
+struct Holder {
+    seen: Seen,
+    pending: Option<ControlMsg>,
+    reads: crate::control::Outbox,
+    writes: VecDeque<TaggedPacket>,
+}
+
+impl Holder {
+    fn flush(&mut self, how: &str) {
+        if let Some(msg) = self.pending.take() {
+            self.seen.lock().unwrap().push(format!("holder:{how}"));
+            self.reads.push_control(msg);
+        }
+    }
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for Holder {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = Error;
+    type Time = Instant;
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+        self.flush("with-the-packet");
+        self.reads.push_back(msg);
+        Ok(())
+    }
+    fn poll_read(&mut self) -> Option<TaggedPacket> {
+        self.flush("alone");
+        self.reads.pop_front()
+    }
+    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+        self.writes.push_back(msg);
+        Ok(())
+    }
+    fn poll_write(&mut self) -> Option<TaggedPacket> {
+        self.writes.pop_front()
+    }
+}
+
+impl LegacyInterceptor for Holder {
+    fn bind_local_stream(&mut self, _: &StreamInfo) {}
+    fn unbind_local_stream(&mut self, _: &StreamInfo) {}
+    fn bind_remote_stream(&mut self, _: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
+    fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
+        match leg {
+            Leg::Read => {
+                self.pending = Some(msg);
+                None
+            }
+            Leg::Write => Some(msg),
+        }
+    }
+    fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
+        match leg {
+            Leg::Read => {
+                self.flush("alone");
+                self.reads.pop_control()
+            }
+            Leg::Write => None,
+        }
+    }
+    fn idle_until_called(&self) -> bool {
+        true
+    }
+}
+
+/// A 0.6 stage that holds a control message until the packet right behind it gets that packet
+/// before it is asked for its output, as on the belt; a message handed in alone is still
+/// handed on.
+#[test]
+fn a_control_message_held_for_the_packet_behind_it_is_applied_with_it() {
+    let (outcome, old, new) = equivalent(
+        |epoch, seen| {
+            vec![
+                Box::new(Announcer::default()),
+                Box::new(Holder {
+                    seen: seen.clone(),
+                    pending: None,
+                    reads: Default::default(),
+                    writes: Default::default(),
+                }),
+                Box::new(Fifo::new("reader", epoch, seen)),
+            ]
+        },
+        |chain, epoch| {
+            chain.handle_read(packet(epoch)).unwrap();
+            chain.handle_control(Leg::Read, ControlMsg::custom(epoch, Mark(2)));
+        },
+    );
+    same_log(
+        &old,
+        &new,
+        &[
+            "holder:with-the-packet",
+            "reader:c1",
+            "reader:p0",
+            "holder:alone",
+            "reader:c2",
+        ],
+    );
+    assert_eq!(outcome.read, [0]);
+    assert_eq!(outcome.events, [1, 2]);
+}
+
 /// A chain inside a chain passes control messages on as a stage does: what leaves its end
 /// goes on through the stages beyond it.
 #[test]

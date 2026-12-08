@@ -217,6 +217,8 @@ pub struct Legacy<P> {
     external: bool,
     /// A stream was bound or unbound since it was last drained.
     pending: bool,
+    /// A control message was handed to it since it was last drained.
+    deferred: bool,
     /// What it handed out on the leg being visited, kept between calls for its buffer.
     scratch: Vec<Out>,
 }
@@ -229,6 +231,7 @@ impl<P: LegacyInterceptor> Legacy<P> {
             inner,
             external,
             pending: false,
+            deferred: false,
             scratch: Vec::new(),
         }
     }
@@ -295,22 +298,31 @@ impl<P: LegacyInterceptor> Legacy<P> {
     /// Both legs, behind the item visited (if any).
     fn drain_both(&mut self, cx: &mut Context<'_>) {
         self.pending = false;
+        self.deferred = false;
         self.drain(Leg::Write, false, cx);
         self.drain(Leg::Read, false, cx);
     }
 
-    /// Before an item reaches `inner`: what it had ready on `leg` goes on ahead of it (as a 0.6
-    /// chain took it off the interceptor first), what it had for the other leg behind.
-    fn before(&mut self, leg: Leg, cx: &mut Context<'_>) {
-        if self.external || self.pending {
+    /// Before a control message reaches `inner`: what it had ready on `leg` goes on ahead of it
+    /// (as a 0.6 chain took it off the interceptor first), what it had for the other leg
+    /// behind.
+    fn before_control(&mut self, leg: Leg, cx: &mut Context<'_>) {
+        if self.external || self.pending || self.deferred {
             self.pending = false;
+            self.deferred = false;
             self.drain(leg, true, cx);
             self.drain(other(leg), false, cx);
         }
     }
 
+    /// A packet: handed in, and what `inner` then hands out taken, as a 0.6 chain did at the
+    /// end of its pass (what it had ready before the packet comes out first, as it was queued
+    /// first). Nothing is taken before the packet: a 0.6 chain did not either, and an
+    /// interceptor that holds a control message until the packet right behind it (the FEC
+    /// encoders' target) relies on it.
     fn visit<T: Boxed>(&mut self, leg: Leg, mut pass: Pass<'_, T>, cx: &mut Context<'_>) {
-        self.before(leg, cx);
+        self.pending = false;
+        self.deferred = false;
         // The packet as a 0.6 `TaggedPacket`; its box stays, blank, in the slot.
         let tagged = Boxed::take_tagged(&mut *pass);
         let handled = match leg {
@@ -381,15 +393,19 @@ impl<P: LegacyInterceptor> Interceptor for Legacy<P> {
     }
 
     /// What `inner` had ready on `leg` goes on first; then the message goes on if
-    /// `handle_control` hands it back, and what `inner` made in answer behind it.
+    /// `handle_control` hands it back. What `inner` made in answer, or queued the message in, is
+    /// taken with what the next packet makes it hand out, or once the chain's work is done
+    /// (`Context::defer`): a 0.6 chain asked an interceptor for its output after handing it
+    /// what followed the message in the same pass, and an interceptor that holds a message
+    /// until the packet right behind it relies on that.
     fn control(&mut self, leg: Leg, mut msg: ControlPass<'_>, cx: &mut Context<'_>) {
-        self.before(leg, cx);
+        self.before_control(leg, cx);
         let slot = msg.slot();
         if let Some(taken) = slot.take() {
             *slot = self.inner.handle_control(leg, taken);
         }
-        self.drain(leg, false, cx);
-        self.drain(other(leg), false, cx);
+        self.deferred = true;
+        cx.defer();
     }
 
     fn handle_timeout(&mut self, now: Instant, cx: &mut Context<'_>) {

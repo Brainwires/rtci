@@ -510,6 +510,8 @@ pub(crate) struct Emissions {
     pub(crate) ahead: Vec<Work>,
     /// Events for the application, in order.
     pub(crate) events: std::collections::VecDeque<ChainEvent>,
+    /// The interceptors to call back (`external_input`) once the work queue is empty.
+    pub(crate) deferred: Vec<usize>,
 }
 
 impl Emissions {
@@ -704,6 +706,13 @@ impl<'a> Context<'a> {
     /// passing them.
     pub fn event(&mut self, event: ChainEvent) {
         self.out.events.push_back(event);
+    }
+
+    /// Asks the chain to call this interceptor's `external_input` once the work queue is
+    /// empty: for a 0.6 interceptor, which the 0.6 chain asked for its output only after it had
+    /// been handed everything of a pass.
+    pub(crate) fn defer(&mut self) {
+        self.out.deferred.push(self.stage);
     }
 
     /// Emits a 0.6 packet along `leg`, boxed.

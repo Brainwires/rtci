@@ -388,8 +388,31 @@ impl<I: Interceptor> Chain<I> {
         self.stages.is_empty()
     }
 
+    /// Works the queue until it is empty, then calls back the interceptors that asked to be
+    /// once it is (`Context::defer`), and works what they hand on, until none asks.
     fn run(&mut self) {
-        run(&mut self.stages, &self.routes, &mut self.state);
+        loop {
+            run(&mut self.stages, &self.routes, &mut self.state);
+            if self.state.out.deferred.is_empty() {
+                return;
+            }
+            let Some(now) = self.state.last_now else {
+                self.state.out.deferred.clear();
+                return;
+            };
+            let mut deferred = std::mem::take(&mut self.state.out.deferred);
+            deferred.sort_unstable();
+            deferred.dedup();
+            let from_read = self.state.from_read;
+            self.batch_calls(now, deferred.iter().copied(), |stage, cx| {
+                stage.external_input(cx)
+            });
+            self.state.from_read = from_read;
+            deferred.clear();
+            if self.state.out.deferred.is_empty() {
+                self.state.out.deferred = deferred;
+            }
+        }
     }
 
     /// The chain is handed something at `now`.
@@ -421,6 +444,18 @@ impl<I: Interceptor> Chain<I> {
         now: Instant,
         from_read: bool,
         which: impl Iterator<Item = usize>,
+        call: impl FnMut(&mut I, &mut Context<'_>),
+    ) {
+        self.batch_calls(now, which, call);
+        self.state.from_read = from_read;
+        self.run();
+    }
+
+    /// The calls of [`batch`](Self::batch), and what they emitted queued in order, not run.
+    fn batch_calls(
+        &mut self,
+        now: Instant,
+        which: impl Iterator<Item = usize>,
         mut call: impl FnMut(&mut I, &mut Context<'_>),
     ) {
         let st = &mut self.state;
@@ -449,8 +484,6 @@ impl<I: Interceptor> Chain<I> {
         st.queue.extend(st.batch_write.drain(..));
         st.queue
             .extend(st.batch_read.drain(..).map(|(_, work)| work));
-        st.from_read = from_read;
-        self.run();
     }
 
     /// Asks the interceptors with external input for it.
