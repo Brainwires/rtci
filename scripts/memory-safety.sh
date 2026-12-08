@@ -43,11 +43,13 @@ miri() {
     local nextest=(cargo miri nextest run --profile miri --no-fail-fast --no-tests=fail)
     case "$1" in
         codecs)
-            # Not two of the input-limit tests: one parses past MAX_SDP_LINES (65,536 lines, a
-            # bound the library sets) and the other times parses of up to 100,000 sections to
-            # check the cost grows linearly, which Miri's timing cannot show. Both ran past the
-            # 10-minute cut-off (job 147095371659); the other limit tests run under Miri.
-            run "${nextest[@]}" -p rtci-sdp --lib -E 'not (test(=description::description_test::test_unmarshal_rejects_too_many_lines) | test(=description::description_test::test_unmarshal_scales_with_section_count))'
+            # Not the input-limit tests (`test_unmarshal_rejects_*`, `test_unmarshal_*_limit*`,
+            # `test_unmarshal_scales_*`) nor the mutated browser offers: they parse inputs at the
+            # bounds the library sets (MAX_SDP_SIZE, MAX_SDP_LINES 65,536, the per-section,
+            # attribute and format caps) or thousands of mutations, minutes each under Miri and
+            # different ones past the 10-minute cut-off on different runners (jobs 147095371659,
+            # 147107801793). rtci-sdp forbids unsafe code; its other tests run the parser under Miri.
+            run "${nextest[@]}" -p rtci-sdp --lib -E 'not (test(/^description::description_test::test_unmarshal_(rejects_|scales_|[a-z_]*limit)/) | test(=description::browser_test::mutated_browser_offers_never_break_the_parse_and_marshal_fixed_point))'
             run "${nextest[@]}" -p rtci-rtcp --lib
             # Not `ifaces`: the interface tables come from the operating system (ioctl,
             # getifaddrs, GetAdaptersAddresses), which Miri does not provide.
