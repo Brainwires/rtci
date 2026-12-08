@@ -20,6 +20,7 @@ use crate::rtp_transceiver::rtp_sender::rtp_codec::{
 use crate::rtp_transceiver::rtp_sender::rtp_coding_parameters::{
     RTCRtpCodingParameters, RTCRtpRtxParameters,
 };
+#[cfg(test)]
 use crate::rtp_transceiver::rtp_sender::rtp_header_extension_capability::RTCRtpHeaderExtensionCapability;
 use crate::rtp_transceiver::{
     PayloadType, RTCRtpReceiverId, SSRC, internal::RTCRtpTransceiverInternal,
@@ -1725,11 +1726,7 @@ impl<'a> InterceptorHandler<'a> {
     fn record_in_band_ntp(&mut self, packet: &rtp::Packet, now: Instant) {
         use shared::marshal::Unmarshal;
         let id = |uri: &str| {
-            let (id, audio, video) =
-                self.media_engine
-                    .get_header_extension_id(RTCRtpHeaderExtensionCapability {
-                        uri: uri.to_owned(),
-                    });
+            let (id, audio, video) = self.media_engine.header_extension_id(uri);
             ((audio || video) && id != 0).then_some(id as u8)
         };
         let Some(stream) = self.stats.inbound_rtp_streams.get_mut(&packet.header.ssrc) else {
@@ -2622,11 +2619,7 @@ impl<'a> InterceptorHandler<'a> {
             if !header.extension || !signalled(uri) {
                 return None;
             }
-            let (extension_id, audio, _) =
-                self.media_engine
-                    .get_header_extension_id(RTCRtpHeaderExtensionCapability {
-                        uri: uri.to_owned(),
-                    });
+            let (extension_id, audio, _) = self.media_engine.header_extension_id(uri);
             (audio && extension_id != 0)
                 .then(|| header.get_extension(extension_id as u8))
                 .flatten()
@@ -2647,11 +2640,9 @@ impl<'a> InterceptorHandler<'a> {
         // webrtc-extensions 8: the absolute capture time, audio or video.
         let capture = (header.extension && signalled(rtp::extension::ABS_CAPTURE_TIME_URI))
             .then(|| {
-                let (extension_id, audio, video) =
-                    self.media_engine
-                        .get_header_extension_id(RTCRtpHeaderExtensionCapability {
-                            uri: rtp::extension::ABS_CAPTURE_TIME_URI.to_owned(),
-                        });
+                let (extension_id, audio, video) = self
+                    .media_engine
+                    .header_extension_id(rtp::extension::ABS_CAPTURE_TIME_URI);
                 ((audio || video) && extension_id != 0)
                     .then(|| header.get_extension(extension_id as u8))
                     .flatten()
@@ -2673,12 +2664,9 @@ impl<'a> InterceptorHandler<'a> {
         let dependency_descriptor = (header.extension
             && signalled(rtp::codec::dependency_descriptor::DEPENDENCY_DESCRIPTOR_URI))
         .then(|| {
-            let (extension_id, _, video) =
-                self.media_engine
-                    .get_header_extension_id(RTCRtpHeaderExtensionCapability {
-                        uri: rtp::codec::dependency_descriptor::DEPENDENCY_DESCRIPTOR_URI
-                            .to_owned(),
-                    });
+            let (extension_id, _, video) = self
+                .media_engine
+                .header_extension_id(rtp::codec::dependency_descriptor::DEPENDENCY_DESCRIPTOR_URI);
             (video && extension_id != 0)
                 .then(|| header.get_extension(extension_id as u8))
                 .flatten()
@@ -2688,8 +2676,7 @@ impl<'a> InterceptorHandler<'a> {
         // pending offer lists for the section, the offer's.
         let clock_rate = self
             .media_engine
-            .get_codec_by_payload(header.payload_type)
-            .ok()
+            .codec_by_payload(header.payload_type)
             .map(|(codec, _)| codec.rtp_codec.clock_rate)
             .or_else(|| {
                 self.rtp_transceivers[id]
@@ -3042,9 +3029,9 @@ impl<'a>
                         // RFC 7160 section 3.2: the clock rate this packet's timestamp runs at,
                         // for placing it against a sender report taken at another one. Comfort
                         // noise and telephone events ride the stream's clock as they are.
-                        if let Ok((codec, _)) = self
+                        if let Some((codec, _)) = self
                             .media_engine
-                            .get_codec_by_payload(rtp_packet.header.payload_type)
+                            .codec_by_payload(rtp_packet.header.payload_type)
                             && !super::endpoint::is_auxiliary_mime_type(&codec.rtp_codec.mime_type)
                             && let Some(stream) = self
                                 .stats
@@ -3063,11 +3050,9 @@ impl<'a>
                     // measurements MUST be present". The stream's corruption members exist
                     // from the first such packet that arrives.
                     if rtp_packet.header.extension {
-                        let (extension_id, _, video) = self.media_engine.get_header_extension_id(
-                            RTCRtpHeaderExtensionCapability {
-                                uri: rtp::extension::CORRUPTION_DETECTION_URI.to_owned(),
-                            },
-                        );
+                        let (extension_id, _, video) = self
+                            .media_engine
+                            .header_extension_id(rtp::extension::CORRUPTION_DETECTION_URI);
                         if video
                             && extension_id != 0
                             && rtp_packet
