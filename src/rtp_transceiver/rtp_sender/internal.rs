@@ -908,6 +908,12 @@ impl RTCRtpSenderInternal {
         Ok(())
     }
 
+    /// Whether [`Self::get_parameters`] has its parameters made (until something changes
+    /// them): it then reads neither of its arguments.
+    pub(crate) fn has_parameters(&self) -> bool {
+        self.last_returned_parameters.is_some()
+    }
+
     /// Returns the sender's current RTP send parameters.
     ///
     /// Constructs and caches the send parameters including codecs, encodings,
