@@ -47,6 +47,28 @@ merged"; the first definition of a label is the one that counts. -->
 
 ## [Unreleased]
 
+### Performance
+
+- **rtci-stream-driver: work the connection wants done now is done now** (#121).
+  When the connection asked to be called back at once (a connectivity check after a candidate
+  is added, the next step of a handshake), `PeerDriver::step` still set a runtime timer for
+  "now", and tokio's timers fire on the next millisecond tick: each such moment of a connection's
+  start waited up to a millisecond for nothing. A step whose deadline is already due now runs it
+  without a timer (datagrams, stream input and commands that are waiting still go first). After
+  32 such steps in a row with nothing read or written in between, it waits for the timer again
+  as before, so that a deadline that never clears cannot keep the loop busy.
+  Performance: driver-due-deadline-at-once
+- **rtci-stream-driver: a step keeps its timer and its waits between rounds** (#121). Each
+  step made a new timer and registered a new wait on each of its queues (datagrams, stream
+  input, and in `PeerTask` the commands), and dropped them when a datagram or a command ended
+  the step. The timer is now kept while its deadline holds, and the queues are polled so that
+  their waits outlive the step.
+  Performance: driver-step-keeps-timer
+- **rtci-stream-driver: no mDNS receive queue for a connection without mDNS** (#121). Every
+  `PeerDriver` made a bounded queue for received mDNS datagrams with room for 256 of them
+  (about 32 KiB, held from the start); it is now made when the first mDNS socket is bound.
+  Performance: driver-mdns-queue-lazy
+
 ## [0.6.12] - 2026-12-08
 
 ### Added
