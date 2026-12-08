@@ -121,9 +121,17 @@ pub struct PeerEvents {
     events: async_channel::Receiver<PeerTaskEvent>,
 }
 
+/// The longest a [`PeerTask`] step waits by default when nothing happens
+/// ([`PeerTask::with_step_wait`]). The loop wakes for the connection's timers
+/// (`poll_timeout`), the driver's own, datagrams and commands whatever this is; it bounds only
+/// how long a timer the connection did not report could wait. It was 20 ms, which woke every
+/// idle connection 50 times a second for nothing (issue #121: the comparison harness's idle
+/// connections took about 30 times the CPU of other stacks).
+pub const DEFAULT_STEP_WAIT: Duration = Duration::from_secs(1);
+
 /// Splits `driver` into its loop, its commands and its events (see the
-/// [module documentation](self)). The loop waits at most 20 ms per step when nothing happens
-/// ([`PeerTask::with_step_wait`]).
+/// [module documentation](self)). The loop waits at most [`DEFAULT_STEP_WAIT`] per step when
+/// nothing happens ([`PeerTask::with_step_wait`]).
 pub fn task(driver: PeerDriver) -> (PeerTask, PeerHandle, PeerEvents) {
     let (commands_tx, commands) = async_channel::unbounded();
     let (events, events_rx) = async_channel::unbounded();
@@ -132,7 +140,7 @@ pub fn task(driver: PeerDriver) -> (PeerTask, PeerHandle, PeerEvents) {
             driver,
             commands,
             events,
-            wait: Duration::from_millis(20),
+            wait: DEFAULT_STEP_WAIT,
         },
         PeerHandle {
             commands: commands_tx,

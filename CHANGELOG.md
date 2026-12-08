@@ -173,6 +173,12 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Performance
 
+- **rtci-stream-driver: an idle `PeerTask` sleeps until it has something to do** (#121). A
+  step waited at most 20 ms, so every connection run as a task woke 50 times a second however
+  idle; the comparison harness measured about 30 times the idle CPU of the best stack. The
+  default is now 1 s (`task::DEFAULT_STEP_WAIT`); the connection's timers, the driver's own,
+  datagrams and commands wake it as before. `PeerTask::with_step_wait` sets another.
+  Performance: driver-task-step-wait-1s
 - **rtci-stream-driver: the connection's timers run when due** (#121). `PeerDriver::step`
   called the connection's `handle_timeout` after every wake, a pass over every timer of the
   pipeline for each datagram received. It now calls it when the connection's `poll_timeout` is
