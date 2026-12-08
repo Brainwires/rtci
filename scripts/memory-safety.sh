@@ -138,7 +138,14 @@ case "${1:-}" in
         # The three test targets' required features (examples/stream-driver/Cargo.toml):
         # task needs peer + runtime-mock, runtimes peer + runtime-tokio + runtime-smol, loopback
         # runtime-tokio.
-        run cargo test --no-fail-fast -Zbuild-std --target "$HOST" -p rtci-stream-driver \
+        # Address-space randomisation off for the test processes (setarch -R): with the high
+        # mmap entropy some kernels use (vm.mmap_rnd_bits=32), TSan aborts at start with
+        # "incompatible memory layout" (self-hosted runner linux-x64-3, job 147208599846).
+        norand=()
+        if command -v setarch >/dev/null 2>&1 && setarch "$(uname -m)" -R true 2>/dev/null; then
+            norand=(setarch "$(uname -m)" -R)
+        fi
+        run ${norand[@]+"${norand[@]}"} cargo test --no-fail-fast -Zbuild-std --target "$HOST" -p rtci-stream-driver \
             --features peer,runtime-mock,runtime-tokio,runtime-smol \
             --lib --test task --test runtimes --test loopback
         ;;
