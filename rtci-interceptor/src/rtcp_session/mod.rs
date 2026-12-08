@@ -3883,21 +3883,23 @@ mod tests {
                 })
                 .unwrap();
             // What the session says of itself application-ward comes first: the interval,
-            // ahead of the packet it is read with; then the packet.
+            // ahead of the packet it is read with; then the packet. Taken as a chain takes
+            // them: a control message first, then a packet, in turn (`poll_read` hands out the
+            // next packet whatever control messages are queued before it).
             let mut interval = None;
             let mut passed = false;
             loop {
-                if let Some(packet) = session.poll_read() {
-                    passed |= matches!(&packet.message.packet, Packet::Rtcp(p) if !p.is_empty());
+                if let Some(msg) = session.poll_control(crate::Leg::Read) {
+                    if let Some(calculated) = msg.get::<RtcpReportingInterval>() {
+                        assert!(!passed, "the interval goes ahead of the packet");
+                        interval = Some(*calculated);
+                    }
                     continue;
                 }
-                let Some(msg) = session.poll_control(crate::Leg::Read) else {
+                let Some(packet) = session.poll_read() else {
                     break;
                 };
-                if let Some(calculated) = msg.get::<RtcpReportingInterval>() {
-                    assert!(!passed, "the interval goes ahead of the packet");
-                    interval = Some(*calculated);
-                }
+                passed |= matches!(&packet.message.packet, Packet::Rtcp(p) if !p.is_empty());
             }
             assert!(passed, "the packet is passed on");
             let interval = interval.expect("the calculated interval goes with it");
