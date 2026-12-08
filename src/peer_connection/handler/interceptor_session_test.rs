@@ -567,12 +567,6 @@ impl sansio::Protocol<interceptor::TaggedPacket, interceptor::TaggedPacket, ()>
         self.reads.pop_front()
     }
     fn handle_write(&mut self, msg: interceptor::TaggedPacket) -> shared::error::Result<()> {
-        if let Some(priorities) = msg.message.custom::<interceptor::PacerPriorities>() {
-            self.weights
-                .lock()
-                .unwrap()
-                .push(priorities.weights.clone());
-        }
         self.writes.push_back(msg);
         Ok(())
     }
@@ -586,6 +580,23 @@ impl interceptor::compat::LegacyInterceptor for PriorityCapture {
     fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+    /// The priorities travel the write leg's control lane on their way to the pacer, past
+    /// this application-most stage first.
+    fn handle_control(
+        &mut self,
+        leg: interceptor::Leg,
+        msg: interceptor::ControlMsg,
+    ) -> Option<interceptor::ControlMsg> {
+        if leg == interceptor::Leg::Write
+            && let Some(priorities) = msg.get::<interceptor::PacerPriorities>()
+        {
+            self.weights
+                .lock()
+                .unwrap()
+                .push(priorities.weights.clone());
+        }
+        Some(msg)
+    }
 }
 
 /// RFC 8835 section 4.1 (the pacer's share by priority, pacer-5): the pacer weighs streams by
