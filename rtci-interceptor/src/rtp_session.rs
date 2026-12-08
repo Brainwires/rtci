@@ -1151,11 +1151,13 @@ mod tests {
     }
 
     /// A control message kept for a later session is kept without the room of a whole packet,
-    /// and the wrapper's queues, which hand on one packet at a time here, keep one place.
+    /// and the wrapper's queues, which hand on one packet at a time here, keep one place. The
+    /// limit is 144 bytes: a kept control carries the packet's metadata (48 bytes since the
+    /// typed `PacketMeta`), well under a packet's 248.
     #[test]
     fn a_kept_control_is_small_and_the_queues_keep_one_place() {
         assert!(
-            std::mem::size_of::<KeptControl>() <= 128,
+            std::mem::size_of::<KeptControl>() <= 144,
             "a kept control is {} bytes (a packet is {})",
             std::mem::size_of::<KeptControl>(),
             std::mem::size_of::<TaggedPacket>()
