@@ -16,12 +16,18 @@
 //! 5389's MD5 for servers that have nothing else); and TCP allocations ([RFC 6062]):
 //! `Connect`, `ConnectionAttempt`, and a data connection per peer. Requests are sent on the
 //! retransmission timer of RFC 8489 section 6.2, and every received STUN message is read
-//! through `rtci_stun::validated`. There is no TURN server here.
+//! through `rtci_stun::validated`.
+//!
+//! The server role is [`server`] (feature `server`, on by default): a sans-I/O TURN server with
+//! long-term and REST credentials, quotas, a bandwidth limit and a peer address policy that
+//! keeps the relay out of private and special-purpose networks.
 //!
 //! # Structure
 //!
 //! * [`client`] — the Sans-I/O client: allocate a relayed address, create permissions,
 //!   bind channels, and send or receive through the allocation. It owns no sockets.
+//! * [`server`] — the Sans-I/O server: allocations, permissions, channels and their
+//!   lifetimes, authentication and hardening. It owns no sockets either.
 //! * [`proto`] — the TURN-specific STUN attributes and methods (`ALLOCATE`,
 //!   `CREATE-PERMISSION`, `CHANNEL-BIND`, `XOR-RELAYED-ADDRESS`, ChannelData framing),
 //!   built on [`rtci-stun`].
@@ -76,3 +82,5 @@ pub mod fuzzing;
 /// The TURN-specific STUN attributes, methods and ChannelData framing.
 pub mod proto;
 pub mod rest;
+#[cfg(feature = "server")]
+pub mod server;

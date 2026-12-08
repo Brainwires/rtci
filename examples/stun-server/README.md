@@ -3,8 +3,7 @@
 A STUN Binding server (RFC 8489) on UDP and TCP, built on `rtci_stun::server::BindingServer`.
 It answers a Binding request with the address it came from, which is what a WebRTC client
 needs from a `stun:` URL to learn its server-reflexive (public) address. It does not relay
-media: that is TURN, which rtci does not ship yet
-([#117](https://github.com/Brainwires/rtci/issues/117)).
+media: that is TURN, [`examples/turn-server`](../turn-server/README.md).
 
 ## Run it
 

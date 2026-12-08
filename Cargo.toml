@@ -312,6 +312,9 @@ futures-util.workspace = true
 serde_json.workspace = true
 # examples/stun-server: IPv6-only listeners, so IPv4 and IPv6 share a port.
 socket2.workspace = true
+# examples/turn-server: the TURN server core (`rtci::turn::server`), which the library's own
+# dependency on rtci-turn leaves out.
+turn = { workspace = true, features = ["server"] }
 
 # Interop tests against the independent (pre-sans-I/O) webrtc implementation. 0.17.3 is the
 # last release of that line, and the first whose DTLS uses p256 0.14 (crypto-bigint 0.7, past
@@ -493,6 +496,13 @@ bench = false
 name = "stun-server"
 path = "examples/stun-server/stun-server.rs"
 bench = false
+
+# `test = true`: its configuration parsing has unit tests.
+[[example]]
+name = "turn-server"
+path = "examples/turn-server/turn-server.rs"
+bench = false
+test = true
 
 [[example]]
 name = "ice-tcp"

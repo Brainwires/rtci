@@ -9,9 +9,48 @@
 //!
 //! The draft is an expired individual draft, not an RFC, and nothing in TURN obliges a server
 //! to use this format: the client and the engine never look inside a username. This module is
-//! a pure helper for applications that know their server does.
+//! a pure helper for applications that know their server does, and what the server
+//! (`crate::server`, feature `server`) checks such credentials with.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use crypto::{HmacAlgorithm, RTCCrypto, SecretVec};
+use shared::error::{Error, Result};
+
+/// The password of the REST username `username` under the shared secret `secret`:
+/// base64(HMAC-SHA1(secret, username)), coturn's `use-auth-secret` (the draft's section 2.2).
+/// A rendezvous service hands it out with the username; the server derives the same password
+/// and checks the request's integrity with it.
+///
+/// The password is returned in a [`SecretVec`] (erased when dropped); it is ASCII.
+///
+/// ```
+/// use rtci_turn::rest::rest_password;
+///
+/// let provider = rtci_turn::crypto::default_provider().unwrap();
+/// let password = rest_password(b"north", "1735689600:alice", provider.crypto()).unwrap();
+/// assert_eq!(password.as_ref().len(), 28); // base64 of 20 bytes
+/// ```
+///
+/// # Errors
+///
+/// Fails when the provider has no HMAC-SHA1.
+pub fn rest_password(secret: &[u8], username: &str, crypto: &dyn RTCCrypto) -> Result<SecretVec> {
+    let mut mac = crypto
+        .new_hmac(HmacAlgorithm::Sha1, secret)
+        .map_err(|e| Error::Crypto(e.to_string()))?;
+    let mut tag = SecretVec::new(vec![0u8; mac.output_len()]);
+    mac.sign(&[username.as_bytes()], tag.as_mut())
+        .map_err(|e| Error::Crypto(e.to_string()))?;
+    // Encoded straight into a buffer sized up front, so no unerased copy is left behind.
+    let mut password = SecretVec::new(vec![0u8; tag.len().div_ceil(3) * 4]);
+    let written = base64::engine::general_purpose::STANDARD
+        .encode_slice(tag.as_ref(), password.as_mut())
+        .map_err(|e| Error::Other(e.to_string()))?;
+    debug_assert_eq!(written, password.len());
+    Ok(password)
+}
 
 /// When the REST username `username` expires: its leading Unix timestamp, before the first
 /// `separator` (coturn's `--rest-api-separator`, `:` by default) or the whole username when

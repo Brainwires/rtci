@@ -4,7 +4,7 @@ version.workspace = true
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Sans-I/O TURN client (RFC 8656, RFC 6062 TCP allocations) for WebRTC"
+description = "Sans-I/O TURN client (RFC 8656, RFC 6062 TCP allocations) and server for WebRTC"
 license.workspace = true
 repository.workspace = true
 keywords = ["webrtc", "turn", "relay", "nat-traversal", "sans-io"]
@@ -12,10 +12,13 @@ categories = ["network-programming"]
 readme = "README.md"
 
 [package.metadata.docs.rs]
-features = ["crypto-ring", "crypto-aws-lc-rs"]
+features = ["crypto-ring", "crypto-aws-lc-rs", "server"]
 
 [features]
-default = ["crypto-ring"]
+default = ["crypto-ring", "server"]
+# The sans-I/O TURN server (`rtci_turn::server`). On by default; a client-only build turns
+# default features off.
+server = []
 crypto-ring = ["crypto/crypto-ring", "stun/crypto-ring"]
 crypto-aws-lc-rs = ["crypto/crypto-aws-lc-rs", "stun/crypto-aws-lc-rs"]
 # A no-op kept for compatibility: no code is gated by it (removing the name would break
@@ -30,6 +33,7 @@ crypto.workspace = true
 
 bytes.workspace = true
 log.workspace = true
+base64.workspace = true
 
 [dev-dependencies]
 env_logger.workspace = true

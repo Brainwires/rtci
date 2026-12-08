@@ -3,7 +3,7 @@
 rtci's fuzzing has two halves. `.github/workflows/fuzz.yml` is the per-change and per-release
 smoke run: an ordinary pull request fuzzes the stateful and round-trip parser targets of the
 crates it reaches for 60 s each, and the release gate (a push to master, a tag, a dispatch, a
-pull request from a `train/`, `rel/` or `release/` branch) builds every one of the 167 targets
+pull request from a `train/`, `rel/` or `release/` branch) builds every one of the 169 targets
 and runs each for 30 to 60 s, in shards of at most ten minutes of fuzzing
 (`scripts/fuzz-plan.py`). Neither finds what only hours of fuzzing find. That is the other half:
 [OSS-Fuzz](https://github.com/google/oss-fuzz), which runs every target continuously on Google's

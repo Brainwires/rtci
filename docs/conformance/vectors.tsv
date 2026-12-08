@@ -16,6 +16,7 @@ id	source	section	cases	test	declared	data	licence
 rfc5769-2.1-2.3	RFC 5769	2.1-2.3 (short-term request, IPv4 and IPv6 responses)	3	rtci-stun/src/integrity/integrity_test.rs::test_rfc5769_short_term_sample_messages_verify	marker	-	IETF Trust (BSD code licence)
 rfc5769-2.4	RFC 5769	2.4 (long-term request)	1	rtci-stun/src/integrity/integrity_test.rs::test_rfc5769_long_term_sample_request_verifies	marker	-	IETF Trust (BSD code licence)
 rfc5769-server	RFC 5769	2.1-2.3 (the sample request answered by the Binding server; IPv4 and IPv6 responses)	3	rtci-stun/src/server/server_test.rs::test_rfc5769_sample_request_gets_the_sample_responses	marker	-	IETF Trust (BSD code licence)
+coturn-turnadmin-key	coturn turnserver.conf	the `turnadmin -k` example (long-term key of ninefingers / north.gov)	1	rtci-turn/src/server/server_test.rs::a_precomputed_key_is_coturns_turnadmin_key	marker	-	coturn (BSD-3-Clause)
 rfc8489-b.1	RFC 8489 (erratum 6268, Verified)	Appendix B.1 (USERHASH, MESSAGE-INTEGRITY-SHA256)	1	rtci-stun/src/long_term/long_term_test.rs::test_rfc8489_appendix_b1_userhash_and_message_integrity_sha256	marker	-	IETF Trust (BSD code licence)
 rfc3711-b.2	RFC 3711	Appendix B.2 (AES-CM keystream)	1	rtci-srtp/src/rfc_vectors_test.rs::aes_128_cm_keystream_matches_rfc_3711_appendix_b2	marker	-	IETF Trust (BSD code licence)
 rfc3711-b.3	RFC 3711	Appendix B.3 (AES-CM PRF)	1	rtci-srtp/src/rfc_vectors_test.rs::aes_cm_prf_matches_rfc_3711_appendix_b3_and_rfc_6904_appendix_a1	marker	-	IETF Trust (BSD code licence)

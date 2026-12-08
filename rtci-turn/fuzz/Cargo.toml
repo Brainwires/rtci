@@ -40,3 +40,10 @@ path = "fuzz_targets/data_connection_handle_read.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "server_handle_inputs"
+path = "fuzz_targets/server_handle_inputs.rs"
+test = false
+doc = false
+bench = false
