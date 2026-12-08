@@ -22,9 +22,9 @@ use anyhow::{Result, bail};
 use bytes::Bytes;
 use rtci::crypto::{CryptoError, RTCCrypto, RTCCryptoProvider, RTCRandom, default_provider};
 use rtci::interceptor::{
-    GccHandle, GccInterceptorBuilder, Interceptor as _, NackGeneratorBuilder, NackResponderBuilder,
-    PacerBacklog, PassThroughInterceptor, ReceivedRateBound, Registry, RetransmissionRateLimit,
-    RtcpRandom, RtcpSessionBuilder, Slot,
+    GccHandle, GccInterceptorBuilder, NackGeneratorBuilder, NackResponderBuilder, PacerBacklog,
+    PassThroughInterceptor, ReceivedRateBound, Registry, RetransmissionRateLimit, RtcpRandom,
+    RtcpSessionBuilder, Slot, compat::LegacyInterceptor as _,
 };
 use rtci::media::io::sample_builder::SampleBuilder;
 use rtci::media_stream::MediaStreamTrack;

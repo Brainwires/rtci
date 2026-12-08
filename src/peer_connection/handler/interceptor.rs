@@ -26,9 +26,10 @@ use crate::rtp_transceiver::{
     PayloadType, RTCRtpReceiverId, SSRC, internal::RTCRtpTransceiverInternal,
 };
 use crate::statistics::accumulator::RTCStatsAccumulator;
+use interceptor::compat::LegacyInterceptor as Interceptor;
 use interceptor::{
-    AttributedPacket, Interceptor, Packet, PacketFlags, Retransmitted, RtcpSessionControl,
-    RtcpSessionEvent, TaggedPacket, TargetBitrateChanged,
+    AttributedPacket, Packet, PacketFlags, Retransmitted, RtcpSessionControl, RtcpSessionEvent,
+    TaggedPacket, TargetBitrateChanged,
 };
 use log::{debug, trace};
 use rtcp::goodbye::Goodbye;

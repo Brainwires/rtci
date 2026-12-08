@@ -8,8 +8,8 @@ use super::probe::{
 };
 use super::tmmbr::{self, TmmbrState};
 use super::tmmbr_request::TmmbrRequester;
-use crate::Interceptor;
 use crate::circuit_breaker::CircuitBreakerHandle;
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::never_sent::NeverSent;
 use crate::rtcp_session::RegularTiming;
 use crate::rtpfb::acknowledgement::PacketReport;

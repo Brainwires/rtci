@@ -45,9 +45,9 @@ pub enum Packet {
 /// A connection-level fact — a bandwidth estimate, a probe request, a setting for the RTCP
 /// session — is not about any one packet and often needs to travel when no packet is going
 /// that way. It travels the control lane: a [`ControlMsg`](crate::ControlMsg) handed to the
-/// chain with [`Interceptor::handle_control`](crate::Interceptor::handle_control), passed
+/// chain with [`Interceptor::handle_control`](crate::Chain::handle_control), passed
 /// between the interceptors in its place among the packets, and handed out at the end of the
-/// read leg as an event ([`Interceptor::poll_chain_event`](crate::Interceptor::poll_chain_event)).
+/// read leg as an event ([`Interceptor::poll_chain_event`](crate::Chain::poll_event)).
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct PacketMeta {

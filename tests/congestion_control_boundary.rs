@@ -6,8 +6,9 @@
 //! (`poll_chain_event`). These tests are about that last hop.
 
 use rtci::interceptor::Registry;
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci::interceptor::{
-    AttributedPacket, ControlMsg, Gcc, Interceptor, Leg, Packet, TaggedPacket, TargetBitrateChanged,
+    AttributedPacket, ControlMsg, Gcc, Leg, Packet, TaggedPacket, TargetBitrateChanged,
 };
 use rtci::peer_connection::configuration::interceptor_registry::{
     CongestionFeedback, configure_congestion_control,

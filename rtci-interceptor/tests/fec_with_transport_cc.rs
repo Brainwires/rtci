@@ -7,9 +7,10 @@
 //! arrived).
 
 use bytes::Bytes;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
     AttributedPacket, FlexFec03Decoder, FlexFec03Encoder, FlexFec03ReceiveBuilder,
-    FlexFec03SendBuilder, Interceptor, Packet, PacketFlags, RTCPFeedback, RTPHeaderExtension,
+    FlexFec03SendBuilder, Packet, PacketFlags, RTCPFeedback, RTPHeaderExtension,
     ReceiverReportBuilder, Registry, Slot, StreamInfo, TaggedPacket, TwccReceiverBuilder,
     TwccSenderBuilder, convert_twcc,
 };

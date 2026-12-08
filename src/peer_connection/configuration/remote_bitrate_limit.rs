@@ -1,10 +1,9 @@
 //! The bitrate limit of the remote description (`b=TIAS` / `b=AS`, RFC 9429 section 5.10) as
 //! the upper bound of the congestion controller's estimate.
 
-use interceptor::{ControlMsg, Interceptor, Leg, StreamInfo, TaggedPacket, TargetBitrateChanged};
-use sansio::Protocol;
-use shared::error::Error;
-use std::collections::VecDeque;
+use interceptor::{
+    Context, ControlMsg, ControlPass, Interceptor, Interest, Leg, TargetBitrateChanged,
+};
 use std::time::Instant;
 
 /// Where [`RemoteBitrateLimitInterceptor`] goes in a chain: between the congestion controller
@@ -52,10 +51,6 @@ pub struct RemoteBitrateLimitInterceptor {
     /// The controller's estimate as it last arrived, unbounded. Until the first one, the
     /// rate the estimator starts at.
     estimate: f64,
-    read_queue: VecDeque<TaggedPacket>,
-    write_queue: VecDeque<TaggedPacket>,
-    /// A bounded target announced when the limit changed, for the read leg.
-    announced: VecDeque<ControlMsg>,
 }
 
 impl RemoteBitrateLimitInterceptor {
@@ -65,9 +60,6 @@ impl RemoteBitrateLimitInterceptor {
         Self {
             limit: None,
             estimate: initial_estimate,
-            read_queue: VecDeque::new(),
-            write_queue: VecDeque::new(),
-            announced: VecDeque::new(),
         }
     }
 
@@ -81,46 +73,15 @@ fn bounded(estimate: f64, limit: Option<f64>) -> f64 {
     limit.map_or(estimate, |limit| estimate.min(limit))
 }
 
-impl Protocol<TaggedPacket, TaggedPacket, ()> for RemoteBitrateLimitInterceptor {
-    type Rout = TaggedPacket;
-    type Wout = TaggedPacket;
-    type Eout = ();
-    type Error = Error;
-    type Time = Instant;
-
-    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.read_queue.push_back(msg);
-        Ok(())
-    }
-
-    fn poll_read(&mut self) -> Option<Self::Rout> {
-        self.read_queue.pop_front()
-    }
-
-    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.write_queue.push_back(msg);
-        Ok(())
-    }
-
-    fn poll_write(&mut self) -> Option<Self::Wout> {
-        self.write_queue.pop_front()
-    }
-}
-
 impl Interceptor for RemoteBitrateLimitInterceptor {
-    /// Its output is queued by the calls into it.
-    fn idle_until_called(&self) -> bool {
-        true
+    /// Control messages only: packets pass it without a call.
+    fn interest(&self) -> Interest {
+        Interest::CONTROL
     }
-
-    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
-    fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
-    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
-    fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
 
     /// Read leg: the controller's target, held to the limit. Write leg: a new limit, taken
     /// here; when it moves the bounded target, that is announced on the read leg at once.
-    fn handle_control(&mut self, leg: Leg, mut msg: ControlMsg) -> Option<ControlMsg> {
+    fn control(&mut self, leg: Leg, mut msg: ControlPass<'_>, cx: &mut Context<'_>) {
         match leg {
             Leg::Read => {
                 let (limit, estimate) = (self.limit, &mut self.estimate);
@@ -128,12 +89,11 @@ impl Interceptor for RemoteBitrateLimitInterceptor {
                     *estimate = target.bits_per_second;
                     target.bits_per_second = bounded(*estimate, limit);
                 });
-                Some(msg)
             }
             Leg::Write => {
                 let Some(RemoteBitrateLimit(limit)) = msg.get::<RemoteBitrateLimit>().copied()
                 else {
-                    return Some(msg);
+                    return;
                 };
                 let before = self.bounded();
                 self.limit = limit.filter(|limit| limit.is_finite() && *limit >= 0.0);
@@ -141,22 +101,18 @@ impl Interceptor for RemoteBitrateLimitInterceptor {
                 if bounded != before {
                     // What reads the estimate is application-ward of here and reads it on the
                     // read leg.
-                    self.announced.push_back(ControlMsg::new(
-                        msg.now,
-                        TargetBitrateChanged {
-                            bits_per_second: bounded,
-                        },
-                    ));
+                    cx.emit_control(
+                        Leg::Read,
+                        ControlMsg::new(
+                            msg.now,
+                            TargetBitrateChanged {
+                                bits_per_second: bounded,
+                            },
+                        ),
+                    );
                 }
-                None
+                msg.discard();
             }
-        }
-    }
-
-    fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
-        match leg {
-            Leg::Read => self.announced.pop_front(),
-            Leg::Write => None,
         }
     }
 }
@@ -164,12 +120,16 @@ impl Interceptor for RemoteBitrateLimitInterceptor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use interceptor::{AttributedPacket, PacerBuilder, Packet, Registry, Slot};
+    use interceptor::compat::LegacyInterceptor;
+    use interceptor::{
+        AttributedPacket, Chain, PacerBuilder, Packet, Registry, Slot, TaggedPacket,
+    };
+    use sansio::Protocol;
     use shared::TransportContext;
     use std::time::Duration;
 
     /// The controller's estimate, as it reaches the interceptor on the read leg.
-    fn estimate(chain: &mut impl Interceptor, now: Instant, bits_per_second: f64) {
+    fn estimate(chain: &mut impl LegacyInterceptor, now: Instant, bits_per_second: f64) {
         chain.handle_control(
             Leg::Read,
             ControlMsg::new(now, TargetBitrateChanged { bits_per_second }),
@@ -177,12 +137,12 @@ mod tests {
     }
 
     /// A new limit, written into the chain.
-    fn limit(chain: &mut impl Interceptor, now: Instant, limit: Option<f64>) {
+    fn limit(chain: &mut impl LegacyInterceptor, now: Instant, limit: Option<f64>) {
         chain.handle_control(Leg::Write, RemoteBitrateLimit(limit).into_control(now));
     }
 
     /// The targets that come out of the chain's read side, in order.
-    fn targets(chain: &mut impl Interceptor) -> Vec<f64> {
+    fn targets(chain: &mut impl LegacyInterceptor) -> Vec<f64> {
         let mut out = vec![];
         while let Some(event) = chain.poll_chain_event() {
             if let Some(TargetBitrateChanged { bits_per_second }) =
@@ -194,7 +154,7 @@ mod tests {
         out
     }
 
-    fn chain() -> impl Interceptor {
+    fn chain() -> Chain {
         Registry::new()
             .with(
                 Slot::Custom(REMOTE_BITRATE_LIMIT_SLOT),

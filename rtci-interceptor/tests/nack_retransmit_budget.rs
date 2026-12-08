@@ -1,9 +1,10 @@
 //! Repeated NACKs cannot make a stream retransmit faster than it sends: past one full answer of
 //! the send buffer, each retransmission needs an original packet sent since.
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, NackResponderBuilder, Packet, RTCPFeedback, Registry, Slot,
-    StreamInfo, TaggedPacket,
+    AttributedPacket, NackResponderBuilder, Packet, RTCPFeedback, Registry, Slot, StreamInfo,
+    TaggedPacket,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
 use sansio::Protocol;

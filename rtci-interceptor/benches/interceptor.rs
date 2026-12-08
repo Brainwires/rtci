@@ -27,8 +27,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use criterion::{Criterion, criterion_group, criterion_main};
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, BandwidthEstimator, GCC_MAX_BITRATE, GCC_MIN_BITRATE, Gcc, Interceptor,
+    AttributedPacket, BandwidthEstimator, GCC_MAX_BITRATE, GCC_MIN_BITRATE, Gcc,
     NackResponderBuilder, PacerBuilder, Packet, PacketReport, RTCPFeedback, StreamInfo,
     TaggedPacket, UlpfecEncoder, UlpfecProtectionLevel,
 };

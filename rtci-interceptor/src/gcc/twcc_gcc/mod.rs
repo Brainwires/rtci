@@ -70,13 +70,12 @@
 //! # Usage
 //!
 //! [`GccInterceptorBuilder::build`] returns a factory: a closure that takes the inner
-//! interceptor and returns the [`GccInterceptor`] around it. [`Interceptor::with`] applies it
+//! interceptor and returns the [`GccInterceptor`] around it. `with` (`compat::LegacyInterceptor::with`) applies it
 //! (`inner.with(builder.build())`), and the result goes in a slot like any interceptor. The
 //! compiled example is on [`GccInterceptorBuilder`].
 //!
 //! [`TwccSenderInterceptor`]: crate::TwccSenderInterceptor
 //! [`TwccReceiverInterceptor`]: crate::TwccReceiverInterceptor
-//! [`Interceptor::with`]: crate::Interceptor::with
 
 use crate::cc::estimator::EstimatorStats;
 use crate::cc::interceptor::{
@@ -84,8 +83,10 @@ use crate::cc::interceptor::{
 };
 use crate::gcc::estimator::{DEFAULT_INITIAL_BITRATE, Gcc};
 use crate::gcc::rate_control::ReceivedRateBound;
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
-use crate::{ChainEvent, ControlMsg, Interceptor, Leg, Packet, TaggedPacket, interceptor};
+use crate::{ChainEvent, ControlMsg, Leg, Packet, TaggedPacket, interceptor};
+use interceptor_derive::Interceptor;
 use rtcp::transport_feedbacks::transport_layer_cc::TransportLayerCc;
 use sansio::Protocol;
 use shared::error::Error;
@@ -162,7 +163,7 @@ impl GccHandle {
 /// Builder for [`GccInterceptor`], for a chain assembled by hand.
 ///
 /// Create with [`GccInterceptorBuilder::new`], which returns `(builder, handle)`;
-/// [`build`](Self::build) returns a factory closure for [`Interceptor::with`].
+/// [`build`](Self::build) returns a factory closure for `with` (`compat::LegacyInterceptor::with`).
 ///
 /// # In a peer connection: use the default interceptors' handle instead
 ///
@@ -296,7 +297,7 @@ impl<P> GccInterceptorBuilder<P> {
     /// The interceptor factory: a closure that takes the inner interceptor `P` (a
     /// [`PassThroughInterceptor`](crate::PassThroughInterceptor), never a
     /// [`NoopInterceptor`](crate::NoopInterceptor)) and returns the [`GccInterceptor`] around
-    /// it. Apply it with [`Interceptor::with`]:
+    /// it. Apply it with `with` (`compat::LegacyInterceptor::with`):
     /// `PassThroughInterceptor::new().with(builder.build())`.
     pub fn build(self) -> impl FnOnce(P) -> GccInterceptor<P> {
         move |inner| {
@@ -601,7 +602,7 @@ mod tests {
     /// Build a chain with TwccSender (outer) → GccInterceptor (inner).
     ///
     /// GCC must be inner so `handle_write` sees TWCC-stamped packets.
-    fn make_chain() -> (impl crate::Interceptor, GccHandle) {
+    fn make_chain() -> (impl crate::legacy::LegacyInterceptor, GccHandle) {
         use crate::TwccSenderBuilder;
         let (gcc_builder, handle) = GccInterceptorBuilder::new();
         // GCC sits nearer the wire than TwccSender, so writes are stamped before GCC sees them.
@@ -618,7 +619,7 @@ mod tests {
     /// The next target the chain hands out, behind the feedback that produced it. The
     /// controller's probe requests come first (each a control message of its own: the builder
     /// probes by default, and the first cluster is asked for with the first packets written).
-    fn next_target(chain: &mut impl crate::Interceptor) -> Option<crate::ControlMsg> {
+    fn next_target(chain: &mut impl crate::legacy::LegacyInterceptor) -> Option<crate::ControlMsg> {
         while chain.poll_read().is_some() {}
         while let Some(event) = chain.poll_chain_event() {
             let msg = event.into_control();
@@ -1222,7 +1223,7 @@ mod tests {
         }
     }
 
-    impl crate::Interceptor for RtcpSeen {
+    impl crate::legacy::LegacyInterceptor for RtcpSeen {
         fn bind_local_stream(&mut self, _info: &StreamInfo) {}
         fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
         fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
@@ -1244,7 +1245,9 @@ mod tests {
     /// GCC in its slot around `inner`, an RTCP observer application-ward of it, and the
     /// key-frame request interceptor that delivers PLI to the application. Returns how many
     /// inbound RTCP packets the observer saw and how many packets the application read.
-    fn pli_through_gcc_slot<I: crate::Interceptor + 'static>(inner: I) -> (usize, usize) {
+    fn pli_through_gcc_slot<I: crate::legacy::LegacyInterceptor + 'static>(
+        inner: I,
+    ) -> (usize, usize) {
         use crate::{KeyFrameRequestInterceptor, TwccSenderBuilder};
         let (gcc_builder, _handle) = GccInterceptorBuilder::new();
         let observer = RtcpSeen::default();
@@ -1252,7 +1255,7 @@ mod tests {
         let mut chain = Registry::new()
             .with(Slot::CongestionControl, inner.with(gcc_builder.build()))
             .with(Slot::TwccSender, TwccSenderBuilder::new().build())
-            .with(Slot::from(3_500), observer)
+            .with(Slot::from(3_500), crate::legacy::Legacy::new(observer))
             .with(Slot::KeyFrameRequests, KeyFrameRequestInterceptor::new())
             .build();
         // The first inbound packet is the one the starting estimate for the chain is announced
@@ -1299,6 +1302,9 @@ mod tests {
     /// module used to document), the PLI ends in GCC's slot, the first one it reaches.
     #[test]
     fn noop_inside_the_gcc_slot_ends_rtcp_there() {
-        assert_eq!((0, 0), pli_through_gcc_slot(NoopInterceptor::new()));
+        assert_eq!(
+            (0, 0),
+            pli_through_gcc_slot(crate::chain::Solo::new(NoopInterceptor::new()))
+        );
     }
 }

@@ -26,14 +26,16 @@
 //! # Usage
 //!
 //! [`JitterBufferBuilder::build`] returns a factory closure for
-//! [`Interceptor::with`](crate::Interceptor::with) around a
+//! `with` (the 0.6 interface, `compat::LegacyInterceptor::with`) around a
 //! [`PassThroughInterceptor`](crate::PassThroughInterceptor), in
 //! [`Slot::JitterBuffer`](crate::Slot::JitterBuffer). The compiled example is on the builder
 //! (exported as `AdaptiveJitterBufferBuilder`; this module is not public).
 
 use crate::jitterbuffer::discards::JitterBufferDiscards;
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
-use crate::{ChainEvent, ControlMsg, Interceptor, Leg, Packet, TaggedPacket, interceptor};
+use crate::{ChainEvent, ControlMsg, Leg, Packet, TaggedPacket, interceptor};
+use interceptor_derive::Interceptor;
 use log::error;
 use shared::error::Error;
 use std::collections::BTreeMap;
@@ -71,7 +73,7 @@ impl JitterBufferControl {
 ///
 /// [`build`](Self::build) returns a factory: a closure that takes the inner interceptor and
 /// returns the jitter buffer around it. Apply it with
-/// [`Interceptor::with`](crate::Interceptor::with) to a
+/// `with` (the 0.6 interface, `compat::LegacyInterceptor::with`) to a
 /// [`PassThroughInterceptor`](crate::PassThroughInterceptor) (never a
 /// [`NoopInterceptor`](crate::NoopInterceptor): that is the chain's RTCP terminus, and inside
 /// this slot it would end the inbound RTCP of every slot after it), and put the result in
@@ -148,7 +150,7 @@ impl<P> JitterBufferBuilder<P> {
 
     /// The interceptor factory: a closure that takes the inner interceptor `P` and returns
     /// the [`JitterBufferInterceptor`] around it, for
-    /// [`Interceptor::with`](crate::Interceptor::with).
+    /// `with` (the 0.6 interface, `compat::LegacyInterceptor::with`).
     pub fn build(self) -> impl FnOnce(P) -> JitterBufferInterceptor<P> {
         move |inner| JitterBufferInterceptor {
             inner,
@@ -373,7 +375,7 @@ mod tests {
     }
 
     /// Build a chain with a short initial delay for testing.
-    fn make_chain(initial_ms: u64, max_ms: u64) -> impl crate::Interceptor {
+    fn make_chain(initial_ms: u64, max_ms: u64) -> impl crate::legacy::LegacyInterceptor {
         Registry::new()
             .with(
                 Slot::JitterBuffer,
@@ -542,7 +544,11 @@ mod tests {
     }
 
     /// Whether a packet of `ssrc` held since `base` has come out by `base + after_ms`.
-    fn released_by(chain: &mut impl crate::Interceptor, base: Instant, after_ms: u64) -> bool {
+    fn released_by(
+        chain: &mut impl crate::legacy::LegacyInterceptor,
+        base: Instant,
+        after_ms: u64,
+    ) -> bool {
         chain
             .handle_timeout(base + Duration::from_millis(after_ms))
             .unwrap();
@@ -564,7 +570,7 @@ mod tests {
         let base = Instant::now();
         let held_for = |chain: &mut _, seq: u16, ts: u32, at: Instant| -> u64 {
             fn go(
-                chain: &mut impl crate::Interceptor,
+                chain: &mut impl crate::legacy::LegacyInterceptor,
                 ssrc: u32,
                 seq: u16,
                 ts: u32,
@@ -612,7 +618,7 @@ mod tests {
             .into_control(base)
         };
         fn held(
-            chain: &mut impl crate::Interceptor,
+            chain: &mut impl crate::legacy::LegacyInterceptor,
             base: Instant,
             ssrc: u32,
             seq: u16,

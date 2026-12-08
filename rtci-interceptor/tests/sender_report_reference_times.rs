@@ -4,9 +4,9 @@
 //! Block". The legacy sender report interceptor answers each participant's latest reference time
 //! in every sender report, not once, until the participant leaves (an RTCP BYE).
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, Packet, Registry, SenderReportBuilder, Slot, StreamInfo,
-    TaggedPacket,
+    AttributedPacket, Packet, Registry, SenderReportBuilder, Slot, StreamInfo, TaggedPacket,
 };
 use rtcp::extended_report::{
     DLRRReport, DLRRReportBlock, ExtendedReport, ReceiverReferenceTimeReportBlock,

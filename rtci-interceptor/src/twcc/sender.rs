@@ -1,8 +1,8 @@
 //! Tags outgoing RTP packets with transport-wide sequence numbers.
 
 use super::{flow_ssrcs, stream_supports_twcc};
-use crate::Interceptor;
 use crate::cc::feedback::{CongestionFeedbackFormat, negotiated_congestion_feedback};
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use crate::{Packet, PacketFlags, TaggedPacket};
 use rtcp::transport_feedbacks::transport_layer_cc::TransportLayerCc;
@@ -476,7 +476,9 @@ mod tests {
     }
 
     fn chain() -> Chain {
-        let mut chain = Chain::new(vec![Box::new(TwccSenderBuilder::new().build())]);
+        let mut chain = Chain::new(vec![crate::IntoInterceptor::into_interceptor(
+            TwccSenderBuilder::new().build(),
+        )]);
         chain.bind_local_stream(&stream_info(1, 5));
         chain
     }
@@ -801,8 +803,9 @@ mod tests {
         }
         // index 0 = wireward of the tagger at index 1, so it acts *after* on the write walk.
         let mut chain = Chain::new(vec![
-            Box::new(Recorder::default()),
-            Box::new(TwccSenderBuilder::new().build()),
+            Box::new(crate::legacy::Legacy::new(Recorder::default()))
+                as Box<dyn crate::Interceptor>,
+            crate::IntoInterceptor::into_interceptor(TwccSenderBuilder::new().build()),
         ]);
         chain.bind_local_stream(&stream_info(1, 5));
 

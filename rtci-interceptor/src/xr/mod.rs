@@ -21,10 +21,11 @@ pub(crate) mod burst;
 pub(crate) mod sequence;
 
 use crate::jitterbuffer::discards::JitterBufferDiscards;
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::rfc8888::sender::random_ssrc;
 use crate::rtcp_session::RtcpSessionEvent;
 use crate::stream_info::StreamInfo;
-use crate::{AttributedPacket, Interceptor, Packet, TaggedPacket};
+use crate::{AttributedPacket, Packet, TaggedPacket};
 use burst::BurstGapModel;
 use rtcp::extended_report::{
     ExtendedReport, PacketReceiptTimesReportBlock, RLEReportBlock, StatisticsSummaryReportBlock,

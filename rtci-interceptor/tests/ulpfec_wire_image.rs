@@ -7,10 +7,15 @@
 //! as the media passes the encoder and filled when the FEC is computed, so the stream on the wire
 //! has no gap and no duplicate.
 
+// The test drives interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
 use bytes::Bytes;
+use rtci_interceptor::compat::Legacy;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, PacerBuilder, Packet, PacketFlags, RTCPFeedback,
-    RTPHeaderExtension, RedPlacement, Registry, Slot, StreamInfo, TaggedPacket, TwccSenderBuilder,
+    AttributedPacket, PacerBuilder, Packet, PacketFlags, RTCPFeedback, RTPHeaderExtension,
+    RedPlacement, Registry, Slot, StreamInfo, TaggedPacket, TwccSenderBuilder,
     UlpfecReceiveBuilder, UlpfecSendBuilder,
 };
 use sansio::Protocol;
@@ -475,11 +480,11 @@ fn a_media_packet_dropped_before_the_wire_does_not_stall_the_encoder() {
         .with(
             Slot::from(3_500),
             // The last packet of the first block, and one in the middle of the second.
-            DropOnTheWay {
+            Legacy::new(DropOnTheWay {
                 drop: vec![204, 208],
                 read_queue: VecDeque::new(),
                 write_queue: VecDeque::new(),
-            },
+            }),
         )
         .with(Slot::TwccSender, TwccSenderBuilder::new().build())
         .with(Slot::FecWireImage, tap)

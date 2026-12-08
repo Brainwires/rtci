@@ -1,10 +1,10 @@
 //! Smooths outgoing packets to a target rate.
 
 use super::pacer::Pacer as LeakyBucket;
-use crate::Interceptor;
 use crate::StreamInfo;
 use crate::cc::probe::{ProbeFill, ProbeRequest};
 use crate::keyframe::LocalKeyFrameRequest;
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::{AttributedPacket, Packet, PacketFlags, TaggedPacket, TargetBitrateChanged};
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use sansio::Protocol;
@@ -269,7 +269,7 @@ impl PacerBuilder {
 ///    no key-frame request) once it has waited the queue time bound, and leaves at once at a
 ///    flush. [`PacerBuilder::with_audio_in_share`] `false` never holds audio (libwebrtc's form).
 /// 2. **Audio retransmissions** leave the same way: an audio stream's repair flows (its RTX
-///    and FEC SSRCs, from [`Interceptor::bind_local_stream`]) count as audio, and as one flow
+///    and FEC SSRCs, from [`Interceptor::bind_local_stream`](crate::Interceptor::bind_local_stream)) count as audio, and as one flow
 ///    with their stream in the share, so an audio retransmission never waits behind video
 ///    either unless its stream is above its share.
 /// 3. **Video retransmissions** (`PacketFlags::RETRANSMISSION` on any other stream) wait in the

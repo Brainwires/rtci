@@ -44,18 +44,20 @@
 //!
 //! # Design
 //!
-//! A chain is a flat list of interceptors driven over a shared belt. Each one can:
-//! - transform a packet passing through, or swallow it to drop or delay it
-//! - emit packets it generated or was holding, which rejoin the belt and carry on
+//! A chain is a flat list of interceptors, each a visitor ([`Interceptor`]). A packet is boxed
+//! once when it enters the chain ([`PacketBox`]), and each interceptor interested in it is
+//! handed a `&mut` borrow of it ([`Pass`]). Each one can:
+//! - read or change a packet passing through, take it to hold it, or discard it
+//! - emit packets it made or was holding, which carry on from its place in the chain
 //! - act on timeouts, for periodic work like report generation
 //! - track stream statistics and state
 //!
-//! All interceptors work with [`TaggedPacket`] — an RTP or RTCP packet with transport metadata,
-//! carrying [`PacketMeta`] that says what happened to it on the way. No interceptor holds a
-//! reference to another; [`Registry`] assembles the list and walks it. [`Registry::build`] appends
-//! [`NoopInterceptor`] last, so inbound RTCP stops before the application — control traffic the
-//! interceptors act on is not media the caller asked for. An interceptor that wants a particular
-//! packet delivered anyway sets [`PacketFlags::DELIVER_TO_APPLICATION`] on it.
+//! A packet carries [`PacketMeta`], which says what happened to it on the way. No interceptor
+//! holds a reference to another; [`Registry`] assembles the list and the [`Chain`] it builds
+//! walks it. [`Registry::build`] appends [`NoopInterceptor`] last, so inbound RTCP stops before
+//! the application — control traffic the interceptors act on is not media the caller asked for.
+//! An interceptor that wants a particular packet delivered anyway sets
+//! [`PacketFlags::DELIVER_TO_APPLICATION`] on it.
 //!
 //! # Direction
 //!
@@ -68,8 +70,8 @@
 //! write  (application → network)   reverse:  last  → … → first
 //! ```
 //!
-//! Each interceptor is fed from a shared belt and its output is collected back onto it, so **what a
-//! interceptor emits is seen by every interceptor still ahead of it in the walk**. A retransmission emitted
+//! What an interceptor emits starts at its own place in the list, so **what an interceptor emits
+//! is seen by every interceptor still ahead of it in the walk**. A retransmission emitted
 //! mid-chain still gets paced, numbered and recorded, because there is no way out of the chain
 //! except through the interceptors that follow.
 //!
@@ -127,7 +129,7 @@
 //! Before interceptors can process packets for a stream, the stream must be bound:
 //!
 //! ```
-//! use rtci_interceptor::{Slot, Interceptor, RTCPFeedback, RTPHeaderExtension, Registry, StreamInfo};
+//! use rtci_interceptor::{RTCPFeedback, RTPHeaderExtension, Registry, StreamInfo};
 //!
 //! let mut chain = Registry::new().build();
 //!
@@ -157,72 +159,42 @@
 //!
 //! # Writing your own
 //!
-//! Implement [`sansio::Protocol`] and [`Interceptor`], then add it wherever it belongs in the
-//! list. What `handle_*` takes in, `poll_*` gives back — so even a pass-through needs a queue,
-//! because the queue is what the next interceptor is fed from:
+//! Implement [`Interceptor`], whose methods all have defaults, then add it wherever it belongs in
+//! the list. A packet you do nothing with goes on:
 //!
 //! ```
-//! use rtci_interceptor::{Slot, Interceptor, Registry, StreamInfo, TaggedPacket};
-//! use sansio::Protocol;
-//! use std::collections::VecDeque;
-//! use std::time::Instant;
+//! use rtci_interceptor::{Context, Interceptor, Interest, Pass, Registry, RtpPacket, Slot};
 //!
 //! /// Counts packets on their way out.
 //! #[derive(Default)]
 //! struct Counter {
 //!     sent: u64,
-//!     read_queue: VecDeque<TaggedPacket>,
-//!     write_queue: VecDeque<TaggedPacket>,
-//! }
-//!
-//! impl Protocol<TaggedPacket, TaggedPacket, ()> for Counter {
-//!     type Rout = TaggedPacket;
-//!     type Wout = TaggedPacket;
-//!     type Eout = ();
-//!     type Error = shared::error::Error;
-//!     type Time = Instant;
-//!
-//!     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-//!         self.read_queue.push_back(msg);
-//!         Ok(())
-//!     }
-//!
-//!     fn poll_read(&mut self) -> Option<Self::Rout> {
-//!         self.read_queue.pop_front()
-//!     }
-//!
-//!     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-//!         self.sent += 1;
-//!         self.write_queue.push_back(msg); // queueing nothing would swallow it
-//!         Ok(())
-//!     }
-//!
-//!     fn poll_write(&mut self) -> Option<Self::Wout> {
-//!         self.write_queue.pop_front()
-//!     }
 //! }
 //!
 //! impl Interceptor for Counter {
-//!     fn bind_local_stream(&mut self, _info: &StreamInfo) {}
-//!     fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
-//!     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
-//!     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+//!     fn interest(&self) -> Interest {
+//!         Interest::WRITE_RTP
+//!     }
+//!     fn write_rtp(&mut self, _packet: Pass<'_, RtpPacket>, _cx: &mut Context<'_>) {
+//!         self.sent += 1;
+//!     }
 //! }
 //!
 //! let chain = Registry::new().with(Slot::NackGenerator, Counter::default()).build();
 //! # let _ = chain;
 //! ```
 //!
-//! Queue nothing to drop or delay a packet, and queue delayed or generated ones whenever they are
-//! ready — from [`handle_timeout`](sansio::Protocol::handle_timeout), say. They leave through
-//! `poll_*` and continue through every interceptor ahead.
+//! [`Pass::take`] a packet to delay it, and hand it on later with the [`Context`]'s `emit_*`
+//! methods — from [`handle_timeout`](Interceptor::handle_timeout), say; [`Pass::discard`] it to
+//! drop it. What you emit continues through every interceptor ahead of yours.
+//!
+//! An interceptor written for 0.6 (a `sansio::Protocol` over [`TaggedPacket`]) goes in a chain
+//! wrapped in `compat::Legacy`, behind the `compat-0_6` feature; see `docs/migrating-0.7.md`.
 
 #![warn(rust_2018_idioms)]
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
-
-use std::time::Instant;
 
 /// Queues `item` on an interceptor's queue. An empty queue's first place is made alone: the
 /// chain hands an interceptor one packet at a time, and a queue growing from nothing takes four
@@ -235,11 +207,15 @@ pub(crate) fn enqueue<T>(queue: &mut std::collections::VecDeque<T>, item: T) {
     queue.push_back(item);
 }
 
+#[cfg(test)]
+pub(crate) mod belt;
 pub(crate) mod chain;
 pub(crate) mod control;
+pub(crate) mod legacy;
 pub(crate) mod noop;
 pub(crate) mod pass_through;
 pub(crate) mod registry;
+pub(crate) mod stage;
 
 pub(crate) mod adaptive_jitter_buffer;
 pub(crate) mod audio_red;
@@ -305,6 +281,7 @@ pub use cc::probe::{
 };
 pub use cc::tmmbr::{TMMBR_OWNER_TIMEOUT, TmmbEntry};
 pub use cc::tmmbr_request::{TMMBR_REPEAT_INTERVAL, TmmbrControl};
+pub use chain::{Chain, ChainOut};
 pub use circuit_breaker::{
     CircuitBreakerBuilder, CircuitBreakerHandle, CircuitBreakerInterceptor, CircuitBreakerNotice,
     CircuitBreakerReason, CircuitBreakerState,
@@ -461,6 +438,10 @@ pub use rtp_session::{PathChanged, PerRtpSession, RtpSession, RtpSessionAssignme
 pub use rtpfb::acknowledgement::{Acknowledgement, PacketReport, Report};
 pub use rtpfb::convert::{FeedbackTimeline, convert_ccfb, convert_twcc};
 pub use rtpfb::history::History;
+pub use stage::{
+    Context, ControlPass, Interceptor, Interest, IntoInterceptor, PacketBox, Pass, RtcpCompound,
+    RtpPacket,
+};
 pub use stream_info::{FecSessionStream, RTCPFeedback, RTPHeaderExtension, StreamInfo};
 pub use tst::{TstnResponderBuilder, TstnResponderInterceptor, TstrCommands, VbcmCommands};
 pub use twcc::receiver::{TwccReceiverBuilder, TwccReceiverInterceptor};
@@ -490,276 +471,97 @@ pub use xr::{
     RTCP_FB_XR, RTCP_XR_ECN_SUMMARY, XrReportBuilder, XrReportHandle, XrReportInterceptor,
 };
 
-/// One interceptor of packet processing.
-///
-/// An interceptor is a [`sansio::Protocol`] like everything else in this stack: packets arrive
-/// through `handle_read`/`handle_write` and leave through `poll_read`/`poll_write`. What is
-/// different is that nothing is wired to anything — an interceptor does not know what is on either
-/// side of it. [`Registry`] builds a flat list and the chain it returns moves packets along it.
-///
-/// # The contract
-///
-/// **What `handle_*` takes in, `poll_*` gives back.** The chain hands you a packet, then asks what
-/// you have ready; whatever you return is what the next interceptor receives. So an interceptor
-/// that passes packets through still needs a queue — take the packet in `handle_read`, hand it
-/// back from `poll_read`.
-///
-/// | To | Do |
-/// |---|---|
-/// | pass a packet through | queue it in `handle_*`, return it from `poll_*` |
-/// | transform it | queue the modified packet |
-/// | drop or delay it | queue nothing; a delayed one is queued later, from `handle_timeout` |
-/// | generate one | queue it whenever you like; it joins the walk from `poll_*` |
-/// | act on a timer | `handle_timeout`, and report the deadline from `poll_timeout` |
-/// | read a control message | [`handle_control`](Self::handle_control); it goes on by default |
-/// | send a control message | queue it, hand it out from [`poll_control`](Self::poll_control) |
-///
-/// # Control messages
-///
-/// What is not about a packet (a bandwidth estimate, a probe request, a setting) travels the
-/// control lane as a [`ControlMsg`], beside the packets and in its place among them: see
-/// [`Control`]. A chain hands the application what passed every interceptor of its read leg as
-/// a [`ChainEvent`] ([`poll_chain_event`](Self::poll_chain_event)).
-///
-/// # What you emit continues
-///
-/// A packet returned from `poll_write` is handed to the next interceptor in the walk and passes
-/// through every one still ahead of it. Nothing can bypass an interceptor by being generated past
-/// it — which is the class of bug the previous, nested design allowed, and why a retransmission
-/// used to escape the pacer, the transport-wide numbering and the send history.
-///
-/// The same is true in reverse: it also means **nothing reaches the wire or the application except
-/// by passing through the interceptors that follow it**. An interceptor that keeps a packet to
-/// itself keeps it from everything downstream, deliberately.
-///
-/// # Direction
-///
-/// Read walks the list forwards, write walks it in reverse, so one ordering serves both: the first
-/// interceptor is closest to the network in both directions.
-///
-pub trait Interceptor:
-    sansio::Protocol<
-        TaggedPacket,
-        TaggedPacket,
-        (),
-        Rout = TaggedPacket,
-        Wout = TaggedPacket,
-        Eout = (),
-        Time = Instant,
-        Error = shared::error::Error,
-    > + Send
-    + Sync
+// The built-in interceptors not moved to `Interceptor` yet: `Registry::with` drives each through
+// `Legacy`.
+legacy::legacy_stage!(
+    KeyFrameRequestInterceptor,
+    PassThroughInterceptor,
+    WireImageTap,
+    RedAudioInterceptor,
+    NtpTimestampInterceptor,
+    TstnResponderInterceptor,
+    UlpfecReceiveInterceptor,
+    UlpfecSendInterceptor,
+    CircuitBreakerInterceptor,
+    PauseResumeInterceptor,
+    Rfc8888Interceptor,
+    TwccReceiverInterceptor,
+    TwccSenderInterceptor,
+    XrReportInterceptor,
+    PacerInterceptor,
+    RembGeneratorInterceptor,
+    AbsSendTimeInterceptor,
+    FlexFecSendInterceptor,
+    FlexFecReceiveInterceptor,
+    FlexFec03ReceiveInterceptor,
+    FlexFec03SendInterceptor,
+    RtcpSessionInterceptor,
+    NackGeneratorInterceptor,
+    NackResponderInterceptor,
+    SenderReportInterceptor,
+    ReceiverReportInterceptor,
+    IntervalPliInterceptor,
+    JitterBufferInterceptor,
+);
+
+impl<E: BandwidthEstimator + 'static> IntoInterceptor for CongestionControlInterceptor<E>
+where
+    Self: legacy::LegacyInterceptor,
 {
-    /// Wraps this interceptor in an outer one built by `f`, for nested (`#[next]`-field)
-    /// interceptors written with the [`Interceptor`](derive@Interceptor) derive. The result is an
-    /// ordinary interceptor and can be placed in a [`Registry`] slot.
-    ///
-    /// Kept by the Brainwires fork: upstream removed it with the list-based chain.
-    fn with<O, F>(self, f: F) -> O
-    where
-        Self: Sized,
-        F: FnOnce(Self) -> O,
-        O: Interceptor,
-    {
-        f(self)
-    }
-
-    /// bind_local_stream lets you modify any outgoing RTP packets. It is called once for per LocalStream. The returned method
-    /// will be called once per rtp packet.
-    fn bind_local_stream(&mut self, info: &StreamInfo);
-
-    /// unbind_local_stream is called when the Stream is removed. It can be used to clean up any data related to that track.
-    fn unbind_local_stream(&mut self, info: &StreamInfo);
-
-    /// The local stream `info` moves to another RTP session (its m= section moved to another
-    /// transport, as a bundling answer does): it leaves this one without ending, so nothing
-    /// says it left (no RTCP BYE, RFC 3550 section 6.6). Unbinds it by default.
-    fn move_local_stream_out(&mut self, info: &StreamInfo) {
-        self.unbind_local_stream(info);
-    }
-
-    /// bind_remote_stream lets you modify any incoming RTP packets. It is called once for per RemoteStream. The returned method
-    /// will be called once per rtp packet.
-    fn bind_remote_stream(&mut self, info: &StreamInfo);
-
-    /// unbind_remote_stream is called when the Stream is removed. It can be used to clean up any data related to that track.
-    fn unbind_remote_stream(&mut self, info: &StreamInfo);
-
-    /// A control message travelling `leg` reaches this interceptor ([`ControlMsg`], see the
-    /// control lane in [`Control`]). What it returns goes on along `leg`, to the next
-    /// interceptor: the message as it came (the default), changed, or `None` to keep it here.
-    ///
-    /// The chain hands it on after what this interceptor had ready on `leg` when it arrived,
-    /// so it keeps its place among the packets. Packets or control messages made in answer
-    /// are queued for `poll_*` and [`poll_control`](Self::poll_control) as any others.
-    fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
-        let _ = leg;
-        Some(msg)
-    }
-
-    /// A control message this interceptor made for `leg`, if it has one ready; `None` by
-    /// default. The chain asks before each `poll_read` / `poll_write`, and takes both in turn
-    /// until neither has anything: an interceptor that queues packets and control messages in
-    /// one queue hands out a control message only while no packet queued before it waits (and
-    /// a packet from `poll_*` whatever waits before it), and they leave in the order queued.
-    fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
-        let _ = leg;
-        None
-    }
-
-    /// What the chain hands the application: each control message that passed every
-    /// interceptor of the read leg, as a [`ChainEvent`]. The peer connection reads it after
-    /// `poll_read`; an application driving a chain itself does the same.
-    ///
-    /// By default the control messages [`poll_control`](Self::poll_control) hands out for the
-    /// read leg: for a chain, the ones that left its application end (the chain drops those
-    /// that leave its wire end, which were for its interceptors, unless a chain around it
-    /// polls them). An interceptor inside a chain is not asked.
-    fn poll_chain_event(&mut self) -> Option<ChainEvent> {
-        self.poll_control(Leg::Read).map(ChainEvent::Control)
-    }
-
-    /// Whether everything `poll_read`, `poll_write` and `poll_control` hand out was queued by a
-    /// call the chain made (`handle_read`, `handle_write`, `handle_control`, `handle_timeout`,
-    /// `close`, a stream bound or unbound), into this interceptor or into another of the same
-    /// chain it shares state with (as a FEC encoder reads the packets the wire-image tap saw
-    /// leave): once they return `None` on a pass that moved nothing through the chain, they keep returning `None` until
-    /// the chain is next handed something. `false` by default: an interceptor whose output can
-    /// appear from outside the chain (a channel or a handle the application feeds) is polled on
-    /// every pass.
-    ///
-    /// A chain whose interceptors all say `true` skips the pass over them that a `poll_read` or
-    /// `poll_write` would make while nothing has been handed to it since a pass that found
-    /// nothing: what it hands out, and when, is the same.
-    fn idle_until_called(&self) -> bool {
-        false
-    }
-
-    /// Whether a `poll_read` now would return `None` and change nothing, so that a caller
-    /// with nothing to hand in may leave it uncalled. `false` (the default) when it cannot
-    /// tell: then the caller polls.
-    fn read_quiescent(&self) -> bool {
-        false
-    }
-
-    /// Whether a `poll_write` now would return `None` and change nothing, as
-    /// [`Interceptor::read_quiescent`] for the write leg.
-    fn write_quiescent(&self) -> bool {
-        false
+    fn into_interceptor(self) -> Box<dyn Interceptor> {
+        Box::new(legacy::Legacy::new(self))
     }
 }
 
-/// An interceptor whose concrete type has been erased.
-///
-/// `Interceptor` is object safe, which is what lets a chain be a flat list of these rather than a
-/// tower of nested types.
+impl<P: legacy::LegacyInterceptor + 'static> IntoInterceptor for GccInterceptor<P> {
+    fn into_interceptor(self) -> Box<dyn Interceptor> {
+        Box::new(legacy::Legacy::new(self))
+    }
+}
+
+impl<P: legacy::LegacyInterceptor + 'static> IntoInterceptor
+    for AdaptiveJitterBufferInterceptor<P>
+{
+    fn into_interceptor(self) -> Box<dyn Interceptor> {
+        Box::new(legacy::Legacy::new(self))
+    }
+}
+
+impl<T: legacy::LegacyInterceptor + 'static> IntoInterceptor for PerRtpSession<T> {
+    fn into_interceptor(self) -> Box<dyn Interceptor> {
+        Box::new(legacy::Legacy::new(self))
+    }
+}
+
+/// An interceptor boxed for a chain.
 pub type BoxedInterceptor = Box<dyn Interceptor>;
 
-impl<P: Interceptor + ?Sized> Interceptor for Box<P> {
-    fn bind_local_stream(&mut self, info: &StreamInfo) {
-        (**self).bind_local_stream(info)
-    }
-
-    fn unbind_local_stream(&mut self, info: &StreamInfo) {
-        (**self).unbind_local_stream(info)
-    }
-
-    fn move_local_stream_out(&mut self, info: &StreamInfo) {
-        (**self).move_local_stream_out(info)
-    }
-
-    fn bind_remote_stream(&mut self, info: &StreamInfo) {
-        (**self).bind_remote_stream(info)
-    }
-
-    fn unbind_remote_stream(&mut self, info: &StreamInfo) {
-        (**self).unbind_remote_stream(info)
-    }
-
-    fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
-        (**self).handle_control(leg, msg)
-    }
-
-    fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
-        (**self).poll_control(leg)
-    }
-
-    fn poll_chain_event(&mut self) -> Option<ChainEvent> {
-        (**self).poll_chain_event()
-    }
-
-    fn idle_until_called(&self) -> bool {
-        (**self).idle_until_called()
-    }
-
-    fn read_quiescent(&self) -> bool {
-        (**self).read_quiescent()
-    }
-
-    fn write_quiescent(&self) -> bool {
-        (**self).write_quiescent()
-    }
-}
-
-/// Blanket implementation for mutable references.
+/// What 0.6 code needs to run on 0.7: the 0.6 interceptor interface and the adapters between it
+/// and [`Interceptor`]. Behind the `compat-0_6` feature; removed at 1.0.
 ///
-/// This lets a borrowed chain satisfy an `Interceptor` bound, so a function taking
-/// `I: Interceptor` by value can be called with `&mut chain` and leave ownership with the
-/// caller. It mirrors [`sansio::Protocol`]'s own `&mut P` implementation, and the same idiom
-/// in `std` (`impl Read for &mut R`, `impl Iterator for &mut I`).
-///
-/// This is only expressible because [`Interceptor`] does not require `'static`: `&'a mut P`
-/// outlives only `'a`. [`Registry::with`] is where the `'static` bound is asked for instead —
-/// locally, by the one method that has to box what it is given.
-impl<P: Interceptor + ?Sized> Interceptor for &mut P {
-    fn bind_local_stream(&mut self, info: &StreamInfo) {
-        (**self).bind_local_stream(info)
-    }
+/// | 0.6 | 0.7 |
+/// |---|---|
+/// | an interceptor (`sansio::Protocol` over `TaggedPacket`) | [`LegacyInterceptor`](compat::LegacyInterceptor); put it in a chain as [`Legacy::new(it)`](compat::Legacy) |
+/// | driving one interceptor by hand | [`Solo::new(it)`](compat::Solo) for a 0.7 one |
+/// | `Box<dyn Interceptor>` driven through `TaggedPacket`s | `Box<dyn LegacyInterceptor>` (a [`Chain`] is one) |
+#[cfg(feature = "compat-0_6")]
+pub mod compat {
+    pub use crate::chain::Solo;
+    pub use crate::legacy::LegacyInterceptor;
 
-    fn unbind_local_stream(&mut self, info: &StreamInfo) {
-        (**self).unbind_local_stream(info)
-    }
-
-    fn move_local_stream_out(&mut self, info: &StreamInfo) {
-        (**self).move_local_stream_out(info)
-    }
-
-    fn bind_remote_stream(&mut self, info: &StreamInfo) {
-        (**self).bind_remote_stream(info)
-    }
-
-    fn unbind_remote_stream(&mut self, info: &StreamInfo) {
-        (**self).unbind_remote_stream(info)
-    }
-
-    fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
-        (**self).handle_control(leg, msg)
-    }
-
-    fn poll_control(&mut self, leg: Leg) -> Option<ControlMsg> {
-        (**self).poll_control(leg)
-    }
-
-    fn poll_chain_event(&mut self) -> Option<ChainEvent> {
-        (**self).poll_chain_event()
-    }
-
-    fn idle_until_called(&self) -> bool {
-        (**self).idle_until_called()
-    }
-
-    fn read_quiescent(&self) -> bool {
-        (**self).read_quiescent()
-    }
-
-    fn write_quiescent(&self) -> bool {
-        (**self).write_quiescent()
-    }
+    /// A 0.6 interceptor driven as an [`Interceptor`](crate::Interceptor): see the type it
+    /// names.
+    #[deprecated(
+        since = "0.7.0",
+        note = "port the interceptor to `rtci_interceptor::Interceptor`; `Legacy` is removed at 1.0"
+    )]
+    pub type Legacy<P> = crate::legacy::Legacy<P>;
 }
 
 #[cfg(test)]
 mod forward_test {
     use super::*;
+    use crate::legacy::LegacyInterceptor as Interceptor;
 
     /// Records which stream calls it received; a move must not arrive as an unbind.
     #[derive(Default)]
@@ -885,6 +687,7 @@ mod forward_test {
 mod enqueue_test {
     use super::*;
     use std::collections::VecDeque;
+    use std::time::Instant;
 
     /// A queue that hands on one packet at a time keeps one place (a packet's worth, about
     /// 220 bytes), not the four a growing queue starts with; one that holds more grows.

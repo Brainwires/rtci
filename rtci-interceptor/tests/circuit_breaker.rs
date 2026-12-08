@@ -3,10 +3,11 @@
 //! Driven the way a peer connection drives it: RTP written on the way out, the receiver's RTCP
 //! read on the way in, and the clock advanced through `handle_timeout`.
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
     AttributedPacket, CircuitBreakerBuilder, CircuitBreakerHandle, CircuitBreakerNotice,
-    CircuitBreakerPacketSize, CircuitBreakerReason, CircuitBreakerState, ControlMsg, Interceptor,
-    Leg, MediaUsability, Packet, Registry, RtcpReportingInterval, Slot, StreamInfo, TaggedPacket,
+    CircuitBreakerPacketSize, CircuitBreakerReason, CircuitBreakerState, ControlMsg, Leg,
+    MediaUsability, Packet, Registry, RtcpReportingInterval, Slot, StreamInfo, TaggedPacket,
 };
 use rtcp::receiver_report::ReceiverReport;
 use rtcp::reception_report::ReceptionReport;

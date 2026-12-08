@@ -12,8 +12,13 @@
 //! reported lost, and answers it when no report comes within two round trips and the feedback
 //! interval. Without transport-wide feedback every request is answered as before.
 
+// The test drives interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
+use rtci_interceptor::compat::Legacy;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, ControlMsg, Interceptor, Leg, NackResponderBuilder, Packet, RTCPFeedback,
+    AttributedPacket, ControlMsg, Leg, NackResponderBuilder, Packet, RTCPFeedback,
     RTPHeaderExtension, Registry, ReportedRetransmission, RetransmissionRateLimit,
     RetransmissionsLeft, RetransmissionsReported, Slot, StreamInfo, TaggedPacket,
     TargetBitrateChanged, TwccSenderBuilder,
@@ -237,7 +242,7 @@ fn the_feedback_on_a_retransmission_is_reported_by_the_packet_it_repairs() {
                 .with_rate_limit(RetransmissionRateLimit::Unlimited)
                 .build(),
         )
-        .with(Slot::from(5_000), Reports::default())
+        .with(Slot::from(5_000), Legacy::new(Reports::default()))
         .build();
     chain.bind_local_stream(&stream_info(true));
     send_originals(&mut chain, base);

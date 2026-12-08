@@ -13,7 +13,7 @@
 //! them from its [`WireImages`] handle the next time the chain polls it, and its repair packets
 //! travel the whole chain: paced, numbered and recorded like any other packet.
 
-use crate::Interceptor;
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use crate::{Packet, PacketFlags, TaggedPacket};
 use bytes::Bytes;

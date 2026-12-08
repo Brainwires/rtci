@@ -13,6 +13,10 @@
 //! in an order its references allow). The acceptance figures are `docs/video-pipeline.md`
 //! section 6, phase 1.
 
+// Interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
+use rtci::interceptor::compat::Legacy;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -22,9 +26,9 @@ use anyhow::{Result, bail};
 use bytes::{Bytes, BytesMut};
 use rtci::crypto::{CryptoError, RTCCrypto, RTCCryptoProvider, RTCRandom, default_provider};
 use rtci::interceptor::{
-    GccHandle, GccInterceptorBuilder, Interceptor as _, NackGeneratorBuilder, Packet,
-    PassThroughInterceptor, Registry, RtcpRandom, RtcpSessionBuilder, Slot, StreamInfo,
-    TaggedPacket,
+    GccHandle, GccInterceptorBuilder, NackGeneratorBuilder, Packet, PassThroughInterceptor,
+    Registry, RtcpRandom, RtcpSessionBuilder, Slot, StreamInfo, TaggedPacket,
+    compat::LegacyInterceptor as _,
 };
 use rtci::media_stream::MediaStreamTrack;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
@@ -262,7 +266,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Tap {
     }
 }
 
-impl rtci::interceptor::Interceptor for Tap {
+impl rtci::interceptor::compat::LegacyInterceptor for Tap {
     fn bind_local_stream(&mut self, _info: &StreamInfo) {}
     fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
@@ -603,17 +607,21 @@ fn build_pc(
     let registry = if send {
         registry.with(
             Slot::Custom(100),
-            Tap::new(TapPoint::SenderWire, log, doomed),
+            Legacy::new(Tap::new(TapPoint::SenderWire, log, doomed)),
         )
     } else {
         registry
             .with(
                 Slot::Custom(100),
-                Tap::new(TapPoint::ReceiverWire, log.clone(), doomed.clone()),
+                Legacy::new(Tap::new(
+                    TapPoint::ReceiverWire,
+                    log.clone(),
+                    doomed.clone(),
+                )),
             )
             .with(
                 Slot::Custom(10_550),
-                Tap::new(TapPoint::ReceiverGenerator, log, doomed),
+                Legacy::new(Tap::new(TapPoint::ReceiverGenerator, log, doomed)),
             )
     };
     let mut pc = RTCPeerConnectionBuilder::new()

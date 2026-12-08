@@ -5,7 +5,7 @@ use super::decoder::{
     FLEXFEC_DEFAULT_REPAIR_WINDOW, FlexFecDecoder, FlexFecDecoderConfig, FlexFecDecoderStats,
 };
 use super::params::FlexFecParameters;
-use crate::Interceptor;
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use crate::{AttributedPacket, Packet, PacketFlags, TaggedPacket};
 use sansio::Protocol;

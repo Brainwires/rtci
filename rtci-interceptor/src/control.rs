@@ -12,17 +12,17 @@
 //!
 //! # How it travels
 //!
-//! - Into the chain: [`Interceptor::handle_control`](crate::Interceptor::handle_control) on the
+//! - Into the chain: [`Interceptor::handle_control`](crate::Chain::handle_control) on the
 //!   chain, with the [`Leg`] it travels.
 //! - Through an interceptor: the chain hands it to `handle_control`, whose default hands it
 //!   on unchanged. An interceptor that acts on it reads it there and hands it on (changed, if
 //!   it adjusts what it says, as the pacer sets a target to zero while it pauses the source) or
 //!   keeps it (`None`), as the RTCP session keeps the settings meant for it.
-//! - Made by an interceptor: [`Interceptor::poll_control`](crate::Interceptor::poll_control),
+//! - Made by an interceptor: [`Interceptor::poll_control`](crate::Chain::poll_control),
 //!   which the chain asks for each leg right after the interceptor's packets on that leg.
 //! - Out of the chain: what passed every interceptor of the write leg is dropped (it was for
 //!   the interceptors); what passed every interceptor of the read leg is handed out as a
-//!   [`ChainEvent`] ([`Interceptor::poll_chain_event`](crate::Interceptor::poll_chain_event)).
+//!   [`ChainEvent`] ([`Interceptor::poll_chain_event`](crate::Chain::poll_event)).
 //!
 //! # Order
 //!
@@ -263,7 +263,7 @@ impl ControlMsg {
 }
 
 /// What a chain hands the application: see
-/// [`Interceptor::poll_chain_event`](crate::Interceptor::poll_chain_event).
+/// [`Interceptor::poll_chain_event`](crate::Chain::poll_event).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum ChainEvent {
@@ -378,7 +378,8 @@ impl Outbox {
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod alone {
-    use crate::{ControlMsg, Interceptor, Leg, StreamInfo, TaggedPacket};
+    use crate::legacy::LegacyInterceptor as Interceptor;
+    use crate::{ControlMsg, Leg, StreamInfo, TaggedPacket};
     use sansio::Protocol;
     use shared::error::Error;
     use std::collections::VecDeque;

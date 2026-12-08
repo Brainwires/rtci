@@ -9,7 +9,7 @@
 use bytes::Bytes;
 use rtci_interceptor::{
     AttributedPacket, FlexFecHeader, FlexFecHeaderError, FlexFecProtection, FlexFecReceiveBuilder,
-    FlexFecSendBuilder, Interceptor, Packet, PacketFlags, Registry, Slot, StreamInfo, TaggedPacket,
+    FlexFecSendBuilder, Packet, PacketFlags, Registry, Slot, StreamInfo, TaggedPacket,
     UlpfecDecoder, UlpfecError, UlpfecPacket, depacketize_red_for_ulpfec,
 };
 use sansio::Protocol;

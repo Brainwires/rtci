@@ -5,9 +5,10 @@
 
 mod rtcp_session_common;
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AdaptiveJitterBufferBuilder, Interceptor, JitterBufferBuilder, JitterBufferDiscards,
-    PassThroughInterceptor, RTCP_FB_XR, Registry, RtcpSessionControl, Slot, XrReportBuilder,
+    AdaptiveJitterBufferBuilder, JitterBufferBuilder, JitterBufferDiscards, PassThroughInterceptor,
+    RTCP_FB_XR, Registry, RtcpSessionControl, Slot, XrReportBuilder,
 };
 use rtcp::extended_report::{
     ExtendedReport, RLEReportBlock, StatisticsSummaryReportBlock, VoIPMetricsReportBlock,

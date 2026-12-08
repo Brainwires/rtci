@@ -1,9 +1,13 @@
+// Interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
 use anyhow::Result;
 use bytes::BytesMut;
 use clap::Parser;
 use env_logger::Target;
 use log::{debug, error, trace};
-use rtci::interceptor::{Interceptor, Packet, PacketFlags, StreamInfo, TaggedPacket};
+use rtci::interceptor::compat::Legacy;
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
+use rtci::interceptor::{Packet, PacketFlags, StreamInfo, TaggedPacket};
 use rtci::interceptor::{Registry, Slot};
 use rtci::peer_connection::RTCPeerConnectionBuilder;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
@@ -283,7 +287,10 @@ async fn run_peer_connection(
     // before this one narrows it to keyframe requests.
     // An interceptor of the application's own, so it takes a position of its own: past the
     // report generators at 10_000 and 11_000, whose output it exists to observe.
-    let registry = registry.with(Slot::from(11_500), RtcpForwarderBuilder::new().build());
+    let registry = registry.with(
+        Slot::from(11_500),
+        Legacy::new(RtcpForwarderBuilder::new().build()),
+    );
 
     let config = RTCConfigurationBuilder::new()
         .with_ice_servers(vec![RTCIceServer {

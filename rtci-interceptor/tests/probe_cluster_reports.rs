@@ -19,10 +19,11 @@
 //! would, and feeds the transport-wide feedback.
 
 use bytes::Bytes;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Interceptor, Packet,
-    PacketReport, ProbeRequest, RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo,
-    TaggedPacket, TwccSenderBuilder,
+    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Packet, PacketReport,
+    ProbeRequest, RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo, TaggedPacket,
+    TwccSenderBuilder,
 };
 use rtcp::transport_feedbacks::transport_layer_cc::{
     PacketStatusChunk, RecvDelta, RunLengthChunk, StatusChunkTypeTcc, SymbolTypeTcc,

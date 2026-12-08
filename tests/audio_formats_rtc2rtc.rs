@@ -1,11 +1,14 @@
 //! Audio formats that ride an audio stream, between two `rtci` peer connections in virtual
 //! time: comfort noise (RFC 3389) is sent only when its format was negotiated.
 
+// Interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
 use anyhow::{Result, bail};
 use bytes::Bytes;
-use rtci::interceptor::{
-    AudioRedundancy, Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket,
-};
+use rtci::interceptor::compat::Legacy;
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
+use rtci::interceptor::{AudioRedundancy, Packet, Registry, Slot, StreamInfo, TaggedPacket};
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
 use rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors;
 use rtci::peer_connection::configuration::media_engine::MediaEngine;
@@ -140,11 +143,11 @@ impl Peer {
         let tap = Tap::default();
         let registry = register_default_interceptors(Registry::new(), &mut media_engine)?.with(
             Slot::Custom(250),
-            TapInterceptor {
+            Legacy::new(TapInterceptor {
                 tap: tap.clone(),
                 read_queue: VecDeque::new(),
                 write_queue: VecDeque::new(),
-            },
+            }),
         );
         let pc = RTCPeerConnectionBuilder::new()
             .with_configuration(RTCConfigurationBuilder::new().build())

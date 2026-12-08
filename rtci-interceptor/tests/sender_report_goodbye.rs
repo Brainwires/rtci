@@ -1,9 +1,9 @@
 //! RFC 3550 6.6: a sending stream that is unbound (its sender stopped) says goodbye with a final
 //! sender report and a BYE for its SSRC and repair flows, in one compound packet.
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, Packet, Registry, SenderReportBuilder, Slot, StreamInfo,
-    TaggedPacket,
+    AttributedPacket, Packet, Registry, SenderReportBuilder, Slot, StreamInfo, TaggedPacket,
 };
 use rtcp::goodbye::Goodbye;
 use rtcp::sender_report::SenderReport;

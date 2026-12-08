@@ -10,8 +10,8 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, NackResponderBuilder, Packet, RTCPFeedback, Registry, Slot,
-    StreamInfo, TaggedPacket,
+    AttributedPacket, NackResponderBuilder, Packet, RTCPFeedback, Registry, Slot, StreamInfo,
+    TaggedPacket,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
 use sansio::Protocol;

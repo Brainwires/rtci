@@ -6,6 +6,9 @@
 //! A session that takes seconds of protocol time (ICE checks, the DTLS handshake) runs in
 //! milliseconds and the same way every time.
 
+// A test interceptor written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -344,7 +347,10 @@ impl RecordingInterceptor {
             write_queue: Default::default(),
         };
         (
-            interceptor::Registry::new().with(interceptor::Slot::Custom(500), recorder),
+            interceptor::Registry::new().with(
+                interceptor::Slot::Custom(500),
+                interceptor::compat::Legacy::new(recorder),
+            ),
             log,
         )
     }
@@ -376,7 +382,7 @@ impl Protocol<interceptor::TaggedPacket, interceptor::TaggedPacket, ()> for Reco
     }
 }
 
-impl interceptor::Interceptor for RecordingInterceptor {
+impl interceptor::compat::LegacyInterceptor for RecordingInterceptor {
     fn bind_local_stream(&mut self, info: &interceptor::StreamInfo) {
         self.log.bound_local.lock().unwrap().push(info.clone());
     }

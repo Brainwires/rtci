@@ -10,9 +10,10 @@
 //! `congestion_control_limits.rs::two_seconds_without_feedback_cut_the_target`.
 
 use rtci_interceptor::{
-    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Interceptor, Packet,
-    PacketReport, RTCPFeedback, Registry, Rfc8888Builder, Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Packet, PacketReport,
+    RTCPFeedback, Registry, Rfc8888Builder, Slot, StreamInfo, TaggedPacket,
 };
+
 use rtcp::transport_feedbacks::cc_feedback_report::{
     CcFeedbackMetricBlock, CcFeedbackReport, CcFeedbackReportBlock, Ecn,
 };

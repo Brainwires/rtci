@@ -2,9 +2,10 @@
 //! sender MUST NOT assume that a receiver has received a packet because its bit was 0": a
 //! packet left out of one NACK is still retransmitted when a later NACK asks for it.
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, NackResponderBuilder, Packet, RTCPFeedback, Registry, Slot,
-    StreamInfo, TaggedPacket,
+    AttributedPacket, NackResponderBuilder, Packet, RTCPFeedback, Registry, Slot, StreamInfo,
+    TaggedPacket,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
 use sansio::Protocol;

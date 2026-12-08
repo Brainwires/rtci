@@ -3,10 +3,11 @@
 //! back into a receive chain.
 
 use bytes::Bytes;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, FecSessionPacket, FecSessionSsrcMap, FecSessionStream, Interceptor, Packet,
-    PacketFlags, RedPlacement, Registry, Slot, StreamInfo, TaggedPacket, UlpfecPacket,
-    UlpfecReceiveBuilder, UlpfecSendBuilder,
+    AttributedPacket, FecSessionPacket, FecSessionSsrcMap, FecSessionStream, Packet, PacketFlags,
+    RedPlacement, Registry, Slot, StreamInfo, TaggedPacket, UlpfecPacket, UlpfecReceiveBuilder,
+    UlpfecSendBuilder,
 };
 use sansio::Protocol;
 use shared::TransportContext;

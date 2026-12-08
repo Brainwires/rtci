@@ -14,10 +14,11 @@ mod alone;
 use alone::Alone;
 
 use bytes::Bytes;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, ControlMsg, Interceptor, Leg, LocalKeyFrameRequest, NackResponderBuilder,
-    PacerBacklog, PacerBuilder, PacerDiscard, PacerFlush, PacerPause, Packet, PacketFlags,
-    RTCPFeedback, RetransmissionsLeft, StreamInfo, TaggedPacket, TargetBitrateChanged,
+    AttributedPacket, ControlMsg, Leg, LocalKeyFrameRequest, NackResponderBuilder, PacerBacklog,
+    PacerBuilder, PacerDiscard, PacerFlush, PacerPause, Packet, PacketFlags, RTCPFeedback,
+    RetransmissionsLeft, StreamInfo, TaggedPacket, TargetBitrateChanged,
 };
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};

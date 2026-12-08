@@ -8,6 +8,10 @@
 //! live (`rtci-interceptor/tests/rtcp_session_*.rs`, `nack_control_rtx_time.rs`,
 //! `configuration/remote_bitrate_limit.rs`).
 
+// Interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
+use rtci::interceptor::compat::Legacy;
 mod jsep_common;
 
 use std::collections::VecDeque;
@@ -15,9 +19,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use jsep_common::{TestResult, media_sections, video_track};
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci::interceptor::{
-    ControlMsg, Gcc, Interceptor, Leg, NackControl, Registry, RtcpBandwidth, RtcpSessionControl,
-    Slot, StreamInfo, TaggedPacket,
+    ControlMsg, Gcc, Leg, NackControl, Registry, RtcpBandwidth, RtcpSessionControl, Slot,
+    StreamInfo, TaggedPacket,
 };
 use rtci::peer_connection::configuration::interceptor_registry::{
     CongestionFeedback, configure_congestion_control, register_default_interceptors,
@@ -160,11 +165,11 @@ fn peer(
     let seen: Seen = Seen::default();
     let registry = registry.with(
         Slot::Custom(20_000),
-        Probe {
+        Legacy::new(Probe {
             seen: seen.clone(),
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
-        },
+        }),
     );
     let pc = RTCPeerConnectionBuilder::new()
         .with_media_engine(media_engine)

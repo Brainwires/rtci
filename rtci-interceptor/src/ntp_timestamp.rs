@@ -30,8 +30,9 @@
 //! one the packet leaves at; application-ward of the FEC wire-image tap (1_500), so FEC protects
 //! the packet as it leaves.
 
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
-use crate::{Interceptor, Packet, PacketFlags, TaggedPacket};
+use crate::{Packet, PacketFlags, TaggedPacket};
 use rtp::extension::ntp_timestamp_extension::{
     NTP_56_URI, NTP_64_URI, Ntp56Extension, Ntp64Extension,
 };

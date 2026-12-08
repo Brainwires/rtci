@@ -1,7 +1,7 @@
 //! Receiver Report Interceptor - Generates RTCP Receiver Reports.
 
 use super::receiver_stream::ReceiverStream;
-use crate::Interceptor;
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use crate::{AttributedPacket, Packet, TaggedPacket};
 use sansio::Protocol;

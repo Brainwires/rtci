@@ -4,10 +4,11 @@
 //! congestion controller's target on its way to the application, so media and FEC together
 //! stay at the target.
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
     AttributedPacket, ControlMsg, FlexFec03SendBuilder, FlexFecHeader, FlexFecProtection,
-    FlexFecSendBuilder, Interceptor, Leg, Packet, RTCPFeedback, Registry, RtcpSessionEvent, Slot,
-    StreamInfo, TaggedPacket, TargetBitrateChanged, UlpfecPacket, UlpfecSendBuilder,
+    FlexFecSendBuilder, Leg, Packet, RTCPFeedback, Registry, RtcpSessionEvent, Slot, StreamInfo,
+    TaggedPacket, TargetBitrateChanged, UlpfecPacket, UlpfecSendBuilder,
 };
 use rtcp::receiver_report::ReceiverReport;
 use rtcp::reception_report::ReceptionReport;

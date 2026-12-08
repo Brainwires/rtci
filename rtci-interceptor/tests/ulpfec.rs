@@ -2,10 +2,11 @@
 //! receive interceptor, in both carriages (RED, RFC 5109 14.2, and a stream of its own, 14.1).
 
 use bytes::Bytes;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, FecSent, Interceptor, NackGeneratorBuilder, Packet, PacketFlags,
-    RTCPFeedback, RedPlacement, Registry, Slot, StreamInfo, TaggedPacket, UlpfecPacket,
-    UlpfecReceiveBuilder, UlpfecReceiveStats, UlpfecSendBuilder, depacketize_red_for_ulpfec,
+    AttributedPacket, FecSent, NackGeneratorBuilder, Packet, PacketFlags, RTCPFeedback,
+    RedPlacement, Registry, Slot, StreamInfo, TaggedPacket, UlpfecPacket, UlpfecReceiveBuilder,
+    UlpfecReceiveStats, UlpfecSendBuilder, depacketize_red_for_ulpfec,
 };
 use sansio::Protocol;
 use shared::TransportContext;

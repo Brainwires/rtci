@@ -1,8 +1,8 @@
 //! The inner end of a nested interceptor placed in a registry slot.
 
-use crate::Interceptor;
 use crate::TaggedPacket;
 use crate::control::{ControlMsg, Leg, Outbox};
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use sansio::Protocol;
 use shared::error::Error;

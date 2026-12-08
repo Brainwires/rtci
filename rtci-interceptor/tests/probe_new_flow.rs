@@ -18,10 +18,11 @@
 //! audio packets has no result that lifts the estimate either.
 
 use bytes::Bytes;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Interceptor, Packet,
-    PacketReport, ProbeRequest, RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo,
-    TaggedPacket, TwccSenderBuilder,
+    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Packet, PacketReport,
+    ProbeRequest, RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo, TaggedPacket,
+    TwccSenderBuilder,
 };
 use shared::TransportContext;
 use std::time::{Duration, Instant};

@@ -2,8 +2,9 @@
 //! 4.3.4): command sequence numbers for the requests an application sends, and the
 //! notification a media sender owes each request it receives.
 
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
-use crate::{AttributedPacket, Interceptor, Packet, TaggedPacket};
+use crate::{AttributedPacket, Packet, TaggedPacket};
 use bytes::Bytes;
 use rtcp::payload_feedbacks::temporal_spatial_tradeoff::{
     TemporalSpatialTradeoffNotification, TemporalSpatialTradeoffRequest, TstEntry,

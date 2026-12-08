@@ -15,7 +15,7 @@
 //!   packet it has ever seen in case a repair packet turns up later is a leak.
 
 use super::decoder::FlexFec03Decoder;
-use crate::Interceptor;
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use crate::{AttributedPacket, Packet, PacketFlags, TaggedPacket};
 use sansio::Protocol;

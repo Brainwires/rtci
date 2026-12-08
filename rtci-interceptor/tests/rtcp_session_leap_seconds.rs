@@ -4,7 +4,8 @@
 
 mod rtcp_session_common;
 
-use rtci_interceptor::{Interceptor, RtcpBandwidth, RtcpSessionControl};
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
+use rtci_interceptor::{RtcpBandwidth, RtcpSessionControl};
 use rtcp::extended_report::{DLRRReportBlock, ExtendedReport, ReceiverReferenceTimeReportBlock};
 use rtcp::receiver_report::ReceiverReport;
 use rtcp::sender_report::SenderReport;

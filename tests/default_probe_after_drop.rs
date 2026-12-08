@@ -9,9 +9,10 @@
 //! is never application limited.
 
 use rtci::interceptor::{
-    AfterDropProbe, AttributedPacket, Interceptor, Packet, ProbeRequest, RTCPFeedback,
-    RTPHeaderExtension, Registry, StreamInfo, TaggedPacket,
+    AfterDropProbe, AttributedPacket, Packet, ProbeRequest, RTCPFeedback, RTPHeaderExtension,
+    Registry, StreamInfo, TaggedPacket,
 };
+
 use rtci::peer_connection::configuration::interceptor_registry::{
     DefaultInterceptorOptions, register_default_interceptors_with_options,
 };

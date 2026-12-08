@@ -18,9 +18,14 @@
 //! These tests make that executable: the same loss and the same round trip, recovered under a
 //! depth chosen to accommodate it and lost under one chosen not to.
 
+// The test drives interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
+use rtci_interceptor::compat::Legacy;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, JitterBufferBuilder, NackGeneratorBuilder, Packet, RTCPFeedback,
-    Registry, Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, JitterBufferBuilder, NackGeneratorBuilder, Packet, RTCPFeedback, Registry,
+    Slot, StreamInfo, TaggedPacket,
 };
 use sansio::Protocol;
 use shared::TransportContext;
@@ -132,11 +137,11 @@ impl Harness {
             .with(
                 // Application-ward of the jitter buffer at 13_000, so it records playout.
                 Slot::from(13_500),
-                Marker {
+                Legacy::new(Marker {
                     released: marker_released,
                     read_queue: VecDeque::new(),
                     write_queue: VecDeque::new(),
-                },
+                }),
             )
             .build();
 

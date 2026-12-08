@@ -10,8 +10,8 @@ mod common;
 
 use libfuzzer_sys::fuzz_target;
 use rtci::interceptor::{
-    PacketFlags, AttributedPacket, FlexFec03ReceiveBuilder, FlexFecReceiveBuilder, Interceptor,
-    Packet, Registry, Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, FlexFec03ReceiveBuilder, FlexFecReceiveBuilder, Packet, PacketFlags,
+    Registry, Slot, StreamInfo, TaggedPacket,
 };
 use rtci::sansio::Protocol;
 use rtci::shared::TransportContext;

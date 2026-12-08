@@ -15,9 +15,10 @@
 //! never reported in full and gave no result, and an estimate at its floor stayed there.
 
 use bytes::Bytes;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, ControlMsg, Interceptor, Leg, NackResponderBuilder, PacerBuilder, Packet,
-    PacketFlags, ProbeFill, ProbeRequest, RTCPFeedback, StreamInfo, TaggedPacket,
+    AttributedPacket, ControlMsg, Leg, NackResponderBuilder, PacerBuilder, Packet, PacketFlags,
+    ProbeFill, ProbeRequest, RTCPFeedback, StreamInfo, TaggedPacket,
 };
 use sansio::Protocol;
 use shared::TransportContext;

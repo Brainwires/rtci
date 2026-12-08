@@ -1,6 +1,6 @@
 //! Lets inbound key-frame requests reach the application.
 
-use crate::Interceptor;
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use crate::{Packet, PacketFlags, TaggedPacket};
 use rtcp::payload_feedbacks::full_intra_request::{FirEntry, FullIntraRequest};

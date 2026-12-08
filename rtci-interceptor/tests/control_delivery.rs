@@ -16,8 +16,13 @@
 //! to never making one: they drive each through its production path, including a timer firing
 //! with nothing to report.
 
+// The test drives interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
+use rtci_interceptor::compat::Legacy;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, CongestionControlBuilder, ConstantBitrate, ControlMsg, Interceptor,
+    AttributedPacket, CongestionControlBuilder, ConstantBitrate, ControlMsg,
     IntervalPliInterceptor, Leg, NackGeneratorBuilder, PacerBuilder, PacerPause, Packet,
     RTCPFeedback, RTPHeaderExtension, ReceiverReportBuilder, Registry, Rfc8888Builder,
     RtcpSessionBuilder, RtcpSessionControl, SenderReportBuilder, Slot, StreamInfo, TaggedPacket,
@@ -46,7 +51,7 @@ const TICK: Duration = Duration::from_millis(50);
 /// normally be shown.
 fn generators() -> impl Interceptor {
     Registry::new()
-        .with(Slot::from(14_000), DeliverRtcp::new())
+        .with(Slot::from(14_000), Legacy::new(DeliverRtcp::new()))
         .with(
             Slot::NackGenerator,
             NackGeneratorBuilder::new().with_interval(TICK).build(),
@@ -290,9 +295,12 @@ fn a_control_message_passes_every_interceptor_of_its_leg_and_leaves_its_end() {
     let mut middle = Stage::new("middle", &log);
     middle.keep = Some(3);
     let mut chain = Registry::new()
-        .with(Slot::from(1_000), Stage::new("wire", &log))
-        .with(Slot::from(5_000), middle)
-        .with(Slot::from(9_000), Stage::new("application", &log))
+        .with(Slot::from(1_000), Legacy::new(Stage::new("wire", &log)))
+        .with(Slot::from(5_000), Legacy::new(middle))
+        .with(
+            Slot::from(9_000),
+            Legacy::new(Stage::new("application", &log)),
+        )
         .build();
 
     chain.handle_control(Leg::Read, ControlMsg::custom(epoch, Mark(1)));

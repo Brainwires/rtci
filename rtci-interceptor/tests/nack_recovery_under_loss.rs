@@ -14,10 +14,10 @@
 //! within the RTCP bandwidth (RFC 4585 section 3.5) and measures the round-trip time the
 //! generator paces its repeats by.
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, Leg, NackGeneratorBuilder, NackResponderBuilder, Packet,
-    RTCPFeedback, Registry, RtcpRandom, RtcpSessionBuilder, RtcpSessionControl, Slot, StreamInfo,
-    TaggedPacket,
+    AttributedPacket, Leg, NackGeneratorBuilder, NackResponderBuilder, Packet, RTCPFeedback,
+    Registry, RtcpRandom, RtcpSessionBuilder, RtcpSessionControl, Slot, StreamInfo, TaggedPacket,
 };
 use sansio::Protocol;
 use shared::TransportContext;

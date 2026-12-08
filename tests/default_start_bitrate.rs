@@ -6,9 +6,10 @@
 //! kbit/s.
 
 use rtci::interceptor::{
-    AttributedPacket, GCC_INITIAL_BITRATE, Interceptor, Packet, RTCPFeedback, RTPHeaderExtension,
-    Registry, StreamInfo, TaggedPacket,
+    AttributedPacket, GCC_INITIAL_BITRATE, Packet, RTCPFeedback, RTPHeaderExtension, Registry,
+    StreamInfo, TaggedPacket,
 };
+
 use rtci::peer_connection::configuration::interceptor_registry::{
     DefaultInterceptorHandles, DefaultInterceptorOptions,
     register_default_interceptors_with_options,

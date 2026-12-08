@@ -44,7 +44,7 @@
 //! is some tens of milliseconds, so k = 5 reports without progress are a quarter of a second
 //! or less: the breaker's timescale is the receiver's reporting timescale, as the RFC has it.
 
-use crate::Interceptor;
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::never_sent::NeverSent;
 use crate::stream_info::StreamInfo;
 use crate::twcc::flow_ssrcs;

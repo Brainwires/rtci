@@ -21,7 +21,8 @@ use crate::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpEncodingParameters, RTCRtpHeaderExtensionParameters,
 };
 use crate::rtp_transceiver::{PayloadType, SSRC};
-use interceptor::{Interceptor, StreamInfo};
+use interceptor::StreamInfo;
+use interceptor::compat::LegacyInterceptor as Interceptor;
 use shared::error::Result;
 use shared::time::SystemInstant;
 use std::time::{Duration, Instant};
@@ -1489,7 +1490,8 @@ mod repair_association_test {
         RTCRtpCodec, RTCRtpFecParameters, RTCRtpRtxParameters,
     };
     use crate::rtp_transceiver::{PayloadType, SSRC};
-    use interceptor::{Interceptor, StreamInfo, TaggedPacket};
+    use interceptor::compat::LegacyInterceptor as Interceptor;
+    use interceptor::{StreamInfo, TaggedPacket};
     use sansio::Protocol;
     use shared::error::Error;
     use std::collections::VecDeque;

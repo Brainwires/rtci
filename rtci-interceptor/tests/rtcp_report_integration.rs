@@ -7,9 +7,10 @@
 //! - Generates reports at configured intervals
 
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, Packet, ReceiverReportBuilder, Registry, SenderReportBuilder,
-    Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, Packet, ReceiverReportBuilder, Registry, SenderReportBuilder, Slot,
+    StreamInfo, TaggedPacket,
 };
+
 use sansio::Protocol;
 use shared::TransportContext;
 use std::time::{Duration, Instant};

@@ -98,6 +98,9 @@
 //! An offer that arrives while this side has an offer outstanding (glare) is handled as the
 //! polite peer of perfect negotiation: it rolls its own offer back, answers, then offers again.
 
+// Interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
 use anyhow::{Result, anyhow};
 use bytes::{Bytes, BytesMut};
 use clap::Parser;
@@ -106,6 +109,7 @@ use rtci::data_channel::{RTCDataChannelId, RTCDataChannelInit};
 use rtci::ice::mdns::MulticastDnsMode;
 use rtci::ice::tcp_type::TcpType;
 use rtci::interceptor::Registry;
+use rtci::interceptor::compat::Legacy;
 use rtci::media::io::h26x_reader::H26xSampleReader;
 use rtci::media::io::ivf_reader::IVFReader;
 use rtci::media::io::ogg_reader::OggReader;
@@ -685,7 +689,7 @@ impl Session {
         let registry = match drop_video_every {
             Some(every) => registry.with(
                 rtci::interceptor::Slot::from(1_400),
-                DropEveryNthRedMedia::new(every, video_dropped.clone()),
+                Legacy::new(DropEveryNthRedMedia::new(every, video_dropped.clone())),
             ),
             None => registry,
         };
@@ -2378,7 +2382,7 @@ impl rtci::sansio::Protocol<rtci::interceptor::TaggedPacket, rtci::interceptor::
     }
 }
 
-impl rtci::interceptor::Interceptor for DropEveryNthRedMedia {
+impl rtci::interceptor::compat::LegacyInterceptor for DropEveryNthRedMedia {
     fn bind_local_stream(&mut self, info: &rtci::interceptor::StreamInfo) {
         if !info.mime_type.to_ascii_lowercase().starts_with("video/") {
             return;

@@ -6,7 +6,8 @@
 
 mod rtcp_session_common;
 
-use rtci_interceptor::{Interceptor, RtcpBandwidth, RtcpSessionControl, RtcpSessionEvent};
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
+use rtci_interceptor::{RtcpBandwidth, RtcpSessionControl, RtcpSessionEvent};
 use rtcp::receiver_report::ReceiverReport;
 use rtcp::sender_report::SenderReport;
 use rtcp_session_common::*;

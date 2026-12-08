@@ -1,9 +1,10 @@
 //! RFC 6051 section 3.3: the in-band NTP-format timestamp on a local stream's packets.
 
 use bytes::Bytes;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, NtpTimestampBuilder, Packet, PacketFlags, RTPHeaderExtension,
-    Registry, Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, NtpTimestampBuilder, Packet, PacketFlags, RTPHeaderExtension, Registry, Slot,
+    StreamInfo, TaggedPacket,
 };
 use rtp::extension::ntp_timestamp_extension::{
     NTP_56_URI, NTP_64_URI, Ntp56Extension, Ntp64Extension,

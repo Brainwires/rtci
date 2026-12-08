@@ -6,9 +6,8 @@
 
 use anyhow::{Result, bail};
 use bytes::Bytes;
-use rtci::interceptor::{
-    AdaptiveJitterBufferBuilder, Interceptor, PassThroughInterceptor, Registry, Slot,
-};
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
+use rtci::interceptor::{AdaptiveJitterBufferBuilder, PassThroughInterceptor, Registry, Slot};
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
 use rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors;
 use rtci::peer_connection::configuration::media_engine::MediaEngine;

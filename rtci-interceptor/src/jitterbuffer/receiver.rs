@@ -22,7 +22,7 @@
 use super::buffer::{JitterBuffer as Buffer, Rejected, State};
 use super::discards::JitterBufferDiscards;
 use super::sequence::TimestampExtender;
-use crate::Interceptor;
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use crate::{Packet, TaggedPacket};
 use sansio::Protocol;

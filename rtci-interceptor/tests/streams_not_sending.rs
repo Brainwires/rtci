@@ -6,9 +6,10 @@
 //! One media packet here is 1500 octets on the wire: 12 000 bits.
 
 use bytes::Bytes;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, Leg, NackResponderBuilder, PacerBuilder, Packet, PacketFlags,
-    ProbeRequest, RTCPFeedback, StreamInfo, StreamsNotSending, TaggedPacket,
+    AttributedPacket, Leg, NackResponderBuilder, PacerBuilder, Packet, PacketFlags, ProbeRequest,
+    RTCPFeedback, StreamInfo, StreamsNotSending, TaggedPacket,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
 use sansio::Protocol;

@@ -2,8 +2,8 @@
 
 use super::send_buffer::SendBuffer;
 use super::stream_supports_nack;
-use crate::Interceptor;
 use crate::cc::probe::{ProbeRequest, ProbeUnsent};
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use crate::{AttributedPacket, Packet, PacketFlags, TaggedPacket, TargetBitrateChanged};
 use sansio::Protocol;
@@ -1076,7 +1076,7 @@ pub struct NackResponderInterceptor {
     /// them.
     read_queue: crate::control::Outbox,
     /// A target read, with the reserve announced before it, to be applied with the packet
-    /// right behind it ([`Interceptor::handle_control`]).
+    /// right behind it (the 0.6 interface's `handle_control`).
     pending_target: Option<(crate::ControlMsg, f64)>,
     /// The RTP session (transport) of each SSRC, from the peer connection's
     /// [`RtpSessionAssignment`](crate::RtpSessionAssignment)s; empty while there is one.

@@ -9,9 +9,9 @@ mod path_simulator;
 
 use path_simulator::{Arrival, Path, PathProfile, twcc_feedback_for};
 use rtci_interceptor::{
-    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Interceptor, PacerBuilder,
-    Packet, PacketReport, RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo,
-    TaggedPacket, TwccSenderBuilder,
+    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, PacerBuilder, Packet,
+    PacketReport, RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo, TaggedPacket,
+    TwccSenderBuilder,
 };
 use sansio::Protocol;
 use shared::TransportContext;

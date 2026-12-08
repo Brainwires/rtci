@@ -2,9 +2,9 @@
 //! interval since issuing the last report or the previous one". A stream that stopped sending
 //! stops issuing sender reports after two intervals, and issues them again when it sends again.
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, Packet, Registry, SenderReportBuilder, Slot, StreamInfo,
-    TaggedPacket,
+    AttributedPacket, Packet, Registry, SenderReportBuilder, Slot, StreamInfo, TaggedPacket,
 };
 use rtcp::goodbye::Goodbye;
 use rtcp::receiver_report::ReceiverReport;

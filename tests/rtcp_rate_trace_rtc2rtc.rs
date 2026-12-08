@@ -44,10 +44,15 @@
 //! The other tests pin what the `Performance` profile saves and that `Rfc` is unchanged, on
 //! shorter runs.
 
+// Interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
 use anyhow::{Result, bail};
 use bytes::Bytes;
 use rtci::crypto::{CryptoError, RTCCrypto, RTCCryptoProvider, RTCRandom, default_provider};
-use rtci::interceptor::{Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket};
+use rtci::interceptor::compat::Legacy;
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
+use rtci::interceptor::{Packet, Registry, Slot, StreamInfo, TaggedPacket};
 use rtci::peer_connection::configuration::BehaviourProfile;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
 use rtci::peer_connection::configuration::interceptor_registry::{
@@ -210,11 +215,11 @@ impl Peer {
         )?;
         let registry = registry.with(
             Slot::Custom(100),
-            TapInterceptor {
+            Legacy::new(TapInterceptor {
                 tap: tap.clone(),
                 read_queue: VecDeque::new(),
                 write_queue: VecDeque::new(),
-            },
+            }),
         );
         let pc = RTCPeerConnectionBuilder::new()
             .with_configuration(RTCConfigurationBuilder::new().build())

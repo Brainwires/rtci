@@ -4,9 +4,10 @@
 //! would repeat packet indices SRTP has already used for that SSRC.
 
 use bytes::Bytes;
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, NackResponderBuilder, Packet, RTCPFeedback, Registry, Slot,
-    StreamInfo, TaggedPacket,
+    AttributedPacket, NackResponderBuilder, Packet, RTCPFeedback, Registry, Slot, StreamInfo,
+    TaggedPacket,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
 use shared::TransportContext;

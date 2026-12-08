@@ -143,6 +143,7 @@ use crate::rtp_transceiver::rtp_sender::{
     RTCRtpHeaderExtensionEncryption, RTCRtpHeaderExtensionParameters, RtpCodecKind,
 };
 use crate::rtp_transceiver::{PayloadType, RTCRtpTransceiverDirection, SSRC};
+use interceptor::compat::Solo;
 use interceptor::{
     BandwidthEstimator, CircuitBreakerBuilder, CircuitBreakerHandle, CongestionControlBuilder,
     CongestionControlHandle, Gcc, KeyFrameRequestInterceptor, NackGeneratorBuilder,
@@ -1129,7 +1130,9 @@ pub fn register_default_interceptors_with_options(
         // applied.
         .with_per_rtp_session(
             Slot::Custom(REMOTE_BITRATE_LIMIT_SLOT),
-            PerRtpSession::new(move || RemoteBitrateLimitInterceptor::new(initial_target)),
+            PerRtpSession::new(move || {
+                Solo::new(RemoteBitrateLimitInterceptor::new(initial_target))
+            }),
         )
         .with_per_rtp_session(
             Slot::Pacer,

@@ -3,11 +3,11 @@
 use super::encoder::{ProtectionLevel, RTP_FIXED_HEADER, UlpfecEncoder, wire_image};
 use super::header::LONG_MASK_BITS;
 use super::red;
-use crate::Interceptor;
 use crate::cc::fec_rate::FecRate;
 use crate::cc::probe::{
     FEC_PROBE_FILLER_ANNOUNCE_INTERVAL, FEC_PROBE_MAX_REPAIR_PACKETS, FEC_PROBE_SOURCE_PACKETS,
 };
+use crate::legacy::LegacyInterceptor as Interceptor;
 use crate::stream_info::StreamInfo;
 use crate::wire_image::{WireImageTap, WireImages, wire_image_tap};
 use crate::{AttributedPacket, FecSent, Packet, TaggedPacket};
@@ -489,7 +489,7 @@ pub struct UlpfecSendInterceptor {
     /// Packets and control messages in the order made, per leg.
     read_queue: crate::control::Outbox,
     /// A target read, to be lowered with the packet right behind it
-    /// ([`Interceptor::handle_control`]).
+    /// (the 0.6 interface's `handle_control`).
     pending_target: Option<crate::ControlMsg>,
     write_queue: crate::control::Outbox,
 }

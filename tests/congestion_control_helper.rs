@@ -88,7 +88,7 @@ fn rfc8888_is_selectable() {
 #[test]
 fn the_helper_paces_at_the_estimators_starting_rate() {
     use rtci::interceptor::{
-        AttributedPacket, BandwidthEstimator, Interceptor, Packet, StreamInfo, TaggedPacket,
+        AttributedPacket, BandwidthEstimator, Packet, StreamInfo, TaggedPacket,
     };
     use rtci::sansio::Protocol;
     use rtci::shared::TransportContext;

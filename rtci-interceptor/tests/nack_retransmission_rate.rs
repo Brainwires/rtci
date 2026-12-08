@@ -5,13 +5,18 @@
 //! while they wait the target reported for the original media is lowered by a retransmission
 //! reserve; with libwebrtc's rule the retransmissions alone stay under the target.
 
+// The test drives interceptors of its own written against the 0.6 interface (`compat`).
+#![allow(deprecated)]
+
+use rtci_interceptor::compat::Legacy;
 mod alone;
 use alone::{Announce, Announcer};
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, Leg, NackResponderBuilder, PacerBuilder, PacerDiscard, Packet,
-    PacketFlags, RTCPFeedback, Registry, RetransmissionRateLimit, RetransmissionReserve, Slot,
-    StreamInfo, TaggedPacket, TargetBitrateChanged,
+    AttributedPacket, Leg, NackResponderBuilder, PacerBuilder, PacerDiscard, Packet, PacketFlags,
+    RTCPFeedback, Registry, RetransmissionRateLimit, RetransmissionReserve, Slot, StreamInfo,
+    TaggedPacket, TargetBitrateChanged,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::{
     TransportLayerNack, nack_pairs_from_sequence_numbers,
@@ -51,7 +56,7 @@ fn stream_info() -> StreamInfo {
 /// The responder, with [`Announcer`] wire-most for the targets that come with a NACK.
 fn responder(builder: NackResponderBuilder) -> impl Interceptor {
     let mut chain = Registry::new()
-        .with(Slot::from(100), Announcer::default())
+        .with(Slot::from(100), Legacy::new(Announcer::default()))
         .with(Slot::NackResponder, builder.build())
         .build();
     chain.bind_local_stream(&stream_info());
@@ -535,7 +540,7 @@ fn a_held_retransmission_wakes_the_driver_once_at_its_due_time() {
 fn a_nack_for_a_packet_the_pacer_discarded_is_answered_by_nothing() {
     let base = Instant::now();
     let mut chain = Registry::new()
-        .with(Slot::from(100), Announcer::default())
+        .with(Slot::from(100), Legacy::new(Announcer::default()))
         .with(
             Slot::Pacer,
             PacerBuilder::new().with_target_bitrate(12_000.0).build(),
@@ -699,11 +704,11 @@ fn a_retransmission_waiting_in_the_pacer_is_not_made_again() {
         )
         .with(
             Slot::from(3_500),
-            RetransmissionsMade {
+            Legacy::new(RetransmissionsMade {
                 made: Arc::clone(&made),
                 reads: Default::default(),
                 writes: Default::default(),
-            },
+            }),
         )
         // The rule under test is the pacer's report, whatever the rate limit: with the default
         // limit the originals written here fill the 12 kbit/s target and no retransmission

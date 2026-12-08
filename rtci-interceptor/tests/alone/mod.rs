@@ -8,7 +8,8 @@
 
 #![allow(dead_code)]
 
-use rtci_interceptor::{ControlMsg, Interceptor, Leg, StreamInfo, TaggedPacket};
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
+use rtci_interceptor::{ControlMsg, Leg, StreamInfo, TaggedPacket};
 use sansio::Protocol;
 use shared::error::Error;
 use std::collections::VecDeque;

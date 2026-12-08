@@ -4,7 +4,8 @@
 
 mod rtcp_session_common;
 
-use rtci_interceptor::{Interceptor, Leg, NackControl, Packet, RtcpBandwidth, RtcpSessionControl};
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
+use rtci_interceptor::{Leg, NackControl, Packet, RtcpBandwidth, RtcpSessionControl};
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
 use rtcp::receiver_report::ReceiverReport;

@@ -1,9 +1,10 @@
 //! RFC 4588 5.3: "a receiver MUST stop requesting retransmissions for an SSRC on receiving its
 //! BYE". A gap still open when the source leaves is not asked for again.
 
+use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, NackGeneratorBuilder, Packet, RTCPFeedback, Registry, Slot,
-    StreamInfo, TaggedPacket,
+    AttributedPacket, NackGeneratorBuilder, Packet, RTCPFeedback, Registry, Slot, StreamInfo,
+    TaggedPacket,
 };
 use rtcp::goodbye::Goodbye;
 use rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack;

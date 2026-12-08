@@ -10,9 +10,9 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use jsep_common::{TestResult, default_peer, media_sections};
+use rtci::interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci::interceptor::{
-    AttributedPacket, AudioRedundancy, Interceptor, Packet, RedAudioBuilder, StreamInfo,
-    TaggedPacket,
+    AttributedPacket, AudioRedundancy, Packet, RedAudioBuilder, StreamInfo, TaggedPacket,
 };
 use rtci::peer_connection::sdp::RTCSessionDescription;
 use rtci::rtp_transceiver::rtp_sender::RtpCodecKind;
