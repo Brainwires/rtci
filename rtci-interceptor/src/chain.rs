@@ -433,7 +433,11 @@ mod tests {
             assert!(chain.poll_write().is_none());
             assert!(chain.poll_read().is_none());
         }
-        assert_eq!(polls.load(Ordering::Relaxed), walked, "idle: no more passes");
+        assert_eq!(
+            polls.load(Ordering::Relaxed),
+            walked,
+            "idle: no more passes"
+        );
 
         // What a timeout queues is found by the next pass, as before.
         chain.handle_timeout(now).unwrap();

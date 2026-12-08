@@ -47,6 +47,32 @@ merged"; the first definition of a label is the one that counts. -->
 
 ## [Unreleased]
 
+### Added
+
+- `Interceptor::idle_until_called` (`rtci-interceptor`): a provided method, `false` by default,
+  by which an interceptor says it queues its output only from the calls its chain makes. Every
+  built-in interceptor says so; a chain made only of such interceptors skips the pass over them
+  that a `poll_read` or `poll_write` would make while nothing was handed to it since a pass that
+  found nothing. A chain with any other interceptor (an application's own, unless it says so)
+  is walked as before.
+
+### Changed
+
+- Less CPU per media packet on the send, receive and forwarding paths, with the same packets,
+  feedback and statistics:
+  - the interceptor chain is no longer walked, interceptor by interceptor, by every poll that
+    finds it empty, and a pass allocates nothing for itself;
+  - the congestion controller keeps the rate it is sending as a running sum, where it added up
+    every packet of the last second for each packet sent;
+  - the circuit breaker keeps the largest frame interval of the last ten seconds as a sliding
+    maximum, where it went over every frame of those seconds at each report;
+  - the per-transport interceptor wrapper reads a packet's attributes once, and no longer
+    allocates a new transport tag for each packet;
+  - a received RTP packet no longer copies its codec's parameters or allocates a string for
+    each header extension it looks up, and `RTCRtpSender::write_rtp` no longer copies the
+    negotiated header extensions for every packet.
+  Performance: interceptor-chain-idle-passes, interceptor-windowed-sums, media-path-allocations
+
 ## [0.6.12] - 2026-12-08
 
 ### Added
