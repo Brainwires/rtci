@@ -953,9 +953,13 @@ pub(crate) enum RTCEventInternal {
     /// - Remote socket address
     /// - Optional SRTP context (send)
     /// - Optional SRTCP context (receive)
+    ///
+    /// The contexts are boxed: every handler of a transport keeps a queue of these events,
+    /// whose places are as large as the largest variant (two contexts inline made each
+    /// place about 700 bytes).
     DTLSHandshakeComplete(
-        Option<Context>, /*local_srtp_context*/
-        Option<Context>, /*remote_srtp_context*/
+        Option<Box<Context>>, /*local_srtp_context*/
+        Option<Box<Context>>, /*remote_srtp_context*/
     ),
 
     /// The peer closed the DTLS transport with a `close_notify` alert.
@@ -1092,4 +1096,53 @@ pub(crate) enum RTCEventInternal {
 pub(crate) struct TaggedRTCEventInternal {
     pub(crate) now: Instant,
     pub(crate) event: RTCEventInternal,
+}
+
+/// Queues `evt` on a handler's event queue. An empty queue's first place is made alone: the
+/// handlers hand events on one at a time, and a queue grows from nothing to four places (each
+/// as large as the largest event), which every handler of every transport would then keep.
+pub(crate) fn queue_event(
+    queue: &mut std::collections::VecDeque<TaggedRTCEventInternal>,
+    evt: TaggedRTCEventInternal,
+) {
+    if queue.capacity() == 0 {
+        queue.reserve_exact(1);
+    }
+    queue.push_back(evt);
+}
+
+#[cfg(test)]
+mod memory_test {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// Every handler of a transport keeps a queue of these events, each place as large as the
+    /// largest event: the SRTP contexts of a completed handshake are boxed (inline they made
+    /// a place about 720 bytes).
+    #[test]
+    fn an_internal_event_does_not_hold_the_srtp_contexts_inline() {
+        let size = std::mem::size_of::<TaggedRTCEventInternal>();
+        assert!(
+            size <= std::mem::size_of::<RTCPeerConnectionEvent>() + 32,
+            "TaggedRTCEventInternal is {size} bytes"
+        );
+    }
+
+    /// A handler's queue that hands events on one at a time keeps one place, not four.
+    #[test]
+    fn a_handler_event_queue_starts_with_one_place() {
+        let mut queue = VecDeque::new();
+        assert_eq!(queue.capacity(), 0, "nothing until the first event");
+        for _ in 0..3 {
+            queue_event(
+                &mut queue,
+                TaggedRTCEventInternal {
+                    now: Instant::now(),
+                    event: RTCEventInternal::DTLSClosed,
+                },
+            );
+            assert!(queue.pop_front().is_some());
+        }
+        assert_eq!(queue.capacity(), 1);
+    }
 }

@@ -1741,7 +1741,7 @@ impl<'a>
             self.ctx.unannounced.clear();
         }
 
-        self.ctx.event_outs.push_back(evt);
+        crate::peer_connection::event::queue_event(&mut self.ctx.event_outs, evt);
 
         Ok(())
     }

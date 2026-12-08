@@ -3362,7 +3362,7 @@ impl<'a>
             // data-channel-only connection has no RTP session and sends no RTCP.
         }
 
-        self.ctx.event_outs.push_back(evt);
+        crate::peer_connection::event::queue_event(&mut self.ctx.event_outs, evt);
         Ok(())
     }
 

@@ -24,7 +24,9 @@ use std::collections::BTreeMap;
 /// every event name a channel by handle, while SCTP hands us a stream id.
 #[derive(Default)]
 pub(crate) struct DataChannelRegistry {
-    channels: BTreeMap<RTCDataChannelId, RTCDataChannelInternal>,
+    /// Each channel behind a pointer: a B-tree node holds room for eleven channels (about
+    /// 300 bytes each) however few there are, and most connections have one or two.
+    channels: BTreeMap<RTCDataChannelId, Box<RTCDataChannelInternal>>,
 
     /// Wire stream id -> handle, for every channel that has been assigned one. Doubles as the
     /// authoritative "which stream ids are taken" set consulted when assigning new ones: it is
@@ -114,20 +116,20 @@ impl DataChannelRegistry {
         if let Some(stream_id) = data_channel.stream_id {
             self.by_stream.insert(stream_id, handle);
         }
-        self.channels.insert(handle, data_channel);
+        self.channels.insert(handle, Box::new(data_channel));
 
         handle
     }
 
     pub(crate) fn get(&self, handle: &RTCDataChannelId) -> Option<&RTCDataChannelInternal> {
-        self.channels.get(handle)
+        self.channels.get(handle).map(|channel| &**channel)
     }
 
     pub(crate) fn get_mut(
         &mut self,
         handle: &RTCDataChannelId,
     ) -> Option<&mut RTCDataChannelInternal> {
-        self.channels.get_mut(handle)
+        self.channels.get_mut(handle).map(|channel| &mut **channel)
     }
 
     pub(crate) fn contains(&self, handle: &RTCDataChannelId) -> bool {
@@ -140,7 +142,9 @@ impl DataChannelRegistry {
     }
 
     pub(crate) fn get_by_stream(&self, stream_id: &StreamId) -> Option<&RTCDataChannelInternal> {
-        self.channels.get(self.by_stream.get(stream_id)?)
+        self.channels
+            .get(self.by_stream.get(stream_id)?)
+            .map(|channel| &**channel)
     }
 
     pub(crate) fn get_by_stream_mut(
@@ -148,7 +152,7 @@ impl DataChannelRegistry {
         stream_id: &StreamId,
     ) -> Option<&mut RTCDataChannelInternal> {
         let handle = *self.by_stream.get(stream_id)?;
-        self.channels.get_mut(&handle)
+        self.channels.get_mut(&handle).map(|channel| &mut **channel)
     }
 
     /// Removes the channel occupying `stream_id`, freeing that id for reuse.
@@ -157,14 +161,14 @@ impl DataChannelRegistry {
         stream_id: &StreamId,
     ) -> Option<RTCDataChannelInternal> {
         let handle = self.by_stream.remove(stream_id)?;
-        let channel = self.channels.remove(&handle)?;
+        let channel = *self.channels.remove(&handle)?;
         self.keep_closed(&channel);
         Some(channel)
     }
 
     /// Removes channel `handle`, freeing its stream id if it has one.
     pub(crate) fn remove(&mut self, handle: &RTCDataChannelId) -> Option<RTCDataChannelInternal> {
-        let channel = self.channels.remove(handle)?;
+        let channel = *self.channels.remove(handle)?;
         if let Some(stream_id) = channel.stream_id
             && self.by_stream.get(&stream_id) == Some(handle)
         {
@@ -277,18 +281,38 @@ impl DataChannelRegistry {
     }
 
     pub(crate) fn values(&self) -> impl Iterator<Item = &RTCDataChannelInternal> {
-        self.channels.values()
+        self.channels.values().map(|channel| &**channel)
     }
 
     pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut RTCDataChannelInternal> {
-        self.channels.values_mut()
+        self.channels.values_mut().map(|channel| &mut **channel)
     }
 
     /// Removes every channel, in handle order, freeing all stream ids.
     pub(crate) fn drain(&mut self) -> Vec<RTCDataChannelInternal> {
         self.by_stream.clear();
-        let mut channels: Vec<_> = std::mem::take(&mut self.channels).into_values().collect();
+        let mut channels: Vec<_> = std::mem::take(&mut self.channels)
+            .into_values()
+            .map(|channel| *channel)
+            .collect();
         channels.sort_by_key(|channel| channel.id);
         channels
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A B-tree node holds room for eleven values however few there are: the channels are held
+    /// behind a pointer, so the one or two channels of most connections take a small node (it
+    /// was about 3.4 KB with the channels inline).
+    #[test]
+    fn the_channels_are_held_behind_a_pointer() {
+        fn value_size<K, V>(_: &BTreeMap<K, V>) -> usize {
+            std::mem::size_of::<V>()
+        }
+        let registry = DataChannelRegistry::default();
+        assert_eq!(value_size(&registry.channels), std::mem::size_of::<usize>());
     }
 }
