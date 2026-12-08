@@ -29,10 +29,9 @@
 //! be permanent, is the application's: only it knows whether a limit is.
 
 use super::tmmbr::{TmmbEntry, bounding_set};
-use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
+use crate::{AttributedPacket, Packet, TaggedPacket};
 use shared::TransportContext;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long an unacknowledged TMMBR waits before it is sent again (RFC 5104 section 4.2.1.2):
@@ -81,8 +80,7 @@ impl TmmbrControl {
         TaggedPacket {
             now,
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with(Attribute::Custom(Arc::new(self))),
+            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
         }
     }
 }

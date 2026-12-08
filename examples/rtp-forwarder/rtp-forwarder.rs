@@ -3,7 +3,7 @@ use bytes::BytesMut;
 use clap::Parser;
 use env_logger::Target;
 use log::{debug, error, trace};
-use rtci::interceptor::{Attribute, Interceptor, Packet, StreamInfo, TaggedPacket};
+use rtci::interceptor::{Interceptor, Packet, PacketFlags, StreamInfo, TaggedPacket};
 use rtci::interceptor::{Registry, Slot};
 use rtci::peer_connection::RTCPeerConnectionBuilder;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
@@ -81,7 +81,7 @@ impl RtcpForwarderBuilder {
 /// **Last**, so every interceptor that reads RTCP has already seen the whole of it before this one
 /// narrows it down.
 ///
-/// What it keeps, it marks with [`Attribute::DeliverToApplication`]; without that the terminus
+/// What it keeps, it marks with `PacketFlags::DELIVER_TO_APPLICATION`; without that the terminus
 /// drops it like any other inbound RTCP. Re-emitting a copy would not work — on the belt, a packet
 /// an interceptor emits rejoins the list *behind* itself, so there is no position from which to
 /// forward past the end of the chain. Marking is what gets past it, and it keeps the judgement
@@ -117,7 +117,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpForwarderInterceptor {
             }
             msg.message.packet = Packet::Rtcp(requests);
             // Inbound RTCP stops at the terminus unless something vouches for it. This is that.
-            msg.message.add(Attribute::DeliverToApplication);
+            msg.message
+                .meta
+                .flags
+                .insert(PacketFlags::DELIVER_TO_APPLICATION);
         }
         self.read_queue.push_back(msg);
         Ok(())

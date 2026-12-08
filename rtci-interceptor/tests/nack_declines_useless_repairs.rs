@@ -18,9 +18,9 @@
 //! `docs/capacity-collapse.md`.
 
 use rtci_interceptor::{
-    Attribute, AttributedPacket, Interceptor, LocalKeyFrameRequest, NACK_MAX_REPAIR_AGE,
-    NackResponderBuilder, Packet, ProbePacket, ProbeRequest, RTCPFeedback, Registry,
-    RetransmissionRateLimit, RetransmissionReserve, Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, Interceptor, LocalKeyFrameRequest, NACK_MAX_REPAIR_AGE, NackResponderBuilder,
+    Packet, PacketFlags, ProbeRequest, RTCPFeedback, Registry, RetransmissionRateLimit,
+    RetransmissionReserve, Slot, StreamInfo, TaggedPacket, TargetBitrateChanged,
 };
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtcp::transport_feedbacks::transport_layer_nack::{
@@ -120,7 +120,7 @@ fn drain(chain: &mut impl Interceptor, seen: &mut Seen) {
         let Packet::Rtp(packet) = &written.message.packet else {
             continue;
         };
-        if !written.message.has(&Attribute::Retransmission) {
+        if !written.message.has_flags(PacketFlags::RETRANSMISSION) {
             continue;
         }
         if packet.header.ssrc == VIDEO_RTX {
@@ -128,12 +128,7 @@ fn drain(chain: &mut impl Interceptor, seen: &mut Seen) {
                 let original = u16::from_be_bytes([packet.payload[0], packet.payload[1]]);
                 seen.repaired.push((VIDEO, original));
             } else {
-                seen.padding.push(
-                    written
-                        .message
-                        .custom::<ProbePacket>()
-                        .map(|probe| probe.cluster),
-                );
+                seen.padding.push(written.message.meta.probe_cluster);
             }
         } else {
             // No RTX: the original packet again.
@@ -142,10 +137,10 @@ fn drain(chain: &mut impl Interceptor, seen: &mut Seen) {
         }
     }
     while let Some(read) = chain.poll_read() {
-        for attribute in &read.message.attributes {
-            if let Attribute::TargetBitrateChanged { bits_per_second } = attribute {
-                seen.targets.push(*bits_per_second);
-            }
+        for TargetBitrateChanged { bits_per_second } in
+            read.message.meta.extras.all::<TargetBitrateChanged>()
+        {
+            seen.targets.push(*bits_per_second);
         }
         let Packet::Rtcp(packets) = &read.message.packet else {
             continue;
@@ -154,7 +149,7 @@ fn drain(chain: &mut impl Interceptor, seen: &mut Seen) {
             if let Some(pli) = packet.as_any().downcast_ref::<PictureLossIndication>() {
                 assert_eq!(0, pli.sender_ssrc, "the engine's own request");
                 assert!(
-                    read.message.has(&Attribute::DeliverToApplication),
+                    read.message.has_flags(PacketFlags::DELIVER_TO_APPLICATION),
                     "the request must reach the application"
                 );
                 assert_eq!(
@@ -215,7 +210,7 @@ fn target(chain: &mut impl Interceptor, now: Instant, bits_per_second: f64) {
         .handle_read(tagged(
             now,
             AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with(Attribute::TargetBitrateChanged { bits_per_second }),
+                .with_custom(TargetBitrateChanged { bits_per_second }),
         ))
         .unwrap();
 }

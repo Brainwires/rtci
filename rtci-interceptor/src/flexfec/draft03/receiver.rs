@@ -17,7 +17,7 @@
 use super::decoder::FlexFec03Decoder;
 use crate::Interceptor;
 use crate::stream_info::StreamInfo;
-use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
+use crate::{AttributedPacket, Packet, PacketFlags, TaggedPacket};
 use sansio::Protocol;
 use shared::error::Error;
 use std::collections::{BTreeMap, VecDeque};
@@ -203,7 +203,7 @@ impl FlexFec03ReceiveInterceptor {
             let mut message = AttributedPacket::new(Packet::Rtp(packet));
             // Says how it got here: it was never on the wire in this form, so anything measuring
             // the network — arrival times, loss — can tell it apart from a packet that was.
-            message.add(Attribute::RecoveredByFec);
+            message.meta.flags.insert(PacketFlags::RECOVERED_BY_FEC);
             self.read_queue.push_back(TaggedPacket {
                 now,
                 transport,

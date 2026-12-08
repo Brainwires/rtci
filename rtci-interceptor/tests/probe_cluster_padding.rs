@@ -16,12 +16,11 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    Attribute, AttributedPacket, Interceptor, NackResponderBuilder, PacerBuilder, Packet,
-    ProbeFill, ProbePacket, ProbeRequest, RTCPFeedback, StreamInfo, TaggedPacket,
+    AttributedPacket, Interceptor, NackResponderBuilder, PacerBuilder, Packet, PacketFlags,
+    ProbeFill, ProbeRequest, RTCPFeedback, StreamInfo, TaggedPacket,
 };
 use sansio::Protocol;
 use shared::TransportContext;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SSRC: u32 = 0x1234;
@@ -81,7 +80,7 @@ fn padding(now: Instant, sequence_number: u16) -> TaggedPacket {
             },
             payload: Bytes::new(),
         }))
-        .with(Attribute::Retransmission),
+        .with_flags(PacketFlags::RETRANSMISSION),
     }
 }
 
@@ -126,7 +125,7 @@ fn run_until(
                 left.push((
                     rtp.header.ssrc,
                     rtp.header.sequence_number,
-                    packet.message.custom::<ProbePacket>().map(|p| p.cluster),
+                    packet.message.meta.probe_cluster,
                 ));
             }
         }
@@ -261,10 +260,7 @@ fn the_responder_makes_the_padding_the_pacer_asks_for() {
         let at = epoch + Duration::from_millis(100);
         let mut carrier = request(1, at);
         if let Some(octets) = fill {
-            carrier.message.add(Attribute::Custom(Arc::new(ProbeFill {
-                cluster: 1,
-                octets,
-            })));
+            carrier.message.add_custom(ProbeFill { cluster: 1, octets });
         }
         responder.handle_read(carrier).unwrap();
         while responder.poll_read().is_some() {}
@@ -292,10 +288,10 @@ fn the_responder_makes_the_padding_the_pacer_asks_for() {
         while responder.poll_write().is_some() {}
         let at = epoch + Duration::from_millis(100);
         let mut carrier = request(2, at);
-        carrier.message.add(Attribute::Custom(Arc::new(ProbeFill {
+        carrier.message.add_custom(ProbeFill {
             cluster: 1,
             octets: 0,
-        })));
+        });
         responder.handle_read(carrier).unwrap();
         while responder.poll_read().is_some() {}
         responder.handle_timeout(at).unwrap();
@@ -368,10 +364,7 @@ fn without_probe_padding_no_cluster_is_filled_with_padding() {
         let at = epoch + Duration::from_millis(100);
         let mut carrier = request(1, at);
         if let Some(octets) = fill {
-            carrier.message.add(Attribute::Custom(Arc::new(ProbeFill {
-                cluster: 1,
-                octets,
-            })));
+            carrier.message.add_custom(ProbeFill { cluster: 1, octets });
         }
         responder.handle_read(carrier).unwrap();
         while responder.poll_read().is_some() {}

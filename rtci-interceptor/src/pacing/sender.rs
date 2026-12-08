@@ -3,16 +3,15 @@
 use super::pacer::Pacer as LeakyBucket;
 use crate::Interceptor;
 use crate::StreamInfo;
-use crate::cc::probe::{ProbeFill, ProbePacket, ProbeRequest};
+use crate::cc::probe::{ProbeFill, ProbeRequest};
 use crate::keyframe::LocalKeyFrameRequest;
-use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
+use crate::{AttributedPacket, Packet, PacketFlags, TaggedPacket, TargetBitrateChanged};
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Rate used when none is configured: 1 Mb/s.
@@ -273,7 +272,7 @@ impl PacerBuilder {
 ///    and FEC SSRCs, from [`Interceptor::bind_local_stream`]) count as audio, and as one flow
 ///    with their stream in the share, so an audio retransmission never waits behind video
 ///    either unless its stream is above its share.
-/// 3. **Video retransmissions** (`Attribute::Retransmission` on any other stream) wait in the
+/// 3. **Video retransmissions** (`PacketFlags::RETRANSMISSION` on any other stream) wait in the
 ///    media queue ahead of all new media (libwebrtc's `prioritized_packet_queue.cc`: "Send
 ///    retransmissions before new media"), a stream's oldest packet first (by the sequence
 ///    number repaired, whenever each was written: a receiver that plays in order waits for
@@ -343,7 +342,7 @@ impl PacerBuilder {
 ///
 /// When the media queued would take half the queue time bound or more to leave at the target
 /// ([`PacerInterceptor::expected_queue_time`]; 1 s of the default 2 s), the pacer tells the
-/// application to **stop producing**: every [`Attribute::TargetBitrateChanged`] it passes
+/// application to **stop producing**: every [`TargetBitrateChanged`](crate::TargetBitrateChanged) it passes
 /// application-ward carries **zero** (so `RTCRtpSender::target_bitrates` and the stats read
 /// zero), with [`PacerPause`] carrying the congestion controller's target for the interceptors
 /// that need the path's rate, and it announces the change at once on a carrier of its own. When
@@ -457,7 +456,7 @@ impl PacerBuilder {
 /// retransmit only the packets that it deems important"), and the peer connection hands the
 /// discard to the application (`RTCPeerConnectionEvent::OnPacerDiscard`). For a media stream
 /// (not a repair flow) it also emits a Picture Loss Indication (RFC 4585 section 6.3.1) for the
-/// stream, sender SSRC 0, marked [`Attribute::DeliverToApplication`]: the request a receiver
+/// stream, sender SSRC 0, marked [`PacketFlags::DELIVER_TO_APPLICATION`](crate::PacketFlags::DELIVER_TO_APPLICATION): the request a receiver
 /// that lost its picture sends, so an application that answers PLI with a key frame
 /// (`RTCMessage::RtcpPacket`, `RTCPeerConnectionEvent::OnKeyFrameRequest`) answers this too, at
 /// the target the frames it writes now are sized for. The request carries
@@ -709,7 +708,7 @@ impl PacerInterceptor {
     fn oldest_new_media(&self) -> Option<Instant> {
         self.queue
             .iter()
-            .find(|queued| !queued.message.has(&Attribute::Retransmission))
+            .find(|queued| !queued.message.has_flags(PacketFlags::RETRANSMISSION))
             .map(|oldest| oldest.now)
     }
 
@@ -841,7 +840,7 @@ impl PacerInterceptor {
 
     /// Queued new media leaves the queue without being sent (discarded or dropped).
     fn uncount(&mut self, packet: &TaggedPacket) {
-        if packet.message.has(&Attribute::Retransmission) {
+        if packet.message.has_flags(PacketFlags::RETRANSMISSION) {
             return;
         }
         if let Some(index) = self.flow_of(packet) {
@@ -860,7 +859,7 @@ impl PacerInterceptor {
             return;
         };
         let octets = rtp.payload.len() as f64;
-        let repair = packet.message.has(&Attribute::Retransmission);
+        let repair = packet.message.has_flags(PacketFlags::RETRANSMISSION);
         let key = self.flow_key(rtp.header.ssrc);
         let index = self.flow_index(key);
         let virtual_time = self.virtual_time;
@@ -886,7 +885,7 @@ impl PacerInterceptor {
         let Some(front) = self.queue.front() else {
             return 0;
         };
-        if front.message.has(&Attribute::Retransmission) {
+        if front.message.has_flags(PacketFlags::RETRANSMISSION) {
             return 0;
         }
         let mut waiting = 0;
@@ -1182,16 +1181,14 @@ impl PacerInterceptor {
 
     /// A packet leaves at `now`: marked as part of the probe cluster while one is being sent.
     fn release(&mut self, mut packet: TaggedPacket, bits: f64) {
-        if packet.message.has(&Attribute::Retransmission)
+        if packet.message.has_flags(PacketFlags::RETRANSMISSION)
             && !Self::is_padding(&packet)
             && let Some(key) = self.retransmission_key(&packet)
         {
             self.departed.push(key);
         }
         if let Some(probe) = self.probe.as_mut() {
-            packet.message.add(Attribute::Custom(Arc::new(ProbePacket {
-                cluster: probe.cluster,
-            })));
+            packet.message.meta.probe_cluster = Some(probe.cluster);
             probe.remaining_bits -= bits;
             if probe.remaining_bits <= 0.0 {
                 self.end_probe();
@@ -1232,7 +1229,7 @@ impl PacerInterceptor {
         };
         self.queue
             .iter()
-            .take_while(|queued| queued.message.has(&Attribute::Retransmission))
+            .take_while(|queued| queued.message.has_flags(PacketFlags::RETRANSMISSION))
             .any(|queued| self.retransmission_key(queued) == Some(key))
     }
 
@@ -1345,7 +1342,7 @@ impl PacerInterceptor {
     fn flush(&mut self, now: Instant) {
         let mut streams: Vec<(u32, Vec<TaggedPacket>)> = Vec::new();
         for packet in std::mem::take(&mut self.queue) {
-            if packet.message.has(&Attribute::Retransmission) {
+            if packet.message.has_flags(PacketFlags::RETRANSMISSION) {
                 self.retransmission_dropped(&packet);
                 self.dropped += 1;
             } else if let Packet::Rtp(rtp) = &packet.message.packet {
@@ -1381,17 +1378,14 @@ impl PacerInterceptor {
                         media_ssrc: *ssrc,
                     },
                 )]))
-                .with(Attribute::DeliverToApplication)
-                .with(Attribute::Custom(Arc::new(
-                    LocalKeyFrameRequest::PacerFlush,
-                ))),
+                .with_flags(PacketFlags::DELIVER_TO_APPLICATION)
+                .with_custom(LocalKeyFrameRequest::PacerFlush),
             });
         }
         self.read_queue.push_back(TaggedPacket {
             now,
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with(Attribute::Custom(Arc::new(PacerFlush { ssrcs }))),
+            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(PacerFlush { ssrcs }),
         });
         // What is written from here on is written for the target now: no earlier target
         // counts again, so the key frame that answers this flush, however long it takes to
@@ -1413,7 +1407,8 @@ impl PacerInterceptor {
     /// ([`QueueOverflow::Drop`]): a retransmission, and new media a pausing source would not
     /// have written.
     fn ages_out(&self, packet: &TaggedPacket) -> bool {
-        packet.message.has(&Attribute::Retransmission) || !self.written_before_pause(packet.now)
+        packet.message.has_flags(PacketFlags::RETRANSMISSION)
+            || !self.written_before_pause(packet.now)
     }
 
     /// The target as the application is to read it: zero while paused, with [`PacerPause`]
@@ -1423,16 +1418,17 @@ impl PacerInterceptor {
             return;
         }
         let mut target = None;
-        for attribute in &mut message.attributes {
-            if let Attribute::TargetBitrateChanged { bits_per_second } = attribute {
-                target = Some(*bits_per_second);
-                *bits_per_second = 0.0;
-            }
-        }
+        message
+            .meta
+            .extras
+            .update::<TargetBitrateChanged>(|announced| {
+                target = Some(announced.bits_per_second);
+                announced.bits_per_second = 0.0;
+            });
         if let Some(target_bits_per_second) = target {
-            message.add(Attribute::Custom(Arc::new(PacerPause {
+            message.add_custom(PacerPause {
                 target_bits_per_second,
-            })));
+            });
         }
     }
 
@@ -1441,7 +1437,7 @@ impl PacerInterceptor {
     fn tell_application_ward(&mut self, now: Instant) {
         if self.update_pause(now) {
             let mut message =
-                AttributedPacket::new(Packet::Rtcp(vec![])).with(Attribute::TargetBitrateChanged {
+                AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(TargetBitrateChanged {
                     bits_per_second: self.target(),
                 });
             // The controller's target said again, so with the minimum the controller gave it:
@@ -1449,7 +1445,7 @@ impl PacerInterceptor {
             // tells the original media less than it) would otherwise read "no minimum" here,
             // and lower the target by its whole retransmission reserve when a pause ends.
             if let Some(minimum) = self.minimum {
-                message.add(Attribute::Custom(Arc::new(minimum)));
+                message.add_custom(minimum);
             }
             self.tag_target(&mut message);
             self.read_queue.push_back(TaggedPacket {
@@ -1466,8 +1462,7 @@ impl PacerInterceptor {
             self.read_queue.push_back(TaggedPacket {
                 now,
                 transport: TransportContext::default(),
-                message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                    .with(Attribute::Custom(Arc::new(notice))),
+                message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(notice),
             });
         }
     }
@@ -1518,7 +1513,7 @@ impl PacerInterceptor {
     #[cold]
     #[inline(never)]
     fn drop_not_sending(&mut self, packet: &TaggedPacket) {
-        if packet.message.has(&Attribute::Retransmission) && !Self::is_padding(packet) {
+        if packet.message.has_flags(PacketFlags::RETRANSMISSION) && !Self::is_padding(packet) {
             self.retransmission_dropped(packet);
         }
         self.not_sending_dropped += 1;
@@ -1591,7 +1586,7 @@ impl PacerInterceptor {
     /// Whether `packet` is new media (not a retransmission) of the stream `ssrc`.
     fn is_new_media_of(packet: &TaggedPacket, ssrc: u32) -> bool {
         matches!(&packet.message.packet, Packet::Rtp(rtp) if rtp.header.ssrc == ssrc)
-            && !packet.message.has(&Attribute::Retransmission)
+            && !packet.message.has_flags(PacketFlags::RETRANSMISSION)
     }
 
     /// The stream of `packet` when it belongs to the frame discarded last on that stream; a
@@ -1672,15 +1667,13 @@ impl PacerInterceptor {
         self.read_queue.push_back(TaggedPacket {
             now,
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with(Attribute::Custom(Arc::new(
-                PacerDiscard {
-                    ssrc,
-                    sequence_numbers,
-                    frames,
-                    octets,
-                    target_bitrate,
-                },
-            ))),
+            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(PacerDiscard {
+                ssrc,
+                sequence_numbers,
+                frames,
+                octets,
+                target_bitrate,
+            }),
         });
         // A new frame lost (not only the rest of one already discarded): the stream needs a
         // key frame, asked for the way a receiver asks, so the application's PLI handling
@@ -1695,8 +1688,8 @@ impl PacerInterceptor {
                         media_ssrc: ssrc,
                     },
                 )]))
-                .with(Attribute::DeliverToApplication)
-                .with(Attribute::Custom(Arc::new(why))),
+                .with_flags(PacketFlags::DELIVER_TO_APPLICATION)
+                .with_custom(why),
             });
         }
     }
@@ -1711,7 +1704,7 @@ impl PacerInterceptor {
 /// packets it counts against the target (they never used the link); the peer connection
 /// hands it to the application as `RTCPeerConnectionEvent::OnPacerDiscard`. It means **the
 /// source is above the target**: what the application writes has to come down to the target
-/// it is given (`Attribute::TargetBitrateChanged`, `RTCRtpSender::target_bitrates`). Read with
+/// it is given (`TargetBitrateChanged`, `RTCRtpSender::target_bitrates`). Read with
 /// [`AttributedPacket::custom`](crate::AttributedPacket::custom).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PacerDiscard {
@@ -1748,8 +1741,8 @@ pub struct PacerFlush {
 /// an answer sets `[[CurrentDirection]]`, and a sender sends only while it is "sendrecv" or
 /// "sendonly". RTCP is not affected (RFC 8866 section 6.7: it "MUST still" be sent).
 ///
-/// The peer connection writes it into the chain each time an answer is applied, as an
-/// [`Attribute::Custom`] on an empty RTCP packet ([`StreamsNotSending::into_packet`]); each
+/// The peer connection writes it into the chain each time an answer is applied, as
+/// an extra ([`Extras`](crate::Extras)) of an empty RTCP packet ([`StreamsNotSending::into_packet`]); each
 /// replaces the one before. The [`PacerInterceptor`] drops what it holds of those streams at
 /// that instant (media, retransmissions, padding) and every packet of them written later; the
 /// [`NackResponderInterceptor`](crate::NackResponderInterceptor) forgets what it sent of them,
@@ -1767,8 +1760,7 @@ impl StreamsNotSending {
         TaggedPacket {
             now,
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with(Attribute::Custom(Arc::new(self))),
+            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
         }
     }
 }
@@ -1798,7 +1790,7 @@ const RESUME_AT: f64 = 0.05;
 /// the time such a source takes to notice (a read of its target, the frame being encoded).
 const PAUSE_GRACE: Duration = Duration::from_millis(250);
 
-/// Rides a target of zero ([`Attribute::TargetBitrateChanged`]) that the pacer hands
+/// Rides a target of zero ([`TargetBitrateChanged`](crate::TargetBitrateChanged)) that the pacer hands
 /// application-ward while it tells the source to pause (see "Pausing the source" on
 /// [`PacerInterceptor`]): the congestion controller's target, for what application-ward of the
 /// pacer needs the rate the path carries (the NACK responder's retransmission rate limit). Read
@@ -1840,7 +1832,7 @@ impl FairFlow {
 /// low 2, medium 4, high 8). A bound stream's RTX and FEC streams weigh with it; a stream not
 /// named weighs 2 (`low`, the W3C default). Each replaces the weights given before.
 ///
-/// The peer connection writes it into the chain, as an [`Attribute::Custom`] on an empty RTCP
+/// The peer connection writes it into the chain, in the [`Extras`](crate::Extras) of an empty RTCP
 /// packet ([`PacerPriorities::into_packet`]), each time a description is applied and after
 /// `setParameters`. The pacer takes the weights and passes the carrier on, which reaches the
 /// end of the chain and is dropped there. Read with
@@ -1863,8 +1855,7 @@ impl PacerPriorities {
         TaggedPacket {
             now,
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with(Attribute::Custom(Arc::new(self))),
+            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
         }
     }
 }
@@ -1916,18 +1907,16 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
         //
         // Observed, not consumed: the packet carries on with the attribute attached, so anything
         // further along reads the same number.
-        if let Some(Attribute::TargetBitrateChanged { bits_per_second }) =
-            msg.message.get(&Attribute::TargetBitrateChanged {
-                bits_per_second: 0.0,
-            })
+        if let Some(&TargetBitrateChanged { bits_per_second }) =
+            msg.message.custom::<TargetBitrateChanged>()
         {
             match self.raised_from.as_mut() {
                 // Raised to drain the queue: the new target is what it comes back to.
-                Some(target) => *target = *bits_per_second,
-                None => self.pacer.set_target_bitrate(*bits_per_second),
+                Some(target) => *target = bits_per_second,
+                None => self.pacer.set_target_bitrate(bits_per_second),
             }
             self.minimum = msg.message.custom::<crate::MinimumTarget>().copied();
-            let target = *bits_per_second;
+            let target = bits_per_second;
             self.note_target(msg.now, target);
             // A new rate changes how long the queue takes to leave: the pause may begin or
             // end, and the application reads it on this packet.
@@ -1962,10 +1951,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
             // What waits in the media queue leaves first and fills the cluster: the
             // responder is asked for the rest only.
             let queued_octets = (self.queued_bits.max(0.0) / 8.0) as usize;
-            msg.message.add(Attribute::Custom(Arc::new(ProbeFill {
+            msg.message.add_custom(ProbeFill {
                 cluster: request.cluster,
                 octets: request.octets.saturating_sub(queued_octets),
-            })));
+            });
         }
 
         crate::enqueue(&mut self.read_queue, msg);
@@ -2019,7 +2008,7 @@ impl PacerInterceptor {
         // back with its own `RTCEvent` variant, and a test.
 
         // The streams that may not send from now on: what waits of them goes.
-        let not_sending = !msg.message.attributes.is_empty() && self.apply_notice(&msg);
+        let not_sending = !msg.message.meta.extras.is_empty() && self.apply_notice(&msg);
 
         // RTCP is control traffic and mostly time-sensitive — feedback is only useful while it is
         // fresh — so it is not paced.
@@ -2082,7 +2071,7 @@ impl PacerInterceptor {
         }
 
         // The rest of a frame already discarded is worth nothing either.
-        let new_media = !padding && !msg.message.has(&Attribute::Retransmission);
+        let new_media = !padding && !msg.message.has_flags(PacketFlags::RETRANSMISSION);
         if new_media && let Some(ssrc) = self.continues_discard(&msg) {
             self.discard(
                 msg.now,
@@ -2135,7 +2124,7 @@ impl PacerInterceptor {
             let retransmission = self
                 .queue
                 .front()
-                .is_some_and(|oldest| oldest.message.has(&Attribute::Retransmission));
+                .is_some_and(|oldest| oldest.message.has_flags(PacketFlags::RETRANSMISSION));
             match self.queue_overflow {
                 QueueOverflow::Drop if !retransmission => {
                     self.discard_stream_of(msg.now, 0);
@@ -2177,11 +2166,11 @@ impl PacerInterceptor {
         // retransmissions before new media").
         let now = msg.now;
         self.queued_bits += Self::bits_of(&msg);
-        if msg.message.has(&Attribute::Retransmission) {
+        if msg.message.has_flags(PacketFlags::RETRANSMISSION) {
             let end = self
                 .queue
                 .iter()
-                .position(|queued| !queued.message.has(&Attribute::Retransmission))
+                .position(|queued| !queued.message.has_flags(PacketFlags::RETRANSMISSION))
                 .unwrap_or(self.queue.len());
             // Among the retransmissions of one stream the oldest packet goes first, whenever
             // it was asked for: a receiver that plays in order waits for the oldest gap, and
@@ -2260,7 +2249,7 @@ impl PacerInterceptor {
                 if self.queue_overflow == QueueOverflow::Drop {
                     // A retransmission is dropped alone; new media with every queued frame
                     // of its stream (see "Discarding media").
-                    if head.message.has(&Attribute::Retransmission) {
+                    if head.message.has_flags(PacketFlags::RETRANSMISSION) {
                         if let Some(dropped) = self.queue.pop_front() {
                             self.retransmission_dropped(&dropped);
                         }

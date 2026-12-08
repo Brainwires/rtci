@@ -14,8 +14,8 @@ mod path_simulator;
 use path_simulator::{Arrival, Path, PathProfile};
 use rtci_interceptor::{
     AttributedPacket, CongestionControlBuilder, Gcc, Interceptor, NackResponderBuilder,
-    PacerBuilder, Packet, ProbePacket, RTCPFeedback, RTPHeaderExtension, Registry, Slot,
-    StreamInfo, TaggedPacket, TwccSenderBuilder,
+    PacerBuilder, Packet, RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo,
+    TaggedPacket, TwccSenderBuilder,
 };
 use rtcp::transport_feedbacks::transport_layer_cc::{
     PacketStatusChunk, RecvDelta, RunLengthChunk, StatusChunkTypeTcc, SymbolTypeTcc,
@@ -228,7 +228,7 @@ fn run(probing: bool, with_rtx: bool, media_share: f64, duration: Duration) -> R
             if on_rtx {
                 rtx_octets += size;
             }
-            if out.message.custom::<ProbePacket>().is_some() {
+            if out.message.meta.probe_cluster.is_some() {
                 probe_packets += 1;
                 if on_rtx {
                     probe_rtx_packets += 1;

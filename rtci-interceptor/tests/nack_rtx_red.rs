@@ -9,9 +9,9 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    Attribute, AttributedPacket, Interceptor, NackControl, NackResponderBuilder, Packet,
+    AttributedPacket, Interceptor, NackControl, NackResponderBuilder, Packet, PacketFlags,
     RTCPFeedback, RedPlacement, Registry, RetransmissionRateLimit, Slot, StreamInfo, TaggedPacket,
-    UlpfecReceiveBuilder, UlpfecSendBuilder,
+    TargetBitrateChanged, UlpfecReceiveBuilder, UlpfecSendBuilder,
 };
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtcp::transport_feedbacks::transport_layer_nack::{
@@ -519,7 +519,7 @@ fn target(now: Instant, bits_per_second: f64) -> TaggedPacket {
         now,
         transport: TransportContext::default(),
         message: AttributedPacket::new(Packet::Rtcp(vec![]))
-            .with(Attribute::TargetBitrateChanged { bits_per_second }),
+            .with_custom(TargetBitrateChanged { bits_per_second }),
     }
 }
 
@@ -557,7 +557,7 @@ fn take(chain: &mut impl Interceptor, answer: &mut Answer) {
         for packet in packets {
             if let Some(pli) = packet.as_any().downcast_ref::<PictureLossIndication>() {
                 assert_eq!(0, pli.sender_ssrc, "the engine's own request");
-                assert!(read.message.has(&Attribute::DeliverToApplication));
+                assert!(read.message.has_flags(PacketFlags::DELIVER_TO_APPLICATION));
                 answer.key_frames.push(pli.media_ssrc);
             }
         }

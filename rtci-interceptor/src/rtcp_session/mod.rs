@@ -10,7 +10,7 @@ use crate::nack::{NackControl, older_than};
 use crate::report::receiver_stream::ReceiverStream;
 use crate::report::sender_stream::SenderStream;
 use crate::stream_info::StreamInfo;
-use crate::{Attribute, AttributedPacket, Interceptor, Packet, TaggedPacket};
+use crate::{AttributedPacket, Interceptor, Packet, TaggedPacket};
 use identity::{RtcpRandom, SharedRandom, ThreadRandom, choose_ssrc, generate_cname};
 use rtcp::extended_report::{
     DLRRReport, DLRRReportBlock, EcnSummaryReport, EcnSummaryReportBlock, ExtendedReport,
@@ -151,7 +151,7 @@ pub struct RtcpBandwidth {
 
 /// What an application (or the peer connection) tells the session while it runs.
 ///
-/// It travels as an [`Attribute::Custom`] on an empty RTCP packet written into the chain
+/// It travels in the [`Extras`](crate::Extras) of an empty RTCP packet written into the chain
 /// ([`RtcpSessionControl::into_packet`]); the session takes it off the belt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -228,7 +228,7 @@ pub enum RtcpSessionControl {
     },
 }
 
-/// Attached as an [`Attribute::Custom`] to RTCP packets written into the chain: besides
+/// Attached in [`Extras`](crate::Extras) to RTCP packets written into the chain: besides
 /// sending them as it sends any feedback (in an Early packet when RFC 4585 3.5.2 allows one,
 /// in the next Regular packet otherwise), the RTCP session puts a copy of them into each of
 /// the next `count` **Regular** compound packets after the one that carried them.
@@ -247,7 +247,7 @@ pub struct RepeatInRegularReports {
     pub count: u8,
 }
 
-/// Attached as an [`Attribute::Custom`] to RTCP packets written into the chain that are to
+/// Attached in [`Extras`](crate::Extras) to RTCP packets written into the chain that are to
 /// leave in the RTCP session's next **Regular** compound packet, not in an Early one: RFC 5104
 /// section 4.2.1.3, "Any repetition of a request message SHOULD use regular RTCP mode for its
 /// transmission timing" (the TMMBR requester marks its repetitions so).
@@ -270,15 +270,14 @@ impl RtcpSessionControl {
         TaggedPacket {
             now,
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with(Attribute::Custom(Arc::new(self))),
+            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
         }
     }
 }
 
 /// What the session tells the rest of the chain and the peer connection.
 ///
-/// It travels application-ward as an [`Attribute::Custom`] on an empty RTCP packet; read it
+/// It travels application-ward in the [`Extras`](crate::Extras) of an empty RTCP packet; read it
 /// with [`AttributedPacket::custom`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1301,8 +1300,7 @@ impl RtcpSessionInterceptor {
         self.read_queue.push_back(TaggedPacket {
             now,
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with(Attribute::Custom(Arc::new(event))),
+            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(event),
         });
     }
 
@@ -1888,15 +1886,9 @@ impl RtcpSessionInterceptor {
         // The stream the packet arrived on: the RTX stream for a retransmission that was
         // de-encapsulated before the chain.
         let (arrival_ssrc, arrival_sequence_number) = message
-            .attributes
-            .iter()
-            .find_map(|attribute| match attribute {
-                Attribute::Retransmitted {
-                    ssrc,
-                    sequence_number,
-                } => Some((*ssrc, *sequence_number)),
-                _ => None,
-            })
+            .meta
+            .rtx_origin
+            .map(|origin| (origin.ssrc, origin.sequence_number))
             .unwrap_or((header.ssrc, header.sequence_number));
 
         // RFC 3550 8.2: our own SSRC from the network is a collision, or our own packet
@@ -3547,11 +3539,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
             // What this session calculates as the reporting interval, for the circuit breaker
             // application-ward (RFC 8083 section 3, Tdr).
             let interval = self.reporting_interval(now);
-            msg.message.add(Attribute::Custom(Arc::new(interval)));
+            msg.message.add_custom(interval);
             // And what the RTCP bandwidth gives this endpoint, for the congestion control
             // feedback generators' cadence.
             let share = self.bandwidth_share(now);
-            msg.message.add(Attribute::Custom(Arc::new(share)));
+            msg.message.add_custom(share);
         }
         if pass {
             crate::enqueue(&mut self.read_queue, msg);
@@ -3578,10 +3570,8 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
 
         if let Some(control) = msg.message.custom::<RtcpSessionControl>().cloned() {
             self.control(now, &control);
-            msg.message.attributes.retain(|attribute| {
-                !matches!(attribute, Attribute::Custom(value) if value.is::<RtcpSessionControl>())
-            });
-            if msg.message.attributes.is_empty()
+            msg.message.meta.extras.remove::<RtcpSessionControl>();
+            if msg.message.meta.is_empty()
                 && matches!(&msg.message.packet, Packet::Rtcp(packets) if packets.is_empty())
             {
                 return Ok(());

@@ -21,8 +21,8 @@
 use bytes::Bytes;
 use rtci_interceptor::{
     AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Interceptor,
-    NackResponderBuilder, Packet, PacketReport, ProbePacket, ProbeRequest, RTCPFeedback,
-    RTPHeaderExtension, Registry, Slot, StreamInfo, TaggedPacket, TwccSenderBuilder,
+    NackResponderBuilder, Packet, PacketReport, ProbeRequest, RTCPFeedback, RTPHeaderExtension,
+    Registry, Slot, StreamInfo, TaggedPacket, TwccSenderBuilder,
 };
 use rtcp::transport_feedbacks::transport_layer_cc::{
     PacketStatusChunk, RecvDelta, RunLengthChunk, StatusChunkTypeTcc, SymbolTypeTcc,
@@ -169,10 +169,7 @@ impl<I: Interceptor> Sender<I> {
                 }
             }
             while let Some(out) = self.chain.poll_write() {
-                let cluster = out
-                    .message
-                    .custom::<ProbePacket>()
-                    .map(|probe| probe.cluster);
+                let cluster = out.message.meta.probe_cluster;
                 if let Packet::Rtp(packet) = &out.message.packet
                     && let Some(mut extension) = packet.header.get_extension(TWCC_ID)
                 {

@@ -5,7 +5,7 @@ use crate::Interceptor;
 use crate::cc::feedback_cadence::{CongestionFeedbackCadence, FeedbackCadence};
 use crate::stream_info::StreamInfo;
 use crate::twcc::flow_ssrcs;
-use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
+use crate::{AttributedPacket, Packet, TaggedPacket};
 use rtcp::transport_feedbacks::cc_feedback_report::Ecn;
 use sansio::Protocol;
 use shared::error::Error;
@@ -402,15 +402,9 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Rfc8888Interceptor {
             // by; reporting it as the original would tell the sender a lost packet arrived.
             let (ssrc, sequence_number) = msg
                 .message
-                .attributes
-                .iter()
-                .find_map(|attribute| match attribute {
-                    Attribute::Retransmitted {
-                        ssrc,
-                        sequence_number,
-                    } => Some((*ssrc, *sequence_number)),
-                    _ => None,
-                })
+                .meta
+                .rtx_origin
+                .map(|origin| (origin.ssrc, origin.sequence_number))
                 .unwrap_or((rtp_packet.header.ssrc, rtp_packet.header.sequence_number));
             if self.streams.contains(&ssrc) {
                 // ECN lives in the IP header, which a sans-I/O interceptor never sees: the

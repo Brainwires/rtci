@@ -47,8 +47,44 @@ merged"; the first definition of a label is the one that counts. -->
 
 ## [Unreleased]
 
+### Breaking changes
+
+`rtci-interceptor` 0.7, phase 1 of the packet-path redesign (#123): typed packet metadata
+(`PacketMeta`) replaces the attribute list carried with every packet. Migration:
+[`docs/migrating-0.7.md`](docs/migrating-0.7.md).
+
+- **interceptor**: `AttributedPacket::attributes` (`Vec<Attribute>`) is replaced by
+  `AttributedPacket::meta` (`PacketMeta`): the RTP session (`session()` / `set_session()`),
+  `flags` (`PacketFlags`), `rtx_origin`, `twcc_seq`, `probe_cluster` and `extras` (`Extras`, any
+  value by type, in the order attached). `PacketMeta` is `#[non_exhaustive]`.
+- **interceptor**: `Attribute` is removed. `RecoveredByFec`, `Retransmission` and
+  `DeliverToApplication` are `PacketFlags::RECOVERED_BY_FEC`, `RETRANSMISSION` and
+  `DELIVER_TO_APPLICATION`; `Retransmitted { ssrc, sequence_number }` is
+  `PacketMeta::rtx_origin` (`Retransmitted`, a struct); `TargetBitrateChanged
+  { bits_per_second }` is the `TargetBitrateChanged` struct, carried in `Extras`; `Custom(Arc<_>)`
+  is a value in `Extras`.
+- **interceptor**: `AttributedPacket::with`, `add`, `has` and `get` (taking an `Attribute`) are
+  removed; `with_flags`, `has_flags`, `with_session`, `with_custom`, `add_custom`, `with_extra`,
+  `add_extra` (an `Arc` already made) and `with_rtx_origin` take their place. `custom::<T>()` is
+  unchanged.
+- **interceptor**: `RtpSession::attribute` is removed: a packet's session is a field
+  (`PacketMeta::set_session`), so tagging a packet allocates nothing; `RtpSession::of` is
+  unchanged.
+- **interceptor**: `ProbePacket` is removed (`PacketMeta::probe_cluster`), and so is
+  `UlpfecRepair` (`PacketFlags::FEC_REPAIR`).
+- **interceptor**: `FecSent::one` returns the `FecSent` (attach it with `with_custom`), not an
+  `Attribute`.
+- **interceptor**: an empty RTCP carrier whose control message an interceptor took (the RTCP
+  session's `RtcpSessionControl`, the remote bitrate limit, repeated FIRs dropped by the
+  key-frame interceptor) is dropped there when nothing else rides on it; the RTP session tag no
+  longer counts as something riding on it (`PacketMeta::is_empty`). Before, such a carrier went
+  on to the end of the chain and was dropped there, so what leaves the chain is unchanged.
+
 ### Added
 
+- `PacketMeta::twcc_seq` (`rtci-interceptor`): the transport-wide sequence number the TWCC
+  sender stamped on a packet, beside the packet, for what reads it wire-ward without parsing the
+  extension again (#123).
 - Measurement for the 0.7 packet-path redesign (#123, phase 0): `tests/alloc_budget.rs` counts
   the allocations per media packet (1200 bytes, the default interceptors) and per 1 KiB data
   channel message at each end of two peer connections driven in memory, and holds each to a
@@ -104,6 +140,17 @@ merged"; the first definition of a label is the one that counts. -->
   Performance: pc-pipeline-passes-when-due, pc-poll-allocations
 
 ### Performance
+
+- **Fewer allocations per packet: typed packet metadata** (#123, 0.7 phase 1). The session tag
+  every packet carries through a per-session wrapper was an `Arc` in a `Vec` (one or two
+  allocations per packet, each end), and every clone of an annotated packet (the FEC wire-image
+  tap's) cloned the `Vec`; the tag is now a field of `PacketMeta`, and the flags and the
+  retransmission, probe and transport-wide numbers are fields too. Counted, not measured: about 1
+  allocation fewer per media packet at each end (2 at a receiver on a connection with several
+  transports, where the peer connection tags each read), plus 1 per clone of an annotated
+  packet; a target announcement (`TargetBitrateChanged`, a few a second) takes 1 more. To be
+  measured by `tests/alloc_budget.rs`. `TaggedPacket` grows from 224 to 248 bytes.
+  Performance: packet-meta
 
 - **rtci-stream-driver: work the connection wants done now is done now** (#121).
   When the connection asked to be called back at once (a connectivity check after a candidate

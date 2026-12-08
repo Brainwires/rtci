@@ -6,8 +6,8 @@
 //! kbit/s.
 
 use rtci::interceptor::{
-    AttributedPacket, GCC_INITIAL_BITRATE, Interceptor, Packet, ProbePacket, RTCPFeedback,
-    RTPHeaderExtension, Registry, StreamInfo, TaggedPacket,
+    AttributedPacket, GCC_INITIAL_BITRATE, Interceptor, Packet, RTCPFeedback, RTPHeaderExtension,
+    Registry, StreamInfo, TaggedPacket,
 };
 use rtci::peer_connection::configuration::interceptor_registry::{
     DefaultInterceptorHandles, DefaultInterceptorOptions,
@@ -105,7 +105,7 @@ fn first_second(options: &DefaultInterceptorOptions) -> (f64, f64, usize) {
             let Packet::Rtp(packet) = &out.message.packet else {
                 continue;
             };
-            if out.message.custom::<ProbePacket>().is_some() {
+            if out.message.meta.probe_cluster.is_some() {
                 probe_octets += packet.marshal_size();
             } else if packet.header.ssrc == MEDIA_SSRC {
                 media_bits += (8 * packet.marshal_size()) as f64;

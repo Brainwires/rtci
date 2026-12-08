@@ -3,9 +3,9 @@
 use super::send_buffer::SendBuffer;
 use super::stream_supports_nack;
 use crate::Interceptor;
-use crate::cc::probe::{ProbePacket, ProbeRequest, ProbeUnsent};
+use crate::cc::probe::{ProbeRequest, ProbeUnsent};
 use crate::stream_info::StreamInfo;
-use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
+use crate::{AttributedPacket, Packet, PacketFlags, TaggedPacket, TargetBitrateChanged};
 use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
@@ -59,7 +59,7 @@ impl Default for NackResponderBuilder {
 }
 
 /// How the NACK responder holds its retransmissions to the congestion controller's target
-/// (RFC 4588 section 7), read from [`Attribute::TargetBitrateChanged`] as it passes on the read
+/// (RFC 4588 section 7), read from [`TargetBitrateChanged`](crate::TargetBitrateChanged) as it passes on the read
 /// leg. Until a target has passed, and in a chain without a congestion controller, nothing is
 /// held back.
 ///
@@ -81,7 +81,7 @@ pub enum RetransmissionRateLimit {
     /// Retransmissions take what the original packets of every local stream leave of the
     /// target. While retransmissions wait or were sent within the window, the target reported
     /// for the original media is the congestion controller's less a **retransmission
-    /// reserve**: on the read leg [`Attribute::TargetBitrateChanged`] is lowered by it on its
+    /// reserve**: on the read leg [`TargetBitrateChanged`](crate::TargetBitrateChanged) is lowered by it on its
     /// way to the application, and [`RetransmissionReserve`] rides down the write leg to the
     /// congestion controller, whose handle (`GccHandle::target_bitrate_bps`,
     /// `CongestionControlHandle::target_bitrate`) reports the lowered target and keeps the
@@ -167,7 +167,7 @@ pub struct RetransmissionReserve {
     pub bits_per_second: f64,
 }
 
-/// Rides with [`Attribute::TargetBitrateChanged`]: the congestion controller's minimum bit
+/// Rides with [`TargetBitrateChanged`](crate::TargetBitrateChanged): the congestion controller's minimum bit
 /// rate, the floor its target never goes under. Where lowering the original media by the
 /// retransmission reserve would take it under this floor the NACK responder lets the
 /// retransmissions take the window's room first ([`RetransmissionRateLimit::WithinTarget`]).
@@ -1553,7 +1553,8 @@ impl NackResponderInterceptor {
         self.write_queue.push_back(TaggedPacket {
             now,
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtp(packet)).with(Attribute::Retransmission),
+            message: AttributedPacket::new(Packet::Rtp(packet))
+                .with_flags(PacketFlags::RETRANSMISSION),
         });
     }
 
@@ -1668,14 +1669,14 @@ impl NackResponderInterceptor {
     fn target_carrier(&self, now: Instant, target_bps: f64, reserve: f64) -> TaggedPacket {
         let mut message = AttributedPacket::new(Packet::Rtcp(vec![]));
         if self.paused {
-            message.add(Attribute::TargetBitrateChanged {
+            message.add_custom(TargetBitrateChanged {
                 bits_per_second: 0.0,
             });
-            message.add(Attribute::Custom(std::sync::Arc::new(crate::PacerPause {
+            message.add_custom(crate::PacerPause {
                 target_bits_per_second: target_bps,
-            })));
+            });
         } else {
-            message.add(Attribute::TargetBitrateChanged {
+            message.add_custom(TargetBitrateChanged {
                 bits_per_second: media_target(target_bps, reserve, self.minimum_bps.unwrap_or(0.0)),
             });
         }
@@ -1699,11 +1700,11 @@ impl NackResponderInterceptor {
         self.write_queue.push_back(TaggedPacket {
             now,
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with(Attribute::Custom(
-                std::sync::Arc::new(RetransmissionReserve {
+            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(
+                RetransmissionReserve {
                     bits_per_second: reserve,
-                }),
-            )),
+                },
+            ),
         });
         if carrier {
             let carrier = self.target_carrier(now, target_bps, reserve);
@@ -1903,15 +1904,13 @@ impl NackResponderInterceptor {
             filled += packet.marshal_size();
             self.retransmissions_queued += 1;
             let mut message =
-                AttributedPacket::new(Packet::Rtp(packet)).with(Attribute::Retransmission);
+                AttributedPacket::new(Packet::Rtp(packet)).with_flags(PacketFlags::RETRANSMISSION);
             if fill.is_none() {
                 // No pacer took the request on its way here: nothing below releases this
                 // padding at the cluster's rate or marks it, so it leaves as one burst and
                 // carries the cluster's mark from here. The congestion controller measures
                 // such a cluster by how the path spread it (`burst_estimate`).
-                message.add(Attribute::Custom(std::sync::Arc::new(ProbePacket {
-                    cluster: request.cluster,
-                })));
+                message.meta.probe_cluster = Some(request.cluster);
             }
             self.write_queue.push_back(TaggedPacket {
                 now,
@@ -2046,7 +2045,7 @@ impl NackResponderInterceptor {
 
     /// Gives up the repair of everything sent so far on the video streams among `ssrcs` and
     /// asks the application for a key frame of each (a Picture Loss Indication with sender
-    /// SSRC 0 marked [`Attribute::DeliverToApplication`], as the pacer's flush does, and
+    /// SSRC 0 marked [`PacketFlags::DELIVER_TO_APPLICATION`](crate::PacketFlags::DELIVER_TO_APPLICATION), as the pacer's flush does, and
     /// carrying [`LocalKeyFrameRequest::RepairGivenUp`](crate::LocalKeyFrameRequest)). The
     /// reserve those repairs held is released: the retransmissions made so far no longer count
     /// as in use. Audio streams are left as they are.
@@ -2080,10 +2079,8 @@ impl NackResponderInterceptor {
                         media_ssrc: ssrc,
                     },
                 )]))
-                .with(Attribute::DeliverToApplication)
-                .with(Attribute::Custom(std::sync::Arc::new(
-                    crate::LocalKeyFrameRequest::RepairGivenUp,
-                ))),
+                .with_flags(PacketFlags::DELIVER_TO_APPLICATION)
+                .with_custom(crate::LocalKeyFrameRequest::RepairGivenUp),
             });
         }
     }
@@ -2751,12 +2748,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
         let now = msg.now;
         let announced_before = self.announced_reserve;
         // The congestion controller's target, which the retransmissions are held to.
-        let carries_target = if let Some(Attribute::TargetBitrateChanged { bits_per_second }) =
-            msg.message.get(&Attribute::TargetBitrateChanged {
-                bits_per_second: 0.0,
-            }) {
-            if bits_per_second.is_finite() && *bits_per_second >= 0.0 {
-                self.target_bps = Some(*bits_per_second);
+        let carries_target = if let Some(&crate::TargetBitrateChanged { bits_per_second }) =
+            msg.message.custom::<crate::TargetBitrateChanged>()
+        {
+            if bits_per_second.is_finite() && bits_per_second >= 0.0 {
+                self.target_bps = Some(bits_per_second);
                 self.minimum_bps = msg
                     .message
                     .custom::<MinimumTarget>()
@@ -2893,11 +2889,12 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
         self.announce_reserve(now, !carries_target);
         if carries_target && self.announced_reserve > 0.0 {
             let (reserve, minimum) = (self.announced_reserve, self.minimum_bps.unwrap_or(0.0));
-            for attribute in &mut msg.message.attributes {
-                if let Attribute::TargetBitrateChanged { bits_per_second } = attribute {
-                    *bits_per_second = media_target(*bits_per_second, reserve, minimum);
-                }
-            }
+            msg.message
+                .meta
+                .extras
+                .update::<crate::TargetBitrateChanged>(|target| {
+                    target.bits_per_second = media_target(target.bits_per_second, reserve, minimum);
+                });
         }
 
         crate::enqueue(&mut self.read_queue, msg);
@@ -2962,7 +2959,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
         // Every original packet counts against the target (RFC 4588 section 7), whether or
         // not its stream is repaired.
         if let Packet::Rtp(ref rtp_packet) = msg.message.packet
-            && !msg.message.has(&Attribute::Retransmission)
+            && !msg.message.has_flags(PacketFlags::RETRANSMISSION)
         {
             self.originals.expire(msg.now);
             self.originals.add(msg.now, rtp_packet.marshal_size());
@@ -3018,7 +3015,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
     fn poll_write(&mut self) -> Option<TaggedPacket> {
         // First drain retransmitted packets
         let packet = self.write_queue.pop_front()?;
-        if packet.message.has(&Attribute::Retransmission) {
+        if packet.message.has_flags(PacketFlags::RETRANSMISSION) {
             self.retransmissions_queued = self.retransmissions_queued.saturating_sub(1);
         }
         Some(packet)
@@ -3137,7 +3134,6 @@ mod tests {
     use rtcp::transport_feedbacks::transport_layer_nack::{
         TransportLayerNack, nack_pairs_from_sequence_numbers,
     };
-    use std::sync::Arc;
 
     const SSRC: u32 = 0x1234;
     const RTX_SSRC: u32 = 0x5678;
@@ -3269,14 +3265,13 @@ mod tests {
                     lost: asked.iter().copied().map(reported).collect(),
                 },
             };
-            let mut message = AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with(Attribute::Custom(Arc::new(report)));
+            let mut message = AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(report);
             if step < 10_000 && step % 7 == 0 {
                 // The pacer's notices, as arbitrary.
-                message.add(Attribute::Custom(Arc::new(crate::RetransmissionsLeft {
+                message.add_custom(crate::RetransmissionsLeft {
                     departed: asked.iter().map(|seq| (RTX_SSRC, *seq)).collect(),
                     dropped: vec![(RTX_SSRC, sequence_number)],
-                })));
+                });
             }
             if step < 20_000 {
                 responder.handle_read(tagged(now, message)).unwrap();
@@ -3471,20 +3466,18 @@ mod tests {
                 sent: now - Duration::from_millis(u64::from(back % 7) * 20),
             };
             if step % 3 == 1 {
-                message.add(Attribute::Custom(Arc::new(
-                    crate::RetransmissionsReported {
-                        received: (5..15).map(reported).collect(),
-                        lost: (15..25).map(reported).collect(),
-                    },
-                )));
+                message.add_custom(crate::RetransmissionsReported {
+                    received: (5..15).map(reported).collect(),
+                    lost: (15..25).map(reported).collect(),
+                });
             }
             if step % 5 == 2 && step < 4_000 {
-                message.add(Attribute::Custom(Arc::new(crate::RetransmissionsLeft {
+                message.add_custom(crate::RetransmissionsLeft {
                     departed: (3..30)
                         .map(|back| (RTX_SSRC, seq.wrapping_sub(back)))
                         .collect(),
                     dropped: vec![(RTX_SSRC, seq.wrapping_sub(31))],
-                })));
+                });
             }
             responder.handle_read(tagged(now, message)).unwrap();
             if step % 400 == 0 {
@@ -3552,7 +3545,7 @@ mod tests {
         responder
             .handle_read(tagged(
                 at(200),
-                AttributedPacket::new(Packet::Rtcp(vec![])).with(Attribute::Custom(Arc::new(
+                AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(
                     crate::RetransmissionsReported {
                         received: vec![crate::ReportedRetransmission {
                             ssrc: RTX_SSRC,
@@ -3561,7 +3554,7 @@ mod tests {
                         }],
                         lost: vec![],
                     },
-                ))),
+                ),
             ))
             .unwrap();
         let state = |responder: &NackResponderInterceptor| {

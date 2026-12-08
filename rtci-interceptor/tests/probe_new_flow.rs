@@ -19,12 +19,11 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    Attribute, AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Interceptor, Packet,
-    PacketReport, ProbePacket, ProbeRequest, RTCPFeedback, RTPHeaderExtension, Registry, Slot,
-    StreamInfo, TaggedPacket, TwccSenderBuilder,
+    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Interceptor, Packet,
+    PacketReport, ProbeRequest, RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo,
+    TaggedPacket, TwccSenderBuilder,
 };
 use shared::TransportContext;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const TRANSPORT_CC_URI: &str =
@@ -90,9 +89,7 @@ impl<I: Interceptor> Sender<I> {
             payload: Bytes::from(vec![0u8; 1000]),
         }));
         if let Some((cluster, left)) = self.marking.as_mut() {
-            message.add(Attribute::Custom(Arc::new(ProbePacket {
-                cluster: *cluster,
-            })));
+            message.meta.probe_cluster = Some(*cluster);
             *left -= 1;
             if *left == 0 {
                 self.marking = None;

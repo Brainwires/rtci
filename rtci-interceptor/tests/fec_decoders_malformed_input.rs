@@ -8,9 +8,9 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    Attribute, AttributedPacket, FlexFecHeader, FlexFecHeaderError, FlexFecProtection,
-    FlexFecReceiveBuilder, FlexFecSendBuilder, Interceptor, Packet, Registry, Slot, StreamInfo,
-    TaggedPacket, UlpfecDecoder, UlpfecError, UlpfecPacket, depacketize_red_for_ulpfec,
+    AttributedPacket, FlexFecHeader, FlexFecHeaderError, FlexFecProtection, FlexFecReceiveBuilder,
+    FlexFecSendBuilder, Interceptor, Packet, PacketFlags, Registry, Slot, StreamInfo, TaggedPacket,
+    UlpfecDecoder, UlpfecError, UlpfecPacket, depacketize_red_for_ulpfec,
 };
 use sansio::Protocol;
 use shared::TransportContext;
@@ -304,7 +304,7 @@ fn recover_with(media: &[rtp::Packet], repair: rtp::Packet) -> Vec<rtp::Packet> 
     for packet in arriving {
         receiver.handle_read(tagged(packet)).expect("read");
         while let Some(out) = receiver.poll_read() {
-            if out.message.has(&Attribute::RecoveredByFec)
+            if out.message.has_flags(PacketFlags::RECOVERED_BY_FEC)
                 && let Packet::Rtp(rtp) = out.message.packet
             {
                 recovered.push(rtp);

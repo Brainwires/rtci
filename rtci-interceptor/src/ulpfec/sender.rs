@@ -10,7 +10,7 @@ use crate::cc::probe::{
 };
 use crate::stream_info::StreamInfo;
 use crate::wire_image::{WireImageTap, WireImages, wire_image_tap};
-use crate::{Attribute, AttributedPacket, FecSent, Packet, TaggedPacket};
+use crate::{AttributedPacket, FecSent, Packet, TaggedPacket};
 use bytes::Bytes;
 use sansio::Protocol;
 use shared::error::Error;
@@ -640,7 +640,7 @@ impl UlpfecSendInterceptor {
                 rtp_packet.payload = payload;
                 rtp_packet.header.payload_type = red_payload_type;
                 if let Some(sent) = fec_riding_along(ssrc, &pending) {
-                    msg.message.add(sent);
+                    msg.message.add_custom(sent);
                 }
             }
         }
@@ -897,7 +897,7 @@ impl UlpfecSendInterceptor {
         for (packet, fec_bytes) in packets {
             let mut message = AttributedPacket::new(Packet::Rtp(packet));
             if fec_bytes > 0 {
-                message.add(FecSent::one(ssrc, fec_bytes));
+                message.add_custom(FecSent::one(ssrc, fec_bytes));
             }
             self.write_queue.push_back(TaggedPacket {
                 now,
@@ -970,9 +970,8 @@ impl UlpfecSendInterceptor {
             return;
         }
         stream.announced = Some(msg.now);
-        msg.message.add(Attribute::Custom(Arc::new(
-            crate::cc::probe::FecProbeFiller { ssrc },
-        )));
+        msg.message
+            .add_custom(crate::cc::probe::FecProbeFiller { ssrc });
     }
 
     /// Fills a probe cluster with `octets` of FEC (RFC 8854 section 8): FEC packets over the
@@ -1096,10 +1095,10 @@ impl UlpfecSendInterceptor {
                 }
             };
             filled += packet.marshal_size();
-            let mut message =
-                AttributedPacket::new(Packet::Rtp(packet)).with(FecSent::one(ssrc, fec_bytes));
+            let mut message = AttributedPacket::new(Packet::Rtp(packet))
+                .with_custom(FecSent::one(ssrc, fec_bytes));
             if let Some(cluster) = mark {
-                message.add(Attribute::Custom(Arc::new(crate::ProbePacket { cluster })));
+                message.meta.probe_cluster = Some(cluster);
             }
             self.write_queue.push_back(TaggedPacket {
                 now,
@@ -1161,13 +1160,11 @@ pub(super) fn negotiated_carriage(builder: Carriage, info: &StreamInfo) -> Optio
 }
 
 /// The [`FecSent`] mark for a media packet in RED that FEC blocks ride with, if any do.
-fn fec_riding_along(media_ssrc: u32, blocks: &[Bytes]) -> Option<Attribute> {
-    (!blocks.is_empty()).then(|| {
-        Attribute::Custom(Arc::new(FecSent {
-            media_ssrc,
-            packets: blocks.len() as u32,
-            bytes: blocks.iter().map(|block| block.len() as u64).sum(),
-        }))
+fn fec_riding_along(media_ssrc: u32, blocks: &[Bytes]) -> Option<FecSent> {
+    (!blocks.is_empty()).then(|| FecSent {
+        media_ssrc,
+        packets: blocks.len() as u32,
+        bytes: blocks.iter().map(|block| block.len() as u64).sum(),
     })
 }
 
@@ -1318,7 +1315,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
                 rtp_packet.payload = payload;
                 rtp_packet.header.payload_type = red_payload_type;
                 if let Some(sent) = fec_riding_along(ssrc, &pending) {
-                    msg.message.add(sent);
+                    msg.message.add_custom(sent);
                 }
             }
         }
@@ -1412,7 +1409,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
                 now,
                 transport,
                 message: AttributedPacket::new(Packet::Rtp(packet))
-                    .with(FecSent::one(ssrc, fec_bytes)),
+                    .with_custom(FecSent::one(ssrc, fec_bytes)),
             });
         }
         Ok(())

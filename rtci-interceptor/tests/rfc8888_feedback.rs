@@ -6,8 +6,8 @@
 //! from PRE-01, since a report that cannot be encoded and decoded is worth nothing.
 
 use rtci_interceptor::{
-    Attribute, AttributedPacket, Interceptor, Packet, RTCPFeedback, Registry, Rfc8888Builder, Slot,
-    StreamInfo, TaggedPacket,
+    AttributedPacket, Interceptor, Packet, RTCPFeedback, Registry, Retransmitted, Rfc8888Builder,
+    Slot, StreamInfo, TaggedPacket,
 };
 use rtcp::transport_feedbacks::cc_feedback_report::CcFeedbackReport;
 use rtcp::transport_feedbacks::cc_feedback_report::Ecn;
@@ -702,7 +702,7 @@ fn a_retransmission_is_reported_under_the_rtx_ssrc_and_sequence_number() {
                 },
                 payload: vec![1, 2, 3].into(),
             }))
-            .with(Attribute::Retransmitted {
+            .with_rtx_origin(Retransmitted {
                 ssrc: 4000,
                 sequence_number: 900,
             }),

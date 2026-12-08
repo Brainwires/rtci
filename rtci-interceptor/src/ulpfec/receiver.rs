@@ -5,7 +5,7 @@ use super::red::depacketize_red;
 use super::sender::{Carriage, StreamFilter, negotiated_carriage, video_streams};
 use crate::Interceptor;
 use crate::stream_info::StreamInfo;
-use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
+use crate::{AttributedPacket, Packet, PacketFlags, TaggedPacket};
 use bytes::Bytes;
 use sansio::Protocol;
 use shared::error::Error;
@@ -13,30 +13,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Marks an RTP packet that carried only FEC in a RED stream.
-///
-/// Such a packet has a sequence number of the media stream. Whoever counts the stream's
-/// sequence numbers must see that number as received: the interceptors application-ward of the
-/// FEC decoder (the NACK generator, the receiver report, the arrival recorders), and the
-/// receiver that puts frames together, for which a number that never arrives is a missing
-/// media packet (a frame with one inside it is never complete; one between two frames is
-/// waited for). So the packet is passed on, with its payload removed and this attached as
-/// [`Attribute::Custom`], instead of being swallowed. It is not media: it goes on as a packet
-/// **without a payload**, under the payload type of the stream's media (the primary block of
-/// the last media packet; the FEC payload type before any media arrived), with the FEC
-/// packet's sequence number, timestamp and no marker. That is what a padding packet of
-/// libwebrtc's looks like, and what libwebrtc's own receiver makes of a FEC packet
-/// (`video/rtp_video_stream_receiver2.cc:1603-1612` at a222406d, "Notify video_receiver about
-/// received FEC packets to avoid NACKing these packets": `NotifyReceiverOfEmptyPacket`, which
-/// is `PacketBuffer::InsertPadding` and the NACK module's `OnReceivedPacket`, `:1622-1637`).
-/// `rtci`'s peer connection delivers it to the application so; an application driving a chain
-/// itself can tell it by `message.custom::<UlpfecRepair>()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UlpfecRepair;
-
 /// Marks an RTP packet as a FEC packet that arrived in a FEC session of its own (RFC 5109
 /// section 14.1), for a binder that learns which stream a FEC session protects only as its
-/// packets arrive. Carried as [`Attribute::Custom`].
+/// packets arrive. Carried in [`Extras`](crate::Extras).
 ///
 /// Whoever drives the chain attaches it to each RTP packet read on a FEC session's transport,
 /// beside mapping the packet's SSRC ([`FecSessionSsrcMap`](crate::FecSessionSsrcMap)). The
@@ -60,7 +39,7 @@ pub struct FecSessionPacket {
 
 /// What the ULPFEC decoder of one protected stream has received and done so far.
 ///
-/// The receive interceptor passes it application-ward as [`Attribute::Custom`] on an empty
+/// The receive interceptor passes it application-ward in [`Extras`](crate::Extras) on an empty
 /// RTCP packet (a carrier, which the chain's terminus lets through) whenever it changed, so
 /// whoever drives the chain can report it: `rtci`'s peer connection puts it in the stream's
 /// webrtc-stats `fecPacketsReceived`, `fecBytesReceived` and `fecPacketsDiscarded`. The counts
@@ -152,7 +131,7 @@ impl UlpfecReceiveBuilder {
     }
 
     /// Whether a RED packet that held only FEC is passed on, emptied and marked
-    /// [`UlpfecRepair`], so the interceptors behind this one and the receiver that puts frames
+    /// [`PacketFlags::FEC_REPAIR`], so the interceptors behind this one and the receiver that puts frames
     /// together see its sequence number (the default), or swallowed here: its sequence number
     /// is then a missing packet to them.
     pub fn with_repair_forwarding(mut self, forward_repair: bool) -> Self {
@@ -216,7 +195,7 @@ impl UlpfecReceiveBuilder {
 /// type on the media SSRC is dropped: FEC is not sent by itself in a RED stream (RFC 5109 14.2).
 /// So is a RED packet whose block headers do not fit its length.
 ///
-/// Recovered packets rejoin the read leg marked [`Attribute::RecoveredByFec`].
+/// Recovered packets rejoin the read leg marked [`PacketFlags::RECOVERED_BY_FEC`](crate::PacketFlags::RECOVERED_BY_FEC).
 ///
 /// # Where it belongs
 ///
@@ -249,7 +228,7 @@ pub struct UlpfecReceiveInterceptor {
     /// FEC session of its own, RFC 5109 section 14.1).
     media_transport: BTreeMap<u32, shared::TransportContext>,
     /// The payload type of each protected stream's last media packet, which a FEC-only packet
-    /// of the stream goes on under, emptied ([`UlpfecRepair`]).
+    /// of the stream goes on under, emptied ([`PacketFlags::FEC_REPAIR`]).
     media_payload_type: BTreeMap<u32, u8>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
@@ -291,8 +270,7 @@ impl UlpfecReceiveInterceptor {
         self.read_queue.push_back(TaggedPacket {
             now,
             transport,
-            message: AttributedPacket::new(Packet::Rtcp(Vec::new()))
-                .with(Attribute::Custom(Arc::new(stats))),
+            message: AttributedPacket::new(Packet::Rtcp(Vec::new())).with_custom(stats),
         });
     }
 
@@ -305,8 +283,8 @@ impl UlpfecReceiveInterceptor {
         for packet in recovered {
             // Says how it got here: it was never on the wire in this form, so anything measuring
             // the network can tell it from a packet that was.
-            let message =
-                AttributedPacket::new(Packet::Rtp(packet)).with(Attribute::RecoveredByFec);
+            let message = AttributedPacket::new(Packet::Rtp(packet))
+                .with_flags(PacketFlags::RECOVERED_BY_FEC);
             self.read_queue.push_back(TaggedPacket {
                 now,
                 transport,
@@ -418,7 +396,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecReceiveInterceptor {
                                 .copied()
                                 .unwrap_or(fec_payload_type);
                             rtp_packet.payload = Bytes::new();
-                            msg.message.add(Attribute::Custom(Arc::new(UlpfecRepair)));
+                            msg.message.meta.flags.insert(PacketFlags::FEC_REPAIR);
                             crate::enqueue(&mut self.read_queue, msg);
                         }
                         self.queue_recovered(now, transport, recovered);

@@ -4,8 +4,8 @@
 //! which a receiver drops, never a second copy of a packet it may play twice.
 
 use rtci::interceptor::{
-    AttributedPacket, Interceptor, Packet, ProbePacket, RTCPFeedback, RTPHeaderExtension, Registry,
-    StreamInfo, TaggedPacket,
+    AttributedPacket, Interceptor, Packet, RTCPFeedback, RTPHeaderExtension, Registry, StreamInfo,
+    TaggedPacket,
 };
 use rtci::peer_connection::configuration::interceptor_registry::{
     DefaultInterceptorOptions, register_default_interceptors_with_options,
@@ -86,7 +86,7 @@ fn first_second(options: &DefaultInterceptorOptions) -> (usize, usize, usize) {
                 continue;
             };
             let on_rtx = packet.header.ssrc == RTX_SSRC;
-            if out.message.custom::<ProbePacket>().is_some() {
+            if out.message.meta.probe_cluster.is_some() {
                 probes += 1;
                 if on_rtx && !packet.payload.is_empty() {
                     probes_with_payload += 1;

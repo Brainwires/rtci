@@ -459,7 +459,7 @@ fn a_packet_is_recovered_at_most_once() {
 // CC-PRE-04 — what a recovered packet means to the NACK generator
 // ---------------------------------------------------------------------------------------
 
-/// `Attribute::RecoveredByFec` documents itself as *"a NACK generator that sees this must not ask
+/// `PacketFlags::RECOVERED_BY_FEC` documents itself as *"a NACK generator that sees this must not ask
 /// for the packet again"*. This asks whether that needs an attribute check at all.
 ///
 /// The chain ordering already arranges it: the FEC decoder is wire-ward of the NACK generator, so a

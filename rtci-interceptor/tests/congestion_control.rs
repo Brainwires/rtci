@@ -5,9 +5,9 @@
 //! stands in for an algorithm, so what is asserted is the interceptor's behaviour and not GCC's.
 
 use rtci_interceptor::{
-    Attribute, AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Interceptor,
-    PacerBuilder, Packet, PacketReport, RTCPFeedback, RTPHeaderExtension, Registry, Slot,
-    StreamInfo, TaggedPacket, TwccSenderBuilder,
+    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Interceptor, PacerBuilder,
+    Packet, PacketFlags, PacketReport, RTCPFeedback, RTPHeaderExtension, Registry, Slot,
+    StreamInfo, TaggedPacket, TargetBitrateChanged, TwccSenderBuilder,
 };
 use sansio::Protocol;
 use shared::TransportContext;
@@ -271,10 +271,8 @@ fn a_changed_estimate_rides_out_on_the_feedback_packet() {
         .expect("read");
     let first = chain.poll_read().expect("the feedback packet carries on");
     assert!(matches!(
-        first.message.get(&Attribute::TargetBitrateChanged {
-            bits_per_second: 0.0
-        }),
-        Some(Attribute::TargetBitrateChanged { bits_per_second }) if *bits_per_second == BITRATE
+        first.message.custom::<TargetBitrateChanged>(),
+        Some(TargetBitrateChanged { bits_per_second }) if *bits_per_second == BITRATE
     ));
     while chain.poll_read().is_some() {}
 
@@ -285,9 +283,7 @@ fn a_changed_estimate_rides_out_on_the_feedback_packet() {
         .expect("read");
     let unchanged = chain.poll_read().expect("the feedback packet carries on");
     assert!(
-        !unchanged.message.has(&Attribute::TargetBitrateChanged {
-            bits_per_second: 0.0
-        }),
+        !unchanged.message.custom::<TargetBitrateChanged>().is_some(),
         "an estimate that did not move must not re-announce itself"
     );
     while chain.poll_read().is_some() {}
@@ -301,10 +297,8 @@ fn a_changed_estimate_rides_out_on_the_feedback_packet() {
 
     let mut announced = None;
     while let Some(packet) = chain.poll_read() {
-        if let Some(Attribute::TargetBitrateChanged { bits_per_second }) =
-            packet.message.get(&Attribute::TargetBitrateChanged {
-                bits_per_second: 0.0,
-            })
+        if let Some(TargetBitrateChanged { bits_per_second }) =
+            packet.message.custom::<TargetBitrateChanged>()
         {
             announced = Some(*bits_per_second);
         }
@@ -374,7 +368,7 @@ fn unacknowledged_packets_are_written_off_after_the_prune_horizon() {
 /// A retransmission is a **separate transmission** consuming separate bandwidth, and the history
 /// has to count it as one.
 ///
-/// This is what the plan expected `Attribute::Retransmission` to be needed for. It is not: the NACK
+/// This is what the plan expected `PacketFlags::RETRANSMISSION` to be needed for. It is not: the NACK
 /// responder is application-ward of this interceptor, so its retransmission travels the write leg
 /// and passes here like any other departing packet. Two departures, two history entries — by
 /// ordering, not by inspection.
@@ -436,7 +430,7 @@ fn a_retransmission_is_recorded_as_a_separate_departure() {
     while let Some(packet) = chain.poll_write() {
         if let Packet::Rtp(_) = packet.message.packet {
             assert!(
-                packet.message.has(&Attribute::Retransmission),
+                packet.message.has_flags(PacketFlags::RETRANSMISSION),
                 "CC-PRE-02: the responder must tag what it retransmits"
             );
             retransmitted += 1;

@@ -11,16 +11,15 @@
 //! is acceptable to send them less frequently".
 
 use rtci_interceptor::{
-    Attribute, AttributedPacket, CongestionControlBuilder, CongestionFeedbackCadence, Gcc,
-    Interceptor, PER_FRAME_MAX_INTERVAL, Packet, RTCPFeedback, RTPHeaderExtension, Registry,
-    Rfc8888Builder, RtcpBandwidthShare, SendEstimate, Slot, StreamInfo, TaggedPacket,
-    TwccReceiverBuilder, TwccSenderBuilder,
+    AttributedPacket, CongestionControlBuilder, CongestionFeedbackCadence, Gcc, Interceptor,
+    PER_FRAME_MAX_INTERVAL, Packet, RTCPFeedback, RTPHeaderExtension, Registry, Rfc8888Builder,
+    RtcpBandwidthShare, SendEstimate, Slot, StreamInfo, TaggedPacket, TwccReceiverBuilder,
+    TwccSenderBuilder,
 };
 use sansio::Protocol;
 use shared::TransportContext;
 use shared::marshal::Marshal;
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const TRANSPORT_CC_URI: &str =
@@ -138,8 +137,7 @@ fn carrier<T: Send + Sync + 'static>(now: Instant, value: T) -> TaggedPacket {
     TaggedPacket {
         now,
         transport: TransportContext::default(),
-        message: AttributedPacket::new(Packet::Rtcp(vec![]))
-            .with(Attribute::Custom(Arc::new(value))),
+        message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(value),
     }
 }
 

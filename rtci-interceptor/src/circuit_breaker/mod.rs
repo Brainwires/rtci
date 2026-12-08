@@ -957,12 +957,12 @@ impl CircuitBreakerInterceptor {
         self.read_queue.push_back(TaggedPacket {
             now,
             transport: shared::TransportContext::default(),
-            message: crate::AttributedPacket::new(Packet::Rtcp(vec![])).with(
-                crate::Attribute::Custom(Arc::new(CircuitBreakerNotice {
+            message: crate::AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(
+                CircuitBreakerNotice {
                     ssrc,
                     ceased,
                     restart_after,
-                })),
+                },
             ),
         });
     }

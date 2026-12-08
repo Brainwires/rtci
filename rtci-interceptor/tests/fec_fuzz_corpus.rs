@@ -10,9 +10,9 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    Attribute, AttributedPacket, FlexFec03ReceiveBuilder, FlexFecReceiveBuilder, Interceptor,
-    Packet, Registry, Slot, StreamInfo, TaggedPacket, ULPFEC_MAX_HELD_FEC, ULPFEC_MEDIA_WINDOW,
-    UlpfecDecoder, UlpfecReceiveBuilder, UlpfecReceiveStats, UlpfecRepair,
+    AttributedPacket, FlexFec03ReceiveBuilder, FlexFecReceiveBuilder, Interceptor, Packet,
+    PacketFlags, Registry, Slot, StreamInfo, TaggedPacket, ULPFEC_MAX_HELD_FEC,
+    ULPFEC_MEDIA_WINDOW, UlpfecDecoder, UlpfecReceiveBuilder, UlpfecReceiveStats,
 };
 use rtp::header::Header;
 use sansio::Protocol;
@@ -121,13 +121,13 @@ fn ulpfec_feed(
                     packet, delivered,
                     "a foreign packet passes through untouched"
                 );
-                assert!(!out.message.has(&Attribute::RecoveredByFec));
+                assert!(!out.message.has_flags(PacketFlags::RECOVERED_BY_FEC));
                 continue;
             }
             assert_eq!(MEDIA_SSRC, delivered.header.ssrc, "only media is delivered");
-            if out.message.custom::<UlpfecRepair>().is_some() {
+            if out.message.has_flags(PacketFlags::FEC_REPAIR) {
                 assert!(delivered.payload.is_empty());
-                assert!(!out.message.has(&Attribute::RecoveredByFec));
+                assert!(!out.message.has_flags(PacketFlags::RECOVERED_BY_FEC));
             }
         }
     }
@@ -440,7 +440,7 @@ fn flexfec_receive(data: &[u8]) {
             && let Some(out) = chain.poll_read()
         {
             budget -= 1;
-            if out.message.has(&Attribute::RecoveredByFec)
+            if out.message.has_flags(PacketFlags::RECOVERED_BY_FEC)
                 && let Packet::Rtp(packet) = &out.message.packet
             {
                 assert!(

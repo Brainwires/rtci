@@ -4,9 +4,9 @@
 //! Section numbers are RFC 8627's.
 
 use rtci_interceptor::{
-    Attribute, AttributedPacket, FlexFec03ReceiveBuilder, FlexFec03SendBuilder, FlexFecHeader,
-    FlexFecProtection, FlexFecReceiveBuilder, FlexFecSendBuilder, Interceptor, Packet, Registry,
-    Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, FlexFec03ReceiveBuilder, FlexFec03SendBuilder, FlexFecHeader,
+    FlexFecProtection, FlexFecReceiveBuilder, FlexFecSendBuilder, Interceptor, Packet, PacketFlags,
+    Registry, Slot, StreamInfo, TaggedPacket,
 };
 use sansio::Protocol;
 use shared::TransportContext;
@@ -221,7 +221,7 @@ fn the_receive_interceptors_follow_the_same_selection() {
             .expect("handle_read");
         let mut recovered = false;
         while let Some(out) = chain.poll_read() {
-            recovered |= out.message.has(&Attribute::RecoveredByFec);
+            recovered |= out.message.has_flags(PacketFlags::RECOVERED_BY_FEC);
         }
         recovered
     };
@@ -428,7 +428,11 @@ fn a_retransmission_on_the_media_ssrc_does_not_break_the_block() {
         ] {
             let mut packet = tagged(epoch, Packet::Rtp(media(MEDIA_SSRC, sequence_number)));
             if retransmission {
-                packet.message.add(Attribute::Retransmission);
+                packet
+                    .message
+                    .meta
+                    .flags
+                    .insert(PacketFlags::RETRANSMISSION);
             }
             chain.handle_write(packet).expect("handle_write");
             while let Some(packet) = chain.poll_write() {
@@ -608,7 +612,7 @@ fn a_nack_is_answered_with_a_flexfec_retransmission_when_enabled() {
 
     assert_eq!(2, out.len(), "2 and 3; 77 was never sent");
     for (packet, sequence_number) in out.iter().zip([2u16, 3]) {
-        assert!(packet.message.has(&Attribute::Retransmission));
+        assert!(packet.message.has_flags(PacketFlags::RETRANSMISSION));
         let repair = rtp_of(packet);
         assert_eq!(
             (REPAIR_SSRC, REPAIR_PT),
@@ -751,7 +755,7 @@ fn media_lost_on_the_wire_is_recovered_end_to_end() {
     );
     let mut recovered: Vec<u16> = delivered
         .iter()
-        .filter(|packet| packet.message.has(&Attribute::RecoveredByFec))
+        .filter(|packet| packet.message.has_flags(PacketFlags::RECOVERED_BY_FEC))
         .map(|packet| rtp_of(packet).header.sequence_number)
         .collect();
     recovered.sort_unstable();
@@ -784,8 +788,8 @@ fn a_flexfec_retransmission_is_delivered_as_the_source_packet() {
     let out = receiver.receive(retransmission);
 
     assert_eq!(1, out.len());
-    assert!(out[0].message.has(&Attribute::Retransmission));
-    assert!(!out[0].message.has(&Attribute::RecoveredByFec));
+    assert!(out[0].message.has_flags(PacketFlags::RETRANSMISSION));
+    assert!(!out[0].message.has_flags(PacketFlags::RECOVERED_BY_FEC));
     assert_eq!(bytes_of(&media(MEDIA_SSRC, 2)), bytes_of(rtp_of(&out[0])));
 }
 
@@ -858,7 +862,7 @@ fn in_band_ssrc_mapping_finds_the_source_stream_in_the_csrc_list() {
     }
     let out = receiver.receive(repair.clone());
     assert_eq!(1, out.len());
-    assert!(out[0].message.has(&Attribute::RecoveredByFec));
+    assert!(out[0].message.has_flags(PacketFlags::RECOVERED_BY_FEC));
     assert_eq!(bytes_of(&block[2]), bytes_of(rtp_of(&out[0])));
 
     // Without the option the same packet is no repair packet: it passes through untouched.
@@ -888,5 +892,5 @@ fn unbinding_a_remote_stream_stops_recovery() {
 
     let out = receiver.receive(repair);
     assert_eq!(1, out.len(), "no longer a repair stream: it passes through");
-    assert!(!out[0].message.has(&Attribute::RecoveredByFec));
+    assert!(!out[0].message.has_flags(PacketFlags::RECOVERED_BY_FEC));
 }

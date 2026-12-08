@@ -32,9 +32,8 @@
 use anyhow::Result;
 use bytes::BytesMut;
 use rtci::interceptor::{
-    Attribute, FlexFec03ReceiveBuilder, FlexFec03SendBuilder, FlexFecProtection,
-    FlexFecReceiveBuilder, FlexFecSendBuilder, Interceptor, Packet, Registry, Slot, StreamInfo,
-    TaggedPacket,
+    FlexFec03ReceiveBuilder, FlexFec03SendBuilder, FlexFecProtection, FlexFecReceiveBuilder,
+    FlexFecSendBuilder, Interceptor, Packet, PacketFlags, Registry, Slot, StreamInfo, TaggedPacket,
 };
 use rtci::media_stream::MediaStreamTrack;
 use rtci::peer_connection::RTCPeerConnectionBuilder;
@@ -91,7 +90,7 @@ const MEDIA_PACKETS_TO_SEND: u16 = 200;
 const DROP_FILTER_SLOT: usize = 400;
 
 /// The recorder sits immediately application-ward of `Slot::FecDecoder` (10_300) — the earliest
-/// point at which [`Attribute::RecoveredByFec`] exists to be read.
+/// point at which `PacketFlags::RECOVERED_BY_FEC` exists to be read.
 const RECOVERY_RECORDER_SLOT: usize = 10_450;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -218,7 +217,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RecoveryRecorder {
         {
             let _ = self.arrivals_tx.send((
                 rtp_packet.header.sequence_number,
-                msg.message.has(&Attribute::RecoveredByFec),
+                msg.message.has_flags(PacketFlags::RECOVERED_BY_FEC),
             ));
         }
         self.read_queue.push_back(msg);

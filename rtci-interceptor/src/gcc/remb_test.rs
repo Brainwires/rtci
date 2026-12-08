@@ -257,7 +257,7 @@ fn a_packet_sent_again_as_it_was_keeps_its_abs_send_time() {
             payload: vec![0u8; 10].into(),
         }));
         if retransmission {
-            message = message.with(crate::Attribute::Retransmission);
+            message = message.with_flags(PacketFlags::RETRANSMISSION);
         }
         stamp
             .handle_write(TaggedPacket {

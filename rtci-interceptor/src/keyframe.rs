@@ -2,7 +2,7 @@
 
 use crate::Interceptor;
 use crate::stream_info::StreamInfo;
-use crate::{Attribute, Packet, TaggedPacket};
+use crate::{Packet, PacketFlags, TaggedPacket};
 use rtcp::payload_feedbacks::full_intra_request::{FirEntry, FullIntraRequest};
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use sansio::Protocol;
@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Marks inbound RTCP that asks for a key frame — a Picture Loss Indication (RFC 4585 §6.3.1) or
-/// a Full Intra Request (RFC 5104 §4.3.1) — [`Attribute::DeliverToApplication`], so it passes the
+/// a Full Intra Request (RFC 5104 §4.3.1) — [`PacketFlags::DELIVER_TO_APPLICATION`](crate::PacketFlags::DELIVER_TO_APPLICATION), so it passes the
 /// chain's terminus ([`NoopInterceptor`](crate::NoopInterceptor)) instead of ending there.
 ///
 /// # Why
@@ -115,7 +115,7 @@ impl KeyFrameRequestInterceptor {
 
 /// Why an interceptor of this crate asked the application for a key frame itself: the
 /// Picture Loss Indication it puts on the read leg (sender SSRC 0, marked
-/// [`Attribute::DeliverToApplication`]) carries this as [`Attribute::Custom`], so whoever
+/// [`PacketFlags::DELIVER_TO_APPLICATION`](crate::PacketFlags::DELIVER_TO_APPLICATION)) carries this in [`Extras`](crate::Extras), so whoever
 /// reads it can tell it from a request the remote peer sent. Read it with
 /// [`AttributedPacket::custom`](crate::AttributedPacket::custom); a PLI or FIR without it came
 /// from the network.
@@ -126,11 +126,10 @@ impl KeyFrameRequestInterceptor {
 /// `RTCPeerConnectionEvent::OnKeyFrameRequestOrigin`.
 ///
 /// ```
-/// use rtci_interceptor::{Attribute, AttributedPacket, LocalKeyFrameRequest, Packet};
-/// use std::sync::Arc;
+/// use rtci_interceptor::{AttributedPacket, LocalKeyFrameRequest, Packet};
 ///
 /// let notice = AttributedPacket::new(Packet::Rtcp(vec![]))
-///     .with(Attribute::Custom(Arc::new(LocalKeyFrameRequest::PacerDiscard)));
+///     .with_custom(LocalKeyFrameRequest::PacerDiscard);
 /// assert_eq!(
 ///     Some(&LocalKeyFrameRequest::PacerDiscard),
 ///     notice.custom::<LocalKeyFrameRequest>()
@@ -383,16 +382,19 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyFrameRequestInterceptor {
             if !local {
                 self.drop_requests_within_interval(packets, msg.now);
             }
-            if packets.is_empty() && msg.message.attributes.is_empty() {
+            if packets.is_empty() && msg.message.meta.is_empty() {
                 // The compound packet was repeated or too early requests and nothing else.
                 return Ok(());
             }
         }
         if let Packet::Rtcp(packets) = &msg.message.packet
             && asks_for_key_frame(packets)
-            && !msg.message.has(&Attribute::DeliverToApplication)
+            && !msg.message.has_flags(PacketFlags::DELIVER_TO_APPLICATION)
         {
-            msg.message.attributes.push(Attribute::DeliverToApplication);
+            msg.message
+                .meta
+                .flags
+                .insert(PacketFlags::DELIVER_TO_APPLICATION);
         }
         crate::enqueue(&mut self.reads, msg);
         Ok(())
@@ -718,9 +720,9 @@ mod tests {
             let mut tagged = rtcp(packets);
             tagged.now = start + Duration::from_millis(at);
             if local {
-                tagged.message = tagged.message.with(Attribute::Custom(std::sync::Arc::new(
-                    LocalKeyFrameRequest::PacerDiscard,
-                )));
+                tagged.message = tagged
+                    .message
+                    .with_custom(LocalKeyFrameRequest::PacerDiscard);
             }
             chain.handle_read(tagged).unwrap();
             let mut requests = 0;
@@ -799,23 +801,20 @@ mod tests {
             }
             Packet::Rtp(_) => panic!("RTCP expected"),
         }
-        assert!(!read.message.has(&Attribute::DeliverToApplication));
+        assert!(!read.message.has_flags(PacketFlags::DELIVER_TO_APPLICATION));
     }
 
     #[test]
     fn marking_is_idempotent() {
         let mut i = KeyFrameRequestInterceptor::new();
         let mut msg = rtcp(vec![pli()]);
-        msg.message.attributes.push(Attribute::DeliverToApplication);
+        msg.message
+            .meta
+            .flags
+            .insert(PacketFlags::DELIVER_TO_APPLICATION);
         i.handle_read(msg).unwrap();
         let out = i.poll_read().unwrap();
-        assert_eq!(
-            out.message
-                .attributes
-                .iter()
-                .filter(|a| matches!(a, Attribute::DeliverToApplication))
-                .count(),
-            1
-        );
+        // A flag is set or not: marking again leaves the packet as it was.
+        assert_eq!(out.message.meta.flags, PacketFlags::DELIVER_TO_APPLICATION);
     }
 }

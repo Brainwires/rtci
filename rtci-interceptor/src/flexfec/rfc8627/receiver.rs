@@ -7,7 +7,7 @@ use super::decoder::{
 use super::params::FlexFecParameters;
 use crate::Interceptor;
 use crate::stream_info::StreamInfo;
-use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
+use crate::{AttributedPacket, Packet, PacketFlags, TaggedPacket};
 use sansio::Protocol;
 use shared::error::Error;
 use std::collections::{BTreeMap, VecDeque};
@@ -90,8 +90,8 @@ impl FlexFecReceiveBuilder {
 /// protect several of them (its CSRC list), and one repair stream may serve several sources.
 ///
 /// Repair packets are consumed; recovered packets continue up the chain tagged
-/// [`Attribute::RecoveredByFec`], a retransmitted one (R=1) tagged
-/// [`Attribute::Retransmission`].
+/// [`PacketFlags::RECOVERED_BY_FEC`](crate::PacketFlags::RECOVERED_BY_FEC), a retransmitted one (R=1) tagged
+/// [`PacketFlags::RETRANSMISSION`](crate::PacketFlags::RETRANSMISSION).
 pub struct FlexFecReceiveInterceptor {
     max_repair_window: Duration,
     in_band_payload_type: Option<u8>,
@@ -142,12 +142,17 @@ impl FlexFecReceiveInterceptor {
         }
     }
 
-    fn queue_available(&mut self, msg: &TaggedPacket, available: Vec<rtp::Packet>, how: Attribute) {
+    fn queue_available(
+        &mut self,
+        msg: &TaggedPacket,
+        available: Vec<rtp::Packet>,
+        how: PacketFlags,
+    ) {
         for packet in available {
             let mut message = AttributedPacket::new(Packet::Rtp(packet));
             // Says how it got here: it was never on the wire in this form, so anything
             // measuring the network (arrival times, loss) can tell it from a packet that was.
-            message.add(how.clone());
+            message.meta.flags.insert(how);
             self.read_queue.push_back(TaggedPacket {
                 now: msg.now,
                 transport: msg.transport,
@@ -185,8 +190,8 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFecReceiveInterceptor {
             } else {
                 Vec::new()
             };
-            self.queue_available(&msg, retransmitted, Attribute::Retransmission);
-            self.queue_available(&msg, available, Attribute::RecoveredByFec);
+            self.queue_available(&msg, retransmitted, PacketFlags::RETRANSMISSION);
+            self.queue_available(&msg, available, PacketFlags::RECOVERED_BY_FEC);
             return Ok(());
         }
 
@@ -200,7 +205,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFecReceiveInterceptor {
         crate::enqueue(&mut self.read_queue, msg);
         for packet in recovered {
             let mut message = AttributedPacket::new(Packet::Rtp(packet));
-            message.add(Attribute::RecoveredByFec);
+            message.meta.flags.insert(PacketFlags::RECOVERED_BY_FEC);
             self.read_queue.push_back(TaggedPacket {
                 now,
                 transport,

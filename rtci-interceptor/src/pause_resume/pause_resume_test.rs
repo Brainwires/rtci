@@ -83,8 +83,7 @@ impl Pair {
             .handle_read(TaggedPacket {
                 now: self.now,
                 transport: TransportContext::default(),
-                message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                    .with(Attribute::Custom(Arc::new(event))),
+                message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(event),
             })
             .unwrap();
         while self.sender.poll_read().is_some() {}

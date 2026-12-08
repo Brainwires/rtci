@@ -9,7 +9,7 @@ use crate::cc::fec_rate::{FEC_DEFAULT_LATENCY_BUDGET, FecRate, LossPattern};
 use crate::fec_layer::LayerReader;
 use crate::stream_info::StreamInfo;
 use crate::wire_image::{WireImageTap, WireImages, wire_image_tap};
-use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
+use crate::{AttributedPacket, Packet, PacketFlags, TaggedPacket};
 use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
@@ -425,7 +425,8 @@ impl FlexFecSendInterceptor {
             self.write_queue.push_back(TaggedPacket {
                 now,
                 transport: TransportContext::default(),
-                message: AttributedPacket::new(Packet::Rtp(packet)).with(Attribute::Retransmission),
+                message: AttributedPacket::new(Packet::Rtp(packet))
+                    .with_flags(PacketFlags::RETRANSMISSION),
             });
         }
     }
@@ -543,7 +544,7 @@ impl FlexFecSendInterceptor {
                 now,
                 transport,
                 message: AttributedPacket::new(Packet::Rtp(packet))
-                    .with(crate::FecSent::one(rtp_packet.header.ssrc, fec_bytes)),
+                    .with_custom(crate::FecSent::one(rtp_packet.header.ssrc, fec_bytes)),
             });
         }
     }
@@ -632,11 +633,9 @@ impl FlexFecSendInterceptor {
                 made += 1;
                 let fec_bytes = packet.payload.len();
                 let mut message = AttributedPacket::new(Packet::Rtp(packet))
-                    .with(crate::FecSent::one(ssrc, fec_bytes));
+                    .with_custom(crate::FecSent::one(ssrc, fec_bytes));
                 if let Some(cluster) = mark {
-                    message.add(Attribute::Custom(std::sync::Arc::new(crate::ProbePacket {
-                        cluster,
-                    })));
+                    message.meta.probe_cluster = Some(cluster);
                 }
                 self.write_queue.push_back(TaggedPacket {
                     now,
@@ -662,7 +661,7 @@ impl FlexFecSendInterceptor {
             // section 1.1.7 leaves none negotiated next to FlexFEC) is a source packet that
             // already left and was protected then: taken again, its old sequence number would
             // break the run of consecutive packets every block is (section 4.2.2.2).
-            if image.message.has(&Attribute::Retransmission) {
+            if image.message.has_flags(PacketFlags::RETRANSMISSION) {
                 continue;
             }
             if let Packet::Rtp(rtp_packet) = &image.message.packet {
@@ -757,9 +756,8 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFecSendInterceptor {
         {
             stream.announced = Some(msg.now);
             let ssrc = rtp_packet.header.ssrc;
-            msg.message.add(Attribute::Custom(std::sync::Arc::new(
-                crate::cc::probe::FecProbeFiller { ssrc },
-            )));
+            msg.message
+                .add_custom(crate::cc::probe::FecProbeFiller { ssrc });
         }
         if self.wire.is_some() {
             // The packets are protected as they leave, from the tap: here they only pass.
@@ -772,7 +770,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFecSendInterceptor {
             crate::enqueue(&mut self.write_queue, msg);
             return Ok(());
         };
-        if msg.message.has(&Attribute::Retransmission) {
+        if msg.message.has_flags(PacketFlags::RETRANSMISSION) {
             // Protected when it was first sent (see `protect_wire_images`).
             crate::enqueue(&mut self.write_queue, msg);
             return Ok(());

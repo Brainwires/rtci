@@ -10,7 +10,7 @@
 use bytes::Bytes;
 use rtci::interceptor::{
     AttributedPacket, Interceptor, PacerQueueOverflow, Packet, RTCPFeedback, Registry,
-    RetransmissionRateLimit, RtcpSessionControl, RtpSession, StreamInfo, TaggedPacket,
+    RetransmissionRateLimit, RtcpSessionControl, StreamInfo, TaggedPacket,
 };
 use rtci::peer_connection::configuration::interceptor_registry::{
     DefaultInterceptorOptions, register_default_interceptors_with_options,
@@ -250,7 +250,7 @@ fn requests_for_a_lost_packet_with(options: DefaultInterceptorOptions) -> usize 
     // The default RTCP session sends nothing until it is told to join, as the peer connection
     // does when the transport has its keys.
     let mut join = RtcpSessionControl::Start.into_packet(start);
-    join.message.add(RtpSession(0).attribute());
+    join.message.meta.set_session(Some(0));
     chain.handle_write(join).expect("join");
 
     let mut now = start;

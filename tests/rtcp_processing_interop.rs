@@ -18,7 +18,7 @@ use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
 use rtci::interceptor::Registry as RtcRegistry;
-use rtci::interceptor::{Attribute, Interceptor, Packet, Slot, StreamInfo, TaggedPacket};
+use rtci::interceptor::{Interceptor, Packet, PacketFlags, Slot, StreamInfo, TaggedPacket};
 use rtci::media_stream::MediaStreamTrack;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
 use rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors;
@@ -98,7 +98,7 @@ impl RtcpForwarderBuilder {
 /// **Last**, so every interceptor that reads RTCP has already seen the whole of it before this one
 /// narrows it down.
 ///
-/// What it keeps, it marks with [`Attribute::DeliverToApplication`]; inbound RTCP stops at the
+/// What it keeps, it marks with `PacketFlags::DELIVER_TO_APPLICATION`; inbound RTCP stops at the
 /// terminus otherwise. Re-emitting a copy would not help — on the belt, a packet an interceptor
 /// emits rejoins *behind* itself, so no position exists from which to forward past the end of the
 /// chain. Marking works because it does not try to: the packet finishes the walk and the terminus
@@ -128,7 +128,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for DeliverAllRtcp {
 
     fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
         if matches!(msg.message.packet, Packet::Rtcp(_)) {
-            msg.message.add(Attribute::DeliverToApplication);
+            msg.message
+                .meta
+                .flags
+                .insert(PacketFlags::DELIVER_TO_APPLICATION);
         }
         self.read_queue.push_back(msg);
         Ok(())
@@ -189,7 +192,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpForwarderInterceptor {
                 return Ok(());
             }
             msg.message.packet = Packet::Rtcp(requests);
-            msg.message.add(Attribute::DeliverToApplication);
+            msg.message
+                .meta
+                .flags
+                .insert(PacketFlags::DELIVER_TO_APPLICATION);
         }
         self.read_queue.push_back(msg);
         Ok(())

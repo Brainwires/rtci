@@ -8,7 +8,7 @@ use crate::cc::probe::{
 };
 use crate::stream_info::StreamInfo;
 use crate::wire_image::{WireImageTap, WireImages, wire_image_tap};
-use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
+use crate::{AttributedPacket, Packet, TaggedPacket};
 use sansio::Protocol;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
@@ -388,7 +388,7 @@ impl FlexFec03SendInterceptor {
                 now,
                 transport,
                 message: AttributedPacket::new(Packet::Rtp(packet))
-                    .with(crate::FecSent::one(ssrc, fec_bytes)),
+                    .with_custom(crate::FecSent::one(ssrc, fec_bytes)),
             });
         }
     }
@@ -475,11 +475,9 @@ impl FlexFec03SendInterceptor {
                 made += 1;
                 let fec_bytes = packet.payload.len();
                 let mut message = AttributedPacket::new(Packet::Rtp(packet))
-                    .with(crate::FecSent::one(ssrc, fec_bytes));
+                    .with_custom(crate::FecSent::one(ssrc, fec_bytes));
                 if let Some(cluster) = mark {
-                    message.add(Attribute::Custom(std::sync::Arc::new(crate::ProbePacket {
-                        cluster,
-                    })));
+                    message.meta.probe_cluster = Some(cluster);
                 }
                 self.write_queue.push_back(TaggedPacket {
                     now,
@@ -554,9 +552,8 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFec03SendInterceptor {
         {
             stream.announced = Some(msg.now);
             let ssrc = rtp_packet.header.ssrc;
-            msg.message.add(Attribute::Custom(std::sync::Arc::new(
-                crate::cc::probe::FecProbeFiller { ssrc },
-            )));
+            msg.message
+                .add_custom(crate::cc::probe::FecProbeFiller { ssrc });
         }
         if self.wire.is_some() {
             // The packets are protected as they leave, from the tap: here they only pass.

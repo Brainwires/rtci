@@ -64,8 +64,7 @@ impl JitterBufferControl {
         TaggedPacket {
             now,
             transport: shared::TransportContext::default(),
-            message: crate::AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with(crate::Attribute::Custom(std::sync::Arc::new(self))),
+            message: crate::AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
         }
     }
 }

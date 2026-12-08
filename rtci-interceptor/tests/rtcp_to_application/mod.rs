@@ -11,13 +11,13 @@
 
 #![allow(dead_code)]
 
-use rtci_interceptor::{Attribute, Interceptor, Packet, StreamInfo, TaggedPacket};
+use rtci_interceptor::{Interceptor, Packet, PacketFlags, StreamInfo, TaggedPacket};
 use sansio::Protocol;
 use shared::error::Error;
 use std::collections::VecDeque;
 use std::time::Instant;
 
-/// Attaches [`Attribute::DeliverToApplication`] to inbound RTCP the predicate accepts.
+/// Attaches `PacketFlags::DELIVER_TO_APPLICATION` to inbound RTCP the predicate accepts.
 pub struct DeliverRtcp {
     predicate: Box<dyn Fn(&TaggedPacket) -> bool + Send + Sync>,
     read_queue: VecDeque<TaggedPacket>,
@@ -57,7 +57,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for DeliverRtcp {
         // Marked, not consumed: the packet carries on to the interceptors past this one, which are
         // still entitled to act on it. The terminus reads the mark at the end of the walk.
         if matches!(msg.message.packet, Packet::Rtcp(_)) && (self.predicate)(&msg) {
-            msg.message.add(Attribute::DeliverToApplication);
+            msg.message
+                .meta
+                .flags
+                .insert(PacketFlags::DELIVER_TO_APPLICATION);
         }
         self.read_queue.push_back(msg);
         Ok(())

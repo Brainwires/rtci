@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    Attribute, AttributedPacket, Interceptor, NtpTimestampBuilder, Packet, RTPHeaderExtension,
+    AttributedPacket, Interceptor, NtpTimestampBuilder, Packet, PacketFlags, RTPHeaderExtension,
     Registry, Slot, StreamInfo, TaggedPacket,
 };
 use rtp::extension::ntp_timestamp_extension::{
@@ -106,7 +106,7 @@ fn a_negotiated_stream_carries_the_ntp_timestamp_at_first_and_then_once_a_second
     assert!(stamp(&mut chain, packet(at, SSRC, 300, 900_000)).is_some());
     assert!(stamp(&mut chain, packet(at, SSRC, 301, 900_000)).is_some());
     let mut again = packet(at, 0x5678, 77, 900_000);
-    again.message = again.message.with(Attribute::Retransmission);
+    again.message = again.message.with_flags(PacketFlags::RETRANSMISSION);
     assert!(stamp(&mut chain, again).is_none());
 
     // Without the extension negotiated nothing is added.
@@ -129,7 +129,7 @@ fn a_packet_sent_again_as_it_was_leaves_as_its_first_transmission_did() {
     let base = Instant::now();
     let retransmission = |now: Instant, sequence_number: u16, timestamp: u32| {
         let mut again = packet(now, SSRC, sequence_number, timestamp);
-        again.message = again.message.with(Attribute::Retransmission);
+        again.message = again.message.with_flags(PacketFlags::RETRANSMISSION);
         again
     };
 

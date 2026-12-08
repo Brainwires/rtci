@@ -31,7 +31,7 @@ use clap::Parser;
 use env_logger::Target;
 use log::{error, trace};
 use rtci::interceptor::{
-    Attribute, FlexFec03ReceiveBuilder, Interceptor, Packet, Registry, Slot, StreamInfo,
+    FlexFec03ReceiveBuilder, Interceptor, Packet, PacketFlags, Registry, Slot, StreamInfo,
     TaggedPacket,
 };
 use rtci::media::io::Writer;
@@ -74,7 +74,7 @@ const FLEX_FEC_PAYLOAD_TYPE: u8 = 49;
 ///
 /// The read walk runs from the wire up to the application, so this is the first thing a packet
 /// meets after the decoder has had its say — the earliest point at which
-/// [`Attribute::RecoveredByFec`] exists to be counted. Anywhere wire-ward of the decoder it would
+/// `PacketFlags::RECOVERED_BY_FEC` exists to be counted. Anywhere wire-ward of the decoder it would
 /// count nothing and report a recovery rate of zero on a connection that was recovering fine.
 const RECOVERY_COUNTER_SLOT: usize = 6_500;
 
@@ -173,7 +173,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RecoveryCounter {
                 // silently folding into the media total.
                 self.fec_packets += 1;
             } else {
-                if msg.message.has(&Attribute::RecoveredByFec) {
+                if msg.message.has_flags(PacketFlags::RECOVERED_BY_FEC) {
                     self.recovered += 1;
                 } else {
                     self.arrived += 1;

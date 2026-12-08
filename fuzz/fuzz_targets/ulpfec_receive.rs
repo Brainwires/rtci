@@ -11,9 +11,8 @@
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 use rtci::interceptor::{
-    Attribute, AttributedPacket, FecSessionSsrcMap, FecSessionStream, Interceptor, Packet,
-    Registry, Slot, StreamInfo, TaggedPacket, ULPFEC_MAX_HELD_FEC, ULPFEC_MEDIA_WINDOW, UlpfecDecoder, UlpfecReceiveBuilder, UlpfecReceiveStats, UlpfecRepair,
-};
+    PacketFlags, AttributedPacket, FecSessionSsrcMap, FecSessionStream, Interceptor, Packet,
+    Registry, Slot, StreamInfo, TaggedPacket, ULPFEC_MAX_HELD_FEC, ULPFEC_MEDIA_WINDOW, UlpfecDecoder, UlpfecReceiveBuilder, UlpfecReceiveStats, };
 use rtci::rtp::header::Header;
 use rtci::shared::TransportContext;
 use rtci::shared::marshal::Unmarshal;
@@ -81,13 +80,13 @@ fn feed(
         if let Packet::Rtp(delivered) = &out.message.packet {
             if foreign {
                 assert_eq!(packet, delivered, "a foreign packet passes through untouched");
-                assert!(!out.message.has(&Attribute::RecoveredByFec));
+                assert!(!out.message.has_flags(PacketFlags::RECOVERED_BY_FEC));
                 continue;
             }
             assert_eq!(MEDIA_SSRC, delivered.header.ssrc, "only media is delivered");
-            if out.message.custom::<UlpfecRepair>().is_some() {
+            if out.message.has_flags(PacketFlags::FEC_REPAIR) {
                 assert!(delivered.payload.is_empty());
-                assert!(!out.message.has(&Attribute::RecoveredByFec));
+                assert!(!out.message.has_flags(PacketFlags::RECOVERED_BY_FEC));
             }
         }
     }

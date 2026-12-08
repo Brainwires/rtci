@@ -32,7 +32,7 @@ mod pause_resume_test;
 
 use crate::rtcp_session::{RepeatInRegularReports, RtcpSessionControl, RtcpSessionEvent};
 use crate::stream_info::StreamInfo;
-use crate::{Attribute, AttributedPacket, Interceptor, Packet, TaggedPacket};
+use crate::{AttributedPacket, Interceptor, Packet, PacketFlags, TaggedPacket};
 use rtcp::goodbye::Goodbye;
 use rtcp::receiver_report::ReceiverReport;
 use rtcp::reception_report::ReceptionReport;
@@ -287,7 +287,7 @@ fn lock(shared: &Arc<Mutex<Shared>>) -> MutexGuard<'_, Shared> {
 /// announced with PAUSED) and resume. A stream that did not negotiate pause and resume is
 /// not affected.
 ///
-/// It travels as an [`Attribute::Custom`] on an empty RTCP packet written into the chain
+/// It travels in the [`Extras`](crate::Extras) of an empty RTCP packet written into the chain
 /// ([`PauseResumeControl::into_packet`]), which the interceptor hands on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -305,8 +305,7 @@ impl PauseResumeControl {
         TaggedPacket {
             now,
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with(Attribute::Custom(Arc::new(self))),
+            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
         }
     }
 }
@@ -781,10 +780,10 @@ impl PauseResumeInterceptor {
                     sender_ssrc: ssrc,
                     entries: vec![entry],
                 })]))
-                .with(Attribute::Custom(Arc::new(RepeatInRegularReports {
+                .with_custom(RepeatInRegularReports {
                     key: ssrc,
                     count: repeats,
-                }))),
+                }),
             });
         } else {
             stream.paused_left = repeats;
@@ -1306,8 +1305,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PauseResumeInterceptor {
                     }
                     _ => {}
                 }
-                if deliver && !msg.message.has(&Attribute::DeliverToApplication) {
-                    msg.message.attributes.push(Attribute::DeliverToApplication);
+                if deliver && !msg.message.has_flags(PacketFlags::DELIVER_TO_APPLICATION) {
+                    msg.message
+                        .meta
+                        .flags
+                        .insert(PacketFlags::DELIVER_TO_APPLICATION);
                 }
             }
         }

@@ -15,7 +15,7 @@
 
 use crate::Interceptor;
 use crate::stream_info::StreamInfo;
-use crate::{Packet, TaggedPacket};
+use crate::{Packet, PacketFlags, TaggedPacket};
 use bytes::Bytes;
 use sansio::Protocol;
 use shared::error::Error;
@@ -187,7 +187,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for WireImageTap {
     }
 
     fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
-        let retransmission = msg.message.has(&crate::Attribute::Retransmission);
+        let retransmission = msg.message.has_flags(PacketFlags::RETRANSMISSION);
         if let Packet::Rtp(rtp_packet) = &mut msg.message.packet {
             let mut shared = lock(&self.shared);
             if let Some(image) = shared.retransmitted_image(rtp_packet) {

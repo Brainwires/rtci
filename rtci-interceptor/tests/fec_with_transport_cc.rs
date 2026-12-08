@@ -8,8 +8,8 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    Attribute, AttributedPacket, FlexFec03Decoder, FlexFec03Encoder, FlexFec03ReceiveBuilder,
-    FlexFec03SendBuilder, Interceptor, Packet, RTCPFeedback, RTPHeaderExtension,
+    AttributedPacket, FlexFec03Decoder, FlexFec03Encoder, FlexFec03ReceiveBuilder,
+    FlexFec03SendBuilder, Interceptor, Packet, PacketFlags, RTCPFeedback, RTPHeaderExtension,
     ReceiverReportBuilder, Registry, Slot, StreamInfo, TaggedPacket, TwccReceiverBuilder,
     TwccSenderBuilder, convert_twcc,
 };
@@ -303,7 +303,7 @@ fn a_packet_recovered_by_fec_is_not_reported_as_arrived() {
     let recovered: Vec<&TaggedPacket> = received
         .delivered
         .iter()
-        .filter(|packet| packet.message.has(&Attribute::RecoveredByFec))
+        .filter(|packet| packet.message.has_flags(PacketFlags::RECOVERED_BY_FEC))
         .collect();
     assert_eq!(1, recovered.len(), "FEC did rebuild the lost packet");
     let Packet::Rtp(rtp) = &recovered[0].message.packet else {
@@ -389,7 +389,7 @@ fn an_rfc8627_repair_packet_recovers_the_packet_as_sent_under_twcc() {
         }
         receiver.handle_read(tagged(epoch, packet)).expect("read");
         while let Some(out) = receiver.poll_read() {
-            if out.message.has(&Attribute::RecoveredByFec)
+            if out.message.has_flags(PacketFlags::RECOVERED_BY_FEC)
                 && let Packet::Rtp(rtp) = out.message.packet
             {
                 recovered.push(rtp);

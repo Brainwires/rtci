@@ -15,16 +15,14 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    Attribute, AttributedPacket, FecSessionStream, FlexFec03SendBuilder, FlexFecHeader,
-    FlexFecSendBuilder, Interceptor, NackResponderBuilder, PROBE_MIN_PACKETS, Packet, ProbeFill,
-    ProbeRequest, RTCPFeedback, RedPlacement, Registry, Slot, StreamInfo, TaggedPacket,
-    UlpfecSendBuilder,
+    AttributedPacket, FecSessionStream, FlexFec03SendBuilder, FlexFecHeader, FlexFecSendBuilder,
+    Interceptor, NackResponderBuilder, PROBE_MIN_PACKETS, Packet, ProbeFill, ProbeRequest,
+    RTCPFeedback, RedPlacement, Registry, Slot, StreamInfo, TaggedPacket, UlpfecSendBuilder,
 };
 use sansio::Protocol;
 use shared::TransportContext;
 use shared::marshal::MarshalSize;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SSRC: u32 = 0x1234;
@@ -111,10 +109,10 @@ fn probe(chain: &mut impl Interceptor, at: Instant, paced: bool) -> (usize, usiz
     }
     .into_packet(at);
     if paced {
-        request.message.add(Attribute::Custom(Arc::new(ProbeFill {
+        request.message.add_custom(ProbeFill {
             cluster: 1,
             octets: 6000,
-        })));
+        });
     }
     chain.handle_read(request).unwrap();
     while chain.poll_read().is_some() {}
@@ -190,11 +188,7 @@ fn without_a_pacer_the_cluster_is_filled_with_fec_marked_as_its_probe() {
         };
         if packet.header.ssrc == REPAIR_SSRC {
             fec += 1;
-            marked += usize::from(
-                out.message
-                    .custom::<rtci_interceptor::ProbePacket>()
-                    .is_some_and(|mark| mark.cluster == 3),
-            );
+            marked += usize::from(out.message.meta.probe_cluster == Some(3));
         } else if packet.header.ssrc == RTX_SSRC {
             padding += 1;
         }
@@ -313,10 +307,7 @@ fn paced_probe(chain: &mut impl Interceptor, at: Instant, octets: usize) -> Clus
         octets,
     }
     .into_packet(at);
-    request.message.add(Attribute::Custom(Arc::new(ProbeFill {
-        cluster: 7,
-        octets,
-    })));
+    request.message.add_custom(ProbeFill { cluster: 7, octets });
     chain.handle_read(request).unwrap();
     while chain.poll_read().is_some() {}
     let mut cluster = Cluster::default();
@@ -454,10 +445,10 @@ fn ulpfec_probe(chain: &mut impl Interceptor, at: Instant) -> (usize, usize, Vec
         octets: 6000,
     }
     .into_packet(at);
-    request.message.add(Attribute::Custom(Arc::new(ProbeFill {
+    request.message.add_custom(ProbeFill {
         cluster: 1,
         octets: 6000,
-    })));
+    });
     chain.handle_read(request).unwrap();
     while chain.poll_read().is_some() {}
     let (mut stream_fec, mut padding, mut red_fec) = (0, 0, Vec::new());

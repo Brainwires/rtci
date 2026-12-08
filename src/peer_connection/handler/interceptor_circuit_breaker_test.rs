@@ -80,8 +80,7 @@ fn announce(
 ) -> Vec<Told> {
     hand(
         pc,
-        AttributedPacket::new(Packet::Rtcp(vec![]))
-            .with(Attribute::Custom(std::sync::Arc::new(notice))),
+        AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(notice),
     )
 }
 
@@ -353,14 +352,12 @@ fn a_flow_ceasing_while_the_source_is_paused_leaves_the_estimate_alone() {
     hand(
         &mut pc,
         AttributedPacket::new(Packet::Rtcp(vec![]))
-            .with(Attribute::TargetBitrateChanged {
+            .with_custom(TargetBitrateChanged {
                 bits_per_second: 0.0,
             })
-            .with(Attribute::Custom(std::sync::Arc::new(
-                interceptor::PacerPause {
-                    target_bits_per_second: 250_000.0,
-                },
-            ))),
+            .with_custom(interceptor::PacerPause {
+                target_bits_per_second: 250_000.0,
+            }),
     );
     assert_eq!(
         Some(&0.0),
@@ -401,14 +398,12 @@ fn dividing_the_target_again_while_the_source_is_paused_leaves_the_estimate_alon
     hand(
         &mut pc,
         AttributedPacket::new(Packet::Rtcp(vec![]))
-            .with(Attribute::TargetBitrateChanged {
+            .with_custom(TargetBitrateChanged {
                 bits_per_second: 0.0,
             })
-            .with(Attribute::Custom(std::sync::Arc::new(
-                interceptor::PacerPause {
-                    target_bits_per_second: 250_000.0,
-                },
-            ))),
+            .with_custom(interceptor::PacerPause {
+                target_bits_per_second: 250_000.0,
+            }),
     );
     pc.reallocate_target_bitrate();
     assert_eq!(

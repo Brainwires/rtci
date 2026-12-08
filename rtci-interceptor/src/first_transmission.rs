@@ -10,7 +10,7 @@
 //! wrote it, and sits application-ward of the interceptors that write a header extension per
 //! transmission (the transport-wide sequence number, the abs-send-time stamp, the RFC 6051
 //! timestamp). Each of them therefore gives a packet that passes again, marked
-//! [`Attribute::Retransmission`](crate::Attribute::Retransmission) under an SSRC and sequence
+//! [`PacketFlags::RETRANSMISSION`](crate::PacketFlags::RETRANSMISSION) under an SSRC and sequence
 //! number it has seen, what it gave the first transmission, so the packet reaches the SRTP
 //! sender byte for byte as it first left. An RTX retransmission never matches: it is a new
 //! packet of the retransmission stream, with a sequence number of its own.

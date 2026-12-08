@@ -39,7 +39,7 @@
 //! * RFC 8627 section 8: "the applications MUST NOT arbitrarily increase the amount of FEC
 //!   protection since doing so may lead to a congestion collapse. If desired, stronger FEC
 //!   protection MAY be applied only after the source rate has been reduced." Once a congestion
-//!   controller's target has gone by ([`Attribute::TargetBitrateChanged`]), more FEC than is
+//!   controller's target has gone by ([`TargetBitrateChanged`]), more FEC than is
 //!   sent now waits until the source's rate leaves room for it under that target: the source
 //!   packets handed to the sender in the last second ([`FecRate::on_media_sent`]) plus the FEC
 //!   the stronger amount would add (its share of the protected packets) within the target (5%
@@ -50,7 +50,7 @@
 //!   the loss as before; [`FecRate::with_source_rate_first`] `false` turns the rule off.
 
 use crate::rtpfb::acknowledgement::Acknowledgement;
-use crate::{Attribute, Packet, TaggedPacket};
+use crate::{Packet, PacketFlags, TaggedPacket, TargetBitrateChanged};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -296,7 +296,7 @@ impl FecRate {
     /// a source packet ([`on_media_sent`](Self::on_media_sent)).
     pub(crate) fn on_write(&mut self, msg: &TaggedPacket, protected: impl Fn(u32) -> bool) {
         if let Packet::Rtp(rtp_packet) = &msg.message.packet
-            && !msg.message.has(&Attribute::Retransmission)
+            && !msg.message.has_flags(PacketFlags::RETRANSMISSION)
         {
             let size = shared::marshal::MarshalSize::marshal_size(rtp_packet);
             self.on_media_sent(msg.now, size, protected(rtp_packet.header.ssrc));
@@ -596,7 +596,7 @@ impl FecRate {
     /// carries: the receiver reports of `protected` streams feed the loss, the round trip the
     /// RTCP session measured to one of them the latency rule, per-packet feedback (transport-wide,
     /// and RFC 8888 reports on `protected` streams) the loss pattern, and an
-    /// [`Attribute::TargetBitrateChanged`] on the packet is lowered by the FEC bit rate.
+    /// [`TargetBitrateChanged`] on the packet is lowered by the FEC bit rate.
     pub fn on_read(&mut self, msg: &mut TaggedPacket, protected: impl Fn(u32) -> bool) {
         if let Some(crate::RtcpSessionEvent::RoundTripTime { ssrc, rtt }) =
             msg.message.custom::<crate::RtcpSessionEvent>()
@@ -644,26 +644,25 @@ impl FecRate {
         }
         let now = msg.now;
         // The congestion controller's target, before the FEC is taken out of it.
-        for attribute in &msg.message.attributes {
-            if let Attribute::TargetBitrateChanged { bits_per_second } = attribute
-                && bits_per_second.is_finite()
-                && *bits_per_second >= 0.0
-            {
-                self.target = Some(*bits_per_second);
+        for target in msg.message.meta.extras.all::<TargetBitrateChanged>() {
+            if target.bits_per_second.is_finite() && target.bits_per_second >= 0.0 {
+                self.target = Some(target.bits_per_second);
             }
         }
         self.admit(now);
         let reserve = self.reserve(now);
         let mut carried = false;
-        for attribute in &mut msg.message.attributes {
-            if let Attribute::TargetBitrateChanged { bits_per_second } = attribute {
+        let announced = &mut self.announced;
+        msg.message
+            .meta
+            .extras
+            .update::<TargetBitrateChanged>(|target| {
                 carried = true;
                 if reserve > 0.0 {
-                    *bits_per_second = (*bits_per_second - reserve).max(0.0);
+                    target.bits_per_second = (target.bits_per_second - reserve).max(0.0);
                 }
-                self.announced = Some(*bits_per_second);
-            }
-        }
+                *announced = Some(target.bits_per_second);
+            });
         // RFC 8627 section 8: while stronger FEC waits for the source to give up rate, the
         // application is asked for the room even when no new target goes by.
         if !carried
@@ -676,7 +675,7 @@ impl FecRate {
                 .announced
                 .is_none_or(|announced| lowered < announced - ANNOUNCE_STEP * target)
             {
-                msg.message.add(Attribute::TargetBitrateChanged {
+                msg.message.add_custom(TargetBitrateChanged {
                     bits_per_second: lowered,
                 });
                 self.announced = Some(lowered);
@@ -691,7 +690,7 @@ impl FecRate {
             let raised = (target - reserve).max(0.0);
             if raised > announced + ANNOUNCE_STEP * target || (reserve == 0.0 && raised > announced)
             {
-                msg.message.add(Attribute::TargetBitrateChanged {
+                msg.message.add_custom(TargetBitrateChanged {
                     bits_per_second: raised,
                 });
                 self.announced = Some(raised);
@@ -767,7 +766,7 @@ mod tests {
         }
         let mut message = crate::AttributedPacket::new(Packet::Rtcp(packets));
         if let Some(bits_per_second) = target {
-            message.add(Attribute::TargetBitrateChanged { bits_per_second });
+            message.add_custom(TargetBitrateChanged { bits_per_second });
         }
         TaggedPacket {
             now,
@@ -778,12 +777,8 @@ mod tests {
 
     fn target_of(msg: &TaggedPacket) -> Option<f64> {
         msg.message
-            .attributes
-            .iter()
-            .find_map(|attribute| match attribute {
-                Attribute::TargetBitrateChanged { bits_per_second } => Some(*bits_per_second),
-                _ => None,
-            })
+            .custom::<TargetBitrateChanged>()
+            .map(|target| target.bits_per_second)
     }
 
     /// `count` source packets of 1000 octets of the protected stream, `interval_ms` apart from
@@ -1079,9 +1074,8 @@ mod tests {
         TaggedPacket {
             now: Instant::now(),
             transport: shared::TransportContext::default(),
-            message: crate::AttributedPacket::new(Packet::Rtcp(vec![])).with(Attribute::Custom(
-                std::sync::Arc::new(crate::RtcpSessionEvent::RoundTripTime { ssrc, rtt }),
-            )),
+            message: crate::AttributedPacket::new(Packet::Rtcp(vec![]))
+                .with_custom(crate::RtcpSessionEvent::RoundTripTime { ssrc, rtt }),
         }
     }
 

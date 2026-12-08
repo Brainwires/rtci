@@ -872,9 +872,8 @@ fn a_tstr_and_a_tstn_wait_for_the_regular_packet() {
 /// them. [`RtcpSessionControl::StopRepeating`] ends what is still owed.
 #[test]
 fn a_packet_to_repeat_rides_the_next_two_regular_packets() {
-    use rtci_interceptor::{Attribute, RepeatInRegularReports};
+    use rtci_interceptor::RepeatInRegularReports;
     use rtcp::transport_feedbacks::pause_resume::{PauseResume, PauseResumeEntry};
-    use std::sync::Arc;
 
     let paused = |now: Instant, count: u8| {
         let mut packet = rtcp(
@@ -886,11 +885,7 @@ fn a_packet_to_repeat_rides_the_next_two_regular_packets() {
         );
         packet
             .message
-            .attributes
-            .push(Attribute::Custom(Arc::new(RepeatInRegularReports {
-                key: 300,
-                count,
-            })));
+            .add_custom(RepeatInRegularReports { key: 300, count });
         packet
     };
     for stop in [false, true] {

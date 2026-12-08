@@ -145,7 +145,7 @@ pub trait BandwidthEstimator: Send + Sync {
 /// (SSRC, DSCP). The congestion control interceptor hands it to its estimator
 /// ([`BandwidthEstimator::on_flow_codepoints`]); a stream not named counts as DSCP 0.
 ///
-/// The peer connection writes it into the chain, as an [`Attribute::Custom`](crate::Attribute::Custom)
+/// The peer connection writes it into the chain, as an [`Extras`](crate::Extras)
 /// on an empty RTCP packet ([`FlowCodepoints::into_packet`]), each time a description is
 /// applied, after `setParameters`, and when the DSCP fallback turns a flow back. Read with
 /// [`AttributedPacket::custom`](crate::AttributedPacket::custom).
@@ -167,8 +167,7 @@ impl FlowCodepoints {
         crate::TaggedPacket {
             now,
             transport: shared::TransportContext::default(),
-            message: crate::AttributedPacket::new(crate::Packet::Rtcp(vec![]))
-                .with(crate::Attribute::Custom(std::sync::Arc::new(self))),
+            message: crate::AttributedPacket::new(crate::Packet::Rtcp(vec![])).with_custom(self),
         }
     }
 }

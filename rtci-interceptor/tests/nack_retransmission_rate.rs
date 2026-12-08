@@ -1,14 +1,14 @@
 //! RFC 4588 section 7: retransmissions are congestion controlled. The NACK responder holds
 //! what it retransmits to the congestion controller's target, which it reads from
-//! `Attribute::TargetBitrateChanged` as the estimate passes on the read leg. By default (the
+//! `TargetBitrateChanged` as the estimate passes on the read leg. By default (the
 //! RFC's form) they take only what the original packets leave of it over the last second, and
 //! while they wait the target reported for the original media is lowered by a retransmission
 //! reserve; with libwebrtc's rule the retransmissions alone stay under the target.
 
 use rtci_interceptor::{
-    Attribute, AttributedPacket, Interceptor, MinimumTarget, NackResponderBuilder, PacerBuilder,
-    PacerDiscard, Packet, RTCPFeedback, Registry, RetransmissionRateLimit, RetransmissionReserve,
-    Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, Interceptor, MinimumTarget, NackResponderBuilder, PacerBuilder, PacerDiscard,
+    Packet, PacketFlags, RTCPFeedback, Registry, RetransmissionRateLimit, RetransmissionReserve,
+    Slot, StreamInfo, TaggedPacket, TargetBitrateChanged,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::{
     TransportLayerNack, nack_pairs_from_sequence_numbers,
@@ -91,10 +91,8 @@ struct Seen {
 fn drain(chain: &mut impl Interceptor) -> Seen {
     let mut seen = Seen::default();
     while let Some(tagged) = chain.poll_read() {
-        if let Some(Attribute::TargetBitrateChanged { bits_per_second }) =
-            tagged.message.get(&Attribute::TargetBitrateChanged {
-                bits_per_second: 0.0,
-            })
+        if let Some(TargetBitrateChanged { bits_per_second }) =
+            tagged.message.custom::<TargetBitrateChanged>()
         {
             seen.targets.push(*bits_per_second);
         }
@@ -131,11 +129,9 @@ fn read_nack(
         nacks: nack_pairs_from_sequence_numbers(sequence_numbers),
     })]));
     if let Some(bits_per_second) = target_bps {
-        message.add(Attribute::TargetBitrateChanged { bits_per_second });
+        message.add_custom(TargetBitrateChanged { bits_per_second });
         if let Some(bits_per_second) = minimum_bps {
-            message.add(Attribute::Custom(Arc::new(MinimumTarget {
-                bits_per_second,
-            })));
+            message.add_custom(MinimumTarget { bits_per_second });
         }
     }
     chain
@@ -654,7 +650,7 @@ impl sansio::Protocol<TaggedPacket, TaggedPacket, ()> for RetransmissionsMade {
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        if msg.message.has(&Attribute::Retransmission) {
+        if msg.message.has_flags(PacketFlags::RETRANSMISSION) {
             self.made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         self.writes.push_back(msg);

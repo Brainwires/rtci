@@ -5,16 +5,15 @@
 //! stay at the target.
 
 use rtci_interceptor::{
-    Attribute, AttributedPacket, FlexFec03SendBuilder, FlexFecHeader, FlexFecProtection,
-    FlexFecSendBuilder, Interceptor, Packet, RTCPFeedback, Registry, RtcpSessionEvent, Slot,
-    StreamInfo, TaggedPacket, UlpfecPacket, UlpfecSendBuilder,
+    AttributedPacket, FlexFec03SendBuilder, FlexFecHeader, FlexFecProtection, FlexFecSendBuilder,
+    Interceptor, Packet, RTCPFeedback, Registry, RtcpSessionEvent, Slot, StreamInfo, TaggedPacket,
+    TargetBitrateChanged, UlpfecPacket, UlpfecSendBuilder,
 };
 use rtcp::receiver_report::ReceiverReport;
 use rtcp::reception_report::ReceptionReport;
 use sansio::Protocol;
 use shared::TransportContext;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MEDIA_SSRC: u32 = 1000;
@@ -185,12 +184,12 @@ impl Harness {
             .handle_read(TaggedPacket {
                 now: self.epoch + Duration::from_millis(at_ms),
                 transport: TransportContext::default(),
-                message: AttributedPacket::new(Packet::Rtcp(vec![])).with(Attribute::Custom(
-                    Arc::new(RtcpSessionEvent::RoundTripTime {
+                message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(
+                    RtcpSessionEvent::RoundTripTime {
                         ssrc: MEDIA_SSRC,
                         rtt,
-                    }),
-                )),
+                    },
+                ),
             })
             .unwrap();
         while self.chain.poll_read().is_some() {}
@@ -267,15 +266,15 @@ impl Harness {
                 now: self.epoch + Duration::from_millis(at_ms),
                 transport: TransportContext::default(),
                 message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                    .with(Attribute::TargetBitrateChanged { bits_per_second }),
+                    .with_custom(TargetBitrateChanged { bits_per_second }),
             })
             .unwrap();
         let mut seen = None;
         while let Some(msg) = self.chain.poll_read() {
-            for attribute in &msg.message.attributes {
-                if let Attribute::TargetBitrateChanged { bits_per_second } = attribute {
-                    seen = Some(*bits_per_second);
-                }
+            for TargetBitrateChanged { bits_per_second } in
+                msg.message.meta.extras.all::<TargetBitrateChanged>()
+            {
+                seen = Some(*bits_per_second);
             }
         }
         seen.expect("the target is passed on")

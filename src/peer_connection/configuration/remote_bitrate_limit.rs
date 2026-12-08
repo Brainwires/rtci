@@ -1,12 +1,13 @@
 //! The bitrate limit of the remote description (`b=TIAS` / `b=AS`, RFC 9429 section 5.10) as
 //! the upper bound of the congestion controller's estimate.
 
-use interceptor::{Attribute, AttributedPacket, Interceptor, Packet, StreamInfo, TaggedPacket};
+use interceptor::{
+    AttributedPacket, Interceptor, Packet, StreamInfo, TaggedPacket, TargetBitrateChanged,
+};
 use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::time::Instant;
 
 /// Where [`RemoteBitrateLimitInterceptor`] goes in a chain: between the congestion controller
@@ -19,7 +20,7 @@ pub const REMOTE_BITRATE_LIMIT_SLOT: usize = 2_250;
 
 /// The most this endpoint may send, in bits per second, as the remote description says
 /// (`None`: it sets no limit). The peer connection writes it into the chain when an answer is
-/// applied, as an [`Attribute::Custom`] on an empty RTCP packet
+/// applied, in the [`Extras`](interceptor::Extras) of an empty RTCP packet
 /// ([`RemoteBitrateLimit::into_packet`]); [`RemoteBitrateLimitInterceptor`] takes it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RemoteBitrateLimit(pub Option<f64>);
@@ -30,13 +31,12 @@ impl RemoteBitrateLimit {
         TaggedPacket {
             now,
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with(Attribute::Custom(Arc::new(self))),
+            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
         }
     }
 }
 
-/// Bounds the congestion controller's estimate ([`Attribute::TargetBitrateChanged`]) by what
+/// Bounds the congestion controller's estimate ([`TargetBitrateChanged`]) by what
 /// the remote description allows this endpoint to send.
 ///
 /// RFC 9429 section 5.10: a `b=TIAS` value of a remote media section (or the one derived from
@@ -74,9 +74,13 @@ impl RemoteBitrateLimitInterceptor {
     }
 
     fn bounded(&self) -> f64 {
-        self.limit
-            .map_or(self.estimate, |limit| self.estimate.min(limit))
+        bounded(self.estimate, self.limit)
     }
+}
+
+/// `estimate` held to `limit`, when there is one.
+fn bounded(estimate: f64, limit: Option<f64>) -> f64 {
+    limit.map_or(estimate, |limit| estimate.min(limit))
 }
 
 impl Protocol<TaggedPacket, TaggedPacket, ()> for RemoteBitrateLimitInterceptor {
@@ -87,12 +91,14 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RemoteBitrateLimitInterceptor 
     type Time = Instant;
 
     fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
-        for attribute in &mut msg.message.attributes {
-            if let Attribute::TargetBitrateChanged { bits_per_second } = attribute {
-                self.estimate = *bits_per_second;
-                *bits_per_second = self.bounded();
-            }
-        }
+        let (limit, estimate) = (self.limit, &mut self.estimate);
+        msg.message
+            .meta
+            .extras
+            .update::<TargetBitrateChanged>(|target| {
+                *estimate = target.bits_per_second;
+                target.bits_per_second = bounded(*estimate, limit);
+            });
         self.read_queue.push_back(msg);
         Ok(())
     }
@@ -113,17 +119,15 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RemoteBitrateLimitInterceptor 
                 self.read_queue.push_back(TaggedPacket {
                     now: msg.now,
                     transport: msg.transport,
-                    message: AttributedPacket::new(Packet::Rtcp(vec![])).with(
-                        Attribute::TargetBitrateChanged {
+                    message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(
+                        TargetBitrateChanged {
                             bits_per_second: bounded,
                         },
                     ),
                 });
             }
-            msg.message.attributes.retain(
-                |attribute| !matches!(attribute, Attribute::Custom(value) if value.is::<RemoteBitrateLimit>()),
-            );
-            if msg.message.attributes.is_empty()
+            msg.message.meta.extras.remove::<RemoteBitrateLimit>();
+            if msg.message.meta.is_empty()
                 && matches!(&msg.message.packet, Packet::Rtcp(packets) if packets.is_empty())
             {
                 return Ok(());
@@ -161,7 +165,7 @@ mod tests {
             now,
             transport: TransportContext::default(),
             message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with(Attribute::TargetBitrateChanged { bits_per_second }),
+                .with_custom(TargetBitrateChanged { bits_per_second }),
         }
     }
 
@@ -169,10 +173,10 @@ mod tests {
     fn targets(chain: &mut impl Interceptor) -> Vec<f64> {
         let mut out = vec![];
         while let Some(packet) = chain.poll_read() {
-            for attribute in &packet.message.attributes {
-                if let Attribute::TargetBitrateChanged { bits_per_second } = attribute {
-                    out.push(*bits_per_second);
-                }
+            for TargetBitrateChanged { bits_per_second } in
+                packet.message.meta.extras.all::<TargetBitrateChanged>()
+            {
+                out.push(*bits_per_second);
             }
         }
         out

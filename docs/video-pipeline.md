@@ -286,7 +286,7 @@ pipeline computes, after each decoded or dropped frame, the oldest sequence numb
 useful (the first packet of the oldest frame still in the frame buffer or packet buffer),
 and hands it to the generator. That needs one engine addition (phase 1b):
 `RTCRtpReceiver::set_nack_horizon(ssrc, seq)` carried to the generator like the existing
-`NackControl` (an `Attribute::Custom` on an empty RTCP packet), so the generator drops older
+`NackControl` (a value in the `Extras` of an empty RTCP packet), so the generator drops older
 entries. Until it exists, phase 1 runs with the generator's own limits and measures what the
 missing horizon costs (retransmissions of dropped frames).
 

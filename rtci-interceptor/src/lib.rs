@@ -51,11 +51,11 @@
 //! - track stream statistics and state
 //!
 //! All interceptors work with [`TaggedPacket`] — an RTP or RTCP packet with transport metadata,
-//! carrying [`Attribute`]s that say what happened to it on the way. No interceptor holds a
+//! carrying [`PacketMeta`] that says what happened to it on the way. No interceptor holds a
 //! reference to another; [`Registry`] assembles the list and walks it. [`Registry::build`] appends
 //! [`NoopInterceptor`] last, so inbound RTCP stops before the application — control traffic the
 //! interceptors act on is not media the caller asked for. An interceptor that wants a particular
-//! packet delivered anyway attaches [`Attribute::DeliverToApplication`] to it.
+//! packet delivered anyway sets [`PacketFlags::DELIVER_TO_APPLICATION`] on it.
 //!
 //! # Direction
 //!
@@ -299,8 +299,8 @@ pub use cc::interceptor::{
 pub use cc::probe::{
     AfterDropProbe, PROBE_AFTER_DROP_TIMEOUT, PROBE_APPLICATION_LIMITED_INTERVAL,
     PROBE_DROP_MEMORY, PROBE_MAX_OCTETS, PROBE_MIN_DURATION, PROBE_MIN_PACKETS,
-    PROBE_RECOVERY_INTERVAL, PROBE_RESULT_TIMEOUT, ProbeController, ProbeFill, ProbePacket,
-    ProbeRequest, burst_estimate, probe_estimate,
+    PROBE_RECOVERY_INTERVAL, PROBE_RESULT_TIMEOUT, ProbeController, ProbeFill, ProbeRequest,
+    burst_estimate, probe_estimate,
 };
 pub use cc::tmmbr::{TMMBR_OWNER_TIMEOUT, TmmbEntry};
 pub use cc::tmmbr_request::{TMMBR_REPEAT_INTERVAL, TmmbrControl};
@@ -425,7 +425,10 @@ pub use pacing::sender::{
     PacerFlush, PacerInterceptor, PacerPause, PacerPriorities, QueueOverflow as PacerQueueOverflow,
     RetransmissionsLeft, StreamsNotSending,
 };
-pub use packet::{Attribute, AttributedPacket, Packet, TaggedPacket};
+pub use packet::{
+    AttributedPacket, Extra, Extras, Packet, PacketFlags, PacketMeta, Retransmitted, TaggedPacket,
+    TargetBitrateChanged,
+};
 pub use pass_through::PassThroughInterceptor;
 pub use pause_resume::{
     PAUSE_DEFAULT_REPORT_INTERVAL, PAUSE_DEFAULT_ROUND_TRIP_TIME, PAUSE_MEDIA_BOUNDARY_MAX_WAIT,
@@ -473,8 +476,8 @@ pub use ulpfec::{
     ProtectionLevel as UlpfecProtectionLevel, RedFecPayload, RedPlacement,
     SHORT_MASK_BITS as ULPFEC_SHORT_MASK_BITS, UlpfecDecoder, UlpfecDecoderStats, UlpfecEncoder,
     UlpfecError, UlpfecLevel, UlpfecPacket, UlpfecReceiveBuilder, UlpfecReceiveInterceptor,
-    UlpfecReceiveStats, UlpfecRepair, UlpfecSendBuilder, UlpfecSendInterceptor,
-    UlpfecStreamPacketizer, depacketize_red as depacketize_red_for_ulpfec,
+    UlpfecReceiveStats, UlpfecSendBuilder, UlpfecSendInterceptor, UlpfecStreamPacketizer,
+    depacketize_red as depacketize_red_for_ulpfec,
     one_level_only_from_fmtp as ulpfec_one_level_only_from_fmtp,
     validate_scheme as validate_ulpfec_scheme,
 };

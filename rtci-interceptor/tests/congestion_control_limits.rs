@@ -8,9 +8,9 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    Attribute, AttributedPacket, BandwidthEstimator, CongestionControlBuilder,
-    CongestionControlHandle, Gcc, Interceptor, Packet, PacketReport, RTCPFeedback,
-    RTPHeaderExtension, Registry, Slot, StreamInfo, TaggedPacket, TwccSenderBuilder,
+    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, CongestionControlHandle, Gcc,
+    Interceptor, Packet, PacketReport, RTCPFeedback, RTPHeaderExtension, Registry, Slot,
+    StreamInfo, TaggedPacket, TargetBitrateChanged, TwccSenderBuilder,
 };
 use rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
 use rtcp::raw_packet::RawPacket;
@@ -156,10 +156,8 @@ impl Harness {
             }
         }
         while let Some(packet) = self.chain.poll_read() {
-            if let Some(Attribute::TargetBitrateChanged { bits_per_second }) =
-                packet.message.get(&Attribute::TargetBitrateChanged {
-                    bits_per_second: 0.0,
-                })
+            if let Some(TargetBitrateChanged { bits_per_second }) =
+                packet.message.custom::<TargetBitrateChanged>()
             {
                 self.announced.push(*bits_per_second);
             }

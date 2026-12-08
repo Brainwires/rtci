@@ -3,8 +3,8 @@
 #![allow(dead_code)]
 
 use rtci_interceptor::{
-    Attribute, AttributedPacket, Interceptor, Packet, RTCPFeedback, Registry, RtcpRandom,
-    RtcpSessionBuilder, RtcpSessionControl, RtcpSessionEvent, Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, Interceptor, Packet, RTCPFeedback, Registry, RtcpRandom, RtcpSessionBuilder,
+    RtcpSessionControl, RtcpSessionEvent, Slot, StreamInfo, TaggedPacket,
 };
 use rtcp::goodbye::Goodbye;
 use rtcp::receiver_report::ReceiverReport;
@@ -219,12 +219,8 @@ pub fn read_all(chain: &mut impl Interceptor) -> (Vec<TaggedPacket>, Vec<RtcpSes
     let mut packets = vec![];
     let mut events = vec![];
     while let Some(tagged) = chain.poll_read() {
-        for attribute in &tagged.message.attributes {
-            if let Attribute::Custom(value) = attribute
-                && let Some(event) = value.downcast_ref::<RtcpSessionEvent>()
-            {
-                events.push(event.clone());
-            }
+        for event in tagged.message.meta.extras.all::<RtcpSessionEvent>() {
+            events.push(event.clone());
         }
         if !matches!(&tagged.message.packet, Packet::Rtcp(packets) if packets.is_empty()) {
             packets.push(tagged);

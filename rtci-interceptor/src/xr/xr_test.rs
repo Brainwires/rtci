@@ -286,12 +286,12 @@ fn voip_metrics_are_populated_from_the_reception() {
     xr.handle_read(TaggedPacket {
         now: base + ms(1_100),
         transport: TransportContext::default(),
-        message: AttributedPacket::new(Packet::Rtcp(vec![])).with(crate::Attribute::Custom(
-            std::sync::Arc::new(RtcpSessionEvent::RoundTripTime {
+        message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(
+            RtcpSessionEvent::RoundTripTime {
                 ssrc: 9,
                 rtt: ms(87),
-            }),
-        )),
+            },
+        ),
     })
     .unwrap();
     while xr.poll_read().is_some() {}

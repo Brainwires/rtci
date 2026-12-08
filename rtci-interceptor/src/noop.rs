@@ -1,7 +1,7 @@
 //! Where the inbound RTCP path ends.
 
 use crate::Interceptor;
-use crate::{Attribute, Packet, RtpSession, StreamInfo, TaggedPacket};
+use crate::{Packet, PacketFlags, StreamInfo, TaggedPacket};
 use sansio::Protocol;
 use shared::error::Error;
 use std::collections::VecDeque;
@@ -18,7 +18,7 @@ use std::time::Instant;
 /// ask for and cannot act on, mixed in with its media — so by default it stops here.
 ///
 /// An application that *does* read RTCP puts an interceptor of its own in the chain and has it
-/// attach [`Attribute::DeliverToApplication`] to the packets it wants. That makes delivery a
+/// set [`PacketFlags::DELIVER_TO_APPLICATION`] on the packets it wants. That makes delivery a
 /// per-packet judgement, made by the one component that knows which packets matter: an SFU
 /// forwarding PLIs wants those and not the receiver reports its own chain is already acting on. A
 /// chain-wide switch could only offer "all of it or none of it", and every application that wanted
@@ -80,24 +80,20 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NoopInterceptor {
         // Inbound RTCP is for the interceptors. Two ways past this point:
         //
         // 1. an interceptor judged this particular packet worth forwarding, by attaching
-        //    `Attribute::DeliverToApplication` — the per-packet judgement, made by whichever
+        //    `PacketFlags::DELIVER_TO_APPLICATION` — the per-packet judgement, made by whichever
         //    interceptor is qualified to make it;
-        // 2. it carries attributes an interceptor attached for something beyond the chain. The
+        // 2. it carries facts an interceptor attached for something beyond the chain. The
         //    *payload* still stops here — nothing asked for this packet, and handing it over
         //    because an interceptor annotated it would be a surprise — but the packet carries on
-        //    as an empty-RTCP carrier so the attributes reach the crate boundary.
+        //    as an empty-RTCP carrier so they reach the crate boundary.
         //
         // Anything else ends here. The tag naming the RTP session a packet travels in
-        // ([`RtpSession`], put on by every per-session wrapper) is routing, not something for
-        // beyond the chain: a report that carries only that ends here too.
-        if msg.message.has(&Attribute::DeliverToApplication) {
+        // ([`RtpSession`](crate::RtpSession), put on by every per-session wrapper) is routing,
+        // not something for beyond the chain: a report that carries only that ends here too
+        // (`PacketMeta::is_empty` leaves the session out).
+        if msg.message.has_flags(PacketFlags::DELIVER_TO_APPLICATION) {
             crate::enqueue(&mut self.read_queue, msg);
-        } else if msg
-            .message
-            .attributes
-            .iter()
-            .any(|attribute| !is_session_tag(attribute))
-        {
+        } else if !msg.message.meta.is_empty() {
             msg.message.packet = Packet::Rtcp(Vec::new());
             crate::enqueue(&mut self.read_queue, msg);
         }
@@ -116,11 +112,6 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NoopInterceptor {
     fn poll_write(&mut self) -> Option<Self::Wout> {
         self.write_queue.pop_front()
     }
-}
-
-/// Whether `attribute` is the [`RtpSession`] tag.
-fn is_session_tag(attribute: &Attribute) -> bool {
-    matches!(attribute, Attribute::Custom(value) if value.downcast_ref::<RtpSession>().is_some())
 }
 
 impl Interceptor for NoopInterceptor {
@@ -246,18 +237,16 @@ mod tests {
 #[cfg(test)]
 mod carrier_tests {
     use super::*;
-    use crate::{Attribute, AttributedPacket, Registry};
+    use crate::{AttributedPacket, PacketMeta, Registry, RtpSession, TargetBitrateChanged};
     use sansio::Protocol;
     use shared::TransportContext;
     use std::time::Instant;
 
-    fn annotated(attribute: Option<Attribute>) -> TaggedPacket {
+    fn annotated(annotate: impl FnOnce(&mut PacketMeta)) -> TaggedPacket {
         let mut message = AttributedPacket::new(Packet::Rtcp(vec![Box::new(
             rtcp::receiver_report::ReceiverReport::default(),
         )]));
-        if let Some(attribute) = attribute {
-            message.add(attribute);
-        }
+        annotate(&mut message.meta);
         TaggedPacket {
             now: Instant::now(),
             transport: TransportContext::default(),
@@ -272,9 +261,11 @@ mod carrier_tests {
     fn an_annotated_report_passes_on_as_an_empty_carrier() {
         let mut chain = Registry::new().build();
         chain
-            .handle_read(annotated(Some(Attribute::TargetBitrateChanged {
-                bits_per_second: 750_000.0,
-            })))
+            .handle_read(annotated(|meta| {
+                meta.extras.add(TargetBitrateChanged {
+                    bits_per_second: 750_000.0,
+                })
+            }))
             .unwrap();
 
         let carrier = chain.poll_read().expect("the attributes must get through");
@@ -283,9 +274,7 @@ mod carrier_tests {
             "the payload must be stripped: the application did not ask for RTCP"
         );
         assert!(
-            carrier.message.has(&Attribute::TargetBitrateChanged {
-                bits_per_second: 0.0
-            }),
+            carrier.message.custom::<TargetBitrateChanged>().is_some(),
             "but the attribute must survive"
         );
     }
@@ -294,7 +283,7 @@ mod carrier_tests {
     #[test]
     fn an_unannotated_report_still_stops_here() {
         let mut chain = Registry::new().build();
-        chain.handle_read(annotated(None)).unwrap();
+        chain.handle_read(annotated(|_| {})).unwrap();
         assert!(chain.poll_read().is_none());
     }
 
@@ -305,12 +294,12 @@ mod carrier_tests {
     fn a_report_tagged_only_with_its_rtp_session_still_stops_here() {
         let mut chain = Registry::new().build();
         chain
-            .handle_read(annotated(Some(RtpSession(1).attribute())))
+            .handle_read(annotated(|meta| meta.set_session(Some(1))))
             .unwrap();
         assert!(chain.poll_read().is_none());
 
-        let mut annotated_too = annotated(Some(RtpSession(1).attribute()));
-        annotated_too.message.add(Attribute::TargetBitrateChanged {
+        let mut annotated_too = annotated(|meta| meta.set_session(Some(1)));
+        annotated_too.message.add_custom(TargetBitrateChanged {
             bits_per_second: 1.0,
         });
         chain.handle_read(annotated_too).unwrap();
@@ -324,7 +313,9 @@ mod carrier_tests {
     fn deliver_to_application_keeps_the_payload() {
         let mut chain = Registry::new().build();
         chain
-            .handle_read(annotated(Some(Attribute::DeliverToApplication)))
+            .handle_read(annotated(|meta| {
+                meta.flags.insert(PacketFlags::DELIVER_TO_APPLICATION)
+            }))
             .unwrap();
 
         let delivered = chain.poll_read().expect("forwarded");

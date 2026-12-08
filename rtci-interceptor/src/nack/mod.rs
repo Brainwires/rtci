@@ -13,15 +13,14 @@ pub(crate) mod responder;
 pub(crate) mod send_buffer;
 
 use crate::stream_info::StreamInfo;
-use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
+use crate::{AttributedPacket, Packet, TaggedPacket};
 use shared::TransportContext;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// What a session description negotiated for retransmission (RFC 4588), told to the NACK
 /// interceptors while they run.
 ///
-/// It travels as an [`Attribute::Custom`] on an empty RTCP packet written into the chain
+/// It travels in the [`Extras`](crate::Extras) of an empty RTCP packet written into the chain
 /// ([`NackControl::into_packet`]). Each NACK interceptor reads what is its own and hands the
 /// packet on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,8 +76,7 @@ impl NackControl {
         TaggedPacket {
             now,
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with(Attribute::Custom(Arc::new(self))),
+            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
         }
     }
 }

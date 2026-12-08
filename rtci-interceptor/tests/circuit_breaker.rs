@@ -4,7 +4,7 @@
 //! read on the way in, and the clock advanced through `handle_timeout`.
 
 use rtci_interceptor::{
-    Attribute, AttributedPacket, CircuitBreakerBuilder, CircuitBreakerHandle, CircuitBreakerNotice,
+    AttributedPacket, CircuitBreakerBuilder, CircuitBreakerHandle, CircuitBreakerNotice,
     CircuitBreakerPacketSize, CircuitBreakerReason, CircuitBreakerState, Interceptor,
     MediaUsability, Packet, Registry, RtcpReportingInterval, Slot, StreamInfo, TaggedPacket,
 };
@@ -13,7 +13,6 @@ use rtcp::reception_report::ReceptionReport;
 use rtcp::sender_report::SenderReport;
 use sansio::Protocol;
 use shared::TransportContext;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const VIDEO: u32 = 0x1111_1111;
@@ -166,7 +165,7 @@ impl Harness {
     fn receive(&mut self, at: Duration, packets: Vec<Box<dyn rtcp::Packet>>) {
         let mut message = self.tagged(at, Packet::Rtcp(packets));
         if let Some(interval) = self.interval {
-            message.message.add(Attribute::Custom(Arc::new(interval)));
+            message.message.add_custom(interval);
         }
         self.chain.handle_read(message).expect("read");
         self.drain();

@@ -4,7 +4,7 @@ use super::receive_log::ReceiveLog;
 use super::{older_than, stream_supports_nack};
 use crate::Interceptor;
 use crate::stream_info::StreamInfo;
-use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
+use crate::{AttributedPacket, Packet, PacketFlags, TaggedPacket};
 use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
@@ -256,7 +256,7 @@ impl NackGeneratorBuilder {
     /// seconds (a quarter more, at most 500 ms), so a path that reorders does not have every
     /// overtaken packet asked for and retransmitted. Only the path's reordering counts (RFC
     /// 4588 6.3 delays the request "to allow for reordering"): a retransmission (on the RTX
-    /// payload type, or rewritten from RTX, [`Attribute::Retransmitted`]), a packet rebuilt
+    /// payload type, or rewritten from RTX, [`PacketMeta::rtx_origin`](crate::PacketMeta::rtx_origin)), a packet rebuilt
     /// from FEC, and a packet that was asked for (even one the generator has since stopped
     /// asking for, while the receive log still covers it) are never counted as late.
     pub fn with_reorder_delay(mut self, reorder_delay: Duration) -> Self {
@@ -547,7 +547,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
             let seq = rtp_packet.header.sequence_number;
             // RFC 4588 6.3: the first request waits "to allow for reordering", the path's.
             // A repair is no evidence of it: a retransmission (rewritten from RTX before the
-            // chain, `Attribute::Retransmitted`, or still on the RTX payload type), a packet
+            // chain, `PacketMeta::rtx_origin`, or still on the RTX payload type), a packet
             // rebuilt from FEC, and, on a stream without RTX, where a retransmission is the
             // original packet again, a packet that was asked for, even one whose requests have
             // ended since. Arriving after its gap was given up, a retransmission otherwise
@@ -561,12 +561,8 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
             let rtx_payload_type = self.rtx_payload_types.get(&ssrc).copied();
             let repair = (was_asked_for && rtx_payload_type.is_none())
                 || rtx_payload_type == Some(rtp_packet.header.payload_type)
-                || msg.message.attributes.iter().any(|attribute| {
-                    matches!(
-                        attribute,
-                        Attribute::Retransmitted { .. } | Attribute::RecoveredByFec
-                    )
-                });
+                || msg.message.meta.rtx_origin.is_some()
+                || msg.message.has_flags(PacketFlags::RECOVERED_BY_FEC);
             let advanced = self
                 .reordering
                 .entry(ssrc)

@@ -20,9 +20,9 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    Attribute, AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Interceptor, Packet,
-    PacketReport, ProbePacket, ProbeRequest, RTCPFeedback, RTPHeaderExtension, Registry, Slot,
-    StreamInfo, TaggedPacket, TwccSenderBuilder,
+    AttributedPacket, BandwidthEstimator, CongestionControlBuilder, Interceptor, Packet,
+    PacketReport, ProbeRequest, RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo,
+    TaggedPacket, TwccSenderBuilder,
 };
 use rtcp::transport_feedbacks::transport_layer_cc::{
     PacketStatusChunk, RecvDelta, RunLengthChunk, StatusChunkTypeTcc, SymbolTypeTcc,
@@ -129,7 +129,7 @@ impl<I: Interceptor> Sender<I> {
             payload: Bytes::from(vec![0u8; 1180]),
         }));
         if let Some(cluster) = cluster {
-            message.add(Attribute::Custom(Arc::new(ProbePacket { cluster })));
+            message.meta.probe_cluster = Some(cluster);
         }
         self.chain
             .handle_write(TaggedPacket {

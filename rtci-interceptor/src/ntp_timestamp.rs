@@ -31,7 +31,7 @@
 //! the packet as it leaves.
 
 use crate::stream_info::StreamInfo;
-use crate::{Attribute, Interceptor, Packet, TaggedPacket};
+use crate::{Interceptor, Packet, PacketFlags, TaggedPacket};
 use rtp::extension::ntp_timestamp_extension::{
     NTP_56_URI, NTP_64_URI, Ntp56Extension, Ntp64Extension,
 };
@@ -191,11 +191,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NtpTimestampInterceptor {
         // with the timestamp its first transmission was given, or without one as that did.
         // Anything else would make it a different packet under the SRTP index of the first
         // transmission, which the SRTP sender refuses (RFC 3711 section 3.3.1).
-        let retransmission = msg
-            .message
-            .attributes
-            .iter()
-            .any(|attribute| matches!(attribute, Attribute::Retransmission));
+        let retransmission = msg.message.has_flags(PacketFlags::RETRANSMISSION);
         if let Packet::Rtp(packet) = &mut msg.message.packet
             && let Some(mut stream) = self.streams.get(&packet.header.ssrc).copied()
         {

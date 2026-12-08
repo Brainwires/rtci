@@ -1268,10 +1268,10 @@ fn test_nack_sequence_wraparound() {
 /// feedback loop that is hard to diagnose, because the estimator's own accounting stays internally
 /// consistent the whole way down.
 ///
-/// This asserts the retransmission carries [`Attribute::Retransmission`] and the original does not.
+/// This asserts the retransmission carries `PacketFlags::RETRANSMISSION` and the original does not.
 #[test]
 fn a_retransmission_is_tagged_and_an_original_is_not() {
-    use rtci_interceptor::Attribute;
+    use rtci_interceptor::PacketFlags;
 
     const SSRC: u32 = 0x8899_AABB;
     let epoch = Instant::now();
@@ -1287,7 +1287,7 @@ fn a_retransmission_is_tagged_and_an_original_is_not() {
         .expect("write");
     let original = chain.poll_write().expect("the original goes out");
     assert!(
-        !original.message.has(&Attribute::Retransmission),
+        !original.message.has_flags(PacketFlags::RETRANSMISSION),
         "a first transmission must not be tagged as a retransmission"
     );
     while chain.poll_write().is_some() {}
@@ -1311,8 +1311,8 @@ fn a_retransmission_is_tagged_and_an_original_is_not() {
         if let Packet::Rtp(ref rtp) = packet.message.packet {
             assert_eq!(1, rtp.header.sequence_number);
             assert!(
-                packet.message.has(&Attribute::Retransmission),
-                "a packet sent in answer to a NACK must carry Attribute::Retransmission, or a \
+                packet.message.has_flags(PacketFlags::RETRANSMISSION),
+                "a packet sent in answer to a NACK must carry PacketFlags::RETRANSMISSION, or a \
                  send history counts it as an original and under-reports the bytes on the wire"
             );
             retransmissions += 1;

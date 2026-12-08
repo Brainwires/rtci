@@ -7,7 +7,7 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    Attribute, AttributedPacket, Interceptor, NackResponderBuilder, PacerBuilder, Packet,
+    AttributedPacket, Interceptor, NackResponderBuilder, PacerBuilder, Packet, PacketFlags,
     ProbeRequest, RTCPFeedback, StreamInfo, StreamsNotSending, TaggedPacket,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
@@ -64,7 +64,7 @@ fn retransmission(now: Instant, sequence_number: u16, repaired: u16) -> TaggedPa
     let mut payload = repaired.to_be_bytes().to_vec();
     payload.extend_from_slice(&[0u8; 1486]);
     let mut packet = rtp(now, RTX, sequence_number, payload);
-    packet.message = packet.message.with(Attribute::Retransmission);
+    packet.message = packet.message.with_flags(PacketFlags::RETRANSMISSION);
     packet
 }
 
@@ -74,7 +74,7 @@ fn padding(now: Instant, sequence_number: u16) -> TaggedPacket {
     if let Packet::Rtp(rtp) = &mut packet.message.packet {
         rtp.header.padding = true;
     }
-    packet.message = packet.message.with(Attribute::Retransmission);
+    packet.message = packet.message.with_flags(PacketFlags::RETRANSMISSION);
     packet
 }
 

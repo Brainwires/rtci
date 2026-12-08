@@ -9,7 +9,7 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    Attribute, AttributedPacket, Interceptor, PacerBuilder, Packet, RTCPFeedback,
+    AttributedPacket, Interceptor, PacerBuilder, Packet, PacketFlags, RTCPFeedback,
     RTPHeaderExtension, RedPlacement, Registry, Slot, StreamInfo, TaggedPacket, TwccSenderBuilder,
     UlpfecReceiveBuilder, UlpfecSendBuilder,
 };
@@ -146,7 +146,7 @@ fn receive(
             .handle_read(tagged(now, packet.clone()))
             .expect("read");
         while let Some(out) = chain.poll_read() {
-            let recovered = out.message.has(&Attribute::RecoveredByFec);
+            let recovered = out.message.has_flags(PacketFlags::RECOVERED_BY_FEC);
             if let Packet::Rtp(rtp) = out.message.packet
                 && rtp.header.ssrc == MEDIA_SSRC
                 && rtp.header.payload_type == MEDIA_PT

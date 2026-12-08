@@ -40,9 +40,8 @@
 //! have no result is not made again.
 
 use crate::rtpfb::acknowledgement::PacketReport;
-use crate::{Attribute, AttributedPacket, Packet, TaggedPacket, Usage};
+use crate::{AttributedPacket, Packet, TaggedPacket, Usage};
 use shared::TransportContext;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long a cluster lasts at its rate, at least.
@@ -139,7 +138,7 @@ pub enum AfterDropProbe {
 
 /// A probe cluster the congestion controller asks for.
 ///
-/// Carried as an [`Attribute::Custom`] on an empty RTCP packet on the read leg
+/// Carried in the [`Extras`](crate::Extras) of an empty RTCP packet on the read leg
 /// ([`ProbeRequest::into_packet`]), from the congestion controller towards the application:
 /// the pacer and the NACK responder read it on its way past.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -158,8 +157,7 @@ impl ProbeRequest {
         TaggedPacket {
             now,
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with(Attribute::Custom(Arc::new(self))),
+            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
         }
     }
 }
@@ -206,8 +204,7 @@ impl FecProbeFilled {
         TaggedPacket {
             now,
             transport,
-            message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with(Attribute::Custom(Arc::new(self))),
+            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self),
         }
     }
 }
@@ -230,14 +227,6 @@ pub struct ProbeFill {
     pub octets: usize,
 }
 
-/// The mark of an RTP packet the pacer released as part of a probe cluster, as an
-/// [`Attribute::Custom`] on its way to the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProbePacket {
-    /// The cluster it belongs to.
-    pub cluster: u32,
-}
-
 /// A cluster nothing in the chain could carry: the NACK responder had no stream to pad on and
 /// no pacer took the request on its way ([`ProbeFill`] absent), so no packet leaves for it.
 ///
@@ -255,10 +244,9 @@ pub(crate) struct ProbeUnsent {
 impl ProbeUnsent {
     /// The packet that carries this wire-ward from where it is written at `now`.
     pub(crate) fn into_packet(self, now: Instant, session: Option<usize>) -> TaggedPacket {
-        let mut message =
-            AttributedPacket::new(Packet::Rtcp(vec![])).with(Attribute::Custom(Arc::new(self)));
+        let mut message = AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(self);
         if let Some(session) = session {
-            message.add(crate::RtpSession(session).attribute());
+            message.meta.set_session(Some(session));
         }
         TaggedPacket {
             now,

@@ -605,14 +605,8 @@ mod tests {
 
         // The estimate rides out on the feedback packet, so a pacer in the chain follows it.
         let feedback = next_feedback(&mut chain).expect("the feedback carries on");
-        let announced = match feedback
-            .message
-            .get(&crate::Attribute::TargetBitrateChanged {
-                bits_per_second: 0.0,
-            }) {
-            Some(crate::Attribute::TargetBitrateChanged { bits_per_second }) => {
-                Some(*bits_per_second as u32)
-            }
+        let announced = match feedback.message.custom::<crate::TargetBitrateChanged>() {
+            Some(crate::TargetBitrateChanged { bits_per_second }) => Some(*bits_per_second as u32),
             _ => None,
         };
         assert_eq!(handle.target_bitrate_bps(), announced);
@@ -652,21 +646,16 @@ mod tests {
         let reserve = |bits_per_second: f64| TaggedPacket {
             now: base + Duration::from_millis(250),
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with(crate::Attribute::Custom(
-                Arc::new(crate::RetransmissionReserve { bits_per_second }),
-            )),
+            message: AttributedPacket::new(Packet::Rtcp(vec![]))
+                .with_custom(crate::RetransmissionReserve { bits_per_second }),
         };
         chain.handle_write(reserve(100_000.0)).unwrap();
         assert_eq!(Some(estimate), handle.estimate_bps());
         assert_eq!(Some(estimate - 100_000), handle.target_bitrate_bps());
 
         let announced = next_feedback(&mut chain).and_then(|feedback| {
-            match feedback
-                .message
-                .get(&crate::Attribute::TargetBitrateChanged {
-                    bits_per_second: 0.0,
-                }) {
-                Some(crate::Attribute::TargetBitrateChanged { bits_per_second }) => {
+            match feedback.message.custom::<crate::TargetBitrateChanged>() {
+                Some(crate::TargetBitrateChanged { bits_per_second }) => {
                     Some(*bits_per_second as u32)
                 }
                 _ => None,
@@ -840,14 +829,8 @@ mod tests {
         assert_eq!(Some(300_000), handle.estimate_bps(), "the start rate");
         let carrier = chain.poll_read().expect("the carrier goes on");
         assert!(carrier.message.custom::<crate::PathChanged>().is_some());
-        let announced = match carrier
-            .message
-            .get(&crate::Attribute::TargetBitrateChanged {
-                bits_per_second: 0.0,
-            }) {
-            Some(crate::Attribute::TargetBitrateChanged { bits_per_second }) => {
-                Some(*bits_per_second as u32)
-            }
+        let announced = match carrier.message.custom::<crate::TargetBitrateChanged>() {
+            Some(crate::TargetBitrateChanged { bits_per_second }) => Some(*bits_per_second as u32),
             _ => None,
         };
         assert_eq!(Some(300_000), announced, "announced for a pacer");

@@ -3,9 +3,9 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    Attribute, AttributedPacket, FecSent, Interceptor, NackGeneratorBuilder, Packet, RTCPFeedback,
-    RedPlacement, Registry, Slot, StreamInfo, TaggedPacket, UlpfecPacket, UlpfecReceiveBuilder,
-    UlpfecReceiveStats, UlpfecRepair, UlpfecSendBuilder, depacketize_red_for_ulpfec,
+    AttributedPacket, FecSent, Interceptor, NackGeneratorBuilder, Packet, PacketFlags,
+    RTCPFeedback, RedPlacement, Registry, Slot, StreamInfo, TaggedPacket, UlpfecPacket,
+    UlpfecReceiveBuilder, UlpfecReceiveStats, UlpfecSendBuilder, depacketize_red_for_ulpfec,
 };
 use sansio::Protocol;
 use shared::TransportContext;
@@ -195,7 +195,7 @@ fn red_receiver(builder: UlpfecReceiveBuilder) -> impl Interceptor {
 fn media_delivered(delivered: &[AttributedPacket]) -> Vec<&AttributedPacket> {
     delivered
         .iter()
-        .filter(|message| message.custom::<UlpfecRepair>().is_none())
+        .filter(|message| !message.has_flags(PacketFlags::FEC_REPAIR))
         .collect()
 }
 
@@ -481,7 +481,7 @@ fn red_packets_are_delivered_as_the_media_packets_they_carry() {
     assert_eq!(5, delivered.len());
     for (original, message) in packets.iter().zip(&delivered) {
         assert_same_packet(original, rtp_of(message));
-        assert!(!message.has(&Attribute::RecoveredByFec));
+        assert!(!message.has_flags(PacketFlags::RECOVERED_BY_FEC));
     }
 }
 
@@ -499,7 +499,7 @@ fn a_lost_media_packet_is_rebuilt_and_marked_recovered() {
         assert_eq!(4, media.len(), "three arrived, one rebuilt");
         let recovered: Vec<_> = media
             .iter()
-            .filter(|message| message.has(&Attribute::RecoveredByFec))
+            .filter(|message| message.has_flags(PacketFlags::RECOVERED_BY_FEC))
             .collect();
         assert_eq!(1, recovered.len());
         assert_same_packet(&packets[lost], rtp_of(recovered[0]));
@@ -518,7 +518,7 @@ fn a_fec_only_packet_goes_on_emptied_and_marked_so_its_sequence_number_is_seen()
         red_round_trip(red_builder().with_num_media_packets(4), &packets[..4], &[]);
     let repair: Vec<_> = delivered
         .iter()
-        .filter(|message| message.custom::<UlpfecRepair>().is_some())
+        .filter(|message| message.has_flags(PacketFlags::FEC_REPAIR))
         .collect();
     assert_eq!(1, repair.len());
     let packet = rtp_of(repair[0]);
@@ -552,7 +552,7 @@ fn a_fec_only_packet_ahead_of_any_media_goes_on_under_the_fec_payload_type() {
     let delivered = receive(&mut receiver, now, &wire[2..]);
     let repair: Vec<_> = delivered
         .iter()
-        .filter(|message| message.custom::<UlpfecRepair>().is_some())
+        .filter(|message| message.has_flags(PacketFlags::FEC_REPAIR))
         .collect();
     assert_eq!(1, repair.len());
     assert_eq!(FEC_PT, rtp_of(repair[0]).header.payload_type);
@@ -659,7 +659,7 @@ fn a_frame_with_its_fec_behind_it_is_rebuilt_whatever_packet_is_lost() {
         assert_eq!(7, media.len(), "packet {lost} lost");
         let rebuilt: Vec<_> = media
             .iter()
-            .filter(|message| message.has(&Attribute::RecoveredByFec))
+            .filter(|message| message.has_flags(PacketFlags::RECOVERED_BY_FEC))
             .collect();
         assert_eq!(1, rebuilt.len());
         assert_same_packet(&packets[lost], rtp_of(rebuilt[0]));
@@ -746,7 +746,11 @@ fn losses_beyond_the_fec_are_left_lost() {
     );
     let media = media_delivered(&delivered);
     assert_eq!(2, media.len(), "one FEC packet cannot rebuild two");
-    assert!(media.iter().all(|m| !m.has(&Attribute::RecoveredByFec)));
+    assert!(
+        media
+            .iter()
+            .all(|m| !m.has_flags(PacketFlags::RECOVERED_BY_FEC))
+    );
 }
 
 #[test]
@@ -775,7 +779,7 @@ fn recovery_works_where_the_sequence_numbers_wrap() {
         );
         let recovered: Vec<_> = delivered
             .iter()
-            .filter(|m| m.has(&Attribute::RecoveredByFec))
+            .filter(|m| m.has_flags(PacketFlags::RECOVERED_BY_FEC))
             .collect();
         assert_eq!(1, recovered.len());
         assert_same_packet(&packets[lost], rtp_of(recovered[0]));
@@ -799,7 +803,7 @@ fn a_lost_packet_with_csrc_extension_and_padding_is_rebuilt_whole() {
     let (_, delivered) = red_round_trip(red_builder().with_num_media_packets(3), &packets, &[1]);
     let recovered: Vec<_> = delivered
         .iter()
-        .filter(|m| m.has(&Attribute::RecoveredByFec))
+        .filter(|m| m.has_flags(PacketFlags::RECOVERED_BY_FEC))
         .collect();
     assert_eq!(1, recovered.len());
     let packet = rtp_of(recovered[0]);
@@ -830,7 +834,7 @@ fn uneven_protection_rebuilds_short_packets_and_withholds_a_long_one_cut_short()
         let (_, delivered) = red_round_trip(builder(), &packets, &[lost]);
         let recovered: Vec<_> = delivered
             .iter()
-            .filter(|m| m.has(&Attribute::RecoveredByFec))
+            .filter(|m| m.has_flags(PacketFlags::RECOVERED_BY_FEC))
             .collect();
         assert_eq!(
             1,
@@ -842,7 +846,9 @@ fn uneven_protection_rebuilds_short_packets_and_withholds_a_long_one_cut_short()
 
     let (_, delivered) = red_round_trip(builder(), &packets, &[2]);
     assert!(
-        delivered.iter().all(|m| !m.has(&Attribute::RecoveredByFec)),
+        delivered
+            .iter()
+            .all(|m| !m.has_flags(PacketFlags::RECOVERED_BY_FEC)),
         "70 of 300 octets rebuilt is a partial recovery, and is not delivered as a packet"
     );
 }
@@ -872,7 +878,7 @@ fn fec_as_a_redundant_block_is_used_and_the_media_behind_it_delivered() {
     assert!(
         delivered
             .iter()
-            .all(|m| m.custom::<UlpfecRepair>().is_none())
+            .all(|m| !m.has_flags(PacketFlags::FEC_REPAIR))
     );
     let mut by_sequence: Vec<_> = delivered.iter().map(|m| rtp_of(m).clone()).collect();
     by_sequence.sort_by_key(|p| p.header.sequence_number);
@@ -941,7 +947,7 @@ fn a_bare_media_packet_on_a_red_stream_is_accepted_and_protected() {
     let media = media_delivered(&delivered);
     assert_eq!(3, media.len());
     assert_same_packet(&packets[0], rtp_of(media[0]));
-    assert!(media[2].has(&Attribute::RecoveredByFec));
+    assert!(media[2].has_flags(PacketFlags::RECOVERED_BY_FEC));
     assert_same_packet(&packets[1], rtp_of(media[2]));
 }
 
@@ -961,7 +967,9 @@ fn a_receiver_that_signalled_onelevelonly_refuses_two_levels() {
         red_receiver(UlpfecReceiveBuilder::red(RED_PT, FEC_PT).with_one_level_only(true));
     let delivered = receive(&mut receiver, now, &wire);
     assert!(
-        delivered.iter().all(|m| !m.has(&Attribute::RecoveredByFec)),
+        delivered
+            .iter()
+            .all(|m| !m.has_flags(PacketFlags::RECOVERED_BY_FEC)),
         "the two-level FEC packet is not used"
     );
 
@@ -971,7 +979,7 @@ fn a_receiver_that_signalled_onelevelonly_refuses_two_levels() {
         1,
         delivered
             .iter()
-            .filter(|m| m.has(&Attribute::RecoveredByFec))
+            .filter(|m| m.has_flags(PacketFlags::RECOVERED_BY_FEC))
             .count(),
         "without the restriction it is"
     );
@@ -1160,7 +1168,7 @@ fn a_separate_fec_stream_rebuilds_a_lost_packet_and_is_not_delivered() {
         );
         let recovered: Vec<_> = delivered
             .iter()
-            .filter(|m| m.has(&Attribute::RecoveredByFec))
+            .filter(|m| m.has_flags(PacketFlags::RECOVERED_BY_FEC))
             .collect();
         assert_eq!(1, recovered.len());
         assert_same_packet(&packets[lost], rtp_of(recovered[0]));
@@ -1235,7 +1243,7 @@ fn a_packet_on_an_ssrc_the_red_receiver_does_not_know_passes_through_untouched()
 
     assert_eq!(1, delivered.len());
     assert_eq!(&stranger, rtp_of(&delivered[0]));
-    assert!(!delivered[0].has(&Attribute::RecoveredByFec));
+    assert!(!delivered[0].has_flags(PacketFlags::RECOVERED_BY_FEC));
 }
 
 /// RFC 5109 section 14 ("indicated out of band") with RFC 5956 section 4.3: a remote stream
@@ -1279,7 +1287,7 @@ fn a_ulpfec_repair_flow_the_signalling_groups_is_decoded_as_a_separate_stream() 
         sequence_numbers,
         "11 rebuilt; the FEC packet swallowed"
     );
-    assert!(delivered[1].has(&Attribute::RecoveredByFec));
+    assert!(delivered[1].has_flags(PacketFlags::RECOVERED_BY_FEC));
 
     let mut receiver = receiver_for("video/flexfec-03");
     let delivered = receive(&mut receiver, start, &arrived);
@@ -1288,7 +1296,11 @@ fn a_ulpfec_repair_flow_the_signalling_groups_is_decoded_as_a_separate_stream() 
         delivered.len(),
         "not ULPFEC: the repair flow passes untouched"
     );
-    assert!(delivered.iter().all(|m| !m.has(&Attribute::RecoveredByFec)));
+    assert!(
+        delivered
+            .iter()
+            .all(|m| !m.has_flags(PacketFlags::RECOVERED_BY_FEC))
+    );
 }
 
 /// A stream bound with `onelevelonly=1` on its section's `ulpfec` format (what the peer
@@ -1361,7 +1373,7 @@ fn the_negotiated_onelevelonly_keeps_the_receiver_from_two_levels() {
         receiver.bind_remote_stream(&info);
         receive(&mut receiver, now, &wire)
             .iter()
-            .filter(|m| m.has(&Attribute::RecoveredByFec))
+            .filter(|m| m.has_flags(PacketFlags::RECOVERED_BY_FEC))
             .count()
     };
     assert_eq!(0, recovered(one_level_only_info()), "two levels refused");
@@ -1684,7 +1696,7 @@ fn the_receiver_reads_red_and_fec_under_the_payload_types_the_section_negotiated
     }
     let recovered: Vec<_> = media
         .iter()
-        .filter(|message| message.has(&Attribute::RecoveredByFec))
+        .filter(|message| message.has_flags(PacketFlags::RECOVERED_BY_FEC))
         .collect();
     assert_eq!(1, recovered.len());
     assert_same_packet(&packets[2], rtp_of(recovered[0]));

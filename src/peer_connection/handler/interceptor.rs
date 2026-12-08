@@ -27,8 +27,8 @@ use crate::rtp_transceiver::{
 };
 use crate::statistics::accumulator::RTCStatsAccumulator;
 use interceptor::{
-    Attribute, AttributedPacket, Interceptor, Packet, RtcpSessionControl, RtcpSessionEvent,
-    TaggedPacket,
+    AttributedPacket, Interceptor, Packet, PacketFlags, Retransmitted, RtcpSessionControl,
+    RtcpSessionEvent, TaggedPacket, TargetBitrateChanged,
 };
 use log::{debug, trace};
 use rtcp::goodbye::Goodbye;
@@ -1147,9 +1147,7 @@ impl<'a> InterceptorHandler<'a> {
             RtcpSessionControl::Start,
         ] {
             let mut packet = control.into_packet(now);
-            packet
-                .message
-                .add(interceptor::RtpSession(session).attribute());
+            packet.message.meta.set_session(Some(session));
             self.interceptor.handle_write(packet)?;
         }
         Ok(())
@@ -1163,9 +1161,7 @@ impl<'a> InterceptorHandler<'a> {
     /// says BYE for every SSRC it used (RFC 3550 section 6.6) and is silent from then on.
     pub(crate) fn leave_rtcp_session(&mut self, now: Instant, session: usize) -> Result<()> {
         let mut packet = RtcpSessionControl::Leave.into_packet(now);
-        packet
-            .message
-            .add(interceptor::RtpSession(session).attribute());
+        packet.message.meta.set_session(Some(session));
         self.interceptor.handle_write(packet)
     }
 
@@ -2858,13 +2854,11 @@ impl<'a> InterceptorHandler<'a> {
                     self.ctx.fec_session_remote_streams.push((session, info));
                 }
                 let mut message: AttributedPacket = Packet::Rtp(rtp_packet).into();
-                message.add(Attribute::Custom(std::sync::Arc::new(
-                    interceptor::FecSessionPacket {
-                        media_ssrc,
-                        payload_type: fec.payload_type,
-                        one_level_only: fec.one_level_only,
-                    },
-                )));
+                message.add_custom(interceptor::FecSessionPacket {
+                    media_ssrc,
+                    payload_type: fec.payload_type,
+                    one_level_only: fec.one_level_only,
+                });
                 message
             }
             Packet::Rtcp(packets) => {
@@ -2877,7 +2871,7 @@ impl<'a> InterceptorHandler<'a> {
             #[allow(unreachable_patterns)]
             _ => return Ok(()),
         };
-        message.add(interceptor::RtpSession(session).attribute());
+        message.meta.set_session(Some(session));
         self.interceptor.handle_read(TaggedPacket {
             now,
             transport,
@@ -3006,7 +3000,7 @@ impl<'a>
                     // to reach the TWCC recorder, or the probe reads as lost.
                     //
                     // What the retransmission was on the wire travels with it
-                    // (`Attribute::Retransmitted`): reception statistics count it on the RTX
+                    // (`PacketMeta::rtx_origin`): reception statistics count it on the RTX
                     // stream it arrived on, so the primary stream's receiver report keeps
                     // showing the loss the path had (RFC 4588 3).
                     retransmitted = self.deencapsulate_if_rtx(rtp_packet);
@@ -3109,13 +3103,13 @@ impl<'a>
 
             let mut message: AttributedPacket = packet.into();
             if let Some((ssrc, sequence_number)) = retransmitted {
-                message.add(Attribute::Retransmitted {
+                message.meta.rtx_origin = Some(Retransmitted {
                     ssrc,
                     sequence_number,
                 });
             }
             if let Some(session) = self.rtp_session {
-                message.add(interceptor::RtpSession(session).attribute());
+                message.meta.set_session(Some(session));
             }
             self.interceptor.handle_read(TaggedPacket {
                 now: msg.now,
@@ -3134,63 +3128,55 @@ impl<'a>
         // not asked (a caller drains until `None`, and the last call asks it).
         if self.ctx.is_dtls_handshake_complete && self.ctx.read_outs.is_empty() {
             while let Some(packet) = self.interceptor.poll_read() {
-                // Attributes are how information crosses interceptors, and this is where the ones
-                // that mean something beyond the chain are recorded. The estimate reaches the
+                // What rides with a packet is how information crosses interceptors, and this is
+                // where what means something beyond the chain is recorded. The estimate reaches the
                 // application through `get_stats` rather than through an event of its own: it is
                 // one more number about the send side, and it belongs with the rest of them.
-                for attribute in &packet.message.attributes {
-                    match attribute {
-                        Attribute::TargetBitrateChanged { bits_per_second } => {
-                            // One controller per transport (`PerRtpSession`): the estimate is
-                            // that transport's, named by the session tag. Its selected pair's
-                            // `availableOutgoingBitrate`, and the `targetBitrate` of each
-                            // outbound stream on it: its share by priority and maxBitrate
-                            // (`allocate_target_bitrate_on`). The connection's figure is the
-                            // sum over the transports.
-                            let key = interceptor::RtpSession::of(&packet.message)
-                                .unwrap_or_else(|| self.stats.active_transport());
-                            self.ctx.transport_targets.insert(key, *bits_per_second);
-                            self.ctx.target_bitrate =
-                                Some(self.ctx.transport_targets.values().sum());
-                            let stats = &*self.stats;
-                            let on_transport = |mid: &str| stats.section_transport_key(mid) == key;
-                            let shares =
-                                crate::peer_connection::priority::allocate_target_bitrate_on(
-                                    self.rtp_transceivers,
-                                    *bits_per_second,
-                                    on_transport,
-                                    &self.ctx.ceased_flows,
-                                    self.ctx.data_channel_flows.get(&key).copied(),
-                                );
-                            self.stats.on_target_bitrate(key, *bits_per_second, &shares);
-                            // A pause of the source (the pacer's queue is long) is a target
-                            // of zero for the streams; the path's estimate is unchanged.
-                            if let Some(pause) = packet.message.custom::<interceptor::PacerPause>()
-                            {
-                                self.stats
-                                    .on_outgoing_estimate(key, pause.target_bits_per_second);
-                            }
+                for value in packet.message.meta.extras.iter() {
+                    if let Some(&TargetBitrateChanged { bits_per_second }) =
+                        value.downcast_ref::<TargetBitrateChanged>()
+                    {
+                        // One controller per transport (`PerRtpSession`): the estimate is
+                        // that transport's, named by the session tag. Its selected pair's
+                        // `availableOutgoingBitrate`, and the `targetBitrate` of each
+                        // outbound stream on it: its share by priority and maxBitrate
+                        // (`allocate_target_bitrate_on`). The connection's figure is the
+                        // sum over the transports.
+                        let key = interceptor::RtpSession::of(&packet.message)
+                            .unwrap_or_else(|| self.stats.active_transport());
+                        self.ctx.transport_targets.insert(key, bits_per_second);
+                        self.ctx.target_bitrate = Some(self.ctx.transport_targets.values().sum());
+                        let stats = &*self.stats;
+                        let on_transport = |mid: &str| stats.section_transport_key(mid) == key;
+                        let shares = crate::peer_connection::priority::allocate_target_bitrate_on(
+                            self.rtp_transceivers,
+                            bits_per_second,
+                            on_transport,
+                            &self.ctx.ceased_flows,
+                            self.ctx.data_channel_flows.get(&key).copied(),
+                        );
+                        self.stats.on_target_bitrate(key, bits_per_second, &shares);
+                        // A pause of the source (the pacer's queue is long) is a target
+                        // of zero for the streams; the path's estimate is unchanged.
+                        if let Some(pause) = packet.message.custom::<interceptor::PacerPause>() {
+                            self.stats
+                                .on_outgoing_estimate(key, pause.target_bits_per_second);
                         }
-                        Attribute::Custom(value) => {
-                            if let Some(event) = value.downcast_ref::<RtcpSessionEvent>() {
-                                let event = event.clone();
-                                self.process_session_event(packet.now, &event);
-                            } else if let Some(discard) =
-                                value.downcast_ref::<interceptor::PacerDiscard>()
-                            {
-                                self.announce_pacer_discard(packet.now, discard);
-                            } else if let Some(notice) =
-                                value.downcast_ref::<interceptor::CircuitBreakerNotice>()
-                            {
-                                let notice = *notice;
-                                self.announce_circuit_breaker(packet.now, &notice);
-                            } else if let Some(fec) =
-                                value.downcast_ref::<interceptor::UlpfecReceiveStats>()
-                            {
-                                self.stats.on_ulpfec_receive_stats(*fec);
-                            }
-                        }
-                        _ => {}
+                    } else if let Some(event) = value.downcast_ref::<RtcpSessionEvent>() {
+                        let event = event.clone();
+                        self.process_session_event(packet.now, &event);
+                    } else if let Some(discard) = value.downcast_ref::<interceptor::PacerDiscard>()
+                    {
+                        self.announce_pacer_discard(packet.now, discard);
+                    } else if let Some(notice) =
+                        value.downcast_ref::<interceptor::CircuitBreakerNotice>()
+                    {
+                        let notice = *notice;
+                        self.announce_circuit_breaker(packet.now, &notice);
+                    } else if let Some(fec) =
+                        value.downcast_ref::<interceptor::UlpfecReceiveStats>()
+                    {
+                        self.stats.on_ulpfec_receive_stats(*fec);
                     }
                 }
 
@@ -3234,7 +3220,7 @@ impl<'a>
                     // Media on its way to the application: its sources are the receiver's
                     // synchronization and contributing sources from now on.
                     Packet::Rtp(rtp_packet) => {
-                        if packet.message.has(&Attribute::RecoveredByFec) {
+                        if packet.message.has_flags(PacketFlags::RECOVERED_BY_FEC) {
                             self.stats.on_recovered_by_fec(rtp_packet.header.ssrc);
                         }
                         self.record_sources(packet.now, &rtp_packet.header);
@@ -3307,11 +3293,7 @@ impl<'a>
                         // a retransmission on the stream's own SSRC (no RTX negotiated) is
                         // told from a first transmission.
                         let payload_bytes = rtp_packet.payload.len();
-                        let retransmission = packet
-                            .message
-                            .attributes
-                            .iter()
-                            .any(|attribute| matches!(attribute, Attribute::Retransmission));
+                        let retransmission = packet.message.has_flags(PacketFlags::RETRANSMISSION);
                         self.stats.on_rtp_sent(
                             rtp_packet.header.ssrc,
                             rtp_packet.header.sequence_number,
@@ -3558,11 +3540,11 @@ mod boundary_tests {
         fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
     }
 
-    fn carrier(attribute: Attribute) -> TaggedPacket {
+    fn carrier(annotate: impl FnOnce(AttributedPacket) -> AttributedPacket) -> TaggedPacket {
         TaggedPacket {
             now: Instant::now(),
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(Vec::new())).with(attribute),
+            message: annotate(AttributedPacket::new(Packet::Rtcp(Vec::new()))),
         }
     }
 
@@ -3589,8 +3571,10 @@ mod boundary_tests {
         );
 
         chain
-            .handle_read(carrier(Attribute::TargetBitrateChanged {
-                bits_per_second: 750_000.0,
+            .handle_read(carrier(|message| {
+                message.with_custom(TargetBitrateChanged {
+                    bits_per_second: 750_000.0,
+                })
             }))
             .expect("seed");
 
@@ -3638,10 +3622,8 @@ mod boundary_tests {
         };
         for message in [
             rtp_message(1),
-            rtp_message(2).with(Attribute::Custom(std::sync::Arc::new(
-                interceptor::UlpfecRepair,
-            ))),
-            rtp_message(3).with(Attribute::RecoveredByFec),
+            rtp_message(2).with_flags(PacketFlags::FEC_REPAIR),
+            rtp_message(3).with_flags(PacketFlags::RECOVERED_BY_FEC),
         ] {
             chain
                 .handle_read(TaggedPacket {
@@ -3689,7 +3671,9 @@ mod boundary_tests {
         );
 
         chain
-            .handle_read(carrier(Attribute::RecoveredByFec))
+            .handle_read(carrier(|message| {
+                message.with_flags(PacketFlags::RECOVERED_BY_FEC)
+            }))
             .expect("seed");
 
         let mut transceivers = vec![];

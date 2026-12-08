@@ -3,8 +3,8 @@
 use super::estimator::{BandwidthEstimator, EstimatorStats};
 use super::feedback::{CongestionFeedbackFormat, negotiated_congestion_feedback};
 use super::probe::{
-    AfterDropProbe, PROBE_RESULT_TIMEOUT, ProbeController, ProbePacket, ProbeUnsent,
-    burst_estimate, probe_estimate,
+    AfterDropProbe, PROBE_RESULT_TIMEOUT, ProbeController, ProbeUnsent, burst_estimate,
+    probe_estimate,
 };
 use super::tmmbr::{self, TmmbrState};
 use super::tmmbr_request::{TmmbrControl, TmmbrRequester};
@@ -17,7 +17,7 @@ use crate::rtpfb::convert::FeedbackTimeline;
 use crate::rtpfb::history::History;
 use crate::stream_info::StreamInfo;
 use crate::twcc::{flow_ssrcs, stream_supports_twcc};
-use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
+use crate::{AttributedPacket, Packet, TaggedPacket};
 use rtcp::transport_feedbacks::tmmb::{
     TemporaryMaximumBitrateNotification, TemporaryMaximumBitrateRequest,
 };
@@ -43,7 +43,7 @@ pub const DEFAULT_PRUNE_HORIZON: Duration = Duration::from_secs(2);
 /// taken to be gone, as a receiver that stopped estimating has no other way to lift it.
 pub const REMB_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Rides with [`Attribute::TargetBitrateChanged`] application-ward: the congestion
+/// Rides with [`TargetBitrateChanged`](crate::TargetBitrateChanged) application-ward: the congestion
 /// controller's estimate of what this endpoint may send, as the estimator has it. The target
 /// beside it is lowered on its way up (the NACK responder takes its retransmission reserve
 /// off, the pacer writes zero for a pause); this is not. The congestion control feedback
@@ -486,7 +486,7 @@ impl CongestionControlHandle {
 ///
 /// # How the estimate gets out
 ///
-/// On the read leg, as [`Attribute::TargetBitrateChanged`]: attached to the feedback packet that
+/// On the read leg, as [`TargetBitrateChanged`](crate::TargetBitrateChanged): attached to the feedback packet that
 /// produced it, or, when the estimate moved on a timer with no packet to ride on, on an empty
 /// RTCP packet, the chain's attribute carrier. The pacer sits application-ward of this
 /// interceptor and reads the attribute on its way past. An application pulls the same number
@@ -838,7 +838,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
             // RFC 5104 section 4.2.1.3: "Any repetition of a request message SHOULD use
             // regular RTCP mode for its transmission timing": the RTCP session holds it for
             // its next Regular compound packet.
-            message = message.with(Attribute::Custom(Arc::new(RegularTiming)));
+            message = message.with_custom(RegularTiming);
         }
         self.write_queue.push_back(TaggedPacket {
             now,
@@ -1320,12 +1320,10 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
     }
 
     /// The estimator's floor, to ride with an announced target ([`crate::MinimumTarget`]).
-    fn minimum_attribute(&self) -> Option<Attribute> {
-        self.estimator.min_bitrate().map(|bits_per_second| {
-            Attribute::Custom(std::sync::Arc::new(crate::MinimumTarget {
-                bits_per_second,
-            }))
-        })
+    fn minimum_target(&self) -> Option<crate::MinimumTarget> {
+        self.estimator
+            .min_bitrate()
+            .map(|bits_per_second| crate::MinimumTarget { bits_per_second })
     }
 
     /// Tells the RTCP session wire-ward the estimate, when it has moved by a twentieth since
@@ -1350,14 +1348,14 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
     /// The estimate as it is, for what application-ward needs the congestion controller's
     /// own value: the target that rides beside it is lowered on its way (the retransmission
     /// reserve, a pause).
-    fn estimate_attribute(&self) -> Attribute {
-        Attribute::Custom(std::sync::Arc::new(SendEstimate {
+    fn send_estimate(&self) -> SendEstimate {
+        SendEstimate {
             bits_per_second: self.estimator.target_bitrate(),
-        }))
+        }
     }
 
-    /// Publish the estimate, and return the attribute to announce when it moved.
-    fn publish(&mut self) -> Option<Attribute> {
+    /// Publish the estimate, and return the target to announce when it moved.
+    fn publish(&mut self) -> Option<crate::TargetBitrateChanged> {
         let target = self.estimator.target_bitrate();
         {
             let mut shared = lock(&self.shared);
@@ -1368,7 +1366,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
             return None;
         }
         self.last_target = Some(target);
-        Some(Attribute::TargetBitrateChanged {
+        Some(crate::TargetBitrateChanged {
             bits_per_second: target,
         })
     }
@@ -1440,11 +1438,11 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
         // Onto *this* packet: the pacer is application-ward of here, so it sees this packet
         // after this interceptor does and reads the attribute on its way past.
         self.tell_rtcp(msg.now);
-        if let Some(attribute) = self.publish() {
-            msg.message.add(attribute);
-            msg.message.add(self.estimate_attribute());
-            if let Some(minimum) = self.minimum_attribute() {
-                msg.message.add(minimum);
+        if let Some(target) = self.publish() {
+            msg.message.add_custom(target);
+            msg.message.add_custom(self.send_estimate());
+            if let Some(minimum) = self.minimum_target() {
+                msg.message.add_custom(minimum);
             }
         }
 
@@ -1533,7 +1531,7 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
                     // Only a packet per-packet feedback will report is counted: one of a
                     // stream without it (audio that negotiated none, leaving while the
                     // cluster does) would be waited for and never come.
-                    if let Some(probe) = msg.message.custom::<ProbePacket>()
+                    if let Some(cluster) = msg.message.meta.probe_cluster
                         && self
                             .streams
                             .get(&rtp_packet.header.ssrc)
@@ -1541,15 +1539,15 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
                     {
                         self.probe_packets.insert(
                             (rtp_packet.header.ssrc, rtp_packet.header.sequence_number),
-                            probe.cluster,
+                            cluster,
                         );
                         let state = self
                             .probe_clusters
-                            .entry(probe.cluster)
+                            .entry(cluster)
                             .or_insert_with(|| ProbeCluster::new(msg.now));
                         state.sent += 1;
                         state.last_sent = msg.now;
-                        self.probe_marked = Some(probe.cluster);
+                        self.probe_marked = Some(cluster);
                     }
                 }
             }
@@ -1591,11 +1589,11 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
 
         // No packet to ride on: the estimate leaves on the chain's attribute carrier.
         self.tell_rtcp(now);
-        if let Some(attribute) = self.publish() {
-            let mut message = AttributedPacket::new(Packet::Rtcp(Vec::new())).with(attribute);
-            message.add(self.estimate_attribute());
-            if let Some(minimum) = self.minimum_attribute() {
-                message.add(minimum);
+        if let Some(target) = self.publish() {
+            let mut message = AttributedPacket::new(Packet::Rtcp(Vec::new())).with_custom(target);
+            message.add_custom(self.send_estimate());
+            if let Some(minimum) = self.minimum_target() {
+                message.add_custom(minimum);
             }
             self.read_queue.push_back(TaggedPacket {
                 now,

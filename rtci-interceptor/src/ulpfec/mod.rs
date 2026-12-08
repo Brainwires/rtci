@@ -139,7 +139,6 @@ pub use header::{
 };
 pub use receiver::{
     FecSessionPacket, UlpfecReceiveBuilder, UlpfecReceiveInterceptor, UlpfecReceiveStats,
-    UlpfecRepair,
 };
 pub use red::{RedFecPayload, depacketize_red};
 pub use sender::{RedPlacement, UlpfecSendBuilder, UlpfecSendInterceptor};

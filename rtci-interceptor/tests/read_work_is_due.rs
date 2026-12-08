@@ -12,7 +12,7 @@ use bytes::Bytes;
 use rtci_interceptor::{
     AttributedPacket, Interceptor, NackResponderBuilder, PAUSE_MEDIA_BOUNDARY_MAX_WAIT, Packet,
     PauseResumeBuilder, ProbeRequest, RTCPFeedback, Registry, RtcpBandwidth, RtcpSessionControl,
-    Slot, StreamInfo, TaggedPacket,
+    Slot, StreamInfo, TaggedPacket, TargetBitrateChanged,
 };
 use rtcp::sender_report::SenderReport;
 use rtcp::transport_feedbacks::pause_resume::{PauseResume, PauseResumeEntry};
@@ -265,11 +265,9 @@ fn a_retransmission_the_rate_limit_refuses_leaves_nothing_due() {
         transport: TransportContext::default(),
         message: AttributedPacket::new(Packet::Rtcp(vec![])),
     };
-    target
-        .message
-        .add(rtci_interceptor::Attribute::TargetBitrateChanged {
-            bits_per_second: 800.0,
-        });
+    target.message.add_custom(TargetBitrateChanged {
+        bits_per_second: 800.0,
+    });
     read_then_sleep(&mut chain, target);
 
     let at = start + Duration::from_millis(50);

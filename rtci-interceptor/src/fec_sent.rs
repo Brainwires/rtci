@@ -1,7 +1,7 @@
 //! A mark on the FEC an encoder sends, so the one who drives the chain can count it.
 
 /// FEC carried by an outgoing RTP packet, attached by the FEC encoder that wrote it
-/// ([`Attribute::Custom`](crate::Attribute::Custom)).
+/// ([`Extras`](crate::Extras)).
 ///
 /// The packet may be a FEC packet of its own (a separate stream, a FEC session's stream, a
 /// FlexFEC repair packet, a RED packet holding only FEC) or a media packet in RED that FEC
@@ -22,11 +22,11 @@ pub struct FecSent {
 
 impl FecSent {
     /// The mark for one FEC payload of `bytes` octets protecting `media_ssrc`.
-    pub fn one(media_ssrc: u32, bytes: usize) -> crate::Attribute {
-        crate::Attribute::Custom(std::sync::Arc::new(Self {
+    pub fn one(media_ssrc: u32, bytes: usize) -> Self {
+        Self {
             media_ssrc,
             packets: 1,
             bytes: bytes as u64,
-        }))
+        }
     }
 }

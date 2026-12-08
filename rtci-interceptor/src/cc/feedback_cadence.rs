@@ -503,9 +503,8 @@ impl FeedbackCadence {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Attribute, AttributedPacket};
+    use crate::AttributedPacket;
     use shared::TransportContext;
-    use std::sync::Arc;
 
     /// The received-media form (the default).
     fn received_media(floor: Duration, adaptive: bool) -> FeedbackCadence {
@@ -663,8 +662,7 @@ mod tests {
         TaggedPacket {
             now,
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                .with(Attribute::Custom(Arc::new(value))),
+            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(value),
         }
     }
 

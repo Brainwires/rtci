@@ -5,7 +5,7 @@
 mod rtcp_session_common;
 
 use rtci_interceptor::{
-    Attribute, Interceptor, Packet, RtcpBandwidth, RtcpProfile, RtcpSessionControl,
+    Interceptor, Packet, Retransmitted, RtcpBandwidth, RtcpProfile, RtcpSessionControl,
     RtcpSessionEvent, StreamInfo,
 };
 use rtcp::extended_report::{DLRRReportBlock, ExtendedReport, ReceiverReferenceTimeReportBlock};
@@ -772,7 +772,7 @@ fn a_retransmission_counts_on_the_rtx_stream_not_on_the_stream_it_repairs() {
     // Sequence number 3 again, as the handler hands it over: rewritten into the original,
     // tagged with what it was on the wire.
     let mut repaired = rtp(base, 200, 3, 0);
-    repaired.message.add(Attribute::Retransmitted {
+    repaired.message.meta.rtx_origin = Some(Retransmitted {
         ssrc: 201,
         sequence_number: 77,
     });

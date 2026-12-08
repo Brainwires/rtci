@@ -12,15 +12,14 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    Attribute, AttributedPacket, Interceptor, LocalKeyFrameRequest, NackResponderBuilder,
-    PacerBacklog, PacerBuilder, PacerDiscard, PacerFlush, PacerPause, Packet, RTCPFeedback,
-    RetransmissionsLeft, StreamInfo, TaggedPacket,
+    AttributedPacket, Interceptor, LocalKeyFrameRequest, NackResponderBuilder, PacerBacklog,
+    PacerBuilder, PacerDiscard, PacerFlush, PacerPause, Packet, PacketFlags, RTCPFeedback,
+    RetransmissionsLeft, StreamInfo, TaggedPacket, TargetBitrateChanged,
 };
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
 use sansio::Protocol;
 use shared::TransportContext;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const VIDEO: u32 = 0x1234;
@@ -84,7 +83,7 @@ fn retransmission(now: Instant, sequence_number: u16, repaired: u16) -> TaggedPa
             },
             payload: Bytes::from(payload),
         }))
-        .with(Attribute::Retransmission),
+        .with_flags(PacketFlags::RETRANSMISSION),
     }
 }
 
@@ -94,7 +93,7 @@ fn target(now: Instant, bits_per_second: f64) -> TaggedPacket {
         now,
         transport: TransportContext::default(),
         message: AttributedPacket::new(Packet::Rtcp(vec![]))
-            .with(Attribute::TargetBitrateChanged { bits_per_second }),
+            .with_custom(TargetBitrateChanged { bits_per_second }),
     }
 }
 
@@ -126,15 +125,15 @@ struct Reads {
 
 fn reads(chain: &mut impl Interceptor, into: &mut Reads) {
     while let Some(read) = chain.poll_read() {
-        for attribute in &read.message.attributes {
-            if let Attribute::TargetBitrateChanged { bits_per_second } = attribute {
-                into.targets.push((
-                    *bits_per_second,
-                    read.message
-                        .custom::<PacerPause>()
-                        .map(|pause| pause.target_bits_per_second),
-                ));
-            }
+        for TargetBitrateChanged { bits_per_second } in
+            read.message.meta.extras.all::<TargetBitrateChanged>()
+        {
+            into.targets.push((
+                *bits_per_second,
+                read.message
+                    .custom::<PacerPause>()
+                    .map(|pause| pause.target_bits_per_second),
+            ));
         }
         if let Some(discard) = read.message.custom::<PacerDiscard>() {
             into.discards
@@ -146,7 +145,7 @@ fn reads(chain: &mut impl Interceptor, into: &mut Reads) {
         if let Some(left) = read.message.custom::<RetransmissionsLeft>() {
             into.dropped.extend(left.dropped.iter().copied());
         }
-        if read.message.has(&Attribute::DeliverToApplication)
+        if read.message.has_flags(PacketFlags::DELIVER_TO_APPLICATION)
             && let Packet::Rtcp(packets) = &read.message.packet
         {
             for packet in packets {
@@ -667,9 +666,8 @@ fn after_a_flush_the_responder_repairs_only_what_was_written_since() {
         .handle_read(TaggedPacket {
             now: flush,
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with(Attribute::Custom(Arc::new(
-                PacerFlush { ssrcs: vec![VIDEO] },
-            ))),
+            message: AttributedPacket::new(Packet::Rtcp(vec![]))
+                .with_custom(PacerFlush { ssrcs: vec![VIDEO] }),
         })
         .unwrap();
     while responder.poll_read().is_some() {}

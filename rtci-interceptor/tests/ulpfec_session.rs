@@ -4,15 +4,14 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    Attribute, AttributedPacket, FecSessionPacket, FecSessionSsrcMap, FecSessionStream,
-    Interceptor, Packet, RedPlacement, Registry, Slot, StreamInfo, TaggedPacket, UlpfecPacket,
+    AttributedPacket, FecSessionPacket, FecSessionSsrcMap, FecSessionStream, Interceptor, Packet,
+    PacketFlags, RedPlacement, Registry, Slot, StreamInfo, TaggedPacket, UlpfecPacket,
     UlpfecReceiveBuilder, UlpfecSendBuilder,
 };
 use sansio::Protocol;
 use shared::TransportContext;
 use shared::marshal::Marshal;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MEDIA_SSRC: u32 = 0x5109_0072;
@@ -267,13 +266,7 @@ fn a_media_packet_lost_in_its_session_is_rebuilt_from_the_fec_session() {
         panic!("expected RTP");
     };
     assert_eq!(packet.marshal().unwrap(), packets[2].marshal().unwrap());
-    assert!(
-        rebuilt
-            .message
-            .attributes
-            .iter()
-            .any(|attribute| matches!(attribute, Attribute::RecoveredByFec))
-    );
+    assert!(rebuilt.message.has_flags(PacketFlags::RECOVERED_BY_FEC));
     assert_eq!(
         rebuilt.transport, media_transport,
         "rebuilt media belongs to the media session, not to the transport its FEC came on"
@@ -325,12 +318,7 @@ fn onelevelonly_of_the_fec_session_is_followed_in_both_directions() {
             .unwrap();
         let mut recovered = 0;
         while let Some(out) = chain.poll_read() {
-            if out
-                .message
-                .attributes
-                .iter()
-                .any(|attribute| matches!(attribute, Attribute::RecoveredByFec))
-            {
+            if out.message.has_flags(PacketFlags::RECOVERED_BY_FEC) {
                 recovered += 1;
             }
         }
@@ -342,11 +330,7 @@ fn onelevelonly_of_the_fec_session_is_followed_in_both_directions() {
 fn rebuilt(chain: &mut impl Interceptor) -> Vec<rtp::Packet> {
     let mut out = Vec::new();
     while let Some(read) = chain.poll_read() {
-        let recovered = read
-            .message
-            .attributes
-            .iter()
-            .any(|attribute| matches!(attribute, Attribute::RecoveredByFec));
+        let recovered = read.message.has_flags(PacketFlags::RECOVERED_BY_FEC);
         match read.message.packet {
             Packet::Rtp(packet) if recovered => out.push(packet),
             Packet::Rtp(packet) => assert_eq!(packet.header.ssrc, MEDIA_SSRC, "only media"),
@@ -389,7 +373,7 @@ fn fec_marked_as_a_sessions_reaches_the_decoder_of_the_stream_it_names() {
         let mut fec = fec_wire[0].clone();
         map().map_rtp(&mut fec);
         let mut read = on(TransportContext::default(), start, fec);
-        read.message.add(Attribute::Custom(Arc::new(mark)));
+        read.message.add_custom(mark);
         chain.handle_read(read).unwrap();
         rebuilt(&mut chain)
     };

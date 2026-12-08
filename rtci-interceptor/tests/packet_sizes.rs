@@ -9,20 +9,29 @@
 //!
 //! | type | 0.6.13 | now |
 //! |---|---|---|
-//! | `TaggedPacket` (`TransportMessage<AttributedPacket>`) | 224 | 224 |
-//! | `AttributedPacket` | 136 | 136 |
+//! | `TaggedPacket` (`TransportMessage<AttributedPacket>`) | 224 | 248 |
+//! | `AttributedPacket` | 136 | 160 |
+//! | `PacketMeta` (was `Vec<Attribute>`, 24) | — | 48 |
 //! | `Packet` | 112 | 112 |
 //! | `rtp::header::Header` | 80 | 80 |
 //! | `shared::TransportContext` | 68 | 68 |
+//!
+//! Phase 1 grew the packet by 24 bytes: `PacketMeta`'s typed fields (the session, the flags,
+//! where a retransmission came from, the transport-wide sequence number, the probe cluster and
+//! the extras, 48 bytes) replace a 24-byte `Vec` that allocated for every packet carrying
+//! anything, the session tag every packet carries included. Phase 3 takes the transport
+//! context (68 bytes) out of the packet for a 4-byte path id.
 
-use rtci_interceptor::{AttributedPacket, Packet, TaggedPacket};
+use rtci_interceptor::{AttributedPacket, Packet, PacketMeta, TaggedPacket};
 use std::mem::size_of;
 
 /// `TransportMessage<AttributedPacket>`: the packet, its metadata, its arrival or send time
 /// and its transport context.
-const TAGGED_PACKET: usize = 224;
+const TAGGED_PACKET: usize = 248;
 /// The packet and its metadata.
-const ATTRIBUTED_PACKET: usize = 136;
+const ATTRIBUTED_PACKET: usize = 160;
+/// What the interceptors know about a packet.
+const PACKET_META: usize = 48;
 /// An RTP packet (header and payload) or an RTCP compound packet.
 const PACKET: usize = 112;
 /// The RTP header: the fixed fields, the CSRC list and the header extensions.
@@ -34,6 +43,7 @@ const TRANSPORT_CONTEXT: usize = 68;
 const _: () = {
     assert!(size_of::<TaggedPacket>() <= TAGGED_PACKET);
     assert!(size_of::<AttributedPacket>() <= ATTRIBUTED_PACKET);
+    assert!(size_of::<PacketMeta>() <= PACKET_META);
     assert!(size_of::<Packet>() <= PACKET);
     assert!(size_of::<rtp::header::Header>() <= RTP_HEADER);
     assert!(size_of::<shared::TransportContext>() <= TRANSPORT_CONTEXT);
@@ -48,6 +58,7 @@ fn what_the_chain_moves_per_packet_does_not_grow() {
             size_of::<AttributedPacket>(),
             ATTRIBUTED_PACKET,
         ),
+        ("PacketMeta", size_of::<PacketMeta>(), PACKET_META),
         ("Packet", size_of::<Packet>(), PACKET),
         (
             "rtp::header::Header",

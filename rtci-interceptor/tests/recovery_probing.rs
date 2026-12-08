@@ -19,8 +19,8 @@
 
 use rtci_interceptor::{
     AttributedPacket, CongestionControlBuilder, Gcc, Interceptor, NackResponderBuilder,
-    PacerBuilder, Packet, ProbePacket, RTCPFeedback, RTPHeaderExtension, Registry, Slot,
-    StreamInfo, TaggedPacket, TwccSenderBuilder,
+    PacerBuilder, Packet, RTCPFeedback, RTPHeaderExtension, Registry, Slot, StreamInfo,
+    TaggedPacket, TwccSenderBuilder,
 };
 use rtcp::transport_feedbacks::transport_layer_cc::{
     PacketStatusChunk, RecvDelta, RunLengthChunk, StatusChunkTypeTcc, SymbolTypeTcc,
@@ -313,7 +313,7 @@ fn run(recovery_probing: bool) -> Run {
                 continue;
             };
             let size = packet.marshal_size();
-            if out.message.custom::<ProbePacket>().is_some() {
+            if out.message.meta.probe_cluster.is_some() {
                 if elapsed >= settled && elapsed < limit_ends {
                     outcome.probes_under += 1;
                 } else if elapsed >= limit_ends {

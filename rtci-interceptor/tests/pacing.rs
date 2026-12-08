@@ -10,10 +10,10 @@
 //! instant the application enqueued.
 
 use rtci_interceptor::{
-    Attribute, AttributedPacket, CircuitBreakerNotice, CircuitBreakerReason, Interceptor,
+    AttributedPacket, CircuitBreakerNotice, CircuitBreakerReason, Interceptor,
     LocalKeyFrameRequest, MinimumTarget, PacerBuilder, PacerDiscard, PacerPause, PacerPriorities,
-    PacerQueueOverflow as QueueOverflow, Packet, Registry, RetransmissionsLeft, Slot, StreamInfo,
-    TaggedPacket,
+    PacerQueueOverflow as QueueOverflow, Packet, PacketFlags, Registry, RetransmissionsLeft, Slot,
+    StreamInfo, TaggedPacket, TargetBitrateChanged,
 };
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use sansio::Protocol;
@@ -206,7 +206,7 @@ impl Harness {
 
     /// A padding-only packet (RFC 3550 section 5.1), as the NACK responder fills a probe
     /// cluster with: no payload and 255 octets of padding, 2136 bits on the wire.
-    /// A retransmission (`Attribute::Retransmission`, as the NACK responder tags it) on the
+    /// A retransmission (`PacketFlags::RETRANSMISSION`, as the NACK responder tags it) on the
     /// RTX stream.
     fn send_retransmission(&mut self, at: Duration, sequence_number: u16) {
         self.send_retransmission_of(at, 3, sequence_number);
@@ -229,7 +229,7 @@ impl Harness {
                     },
                     payload: vec![0u8; PAYLOAD_BYTES].into(),
                 }))
-                .with(rtci_interceptor::Attribute::Retransmission),
+                .with_flags(PacketFlags::RETRANSMISSION),
             })
             .expect("handle_write");
         self.drain();
@@ -279,7 +279,7 @@ impl Harness {
             message: AttributedPacket::new(Packet::Rtcp(vec![])),
         };
         msg.message
-            .add(Attribute::TargetBitrateChanged { bits_per_second });
+            .add_custom(TargetBitrateChanged { bits_per_second });
         self.chain.handle_read(msg).expect("handle_read");
         while self.chain.poll_read().is_some() {}
     }
@@ -1071,7 +1071,7 @@ fn discards(reads: &[TaggedPacket]) -> Vec<(u32, Vec<u16>, u32)> {
 fn key_frame_requests(reads: &[TaggedPacket]) -> Vec<u32> {
     reads
         .iter()
-        .filter(|read| read.message.has(&Attribute::DeliverToApplication))
+        .filter(|read| read.message.has_flags(PacketFlags::DELIVER_TO_APPLICATION))
         .filter_map(|read| match &read.message.packet {
             Packet::Rtcp(packets) => Some(packets),
             _ => None,
@@ -1091,7 +1091,7 @@ fn key_frame_requests(reads: &[TaggedPacket]) -> Vec<u32> {
 fn key_frame_request_origins(reads: &[TaggedPacket]) -> Vec<(u32, Option<LocalKeyFrameRequest>)> {
     reads
         .iter()
-        .filter(|read| read.message.has(&Attribute::DeliverToApplication))
+        .filter(|read| read.message.has_flags(PacketFlags::DELIVER_TO_APPLICATION))
         .filter_map(|read| match &read.message.packet {
             Packet::Rtcp(packets) => Some((packets, read.message.custom::<LocalKeyFrameRequest>())),
             _ => None,
@@ -1328,18 +1328,16 @@ fn targets(reads: &[TaggedPacket]) -> Vec<(f64, Option<f64>)> {
     reads
         .iter()
         .filter_map(|read| {
-            read.message
-                .attributes
-                .iter()
-                .find_map(|attribute| match attribute {
-                    Attribute::TargetBitrateChanged { bits_per_second } => Some((
+            read.message.custom::<TargetBitrateChanged>().map(
+                |TargetBitrateChanged { bits_per_second }| {
+                    (
                         *bits_per_second,
                         read.message
                             .custom::<PacerPause>()
                             .map(|pause| pause.target_bits_per_second),
-                    )),
-                    _ => None,
-                })
+                    )
+                },
+            )
         })
         .collect()
 }
@@ -1382,7 +1380,7 @@ fn a_source_above_the_target_is_paused_before_anything_waits_the_bound() {
         transport: TransportContext::default(),
         message: AttributedPacket::new(Packet::Rtcp(vec![])),
     };
-    msg.message.add(Attribute::TargetBitrateChanged {
+    msg.message.add_custom(TargetBitrateChanged {
         bits_per_second: BITRATE,
     });
     harness.chain.handle_read(msg).expect("handle_read");
@@ -1431,18 +1429,16 @@ fn the_target_the_pacer_announces_carries_the_controllers_minimum() {
         reads
             .iter()
             .filter_map(|read| {
-                read.message
-                    .attributes
-                    .iter()
-                    .find_map(|attribute| match attribute {
-                        Attribute::TargetBitrateChanged { bits_per_second } => Some((
+                read.message.custom::<TargetBitrateChanged>().map(
+                    |TargetBitrateChanged { bits_per_second }| {
+                        (
                             *bits_per_second,
                             read.message
                                 .custom::<MinimumTarget>()
                                 .map(|minimum| minimum.bits_per_second),
-                        )),
-                        _ => None,
-                    })
+                        )
+                    },
+                )
             })
             .collect()
     };
@@ -1452,13 +1448,11 @@ fn the_target_the_pacer_announces_carries_the_controllers_minimum() {
             transport: TransportContext::default(),
             message: AttributedPacket::new(Packet::Rtcp(vec![])),
         };
-        msg.message.add(Attribute::TargetBitrateChanged {
+        msg.message.add_custom(TargetBitrateChanged {
             bits_per_second: BITRATE,
         });
         if let Some(bits_per_second) = minimum {
-            msg.message.add(Attribute::Custom(Arc::new(MinimumTarget {
-                bits_per_second,
-            })));
+            msg.message.add_custom(MinimumTarget { bits_per_second });
         }
         harness.chain.handle_read(msg).expect("handle_read");
     };
@@ -1952,13 +1946,13 @@ fn a_flow_the_circuit_breaker_ceased_is_not_charged_to_the_budget() {
         let msg = TaggedPacket {
             now: harness.epoch,
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with(Attribute::Custom(Arc::new(
+            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(
                 CircuitBreakerNotice {
                     ssrc: 7,
                     ceased,
                     restart_after: Duration::ZERO,
                 },
-            ))),
+            ),
         };
         harness.chain.handle_read(msg).expect("handle_read");
         while harness.chain.poll_read().is_some() {}

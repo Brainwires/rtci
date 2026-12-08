@@ -3,14 +3,13 @@
 //! with (`rtx-time`, RFC 4588 8.1).
 
 use rtci_interceptor::{
-    Attribute, AttributedPacket, Interceptor, NACK_SUGGESTED_MAX_NACKS_PER_PACKET,
+    AttributedPacket, Interceptor, NACK_SUGGESTED_MAX_NACKS_PER_PACKET,
     NACK_SUGGESTED_MAX_PACKET_AGE, NackControl, NackGeneratorBuilder, NackResponderBuilder, Packet,
-    RTCPFeedback, Registry, RtcpSessionEvent, Slot, StreamInfo, TaggedPacket,
+    RTCPFeedback, Registry, Retransmitted, RtcpSessionEvent, Slot, StreamInfo, TaggedPacket,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
 use sansio::Protocol;
 use shared::TransportContext;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SSRC: u32 = 0x1234;
@@ -205,12 +204,12 @@ fn the_measured_round_trip_time_paces_the_requests() {
         .handle_read(TaggedPacket {
             now: base + TICK * 3,
             transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![])).with(Attribute::Custom(Arc::new(
+            message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(
                 RtcpSessionEvent::RoundTripTime {
                     ssrc: 1,
                     rtt: Duration::from_millis(250),
                 },
-            ))),
+            ),
         })
         .unwrap();
     while chain.poll_read().is_some() {}
@@ -423,13 +422,13 @@ fn generator_for(builder: NackGeneratorBuilder, info: StreamInfo) -> impl Interc
 }
 
 /// `packet` as the peer connection hands a retransmission to the chain: rewritten from RTX
-/// into the original, with what it was on the wire (`Attribute::Retransmitted`).
+/// into the original, with what it was on the wire (`PacketMeta::rtx_origin`).
 fn retransmitted(mut packet: TaggedPacket) -> TaggedPacket {
     let Packet::Rtp(ref rtp) = packet.message.packet else {
         unreachable!("an RTP packet")
     };
     let sequence_number = rtp.header.sequence_number;
-    packet.message.add(Attribute::Retransmitted {
+    packet.message.meta.rtx_origin = Some(Retransmitted {
         ssrc: 0x5678,
         sequence_number: sequence_number.wrapping_add(1000),
     });
@@ -439,7 +438,7 @@ fn retransmitted(mut packet: TaggedPacket) -> TaggedPacket {
 /// How a retransmission reaches the generator in [`the_next_loss_after_a_late_retransmission`].
 #[derive(Clone, Copy, Debug)]
 enum Repair {
-    /// Rewritten from RTX before the chain (`Attribute::Retransmitted`), as the peer
+    /// Rewritten from RTX before the chain (`PacketMeta::rtx_origin`), as the peer
     /// connection hands it on.
     Rewritten,
     /// Still on the RTX payload type, on the media SSRC.

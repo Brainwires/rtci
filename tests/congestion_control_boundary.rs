@@ -6,7 +6,9 @@
 //! there is no real packet going the same way.
 
 use rtci::interceptor::Registry;
-use rtci::interceptor::{Attribute, AttributedPacket, Gcc, Interceptor, Packet, TaggedPacket};
+use rtci::interceptor::{
+    AttributedPacket, Gcc, Interceptor, Packet, TaggedPacket, TargetBitrateChanged,
+};
 use rtci::peer_connection::configuration::interceptor_registry::{
     CongestionFeedback, configure_congestion_control,
 };
@@ -30,14 +32,14 @@ fn chain_with_congestion_control() -> impl Interceptor {
     .build()
 }
 
-fn annotated_report(attribute: Attribute) -> TaggedPacket {
+fn annotated_report<T: std::any::Any + Send + Sync>(value: T) -> TaggedPacket {
     TaggedPacket {
         now: Instant::now(),
         transport: TransportContext::default(),
         message: AttributedPacket::new(Packet::Rtcp(vec![Box::new(
             rtcp::receiver_report::ReceiverReport::default(),
         )]))
-        .with(attribute),
+        .with_custom(value),
     }
 }
 
@@ -49,17 +51,15 @@ fn an_estimate_reaches_the_end_of_the_chain_as_a_carrier() {
     let mut chain = chain_with_congestion_control();
 
     chain
-        .handle_read(annotated_report(Attribute::TargetBitrateChanged {
+        .handle_read(annotated_report(TargetBitrateChanged {
             bits_per_second: 640_000.0,
         }))
         .expect("read");
 
     let mut carriers = 0;
     while let Some(packet) = chain.poll_read() {
-        if let Some(Attribute::TargetBitrateChanged { bits_per_second }) =
-            packet.message.get(&Attribute::TargetBitrateChanged {
-                bits_per_second: 0.0,
-            })
+        if let Some(TargetBitrateChanged { bits_per_second }) =
+            packet.message.custom::<TargetBitrateChanged>()
         {
             assert_eq!(640_000.0, *bits_per_second);
             assert!(

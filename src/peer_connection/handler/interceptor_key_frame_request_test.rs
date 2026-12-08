@@ -19,7 +19,6 @@ use rtcp::payload_feedbacks::full_intra_request::{FirEntry, FullIntraRequest};
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use sansio::Protocol;
 use shared::TransportContext;
-use std::sync::Arc;
 use std::time::Duration;
 
 /// Hands out on `poll_read` what was queued: the chain application-ward of the interceptors
@@ -170,12 +169,12 @@ fn pli(sender_ssrc: u32, media_ssrc: u32) -> AttributedPacket {
         sender_ssrc,
         media_ssrc,
     })]))
-    .with(Attribute::DeliverToApplication)
+    .with_flags(PacketFlags::DELIVER_TO_APPLICATION)
 }
 
 /// The packet an interceptor of the chain puts on the read leg to ask for a key frame.
 fn local_pli(media_ssrc: u32, why: LocalKeyFrameRequest) -> AttributedPacket {
-    pli(0, media_ssrc).with(Attribute::Custom(Arc::new(why)))
+    pli(0, media_ssrc).with_custom(why)
 }
 
 /// Both events for one request: `OnKeyFrameRequest`, then the same request with its origin.
@@ -235,7 +234,7 @@ fn a_remote_full_intra_request_is_told_as_remote() {
             },
         ],
     })]))
-    .with(Attribute::DeliverToApplication);
+    .with_flags(PacketFlags::DELIVER_TO_APPLICATION);
     let mut expected = told(video, "l", RTCKeyFrameRequestOrigin::RemoteFullIntraRequest).to_vec();
     expected.extend(told(
         video,
@@ -305,7 +304,7 @@ fn the_pacers_flush_requests_are_told_as_local() {
         now,
         transport: TransportContext::default(),
         message: AttributedPacket::new(Packet::Rtcp(vec![]))
-            .with(Attribute::TargetBitrateChanged { bits_per_second }),
+            .with_custom(TargetBitrateChanged { bits_per_second }),
     };
     pacer.handle_read(target(epoch, 1_200_000.0)).unwrap();
     for sequence_number in 0..40u16 {

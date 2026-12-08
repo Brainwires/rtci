@@ -8,7 +8,7 @@
 //!
 //! Note: by default inbound RTCP is consumed by the interceptor chain and does not reach the
 //! application — it is control traffic the interceptors act on, not media that was asked for. To
-//! see it, put an interceptor in the chain that attaches `Attribute::DeliverToApplication` to the
+//! see it, put an interceptor in the chain that attaches `PacketFlags::DELIVER_TO_APPLICATION` to the
 //! packets you want, as [`DeliverRtcp`] below does; the terminus that ends the inbound RTCP path
 //! passes those through, and RTCP then arrives from `poll_read()` alongside the media.
 //!
@@ -22,7 +22,9 @@ use bytes::BytesMut;
 use clap::Parser;
 use env_logger::Target;
 use log::{error, trace};
-use rtci::interceptor::{Attribute, Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket};
+use rtci::interceptor::{
+    Interceptor, Packet, PacketFlags, Registry, Slot, StreamInfo, TaggedPacket,
+};
 use rtci::peer_connection::RTCPeerConnectionBuilder;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
 use rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors;
@@ -73,7 +75,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for DeliverRtcp {
 
     fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
         if matches!(msg.message.packet, Packet::Rtcp(_)) {
-            msg.message.add(Attribute::DeliverToApplication);
+            msg.message
+                .meta
+                .flags
+                .insert(PacketFlags::DELIVER_TO_APPLICATION);
         }
         self.read_queue.push_back(msg);
         Ok(())

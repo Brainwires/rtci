@@ -27,7 +27,7 @@ use crate::cc::feedback::negotiated_congestion_feedback;
 use crate::rtpfb::acknowledgement::PacketReport;
 use crate::stream_info::StreamInfo;
 use crate::twcc::flow_ssrcs;
-use crate::{Attribute, AttributedPacket, Interceptor, Packet, TaggedPacket};
+use crate::{AttributedPacket, Interceptor, Packet, PacketFlags, TaggedPacket};
 use rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
 use rtcp::transport_feedbacks::cc_feedback_report::Ecn;
 use sansio::Protocol;
@@ -290,12 +290,7 @@ impl RembGeneratorInterceptor {
         let Some(stream) = self.streams.get(&packet.header.ssrc).copied() else {
             return;
         };
-        if msg
-            .message
-            .attributes
-            .iter()
-            .any(|attribute| matches!(attribute, Attribute::Retransmitted { .. }))
-        {
+        if msg.message.meta.rtx_origin.is_some() {
             return;
         }
         let abs_send_time = stream.abs_send_time_id.and_then(|id| {
@@ -508,7 +503,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for AbsSendTimeInterceptor {
     }
 
     fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
-        let retransmission = msg.message.has(&crate::Attribute::Retransmission);
+        let retransmission = msg.message.has_flags(PacketFlags::RETRANSMISSION);
         if let Packet::Rtp(packet) = &mut msg.message.packet
             && let Some(id) = self.ids.get(&packet.header.ssrc).copied()
         {

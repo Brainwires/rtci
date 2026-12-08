@@ -10,7 +10,7 @@ mod common;
 
 use libfuzzer_sys::fuzz_target;
 use rtci::interceptor::{
-    Attribute, AttributedPacket, FlexFec03ReceiveBuilder, FlexFecReceiveBuilder, Interceptor,
+    PacketFlags, AttributedPacket, FlexFec03ReceiveBuilder, FlexFecReceiveBuilder, Interceptor,
     Packet, Registry, Slot, StreamInfo, TaggedPacket,
 };
 use rtci::sansio::Protocol;
@@ -151,7 +151,7 @@ fuzz_target!(|data: &[u8]| {
             && let Some(out) = chain.poll_read()
         {
             budget -= 1;
-            if out.message.has(&Attribute::RecoveredByFec)
+            if out.message.has_flags(PacketFlags::RECOVERED_BY_FEC)
                 && let Packet::Rtp(packet) = &out.message.packet
             {
                 assert!(

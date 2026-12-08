@@ -4,7 +4,7 @@ use super::{flow_ssrcs, stream_supports_twcc};
 use crate::Interceptor;
 use crate::cc::feedback::{CongestionFeedbackFormat, negotiated_congestion_feedback};
 use crate::stream_info::StreamInfo;
-use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
+use crate::{AttributedPacket, Packet, PacketFlags, TaggedPacket};
 use rtcp::transport_feedbacks::transport_layer_cc::TransportLayerCc;
 use sansio::Protocol;
 use shared::TransportContext;
@@ -12,7 +12,6 @@ use shared::error::Error;
 use shared::marshal::Marshal;
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Builder for the [`TwccSenderInterceptor`].
@@ -264,8 +263,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
             self.read_queue.push_back(TaggedPacket {
                 now,
                 transport: TransportContext::default(),
-                message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                    .with(Attribute::Custom(Arc::new(report))),
+                message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(report),
             });
         }
         Ok(())
@@ -276,7 +274,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
     }
 
     fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
-        let retransmission = msg.message.has(&Attribute::Retransmission);
+        let retransmission = msg.message.has_flags(PacketFlags::RETRANSMISSION);
         let now = msg.now;
         self.forget_old_retransmissions(now);
         if let Packet::Rtp(ref mut rtp_packet) = msg.message.packet
@@ -340,9 +338,14 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
                 // The number goes on every packet of the stream, so when its negotiated ID
                 // needs the two-byte form (an ID above 14, RFC 8285 section 4.2) every packet
                 // is converted and the stream stays in one form (section 4.1.2).
-                let _ = rtp_packet
+                if rtp_packet
                     .header
-                    .set_extension_upgrading(stream.hdr_ext_id, ext_data.freeze());
+                    .set_extension_upgrading(stream.hdr_ext_id, ext_data.freeze())
+                    .is_ok()
+                {
+                    // Said beside the packet too, for what reads it wire-ward of here.
+                    msg.message.meta.twcc_seq = Some(seq);
+                }
             }
         }
         // Over the count, or the numbering now half a cycle on: the oldest go.
@@ -487,6 +490,30 @@ mod tests {
         assert_eq!(vec![Some(0), Some(1), Some(2)], tags);
     }
 
+    /// The number stamped in the extension is said beside the packet too
+    /// (`PacketMeta::twcc_seq`), the retransmission's included; an unbound stream's packet
+    /// carries none.
+    #[test]
+    fn the_stamped_number_rides_in_the_packet_meta() {
+        let mut chain = chain();
+        let mut seen = Vec::new();
+        for (sequence_number, ssrc) in [(0u16, 1), (1, 1), (0, 1), (5, 999)] {
+            chain.handle_write(packet(sequence_number, ssrc)).unwrap();
+            while let Some(out) = chain.poll_write() {
+                seen.push((tag_of(&out, 5), out.message.meta.twcc_seq));
+            }
+        }
+        assert_eq!(
+            vec![
+                (Some(0), Some(0)),
+                (Some(1), Some(1)),
+                (Some(0), Some(0)),
+                (None, None)
+            ],
+            seen
+        );
+    }
+
     #[test]
     fn an_unbound_stream_is_left_alone() {
         let mut chain = chain();
@@ -556,7 +583,11 @@ mod tests {
     fn retransmission(sequence_number: u16, ssrc: u32, now: Instant) -> TaggedPacket {
         let mut tagged = packet(sequence_number, ssrc);
         tagged.now = now;
-        tagged.message.add(Attribute::Retransmission);
+        tagged
+            .message
+            .meta
+            .flags
+            .insert(PacketFlags::RETRANSMISSION);
         tagged
     }
 

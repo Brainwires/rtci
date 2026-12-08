@@ -2842,9 +2842,7 @@ impl RTCPeerConnection {
         };
         for (session, reduced_size, bandwidth) in per_session {
             let tag = |mut packet: interceptor::TaggedPacket| {
-                packet
-                    .message
-                    .add(interceptor::RtpSession(session).attribute());
+                packet.message.meta.set_session(Some(session));
                 packet
             };
             controls.push(tag(

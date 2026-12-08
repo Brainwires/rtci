@@ -6,8 +6,8 @@
 use anyhow::{Result, bail};
 use bytes::Bytes;
 use rtci::interceptor::{
-    Attribute, FlexFec03ReceiveBuilder, FlexFec03SendBuilder, Interceptor, Packet, Registry, Slot,
-    StreamInfo, TaggedPacket,
+    FlexFec03ReceiveBuilder, FlexFec03SendBuilder, Interceptor, Packet, PacketFlags, Registry,
+    Slot, StreamInfo, TaggedPacket,
 };
 use rtci::media_stream::MediaStreamTrack;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
@@ -1093,7 +1093,7 @@ fn closing_the_sender_mutes_the_receivers_track() -> Result<()> {
 
 /// How an application reads the XR blocks it receives: inbound RTCP is the interceptors'
 /// and ends at the chain's terminus (`NoopInterceptor`) unless an interceptor marks it
-/// [`Attribute::DeliverToApplication`]; this one marks every compound packet that carries an
+/// `PacketFlags::DELIVER_TO_APPLICATION`; this one marks every compound packet that carries an
 /// XR, which the application then reads as `RTCMessage::RtcpPacket`.
 #[derive(Default)]
 struct DeliverExtendedReports {
@@ -1115,7 +1115,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for DeliverExtendedReports {
                     .is::<rtci::rtcp::extended_report::ExtendedReport>()
             })
         {
-            msg.message.add(Attribute::DeliverToApplication);
+            msg.message
+                .meta
+                .flags
+                .insert(PacketFlags::DELIVER_TO_APPLICATION);
         }
         self.read_queue.push_back(msg);
         Ok(())

@@ -95,19 +95,18 @@ const LOSS_WEIGHT: f64 = 0.3;
 /// "redundant encoding with reduced-bitrate Opus encodings SHOULD be used"; RFC 2198 section 3:
 /// "the redundant encoding shall use significantly less bandwidth"). The engine does not
 /// encode audio: the application's encoder makes it, at the primary's payload type and
-/// timestamp, and puts it on the packet it writes as [`Attribute::Custom`](crate::Attribute::Custom).
+/// timestamp, and puts it on the packet it writes as [`Extras`](crate::Extras).
 /// One larger than the primary is not used (RFC 2198: it "MUST NOT be higher bandwidth than
 /// the primary"); a stream not sent in RED ignores it.
 ///
 /// ```
 /// use bytes::Bytes;
-/// use rtci_interceptor::{Attribute, AttributedPacket, Packet, RedundantEncoding};
-/// use std::sync::Arc;
+/// use rtci_interceptor::{AttributedPacket, Packet, RedundantEncoding};
 ///
 /// # let primary = rtp::Packet::default();
 /// let low_bitrate = Bytes::from_static(&[0x08, 0x01, 0x02]);
 /// let message = AttributedPacket::new(Packet::Rtp(primary))
-///     .with(Attribute::Custom(Arc::new(RedundantEncoding::new(low_bitrate))));
+///     .with_custom(RedundantEncoding::new(low_bitrate));
 /// # let _ = message;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -377,19 +376,18 @@ impl RedAudioInterceptor {
         if let Some(minimum) = msg.message.custom::<crate::MinimumTarget>() {
             self.minimum = minimum.bits_per_second;
         }
-        for attribute in &msg.message.attributes {
-            if let crate::Attribute::TargetBitrateChanged { bits_per_second } = attribute {
-                // A controller that announces no estimate (`GccInterceptor`): its target's
-                // fall is the estimate's.
-                if self.estimate.is_none()
-                    && self.target.is_some_and(|previous| {
-                        *bits_per_second < previous * (1.0 - ESTIMATE_DECREASE)
-                    })
-                {
-                    self.estimate_fell = Some(msg.now);
-                }
-                self.target = Some(*bits_per_second);
+        for target in msg.message.meta.extras.all::<crate::TargetBitrateChanged>() {
+            let bits_per_second = target.bits_per_second;
+            // A controller that announces no estimate (`GccInterceptor`): its target's fall is
+            // the estimate's.
+            if self.estimate.is_none()
+                && self
+                    .target
+                    .is_some_and(|previous| bits_per_second < previous * (1.0 - ESTIMATE_DECREASE))
+            {
+                self.estimate_fell = Some(msg.now);
             }
+            self.target = Some(bits_per_second);
         }
     }
 
@@ -466,9 +464,9 @@ impl RedAudioInterceptor {
     fn lower_target(&mut self, msg: &mut TaggedPacket) {
         if !msg
             .message
-            .attributes
-            .iter()
-            .any(|attribute| matches!(attribute, crate::Attribute::TargetBitrateChanged { .. }))
+            .meta
+            .extras
+            .contains::<crate::TargetBitrateChanged>()
         {
             return;
         }
@@ -476,11 +474,13 @@ impl RedAudioInterceptor {
         if redundancy <= 0.0 {
             return;
         }
-        for attribute in &mut msg.message.attributes {
-            if let crate::Attribute::TargetBitrateChanged { bits_per_second } = attribute {
-                *bits_per_second = (*bits_per_second - redundancy).max(*bits_per_second / 2.0);
-            }
-        }
+        msg.message
+            .meta
+            .extras
+            .update::<crate::TargetBitrateChanged>(|target| {
+                target.bits_per_second =
+                    (target.bits_per_second - redundancy).max(target.bits_per_second / 2.0);
+            });
     }
 
     /// The RED payload type a local stream may be sent with, and whether only while the loss
@@ -629,7 +629,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RedAudioInterceptor {
                 now: msg.now,
                 transport: msg.transport,
                 message: crate::AttributedPacket {
-                    attributes: msg.message.attributes.clone(),
+                    meta: msg.message.meta.clone(),
                     packet: Packet::Rtp(media),
                 },
             });
@@ -776,7 +776,7 @@ impl Interceptor for RedAudioInterceptor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AttributedPacket, TaggedPacket};
+    use crate::{AttributedPacket, TaggedPacket, TargetBitrateChanged};
     use bytes::Bytes;
     use shared::TransportContext;
 
@@ -1101,19 +1101,15 @@ mod tests {
                 now,
                 transport: TransportContext::default(),
                 message: AttributedPacket::new(Packet::Rtcp(vec![]))
-                    .with(crate::Attribute::TargetBitrateChanged {
+                    .with_custom(TargetBitrateChanged {
                         bits_per_second: target,
                     })
-                    .with(crate::Attribute::Custom(std::sync::Arc::new(
-                        crate::SendEstimate {
-                            bits_per_second: estimate,
-                        },
-                    )))
-                    .with(crate::Attribute::Custom(std::sync::Arc::new(
-                        crate::MinimumTarget {
-                            bits_per_second: 100_000.0,
-                        },
-                    ))),
+                    .with_custom(crate::SendEstimate {
+                        bits_per_second: estimate,
+                    })
+                    .with_custom(crate::MinimumTarget {
+                        bits_per_second: 100_000.0,
+                    }),
             };
             sender.handle_read(carrier).unwrap();
             while sender.poll_read().is_some() {}
@@ -1161,20 +1157,18 @@ mod tests {
             let carrier = TaggedPacket {
                 now: epoch + std::time::Duration::from_millis(1000),
                 transport: TransportContext::default(),
-                message: AttributedPacket::new(Packet::Rtcp(vec![])).with(
-                    crate::Attribute::TargetBitrateChanged {
+                message: AttributedPacket::new(Packet::Rtcp(vec![])).with_custom(
+                    TargetBitrateChanged {
                         bits_per_second: 300_000.0,
                     },
                 ),
             };
             sender.handle_read(carrier).unwrap();
             let out = sender.poll_read().unwrap();
-            let target = out.message.attributes.iter().find_map(|a| match a {
-                crate::Attribute::TargetBitrateChanged { bits_per_second } => {
-                    Some(*bits_per_second)
-                }
-                _ => None,
-            });
+            let target = out
+                .message
+                .custom::<crate::TargetBitrateChanged>()
+                .map(|target| target.bits_per_second);
             (red, target.unwrap())
         };
         let (red, target) = target_after(64);
@@ -1292,9 +1286,7 @@ mod tests {
         receiver.bind_remote_stream(&info(1, "111/111/111"));
         let with = |mut msg: TaggedPacket, redundant: &'static [u8]| {
             msg.message
-                .add(crate::Attribute::Custom(std::sync::Arc::new(
-                    RedundantEncoding::new(Bytes::from_static(redundant)),
-                )));
+                .add_custom(RedundantEncoding::new(Bytes::from_static(redundant)));
             msg
         };
         let packets = [
