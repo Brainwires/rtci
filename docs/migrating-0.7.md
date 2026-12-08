@@ -10,7 +10,7 @@ API-freeze candidate (issue #110).
 |---|---|---|
 | 1 | `PacketMeta` replaces `Vec<Attribute>` in `AttributedPacket` | in this guide |
 | 2 | control messages leave the empty-RTCP carriers for a control lane | in this guide |
-| 3 | a new `Interceptor` trait (visitor), `compat::Legacy` for 0.6 interceptors | to come |
+| 3 | a new `Interceptor` trait (visitor), `compat::Legacy` for 0.6 interceptors | in this guide |
 | 4 | `Registry::with_per_session` replaces `PerRtpSession` | to come |
 | 5 | `rtp::Header` extensions inline or borrowed | to come |
 | 6 | `RtcpPacket` enum, `rtcp::Reader` / `Writer` | to come |
@@ -226,4 +226,143 @@ key-frame request before the pacer discard that asked for it.
   for every session to every instance, handed on once, as the first session's instance hands
   it on; what an instance makes in answer is tagged with its session. A message of the write
   leg for every session is replayed to a session made later.
+
+## Phase 3: the visitor `Interceptor`
+
+An interceptor no longer queues packets for the chain to poll. The chain boxes a packet once
+when it enters, and calls each interceptor interested in it with a `&mut` borrow of the box: the
+interceptor reads or changes the packet and returns, and the packet goes on. What it makes (a
+retransmission, a report, a control message) it hands to the `Context` it is called with.
+
+```rust,ignore
+pub trait Interceptor: Send + Sync {
+    fn interest(&self) -> Interest { Interest::ALL }  // asked once, when the chain is built
+    fn read_rtp(&mut self, packet: Pass<'_, RtpPacket>, cx: &mut Context<'_>) {}
+    fn write_rtp(&mut self, packet: Pass<'_, RtpPacket>, cx: &mut Context<'_>) {}
+    fn read_rtcp(&mut self, packet: Pass<'_, RtcpCompound>, cx: &mut Context<'_>) {}
+    fn write_rtcp(&mut self, packet: Pass<'_, RtcpCompound>, cx: &mut Context<'_>) {}
+    fn control(&mut self, leg: Leg, msg: ControlPass<'_>, cx: &mut Context<'_>) {}
+    fn handle_timeout(&mut self, now: Instant, cx: &mut Context<'_>) {}
+    fn poll_timeout(&mut self) -> Option<Instant> { None }
+    fn external_input(&mut self, cx: &mut Context<'_>) {}  // with Interest::EXTERNAL
+    fn bind_local_stream(&mut self, info: &StreamInfo) {}
+    // unbind_local_stream, move_local_stream_out, bind_remote_stream, unbind_remote_stream
+    fn close(&mut self, cx: &mut Context<'_>) {}
+}
+```
+
+Every method has a default, so an interceptor implements what it needs. A counter of outgoing
+RTP:
+
+```rust,ignore
+use rtci_interceptor::{Context, Interceptor, Interest, Pass, RtpPacket};
+
+#[derive(Default)]
+struct Counter { sent: u64 }
+
+impl Interceptor for Counter {
+    fn interest(&self) -> Interest { Interest::WRITE_RTP }
+    fn write_rtp(&mut self, _packet: Pass<'_, RtpPacket>, _cx: &mut Context<'_>) {
+        self.sent += 1;
+    }
+}
+```
+
+An `RtpPacket` holds `now`, `transport`, `rtp` (the `rtp::Packet`) and `meta`; an
+`RtcpCompound` holds `now`, `transport`, `packets` and `meta`. Both are `#[non_exhaustive]`:
+make one with `RtpPacket::new(now, rtp)` / `RtcpCompound::new(now, packets)`, or, inside a
+call, with `cx.alloc_rtp(rtp)` / `cx.alloc_rtcp(packets)`, which reuse the chain's boxes.
+
+### Writing an interceptor
+
+| 0.6 | 0.7 |
+|---|---|
+| `impl sansio::Protocol<TaggedPacket, ..>` and `impl Interceptor` | `impl Interceptor` only |
+| queue in `handle_read`, hand back from `poll_read` (pass through) | nothing: the packet goes on |
+| change the packet before queueing it | change it through the `Pass` (`DerefMut`) |
+| queue nothing (drop) | `packet.discard()` |
+| keep it, queue it later (delay) | `let held = packet.take();` then `cx.emit_write_rtp(held)` later |
+| queue a packet of your own | `cx.emit_write_rtp(cx.alloc_rtp(rtp))` (and `emit_read_*`, the RTCP variants) |
+| `handle_control` returning `Some` / `None` | `control`: change it through the `ControlPass`, or `take` / `discard` it |
+| `poll_control(leg)` | `cx.emit_control(leg, msg)` |
+| `handle_timeout(now) -> Result` | `handle_timeout(now, cx)`; emit what is due |
+| `poll_timeout(&mut self)` | the same |
+| `idle_until_called` returning `false` | `interest()` with `Interest::EXTERNAL`, and `external_input(cx)` |
+
+What an interceptor emits starts at its own place and passes every interceptor between it and
+the wire (write leg) or the application (read leg), as before.
+
+### Order
+
+The chain works from a queue. The packet being visited finishes its walk before anything emitted
+during that visit starts, and emitted items run in the order emitted. Each interceptor sees the
+packets in the order they reached it, as before; what changed is the interleaving across
+interceptors (the 0.6 chain carried every packet of a pass one interceptor further before any
+went on; now one packet goes to the end first). An interceptor that has to hand something on
+ahead of the packet that caused it (the congestion controller's target ahead of the feedback
+packet that moved it) uses `cx.emit_control_ahead` (or `emit_*_ahead` for a packet): that item
+runs first, then the visited packet goes on.
+
+After a timeout the chain runs what the interceptors emitted in the order a 0.6 pass left it:
+the write leg's first, the wire-most interceptor's first, then the read leg's, the
+application-most interceptor's first.
+
+### Driving a chain
+
+`Registry::build` returns `Chain`. Its own methods take and hand out boxed packets:
+
+| 0.6 | 0.7 |
+|---|---|
+| `chain.handle_read(tagged)` | `chain.read_rtp(chain.alloc_rtp(now, rtp))` (or `read_rtcp`) |
+| `chain.handle_write(tagged)` | `chain.write_rtp(..)` / `write_rtcp(..)` |
+| `chain.poll_read()` / `poll_write()` | `chain.poll_read_packet()` / `poll_write_packet()` (`ChainOut`), then `chain.recycle(out)` |
+| `chain.poll_chain_event()` | `chain.poll_event()` |
+
+`handle_control`, `poll_control`, `handle_timeout`, `poll_timeout`, `close` and the stream calls
+are methods of the chain. The 0.6 `TaggedPacket` interface is still there (`sansio::Protocol`, and
+`compat::LegacyInterceptor` with the `compat-0_6` feature): a `TaggedPacket` is boxed into a kept
+box on the way in and unboxed on the way out, at no allocation.
+
+### Keeping a 0.6 interceptor (`compat-0_6`)
+
+With the `compat-0_6` feature (deprecated, removed at 1.0):
+
+| 0.6 | 0.7 |
+|---|---|
+| `impl Interceptor for Mine` (the 0.6 trait) | `impl compat::LegacyInterceptor for Mine` (same methods) |
+| `registry.with(slot, mine)` | `registry.with(slot, compat::Legacy::new(mine))` |
+| driving a built-in interceptor by hand (`pacer.handle_write(..)`) | `let mut pacer = compat::Solo::new(pacer)`, the same calls |
+| `PerRtpSession::new(\|\| built_in())` | `PerRtpSession::new(\|\| compat::Solo::new(built_in()))` for a 0.7 one |
+| `Box<dyn Interceptor>` driven with `TaggedPacket`s | `Box<dyn compat::LegacyInterceptor>` (a `Chain` is one) |
+| the `Interceptor` derive (`#[next]` nesting) | the same, for `LegacyInterceptor`s: name the trait `Interceptor` in scope (`use rtci_interceptor::compat::LegacyInterceptor as Interceptor;`) |
+
+`Legacy` hands the 0.6 interceptor each packet as a `TaggedPacket` and puts the first packet of
+the same kind it hands back in the visited packet's box: what it handed out before that packet
+goes on ahead of it, the rest behind. A control message is handed to `handle_control`, and what
+the interceptor then has ready is taken with the next packet visiting it or once the chain's
+work is done, as the 0.6 chain asked it after handing it everything of a pass. An interceptor
+that is not `idle_until_called` is asked for output whenever the chain is asked and has none.
+
+`Solo` is a chain of one: what the interceptor lets through or makes comes out of its ends, and
+a control message handed in comes out with `poll_control` (`handle_control` returns `None`). It
+dereferences to the interceptor.
+
+### Built-in interceptors
+
+The congestion controller, the FEC wire-image tap, the TWCC sender, the pacer, the NACK
+responder and the terminus (`NoopInterceptor`) are 0.7 interceptors; in `rtci`, so is
+`RemoteBitrateLimitInterceptor`. Each is visited only with what it is interested in: outbound
+RTCP no longer passes the pacer, the NACK responder or the congestion controller, and inbound
+RTP no longer passes the pacer or the TWCC sender. The others are 0.6 interceptors the chain
+runs through the adapter, until they are moved; `Registry::with` takes either
+(`IntoInterceptor`).
+
+### Behaviour
+
+- A chain is walked at once: by the time a call returns, everything it caused waits to be
+  taken. `poll_timeout` reports a packet the read leg made for the write leg as due at once, as
+  before.
+- The FEC send interceptors with a wire tap are asked for their repair packets whenever the
+  chain is asked for output and has none (they read what they protect from the tap below
+  them), so the repair packets for what just left come out in the same round of polls as before.
 

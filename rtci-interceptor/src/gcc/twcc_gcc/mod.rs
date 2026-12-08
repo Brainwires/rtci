@@ -191,9 +191,10 @@ impl GccHandle {
 ///
 /// ```
 /// use rtci_interceptor::{
-///     GccInterceptorBuilder, Interceptor, PassThroughInterceptor, Registry, Slot,
-///     TwccSenderBuilder,
+///     GccInterceptorBuilder, PassThroughInterceptor, Registry, Slot, TwccSenderBuilder,
 /// };
+/// // `with` nests 0.6 interceptors (`compat-0_6`).
+/// use rtci_interceptor::compat::LegacyInterceptor as _;
 ///
 /// let (gcc_builder, gcc_handle) = GccInterceptorBuilder::new();
 /// let gcc = PassThroughInterceptor::new().with(gcc_builder.with_max_bitrate(1_500_000).build());

@@ -38,7 +38,7 @@ default registry replaces the per-transport controller (see `GccInterceptorBuild
 
 ## Sans-I/O
 
-Each interceptor is a `sansio::Protocol`: packets in, packets out, timeouts polled and handled. The crate does no I/O and reads no clock: every call that depends on time takes an `Instant` from the caller.
+Each interceptor is a visitor (`Interceptor`): the chain hands it each packet it is interested in, boxed once, and takes what it emits through its `Context`; timeouts are polled and handled. The crate does no I/O and reads no clock: every call that depends on time takes an `Instant` from the caller. Interceptors written for 0.6 (a `sansio::Protocol` over `TaggedPacket`) run through `compat::Legacy` with the `compat-0_6` feature.
 
 ## Licence
 

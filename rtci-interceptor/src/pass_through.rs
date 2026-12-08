@@ -26,9 +26,10 @@ use std::time::Instant;
 ///
 /// ```
 /// use rtci_interceptor::{
-///     GccInterceptorBuilder, Interceptor, PassThroughInterceptor, Registry, Slot,
-///     TwccSenderBuilder,
+///     GccInterceptorBuilder, PassThroughInterceptor, Registry, Slot, TwccSenderBuilder,
 /// };
+/// // `with` nests 0.6 interceptors (`compat-0_6`).
+/// use rtci_interceptor::compat::LegacyInterceptor as _;
 ///
 /// let (gcc_builder, _gcc_handle) = GccInterceptorBuilder::new();
 /// let chain = Registry::new()

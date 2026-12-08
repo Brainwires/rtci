@@ -81,8 +81,10 @@ impl JitterBufferControl {
 ///
 /// ```
 /// use rtci_interceptor::{
-///     AdaptiveJitterBufferBuilder, Interceptor, PassThroughInterceptor, Registry, Slot,
+///     AdaptiveJitterBufferBuilder, PassThroughInterceptor, Registry, Slot,
 /// };
+/// // `with` nests 0.6 interceptors (`compat-0_6`).
+/// use rtci_interceptor::compat::LegacyInterceptor as _;
 /// use std::time::Duration;
 ///
 /// let jitter = PassThroughInterceptor::new().with(

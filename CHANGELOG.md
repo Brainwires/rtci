@@ -50,9 +50,10 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Breaking changes
 
-`rtci-interceptor` 0.7, phases 1 and 2 of the packet-path redesign (#123): typed packet metadata
-(`PacketMeta`) replaces the attribute list carried with every packet, and control messages
-travel a control lane of their own instead of empty RTCP "carrier" packets. Migration:
+`rtci-interceptor` 0.7, phases 1 to 3 of the packet-path redesign (#123): typed packet metadata
+(`PacketMeta`) replaces the attribute list carried with every packet, control messages travel a
+control lane of their own instead of empty RTCP "carrier" packets, and an interceptor is a
+visitor over packets boxed once, which the chain walks from a work queue. Migration:
 [`docs/migrating-0.7.md`](docs/migrating-0.7.md).
 
 - **interceptor**: `AttributedPacket::attributes` (`Vec<Attribute>`) is replaced by
@@ -117,6 +118,46 @@ travel a control lane of their own instead of empty RTCP "carrier" packets. Migr
 - **rtci**: `RemoteBitrateLimit::into_packet` is `into_control` (a `Control::Custom` message).
   The peer connection writes its settings with `handle_control` and reads what the chain tells
   it with `poll_chain_event`.
+- **interceptor**: `Interceptor` is a new trait (phase 3): a visitor the chain calls with each
+  packet and control message it is interested in, every method with a default. `interest()`
+  (`Interest`: RTP, RTCP and control messages per leg, and `EXTERNAL` for input from outside the
+  chain) is asked once; `read_rtp` / `write_rtp` / `read_rtcp` / `write_rtcp` take a
+  `Pass<'_, RtpPacket>` or `Pass<'_, RtcpCompound>` (read or change the packet through it, or
+  `take` / `discard` it; doing nothing lets it go on); `control(leg, ControlPass, cx)` replaces
+  `handle_control`; `handle_timeout(now, cx)`, `poll_timeout`, `external_input(cx)`, the stream
+  calls and `close(cx)`. What an interceptor makes it hands to the `Context` (`alloc_rtp` /
+  `alloc_rtcp`, `emit_read_rtp`, `emit_write_rtp`, the RTCP variants, `emit_control`, `event`, and
+  `*_ahead` variants), not to `poll_*` queues. It no longer extends `sansio::Protocol`, and
+  `with`, `poll_control`, `poll_chain_event`, `idle_until_called`, `read_quiescent` and
+  `write_quiescent` are gone from it.
+- **interceptor**: the 0.6 trait is `compat::LegacyInterceptor`, behind the new feature
+  `compat-0_6` (deprecated, removed at 1.0). `compat::Legacy::new(it)` (deprecated) puts a 0.6
+  interceptor in a 0.7 chain; `compat::Solo::new(it)` drives one 0.7 interceptor through the 0.6
+  interface (a test that drives one by hand, a 0.7 interceptor inside a `PerRtpSession`).
+  `PerRtpSession<T>` and the `Interceptor` derive are for `LegacyInterceptor`s.
+- **interceptor**: `Registry::build` returns `Chain` (it returned `impl Interceptor`). A chain is
+  walked depth-first from a FIFO work queue: a packet finishes its walk before what was emitted
+  while visiting it starts, and emitted items run in emission order (each interceptor still sees
+  the packets in the order they reached it; the interleaving across interceptors changes).
+  `Chain` takes packets boxed once (`read_rtp`, `write_rtp`, `read_rtcp`, `write_rtcp`,
+  `alloc_rtp` / `alloc_rtcp` from the boxes it keeps), hands them out as `ChainOut`
+  (`poll_read_packet`, `poll_write_packet`, `recycle` to give a box back) and events from
+  `poll_event`; `handle_control`, `poll_control`, `handle_timeout`, `poll_timeout`, `close` and
+  the stream calls are methods of its own. It keeps the 0.6 `TaggedPacket` interface
+  (`sansio::Protocol` and `compat::LegacyInterceptor`), boxing into kept boxes. `Registry::with`
+  takes an `IntoInterceptor`: a 0.7 interceptor, or a built-in one not moved yet.
+- **interceptor**: the congestion controller, the FEC wire-image tap, the TWCC sender, the pacer,
+  the NACK responder and the chain's terminus (`NoopInterceptor`) are 0.7 interceptors; they no
+  longer implement `sansio::Protocol` (drive one by hand through `compat::Solo`). Each is visited
+  only with what it is interested in: outbound RTCP no longer passes the pacer, the NACK responder
+  or the congestion controller, inbound RTP no longer passes the pacer or the TWCC sender. The
+  other built-in interceptors are still 0.6 interceptors, run through the adapter.
+- **interceptor**: the FEC send interceptors with a wire tap are no longer `idle_until_called`:
+  what they protect arrives from the tap, and the chain asks them for their repair packets
+  whenever it is asked for output and has none.
+- **rtci**: `RemoteBitrateLimitInterceptor` is a 0.7 interceptor (control messages only). The
+  peer connection holds its chain as a `Box<dyn compat::LegacyInterceptor>`; `rtci` enables
+  `compat-0_6`.
 
 ### Added
 
@@ -134,6 +175,14 @@ travel a control lane of their own instead of empty RTCP "carrier" packets. Migr
 
 ### Performance
 
+- **One box per packet, visited in place** (#123, 0.7 phase 3). The chain boxes a packet once
+  (in a box it keeps for the next) and visits the interceptors interested in it with a borrow,
+  where every interceptor took the packet into a queue and the chain moved it along a belt; the
+  six interceptors moved to the 0.7 interface are visited only with what they act on. Counted,
+  not measured: no allocation per packet for the box once the chain has one to reuse. The
+  interceptors still on the 0.6 interface cost a conversion each way, and the peer
+  connection's per-transport ones run in `PerRtpSession` through `Solo` until phase 4.
+  Performance: visitor-chain
 - **Fewer allocations per packet: typed packet metadata** (#123, 0.7 phase 1). The session tag
   every packet carries through a per-session wrapper was an `Arc` in a `Vec` (one or two
   allocations per packet, each end), and every clone of an annotated packet (the FEC wire-image
