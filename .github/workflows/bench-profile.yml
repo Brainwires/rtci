@@ -6,7 +6,8 @@ name: bench-profile
 # engine's crates, tokio, the channels, the allocator and the kernel
 # (benchmarks/compare/profile.sh, profile_summary.py). Then, on the same runner, the engine's
 # own per-packet benchmarks without driver (benches/peer_connection.rs, `RTCI/...`) and the
-# harness's quick figures for rtci, so that driver and engine can be told apart.
+# harness's quick figures for rtci, so that driver and engine can be told apart. With
+# `media_heap`, the media scenario under heaptrack: allocation sites per packet (issue #123).
 # Started by hand only.
 #
 # The ref it is started on is the tree profiled. Profiled runs are slower than unprofiled
@@ -42,6 +43,11 @@ on:
         type: boolean
       heap:
         description: What idle connections hold on the heap, by allocation site (heaptrack, idle 100 pairs)
+        required: false
+        default: true
+        type: boolean
+      media_heap:
+        description: Allocation sites per media packet (heaptrack, media 1 x 1000 pps x 1200 B)
         required: false
         default: true
         type: boolean
@@ -144,6 +150,16 @@ jobs:
             echo '```'
             echo '</details>'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Allocations per media packet (heaptrack)
+        if: inputs.media_heap
+        # The 0.7 packet-path work (issue #123): where each media packet's allocations are
+        # made, by call count. A diagnostic, like the idle heap step.
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y -q heaptrack
+          benchmarks/compare/profile.sh --heap --scenarios media --seconds 5 \
+            --out "$PWD/bench-profile/media-heap"
+          cat bench-profile/media-heap/heap-summary.md >> "$GITHUB_STEP_SUMMARY"
       - name: Quick figures (unprofiled)
         if: inputs.figures
         run: |

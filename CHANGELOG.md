@@ -49,6 +49,14 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Added
 
+- Measurement for the 0.7 packet-path redesign (#123, phase 0): `tests/alloc_budget.rs` counts
+  the allocations per media packet (1200 bytes, the default interceptors) and per 1 KiB data
+  channel message at each end of two peer connections driven in memory, and holds each to a
+  budget that each later phase lowers; `rtci-interceptor/tests/packet_sizes.rs` holds the sizes
+  of `TaggedPacket` (224 bytes), `AttributedPacket` (136), `Packet` (112), `rtp::Header` (80)
+  and `TransportContext` (68) to their limits at compile time; `benchmarks/compare/profile.sh
+  --heap` and the `bench-profile` workflow's `media_heap` input list where each media packet's
+  allocations are made (heaptrack, calls per packet sent).
 - `Interceptor::read_quiescent` and `Interceptor::write_quiescent` (`rtci-interceptor`):
   provided methods, `false` by default, by which an interceptor (the chain, from the idle state
   it keeps) says that a poll now would find nothing; the peer connection leaves such a poll out.

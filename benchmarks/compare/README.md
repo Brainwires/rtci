@@ -134,7 +134,11 @@ for rtci unprofiled and the engine's own benchmarks without the driver
 engine benchmark next to the harness's figure for the same unit says how much of the cost is
 the driver's (tasks, channels, sockets) and how much the engine's. With its `heap` input (on by
 default) it also runs `idle --conns 100` under heaptrack and lists the allocation sites of the
-peak heap (`idle-heap.txt`, `idle-heap.svg`): what an idle connection holds, by owner.
+peak heap (`idle-heap.txt`, `idle-heap.svg`): what an idle connection holds, by owner. With
+its `media_heap` input (on by default) it runs `media` under heaptrack (`profile.sh --heap`)
+and lists the allocation sites by number of calls, each with its calls per packet sent
+(`media-heap/media-heap.md`, `media-heap-allocations.svg`): where each media packet's
+allocations are made (the 0.7 packet-path work, issue #123).
 
 ```console
 $ benchmarks/compare/run.sh build rtci     # RUSTFLAGS="-C force-frame-pointers=yes" for --call-graph fp
