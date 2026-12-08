@@ -102,6 +102,9 @@ package is named).
 - ✅ [Stream Driver Loopback](stream-driver-loopback): Two peer connections over loopback TCP through the driver, with a
   data channel: the smallest complete program that runs the engine's stream half
   (`cargo run --example stream-driver-loopback`).
+- ✅ [SFU](sfu): A layer-switching selective forwarding unit: WHIP ingest, WHEP playback, every peer connection on one
+  UDP port (`sockets::UfragMux`), simulcast layers chosen per subscriber from its estimate or by hand, sequence
+  numbers, timestamps and VP8 PictureIDs rewritten into one stream (`cargo run -p rtci-sfu-example`; docs/sfu.md).
 - ✅ [STUN Server](stun-server): A STUN Binding server on UDP and TCP (IPv4 and IPv6) with a per-source rate limit,
   built on `rtci_stun::server` (`cargo run --example stun-server`): the `stun:` server for your clients' `iceServers`.
 - ✅ [Custom Runtime](custom-runtime): Bring your own async runtime: the driver built without tokio or smol, on a
@@ -119,8 +122,8 @@ package is named).
   messages) have no port yet.
 - ICE Single Port: the engine creates no sockets, so port multiplexing is the driver's; `rtci-stream-driver` ships it
   (`sockets::UfragMux`, one UDP port for every peer connection, demultiplexed by ICE ufrag; the root README's
-  "Streams").
+  "Streams"), and the SFU example above serves every session on one port with it.
 - ICE Proxy: the engine creates no network connections; a driver that dials through a proxy would do it in its
   `Runtime`, as `custom-runtime` shows for the runtime itself.
-- Data Channels WHIP/WHEP and WHIP/WHEP: a WHIP/WHEP implementation is an application of the engine, not an example of
-  it.
+- Data Channels WHIP/WHEP: not ported. WHIP and WHEP themselves are in `rtci-whip` (framework-free, with an axum
+  ingest server and a hyper player as its examples) and the SFU example.

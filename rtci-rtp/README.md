@@ -8,7 +8,7 @@ structures and the SFrame payload format.
 
 - RFC 3550, RTP; RFC 3551, the audio/video profile; RFC 8285, header extensions
 - Payload formats: RFC 6184 (H.264), RFC 7798 (H.265), RFC 7741 (VP8), RFC 9628 (VP9), the AV1 RTP specification, RFC 7587 (Opus), RFC 4733 (DTMF), RFC 2198 (RED), RFC 3389 (comfort noise)
-- Header extensions: RFC 6464 and RFC 6465 (audio levels), RFC 7941 (SDES items), abs-send-time, abs-capture-time, transport-wide sequence numbers, the AV1 dependency descriptor
+- Header extensions: RFC 6464 and RFC 6465 (audio levels), RFC 7941 (SDES items), abs-send-time, abs-capture-time, transport-wide sequence numbers, the AV1 dependency descriptor, video-layers-allocation00 (libwebrtc)
 - draft-ietf-avtcore-rtp-sframe, the SFrame payload format; W3C WebRTC SVC scalability modes
 
 Clause-by-clause status, with the test that proves each clause: [rfc3550](../docs/conformance/audit/rfc3550.md), [rfc8285](../docs/conformance/audit/rfc8285.md), [rfc6184](../docs/conformance/audit/rfc6184.md), [rfc7798](../docs/conformance/audit/rfc7798.md), [rfc7741](../docs/conformance/audit/rfc7741.md), [rfc9628](../docs/conformance/audit/rfc9628.md), [av1-rtp](../docs/conformance/audit/av1-rtp.md), [rfc7587](../docs/conformance/audit/rfc7587.md), [rfc4733](../docs/conformance/audit/rfc4733.md).

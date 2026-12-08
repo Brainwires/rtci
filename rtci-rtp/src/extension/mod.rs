@@ -37,6 +37,9 @@ pub mod sdes_extension;
 pub mod transmission_offset_extension;
 /// The transport-wide sequence number that TWCC feedback refers to.
 pub mod transport_cc_extension;
+/// The target bitrate, resolution and frame rate of every simulcast stream and SVC layer a
+/// sender sends, for a forwarding middlebox (libwebrtc's video-layers-allocation00).
+pub mod video_layers_allocation_extension;
 /// Camera direction and rotation (CVO), so a receiver can display video upright.
 pub mod video_orientation_extension;
 
@@ -61,6 +64,9 @@ pub const PLAYOUT_DELAY_URI: &str = "http://www.webrtc.org/experiments/rtp-hdrex
 /// The URI of the transport-wide sequence number extension.
 pub const TRANSPORT_CC_URI: &str =
     "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
+/// The URI of the video layers allocation extension (a libwebrtc experiment).
+pub const VIDEO_LAYERS_ALLOCATION_URI: &str =
+    video_layers_allocation_extension::VIDEO_LAYERS_ALLOCATION_URI;
 /// The URI of the video orientation extension (3GPP TS 26.114).
 pub const VIDEO_ORIENTATION_URI: &str = "urn:3gpp:video-orientation";
 /// The URI of the MID extension (RFC 8843).

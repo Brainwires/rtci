@@ -19,7 +19,9 @@ members = [
     "rtci-turn",
     "rtci-video",
     "rtci-video/interop",
+    "rtci-whip",
     "examples/custom-runtime",
+    "examples/sfu",
 ]
 resolver = "2"
 

@@ -121,6 +121,32 @@ merged"; the first definition of a label is the one that counts. -->
   build has no codec and no C of its own; every codec is an opt-in feature, documented in its
   README's feature table, and docs.rs documents all of them (each system-library backend loads
   its library at run time, so none is needed to build).
+- SFU building blocks (roadmap #107, `docs/sfu.md`):
+  - `rtci-whip`: WHIP (RFC 9725) and WHEP (draft-ietf-wish-whep-05) for any HTTP stack, as pure
+    functions over `http::Request` / `http::Response`. `server::Endpoint` reads requests and
+    answers what it can alone (CORS `OPTIONS` with `Accept-Post`, WHEP `HEAD` discovery with the
+    `urn:ietf:params:whep` profile link, `GET`, 404 / 405 / 415 / 400, a bearer token hook with
+    401 and `WWW-Authenticate: Bearer`) and builds the protocol's responses (`201 Created` with
+    `Location`, `ETag` and ICE server and extension `Link`s; `204` for trickle ICE; `200` with the
+    new fragment and `ETag` for an ICE restart; `428` / `412` for `If-Match`; `422` with problem
+    details; the WHEP `406` counter-offer and `409` with `Retry-After`; `307`; `503`).
+    `client::Client` / `client::Session` build the POST, PATCH (`If-Match` the ETag, or `"*"` for a
+    restart) and DELETE and read the responses (redirects, counter-offers, retries, the ETag kept
+    current). `sdpfrag::SdpFrag` parses and writes `application/trickle-ice-sdpfrag` (RFC 8840
+    section 9). Examples: an axum WHIP ingest server and a hyper WHEP player on rtci. Not on the
+    release list yet (`publish = false`).
+  - `rtci-rtp`: the video layers allocation header extension (libwebrtc's
+    `video-layers-allocation00`, `VideoLayersAllocation`, `VIDEO_LAYERS_ALLOCATION_URI`): parse and
+    write as libwebrtc does, negotiated by its URI; every case of libwebrtc's unittest (vector set
+    `libwebrtc-vla`); the header extension fuzz target round-trips it.
+  - `examples/sfu` (`rtci-sfu-example`): a layer-switching SFU. One publisher over WHIP, subscribers
+    over WHEP, every peer connection on one UDP port (`UfragMux`), a sans-I/O core driven on an
+    `rtci-stream-driver` runtime. Each subscriber's simulcast layer comes from its GCC estimate
+    (with headroom and a hold before going up) or a knob (`POST /layer/<session>?rid=`); switches
+    happen at a key frame of the new layer, asked of the publisher by PLI; sequence numbers,
+    timestamps and VP8 PictureIDs are rewritten into one stream; SVC streams go through the
+    dependency descriptor's `DecodeTargetSelector`. Virtual-time tests on `MockRuntime` (feature
+    `virtual-time`, a CI step of its own).
 
 ### Fixed
 
