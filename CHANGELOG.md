@@ -173,6 +173,12 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Performance
 
+- **`poll_write` runs the write pipeline once per drain** (#121). Every call ran the whole
+  write pipeline (endpoint, interceptor chain, SRTP, data channels, SCTP, DTLS, ICE, demuxer)
+  before handing out the next queued datagram, so a caller draining N datagrams ran it N + 1
+  times, N of them for nothing new. It now runs when the queue is empty: twice per drain. What
+  leaves, and its order, are unchanged.
+  Performance: pc-poll-write-one-pass
 - **SCTP packets go to DTLS without a copy** (#115). The SCTP handler copied every packet an
   association sent (DATA, SACK, control and the endpoint's own answers) into a new `BytesMut`
   before DTLS, which reads it as a slice and builds its record from it anyway; it now hands the
