@@ -891,6 +891,9 @@ that ported code trips over first:
   check, `UfragMux`, `accept_by_ufrag`, `RTCPeerConnection::ice_username_fragment`); 1:1 NAT addresses
   (`with_nat_1to1_ips`) apply to every host candidate, the engine's TCP ones included
 - **Simulcast** - RID-based simulcast, sending and receiving
+- **SFU building blocks** - WHIP (RFC 9725) and WHEP for any HTTP stack (`rtci-whip`), the video layers allocation
+  extension, and `examples/sfu`: a layer-switching SFU with every peer connection on one UDP port
+  ([docs/sfu.md](docs/sfu.md))
 - **SVC signalling in `rtci-rtp`** - the W3C scalability modes and their layer structures, VP8 / VP9 layer descriptors, the AV1 Dependency Descriptor, and forwarder-side layer selectors (`scalabilityMode` on an encoding, `RTCRtpSender::set_configured_scalability_mode`)
 - **RTX & FEC** - RFC 4588 retransmission; FlexFEC through opt-in interceptors, both as browsers send it
   (draft-ietf-payload-flexible-fec-scheme-03, `video/flexfec-03`) and as published (RFC 8627, `video/flexfec`: masks,
@@ -1049,7 +1052,8 @@ The engine is the root crate, `rtci`; each protocol is a crate of its own, usabl
 
 These are the crates published to crates.io ([docs/releasing.md](docs/releasing.md) has the order). Not published:
 `rtci-signal`, the examples' signalling helper; `rtci-video`, the video pipeline (in development, not
-published); the fuzz crates, the benchmark and the test environment's peers.
+published); [`rtci-whip`](rtci-whip/README.md), WHIP and WHEP over `http` types (not on the release list yet);
+`rtci-sfu-example` ([docs/sfu.md](docs/sfu.md)); the fuzz crates, the benchmark and the test environment's peers.
 
 ## Common Use Cases
 
@@ -1222,6 +1226,8 @@ Which sections of each are implemented, and which are not, is in [docs/conforman
 - [Streams](docs/streams.md) - What the engine runs over its stream interface (ICE-TCP, TURN and STUN over TCP and
   TLS, name resolution) and the reference driver's socket choices for servers
 - [TURN re-allocation](docs/turn-reallocation.md) - Releasing a TURN allocation and allocating again from the same socket
+- [Building an SFU](docs/sfu.md) - One UDP port for every connection, layer switching rules, WHIP and WHEP, and the
+  SFU example
 - [STUN server](examples/stun-server/README.md) - Running the STUN server example, and what it answers
 - [Examples](examples/) - Working code examples
 - [Sans-I/O Pattern](https://sans-io.readthedocs.io/) - The sans-I/O design
