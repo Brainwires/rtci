@@ -2705,24 +2705,36 @@ impl<'a> InterceptorHandler<'a> {
                     .unwrap_or(true)
             });
         let receptive = self.rtp_transceivers[id].receptive();
-        // W3C webrtc 5.3: the larger target of the receivers synchronized with this one.
-        let jitter_buffer_target =
-            crate::rtp_transceiver::rtp_receiver::synchronized_jitter_buffer_target(
-                self.rtp_transceivers,
-                id,
-            );
+        let Some((ssrc_changed, csrc_changed)) = self.rtp_transceivers[id]
+            .receiver_mut()
+            .as_mut()
+            .map(|receiver| {
+                receiver.record_sources(
+                    now,
+                    wall_clock,
+                    header,
+                    audio_level,
+                    csrc_levels.as_ref().map(|ext| ext.levels.as_slice()),
+                    vad,
+                    capture,
+                    clock_rate,
+                    dependency_descriptor.as_deref(),
+                )
+            })
+        else {
+            return;
+        };
+        // W3C webrtc 5.3: the larger target of the receivers synchronized with this one,
+        // looked up only for a new stream (it is not touched by recording the sources).
+        let jitter_buffer_target = ssrc_changed
+            .then(|| {
+                crate::rtp_transceiver::rtp_receiver::synchronized_jitter_buffer_target(
+                    self.rtp_transceivers,
+                    id,
+                )
+            })
+            .flatten();
         if let Some(receiver) = self.rtp_transceivers[id].receiver_mut() {
-            let (ssrc_changed, csrc_changed) = receiver.record_sources(
-                now,
-                wall_clock,
-                header,
-                audio_level,
-                csrc_levels.as_ref().map(|ext| ext.levels.as_slice()),
-                vad,
-                capture,
-                clock_rate,
-                dependency_descriptor.as_deref(),
-            );
             // W3C webrtc 5.3 jitterBufferTarget: a stream the receiver did not have when the
             // target was set is given it now (`RTCRtpReceiver::set_jitter_buffer_target`).
             if ssrc_changed && let Some(target) = jitter_buffer_target {

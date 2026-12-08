@@ -897,10 +897,10 @@ pub(crate) fn synchronized_receivers(
     transceivers: &[crate::rtp_transceiver::internal::RTCRtpTransceiverInternal],
     index: usize,
 ) -> Vec<usize> {
-    let streams: Vec<_> = transceivers[index]
+    let streams = transceivers[index]
         .receiver()
         .as_ref()
-        .map(|receiver| receiver.remote_streams().to_vec())
+        .map(|receiver| receiver.remote_streams())
         .unwrap_or_default();
     (0..transceivers.len())
         .filter(|&other| {
