@@ -126,7 +126,11 @@ impl FrameCodec {
     /// to [`EncodedFrame::timestamp`] from one frame to the next (3000 for a 30 fps video
     /// frame, 960 for a 20 ms Opus frame).
     pub fn ticks(self, duration: Duration) -> u32 {
-        let ticks = duration.as_nanos() * u128::from(self.clock_rate()) / 1_000_000_000;
+        // Rounded to the nearest tick, not truncated: a frame interval such as 1 s / 30 is
+        // 33_333_333 ns, which truncation turns into 2999 ticks at 90 kHz, one tick short on
+        // every frame. The cast keeps the low 32 bits: RTP timestamps wrap modulo 2^32.
+        let ticks =
+            (duration.as_nanos() * u128::from(self.clock_rate()) + 500_000_000) / 1_000_000_000;
         ticks as u32
     }
 }
