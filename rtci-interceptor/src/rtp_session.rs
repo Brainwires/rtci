@@ -225,18 +225,22 @@ impl<T: Interceptor> PerRtpSession<T> {
     /// The instance of `session`, made (and given the control messages it missed) when it
     /// has none yet.
     fn ensure(&mut self, session: usize) -> &mut T {
-        if !self.instances.contains_key(&session) {
-            let mut instance = (self.factory)(session);
-            for control in &self.controls {
+        // One search of the map, the usual case being an instance that is there.
+        let Self {
+            instances,
+            factory,
+            controls,
+            ..
+        } = self;
+        instances.entry(session).or_insert_with(|| {
+            let mut instance = factory(session);
+            for control in controls.iter() {
                 let mut copy = duplicate(control);
                 copy.message.add(Attribute::Custom(Arc::new(BroadcastCopy)));
                 let _ = instance.handle_write(copy);
             }
-            self.instances.insert(session, instance);
-        }
-        self.instances
-            .get_mut(&session)
-            .expect("the instance was just made")
+            instance
+        })
     }
 
     fn session_of_info(&self, info: &StreamInfo) -> usize {

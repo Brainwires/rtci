@@ -61,12 +61,16 @@ impl RTCStatsAccumulator {
                         .items
                         .iter()
                         .find(|item| item.sdes_type == SdesType::SdesCname)
-                        .map(|item| String::from_utf8_lossy(&item.text).into_owned());
+                        .map(|item| String::from_utf8_lossy(&item.text));
+                    // The same CNAME again (every compound packet carries it) is not copied.
                     if let Some(cname) = cname
+                        && self.remote_cname_of.get(&chunk.source).map(String::as_str)
+                            != Some(cname.as_ref())
                         && (self.remote_cname_of.len() < 1024
                             || self.remote_cname_of.contains_key(&chunk.source))
                     {
-                        self.remote_cname_of.insert(chunk.source, cname);
+                        self.remote_cname_of
+                            .insert(chunk.source, cname.into_owned());
                     }
                 }
             }
