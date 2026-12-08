@@ -150,6 +150,11 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Fixed
 
+- The comparison harness's allocation figures (#121): the "allocations per message / packet"
+  cells were empty for the four Rust stacks. Every driver stops counting right after the
+  window's second snapshot and before the metrics are computed, and the metrics asked the
+  allocator whether it was counting at that point; each snapshot now records whether it was
+  taken while counting (`benchmarks/compare/common`, `Snapshot::counting`).
 - SCTP path changes (#118): the SCTP handler's per-packet path-change check compared 5-tuples
   that are always the ICE handler's placeholder (DTLS is bound to the ICE transport, not to an
   address), so it never fired; it is gone. The association now learns of a path change from the
