@@ -137,6 +137,47 @@ fn rtcp_sender_ssrc(packet: &dyn rtcp::Packet) -> Option<u32> {
         })
 }
 
+/// Queues `packet`. An empty queue's first place is made alone: a queue grows from nothing to
+/// four places (about 900 bytes of packets), and most of these hold one packet at a time, so
+/// a queue that only ever saw control messages keeps one place instead of four.
+fn enqueue(queue: &mut VecDeque<TaggedPacket>, packet: TaggedPacket) {
+    if queue.capacity() == 0 {
+        queue.reserve_exact(1);
+    }
+    queue.push_back(packet);
+}
+
+/// A broadcast control message kept for a session that starts later. A control message is an
+/// empty RTCP packet: what is kept is what makes it one message rather than another, not the
+/// place of a whole packet (about 220 bytes, the room an RTP packet needs).
+struct KeptControl {
+    now: Instant,
+    transport: TransportContext,
+    attributes: Vec<Attribute>,
+}
+
+impl KeptControl {
+    /// `msg` kept, if it is a control message (an empty RTCP packet).
+    fn of(msg: &TaggedPacket) -> Option<Self> {
+        matches!(&msg.message.packet, Packet::Rtcp(packets) if packets.is_empty()).then(|| Self {
+            now: msg.now,
+            transport: msg.transport,
+            attributes: msg.message.attributes.clone(),
+        })
+    }
+
+    /// The control message again, as it was handed to the wrapper.
+    fn message(&self) -> TaggedPacket {
+        let mut message = AttributedPacket::new(Packet::Rtcp(vec![]));
+        message.attributes = self.attributes.clone();
+        TaggedPacket {
+            now: self.now,
+            transport: self.transport,
+            message,
+        }
+    }
+}
+
 fn duplicate(msg: &TaggedPacket) -> TaggedPacket {
     TaggedPacket {
         now: msg.now,
@@ -150,14 +191,17 @@ type Factory<T> = Box<dyn FnMut(usize) -> T + Send + Sync>;
 /// An interceptor instance per RTP session; see the `rtp_session` module's source documentation.
 pub struct PerRtpSession<T: Interceptor> {
     factory: Factory<T>,
-    instances: BTreeMap<usize, T>,
+    /// Each instance behind a pointer: a B-tree node holds room for eleven values whatever
+    /// the count, and an instance is up to a few KB (the congestion controller's about 2.7 KB),
+    /// so the one-session map of a bundled connection would otherwise be eleven times that.
+    instances: BTreeMap<usize, Box<T>>,
     /// The session of each SSRC, from assignments and tagged reads.
     sessions: BTreeMap<u32, usize>,
     /// The streams bound, by media SSRC and direction (`true`: local), with the session
     /// each is bound in.
     streams: BTreeMap<(bool, u32), (StreamInfo, usize)>,
     /// Broadcast control messages, for a session that starts later.
-    controls: VecDeque<TaggedPacket>,
+    controls: VecDeque<KeptControl>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
     /// The tag of each session an instance handed something on in ([`RtpSession`]).
@@ -186,7 +230,7 @@ impl<T: Interceptor> PerRtpSession<T> {
     ) -> Self {
         Self {
             factory: Box::new(factory),
-            instances: BTreeMap::from([(0, first)]),
+            instances: BTreeMap::from([(0, Box::new(first))]),
             sessions: BTreeMap::new(),
             streams: BTreeMap::new(),
             controls: VecDeque::new(),
@@ -203,7 +247,7 @@ impl<T: Interceptor> PerRtpSession<T> {
 
     /// The instance of `session`, if it has one.
     pub fn instance(&self, session: usize) -> Option<&T> {
-        self.instances.get(&session)
+        self.instances.get(&session).map(|instance| &**instance)
     }
 
     /// The first session's instance (the only one while every section is bundled).
@@ -228,11 +272,11 @@ impl<T: Interceptor> PerRtpSession<T> {
         if !self.instances.contains_key(&session) {
             let mut instance = (self.factory)(session);
             for control in &self.controls {
-                let mut copy = duplicate(control);
+                let mut copy = control.message();
                 copy.message.add(Attribute::Custom(Arc::new(BroadcastCopy)));
                 let _ = instance.handle_write(copy);
             }
-            self.instances.insert(session, instance);
+            self.instances.insert(session, Box::new(instance));
         }
         self.instances
             .get_mut(&session)
@@ -407,7 +451,7 @@ impl<T: Interceptor> PerRtpSession<T> {
                         .clone(),
                 );
             }
-            queue.push_back(packet);
+            enqueue(queue, packet);
             return;
         };
         // What an instance attached to a broadcast copy (an estimate riding on a carrier
@@ -421,11 +465,14 @@ impl<T: Interceptor> PerRtpSession<T> {
                 carrier.add(attribute);
             }
             carrier.add(RtpSession(session).attribute());
-            queue.push_back(TaggedPacket {
-                now: packet.now,
-                transport: packet.transport,
-                message: carrier,
-            });
+            enqueue(
+                queue,
+                TaggedPacket {
+                    now: packet.now,
+                    transport: packet.transport,
+                    message: carrier,
+                },
+            );
         }
         // A copy given to another session leaves no more; the first session's leaves as it
         // came, its mark (now the last attribute, the first of either mark) taken off.
@@ -433,7 +480,7 @@ impl<T: Interceptor> PerRtpSession<T> {
             return;
         }
         packet.message.attributes.truncate(mark);
-        queue.push_back(packet);
+        enqueue(queue, packet);
     }
 
     fn drain_instance(&mut self, session: usize, instance: &mut T) {
@@ -479,9 +526,9 @@ impl<T: Interceptor> PerRtpSession<T> {
             self.reassign(assignment.session, &assignment.ssrcs);
             // Every wrapper on the way takes note: it goes on as it came.
             if write {
-                self.write_queue.push_back(msg);
+                enqueue(&mut self.write_queue, msg);
             } else {
-                self.read_queue.push_back(msg);
+                enqueue(&mut self.read_queue, msg);
             }
             return Ok(());
         }
@@ -522,11 +569,11 @@ impl<T: Interceptor> PerRtpSession<T> {
                 handle(self.ensure(session), msg)?;
             }
             None => {
-                if write {
+                if write && let Some(control) = KeptControl::of(&msg) {
                     if self.controls.len() == MAX_REPLAYED_CONTROLS {
                         self.controls.pop_front();
                     }
-                    self.controls.push_back(duplicate(&msg));
+                    self.controls.push_back(control);
                 }
                 let home = self.home();
                 for (session, instance) in self.instances.iter_mut() {
@@ -1123,5 +1170,56 @@ mod tests {
         estimates.sort_by(|a, b| a.partial_cmp(b).unwrap());
         // Instance 1 serves session 0, instance 2 session 1.
         assert_eq!(estimates, vec![(Some(0), 1.0), (Some(1), 2.0)]);
+    }
+
+    /// A B-tree node holds room for eleven values however few there are: the instances are
+    /// held behind a pointer, so the one-session map of a bundled connection is a small node
+    /// and not eleven instances wide (30 KB for the congestion controller's).
+    #[test]
+    fn the_instances_are_held_behind_a_pointer() {
+        let log = Log::default();
+        let wrapper = recorders(&log);
+        let held = wrapper.instances.values().next().unwrap();
+        assert_eq!(
+            std::mem::size_of_val(held),
+            std::mem::size_of::<usize>(),
+            "an instance in the map is a pointer"
+        );
+    }
+
+    /// A control message kept for a later session is kept without the room of a whole packet,
+    /// and the wrapper's queues, which hand on one packet at a time here, keep one place.
+    #[test]
+    fn a_kept_control_is_small_and_the_queues_keep_one_place() {
+        assert!(
+            std::mem::size_of::<KeptControl>() <= 128,
+            "a kept control is {} bytes (a packet is {})",
+            std::mem::size_of::<KeptControl>(),
+            std::mem::size_of::<TaggedPacket>()
+        );
+        let log = Log::default();
+        let mut wrapper = recorders(&log);
+        let now = Instant::now();
+        assert_eq!(wrapper.write_queue.capacity(), 0, "nothing queued yet");
+        for _ in 0..3 {
+            wrapper
+                .handle_write(RtcpSessionControl::Start.into_packet(now))
+                .unwrap();
+            while wrapper.poll_write().is_some() {}
+        }
+        assert_eq!(
+            wrapper.controls.len(),
+            3,
+            "each control is kept for a later session"
+        );
+        assert_eq!(
+            wrapper.write_queue.capacity(),
+            1,
+            "one control at a time: one place"
+        );
+        // The kept controls replay as they came.
+        let replayed = wrapper.controls[0].message();
+        assert!(replayed.message.custom::<RtcpSessionControl>().is_some());
+        assert!(matches!(&replayed.message.packet, Packet::Rtcp(packets) if packets.is_empty()));
     }
 }

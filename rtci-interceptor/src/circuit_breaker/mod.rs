@@ -792,7 +792,9 @@ fn is_newer(a: u16, b: u16) -> bool {
 /// history, so a packet it drops is never numbered or recorded as sent.
 pub struct CircuitBreakerInterceptor {
     config: Config,
-    flows: BTreeMap<u32, Flow>,
+    /// Each behind a pointer: a B-tree node holds room for eleven flows (about 640 bytes
+    /// each) however few there are.
+    flows: BTreeMap<u32, Box<Flow>>,
     /// The DSCP of each stream sent, as the peer connection says (`FlowCodepoints`): grouped
     /// flows form one group per codepoint (RFC 8083 section 8). A stream not named is 0.
     codepoints: BTreeMap<u32, u8>,
@@ -935,7 +937,7 @@ impl CircuitBreakerInterceptor {
         // that tripped the breaker. What it keeps is how often it tripped, which the next
         // hold is measured by.
         let (trips, last_hold) = (flow.trips, flow.last_hold);
-        *flow = Flow::new();
+        **flow = Flow::new();
         flow.trips = trips;
         flow.last_hold = last_hold;
         flow.restarted_at = Some(now);
@@ -1630,7 +1632,9 @@ impl Interceptor for CircuitBreakerInterceptor {
     /// The media SSRC and its repair flows are each a flow on the transport.
     fn bind_local_stream(&mut self, info: &StreamInfo) {
         for ssrc in flow_ssrcs(info) {
-            self.flows.entry(ssrc).or_insert_with(Flow::new);
+            self.flows
+                .entry(ssrc)
+                .or_insert_with(|| Box::new(Flow::new()));
             self.publish(ssrc);
         }
     }
@@ -1696,6 +1700,18 @@ mod frame_interval_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A B-tree node holds room for eleven values however few there are: the flows are held
+    /// behind a pointer, so a connection's few flows take a small node (it was about 7 KB with
+    /// the flows inline).
+    #[test]
+    fn the_flows_are_held_behind_a_pointer() {
+        fn value_size<K, V>(_: &BTreeMap<K, V>) -> usize {
+            std::mem::size_of::<V>()
+        }
+        let (breaker, _handle) = CircuitBreakerBuilder::new().build();
+        assert_eq!(value_size(&breaker.flows), std::mem::size_of::<usize>());
+    }
 
     fn secs(seconds: f64) -> Duration {
         Duration::from_secs_f64(seconds)

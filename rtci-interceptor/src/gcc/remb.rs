@@ -270,7 +270,9 @@ pub struct RembGeneratorInterceptor {
     interval: Duration,
     sender_ssrc: u32,
     streams: BTreeMap<u32, RembStream>,
-    estimates: BTreeMap<EstimateKey, Estimate>,
+    /// Each behind a pointer: a B-tree node holds room for eleven estimates (about 1.5 KB
+    /// each) however few streams there are.
+    estimates: BTreeMap<EstimateKey, Box<Estimate>>,
     /// The first arrival: what arrival times are measured from.
     epoch: Option<Instant>,
     next_update: Option<Instant>,
@@ -318,7 +320,7 @@ impl RembGeneratorInterceptor {
         self.next_update.get_or_insert(now + self.interval);
         self.estimates
             .entry(key)
-            .or_insert_with(|| Estimate::new(clock, now))
+            .or_insert_with(|| Box::new(Estimate::new(clock, now)))
             .record(now, epoch, packet.header.ssrc, raw, packet.marshal_size());
     }
 

@@ -365,3 +365,15 @@ fn the_estimate_holds_across_two_abs_send_time_wraps() {
         );
     }
 }
+
+/// A B-tree node holds room for eleven values however few there are: the estimates are held
+/// behind a pointer, so the one or two estimates of a connection take a small node (it was
+/// about 17 KB with the estimates inline).
+#[test]
+fn the_estimates_are_held_behind_a_pointer() {
+    fn value_size<K, V>(_: &BTreeMap<K, V>) -> usize {
+        std::mem::size_of::<V>()
+    }
+    let remb = RembGeneratorBuilder::default().build();
+    assert_eq!(value_size(&remb.estimates), std::mem::size_of::<usize>());
+}

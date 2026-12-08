@@ -117,8 +117,9 @@ pub struct Gcc {
     /// The delay-based detection of each codepoint the sent flows carry, by DSCP (RFC 8836
     /// section 2, requirement 9; [`Gcc::on_flow_codepoints`]): one for all of them while they
     /// share one, which is every flow of a connection whose encodings and channels keep the
-    /// default priority (`low`: DSCP 0).
-    paths: std::collections::BTreeMap<u8, DelayPath>,
+    /// default priority (`low`: DSCP 0). Each behind a pointer: a B-tree node holds room for
+    /// eleven of them (about 800 bytes each) however few there are.
+    paths: std::collections::BTreeMap<u8, Box<DelayPath>>,
     /// The DSCP of each sent stream, by SSRC; a stream not named is DSCP 0.
     codepoints: std::collections::BTreeMap<u32, u8>,
     rate: RateCalculator,
@@ -240,7 +241,7 @@ impl Gcc {
         Self {
             paths: std::collections::BTreeMap::from([(
                 0,
-                DelayPath::new(ThresholdTimeBase::default()),
+                Box::new(DelayPath::new(ThresholdTimeBase::default())),
             )]),
             codepoints: std::collections::BTreeMap::new(),
             rate: RateCalculator::default(),
@@ -506,7 +507,7 @@ impl BandwidthEstimator for Gcc {
             let path = self
                 .paths
                 .entry(codepoint)
-                .or_insert_with(|| DelayPath::new(time_base));
+                .or_insert_with(|| Box::new(DelayPath::new(time_base)));
             if let Some(trend) = path.slope.accumulate(report) {
                 path.deltas = (path.deltas + 1).min(MAX_SCALED_DELTAS);
                 path.detector.update_with_arrival(
@@ -699,7 +700,7 @@ impl BandwidthEstimator for Gcc {
         // path converged.
         let time_base = self.threshold_time_base;
         for path in self.paths.values_mut() {
-            *path = DelayPath::new(time_base);
+            **path = DelayPath::new(time_base);
         }
         self.rate = RateCalculator::default();
         self.sent_rate = RateCalculator::default();
@@ -926,6 +927,16 @@ mod tests {
         gcc.on_flow_codepoints(&[(1, 0), (2, 0)]);
         assert!(gcc.codepoints.is_empty());
         assert_eq!(gcc.paths.keys().copied().collect::<Vec<_>>(), vec![0]);
+    }
+
+    /// A B-tree node holds room for eleven values however few there are: the delay paths are
+    /// held behind a pointer, so the map of the one codepoint most connections use is a small
+    /// node (it was about 9 KB with the paths inline).
+    #[test]
+    fn the_delay_paths_are_held_behind_a_pointer() {
+        let gcc = Gcc::default();
+        let path = gcc.paths.values().next().unwrap();
+        assert_eq!(std::mem::size_of_val(path), std::mem::size_of::<usize>());
     }
 
     /// Empty feedback says nothing and must not move anything.
