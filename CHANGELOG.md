@@ -51,9 +51,10 @@ merged"; the first definition of a label is the one that counts. -->
 
 - **rtci-stream-driver: work the connection wants done now is done now** (#121).
   When the connection asked to be called back at once (a connectivity check after a candidate
-  is added, the next step of a handshake), `PeerDriver::step` still set a runtime timer for
-  "now", and tokio's timers fire on the next millisecond tick: each such moment of a connection's
-  start waited up to a millisecond for nothing. A step whose deadline is already due now runs it
+  is added, the DTLS client's first flight once a candidate pair is selected), `PeerDriver::step`
+  still set a runtime timer for "now", and tokio's timers fire on the next millisecond tick: each
+  such moment of a connection's start waited up to a millisecond for nothing, on both sides. A
+  step whose deadline is already due now runs it
   without a timer (datagrams, stream input and commands that are waiting still go first). After
   32 such steps in a row with nothing read or written in between, it waits for the timer again
   as before, so that a deadline that never clears cannot keep the loop busy.
