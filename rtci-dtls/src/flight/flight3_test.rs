@@ -64,7 +64,7 @@ fn a_server_key_exchange_over_a_curve_the_client_did_not_offer_is_an_illegal_par
             "{named_curve:?}: {error:?}"
         );
         assert!(
-            state.local_keypair.is_none(),
+            state.v12_hs().is_none_or(|hs| hs.local_keypair.is_none()),
             "{named_curve:?}: no key pair was made for it"
         );
         assert_eq!(state.key_exchange_group, None, "{named_curve:?}");
@@ -87,7 +87,7 @@ fn a_server_key_exchange_over_a_curve_the_client_did_not_offer_is_an_illegal_par
         alert.map(|alert| alert.alert_description),
         Some(AlertDescription::IllegalParameter)
     );
-    assert!(state.local_keypair.is_none());
+    assert!(state.v12_hs().is_none_or(|hs| hs.local_keypair.is_none()));
 
     // An offered curve is taken: the key exchange runs (and refuses this share as a point,
     // RFC 8422 section 5.10, also an illegal_parameter, but with a key pair made and the

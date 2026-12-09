@@ -215,7 +215,8 @@ impl History {
             }
             return None;
         };
-        if acknowledgement.arrived
+        if log::log_enabled!(log::Level::Debug)
+            && acknowledgement.arrived
             && self
                 .get_packet(id)
                 .is_some_and(|sent| sent.covered && !sent.report.arrived)
@@ -247,7 +248,8 @@ impl History {
             }
             return None;
         };
-        if acknowledgement.arrived
+        if log::log_enabled!(log::Level::Debug)
+            && acknowledgement.arrived
             && self
                 .get_packet(id)
                 .is_some_and(|sent| sent.covered && !sent.report.arrived)
@@ -393,17 +395,20 @@ impl History {
         }
         for id in self.next_to_report..=highest {
             // Held only while a later feedback can still name it: a transmission superseded
-            // under the same number never will.
+            // under the same number never will. Short-circuit before probing any hash index
+            // so arrived packets (the 99.9% case) pay zero hash lookups here.
             let held = self.get_packet(id).is_some_and(|sent| {
                 let packet = &sent.report;
-                let reachable = if packet.is_twcc {
+                if !sent.covered || packet.arrived {
+                    return false;
+                }
+                if packet.is_twcc {
                     self.twcc_index.get(&packet.twcc_sequence_number) == Some(&id)
                 } else {
                     self.ssrc_sequence_index
                         .get(&(packet.ssrc, packet.rtp_sequence_number))
                         == Some(&id)
-                };
-                sent.covered && !packet.arrived && reachable
+                }
             });
             if held {
                 // A loss is final only when the next feedback has not reported it received
@@ -427,16 +432,19 @@ impl History {
     fn release(&mut self, id: u64) -> Option<Sent> {
         let sent = self.remove_packet(id)?;
         let packet = &sent.report;
-        if packet.is_twcc && self.twcc_index.get(&packet.twcc_sequence_number) == Some(&id) {
-            self.twcc_index.remove(&packet.twcc_sequence_number);
-        }
-        if self
-            .ssrc_sequence_index
-            .get(&(packet.ssrc, packet.rtp_sequence_number))
-            == Some(&id)
+        if packet.is_twcc
+            && let std::collections::hash_map::Entry::Occupied(entry) =
+                self.twcc_index.entry(packet.twcc_sequence_number)
+            && *entry.get() == id
         {
-            self.ssrc_sequence_index
-                .remove(&(packet.ssrc, packet.rtp_sequence_number));
+            entry.remove();
+        }
+        if let std::collections::hash_map::Entry::Occupied(entry) = self
+            .ssrc_sequence_index
+            .entry((packet.ssrc, packet.rtp_sequence_number))
+            && *entry.get() == id
+        {
+            entry.remove();
         }
         Some(sent)
     }
@@ -497,17 +505,18 @@ impl History {
                 // non-TWCC packet carries whatever the caller passed — typically 0 — and removing
                 // that key would evict whichever real TWCC packet holds it.
                 if packet.is_twcc
-                    && self.twcc_index.get(&packet.twcc_sequence_number) == Some(&packet.id)
+                    && let std::collections::hash_map::Entry::Occupied(entry) =
+                        self.twcc_index.entry(packet.twcc_sequence_number)
+                    && *entry.get() == packet.id
                 {
-                    self.twcc_index.remove(&packet.twcc_sequence_number);
+                    entry.remove();
                 }
-                if self
+                if let std::collections::hash_map::Entry::Occupied(entry) = self
                     .ssrc_sequence_index
-                    .get(&(packet.ssrc, packet.rtp_sequence_number))
-                    == Some(&packet.id)
+                    .entry((packet.ssrc, packet.rtp_sequence_number))
+                    && *entry.get() == packet.id
                 {
-                    self.ssrc_sequence_index
-                        .remove(&(packet.ssrc, packet.rtp_sequence_number));
+                    entry.remove();
                 }
             }
         }

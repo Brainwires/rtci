@@ -6,6 +6,7 @@ use crate::peer_connection::transport::{
 use crate::statistics::stats::transport::RTCTransportStats;
 use crate::statistics::stats::{RTCStats, RTCStatsType};
 use shared::time::SystemInstant;
+use std::borrow::Cow;
 use std::time::Instant;
 
 /// Accumulated transport-level statistics.
@@ -41,16 +42,16 @@ pub struct TransportStatsAccumulator {
     /// The DTLS role (client/server).
     pub dtls_role: RTCDtlsRole,
     /// The TLS version negotiated (e.g., "DTLS 1.2").
-    pub tls_version: String,
+    pub tls_version: Cow<'static, str>,
     /// The DTLS cipher suite name.
     pub dtls_cipher: String,
     /// The group of the DTLS handshake's key exchange, by its IANA TLS Supported Groups name
     /// (webrtc-provisional-stats `tlsGroup`); empty without one.
-    pub tls_group: String,
+    pub tls_group: Cow<'static, str>,
 
     // SRTP
     /// The SRTP cipher suite name.
-    pub srtp_cipher: String,
+    pub srtp_cipher: Cow<'static, str>,
 
     // Selected candidate pair
     /// ID of the currently selected candidate pair.
@@ -136,9 +137,9 @@ impl TransportStatsAccumulator {
         srtp_cipher: String,
         dtls_role: RTCDtlsRole,
     ) {
-        self.tls_version = tls_version;
+        self.tls_version = Cow::Owned(tls_version);
         self.dtls_cipher = dtls_cipher;
-        self.srtp_cipher = srtp_cipher;
+        self.srtp_cipher = Cow::Owned(srtp_cipher);
         self.dtls_role = dtls_role;
     }
 
@@ -171,10 +172,10 @@ impl TransportStatsAccumulator {
             selected_candidate_pair_id: self.selected_candidate_pair_id.clone(),
             local_certificate_id: self.local_certificate_id.clone(),
             remote_certificate_id: self.remote_certificate_id.clone(),
-            tls_version: self.tls_version.clone(),
+            tls_version: self.tls_version.clone().into_owned(),
             dtls_cipher: self.dtls_cipher.clone(),
             dtls_role: self.dtls_role,
-            srtp_cipher: self.srtp_cipher.clone(),
+            srtp_cipher: self.srtp_cipher.clone().into_owned(),
             selected_candidate_pair_changes: self.selected_candidate_pair_changes,
             ccfb_messages_sent: self.ccfb_messages_sent,
             ccfb_messages_received: self.ccfb_messages_received,
@@ -195,10 +196,10 @@ impl Default for TransportStatsAccumulator {
             ice_state: RTCIceTransportState::default(),
             dtls_state: RTCDtlsTransportState::default(),
             dtls_role: RTCDtlsRole::default(),
-            tls_version: String::new(),
+            tls_version: Cow::Borrowed(""),
             dtls_cipher: String::new(),
-            tls_group: String::new(),
-            srtp_cipher: String::new(),
+            tls_group: Cow::Borrowed(""),
+            srtp_cipher: Cow::Borrowed(""),
             selected_candidate_pair_id: String::new(),
             selected_candidate_pair_changes: 0,
             local_certificate_id: String::new(),

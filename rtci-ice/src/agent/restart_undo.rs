@@ -59,11 +59,14 @@ impl Agent {
                 candidate_pairs: self.candidate_pairs.clone(),
                 nominated_pair: self.nominated_pair,
                 selected_pair: self.selected_pair,
-                previous_media_path: self.previous_media_path,
+                previous_media_path: self.previous_media_path(),
                 previous_generation: self.previous_generation.clone(),
-                previous_media_path_type: self.previous_media_path_type,
+                previous_media_path_type: self.cold().and_then(|c| c.previous_media_path_type),
                 pending_binding_requests: self.pending_binding_requests.clone(),
-                early_requests: self.early_requests.clone(),
+                early_requests: self
+                    .cold()
+                    .map(|c| c.early_requests.clone())
+                    .unwrap_or_default(),
                 triggered_queue: self.triggered_queue.clone(),
                 remote_end_of_candidates: self.remote_end_of_candidates,
                 local_gathering_complete: self.local_gathering_complete,
@@ -76,8 +79,14 @@ impl Agent {
                 last_checking_time: self.last_checking_time,
                 tie_breaker: self.tie_breaker,
                 ice_generation: self.ice_generation,
-                mdns_known_public: self.mdns_known_public.clone(),
-                mdns_deferred_renames: self.mdns_deferred_renames.clone(),
+                mdns_known_public: self
+                    .mdns_state()
+                    .map(|m| m.mdns_known_public.clone())
+                    .unwrap_or_default(),
+                mdns_deferred_renames: self
+                    .mdns_state()
+                    .map(|m| m.mdns_deferred_renames.clone())
+                    .unwrap_or_default(),
             }),
         };
         self.apply_restart(now, keep_local_candidates)?;
@@ -120,7 +129,9 @@ impl Agent {
         self.announce_all_pairs_removed();
         self.ufrag_pwd.local_credentials = undo.local_credentials;
         self.ufrag_pwd.remote_credentials = undo.remote_credentials;
-        self.ufrag_pwd.pending_local_credentials = None;
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.pending_local_credentials = None;
+        }
         self.local_candidates = undo.local_candidates;
         // The snapshot was taken while the restart was staged: what was gathered for it
         // belongs to no generation now.
@@ -132,20 +143,37 @@ impl Agent {
         self.nominated_pair = undo.nominated_pair;
         self.selected_pair = undo.selected_pair;
         // The pair data went on before the selection is found again from the restored pairs.
-        self.preselected_pair = None;
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.preselected_pair = None;
+            cold.preselected_consent_at = None;
+        }
         self.bump_selected_pair_version();
-        self.preselected_consent_at = None;
-        self.previous_media_path = undo.previous_media_path;
+        if undo.previous_media_path.is_some()
+            || undo.previous_media_path_type.is_some()
+            || !undo.early_requests.is_empty()
+            || self.cold.is_some()
+        {
+            let cold = self.cold_mut();
+            cold.previous_media_path = undo.previous_media_path;
+            cold.previous_media_path_type = undo.previous_media_path_type;
+            cold.early_requests = undo.early_requests;
+        }
         self.previous_generation = undo.previous_generation;
-        self.previous_media_path_type = undo.previous_media_path_type;
         self.pending_binding_requests = undo.pending_binding_requests;
-        self.early_requests = undo.early_requests;
         self.triggered_queue = undo.triggered_queue;
         self.remote_end_of_candidates = undo.remote_end_of_candidates;
         // The generation taken back is gone: what its gathering showed public with it.
         self.ice_generation = undo.ice_generation;
-        self.mdns_known_public = undo.mdns_known_public;
-        self.mdns_deferred_renames = undo.mdns_deferred_renames;
+        if !undo.mdns_known_public.is_empty()
+            || !undo.mdns_deferred_renames.is_empty()
+            || self.mdns_state.is_some()
+        {
+            let mdns_state = self.mdns_state_mut();
+            mdns_state.mdns_known_public = undo.mdns_known_public;
+            mdns_state.mdns_deferred_renames = undo.mdns_deferred_renames;
+        }
+        self.maybe_drop_cold();
+        self.maybe_drop_mdns_state();
         self.local_gathering_complete = undo.local_gathering_complete;
         self.lite_update_raised = undo.lite_update_raised;
         self.lite_update_taken = undo.lite_update_taken;

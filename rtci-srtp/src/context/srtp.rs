@@ -72,33 +72,6 @@ impl Context {
         let key = self.receiving_key(buf, auth_tag_len)?;
         self.check_key_lifetime(key, PacketKind::Rtp)?;
 
-        let (roc, diff) = match self.srtp_ssrc_states.get_mut(&header.ssrc) {
-            Some(state) => {
-                let (roc, diff, overflow) = state.next_rollover_count(header.sequence_number);
-                if overflow {
-                    return Err(Error::ErrExceededMaxPackets);
-                }
-                if let Some(replay_detector) = &mut state.replay_detector
-                    && !replay_detector.check(header.sequence_number as u64)
-                {
-                    return Err(Error::SrtpSsrcDuplicated(
-                        header.ssrc,
-                        header.sequence_number,
-                    ));
-                }
-                (roc, diff)
-            }
-            None => {
-                self.check_srtp_ssrc_capacity(header.ssrc)?;
-                let fresh = SrtpSsrcState {
-                    ssrc: header.ssrc,
-                    ..Default::default()
-                };
-                let (roc, diff, _) = fresh.next_rollover_count(header.sequence_number);
-                (roc, diff)
-            }
-        };
-
         let mki_end = buf.len() - auth_tag_len;
         let mki_start = mki_end - mki_len;
         let mki_vec;
@@ -108,37 +81,85 @@ impl Context {
             mki_vec = buf[mki_start..mki_end].to_vec();
             &mki_vec
         };
-        let options = PacketOptions {
-            mki: mki_slice,
-            header_extensions: &self.encrypted_header_extensions,
-        };
-        let cipher = &mut self.keys[key].cipher;
-        match cryptex::received(buf) {
-            cryptex::Received::Cryptex(layout) => {
-                cipher.decrypt_rtp_cryptex_in_place(buf, header, roc, layout, options)?;
-                cryptex::restore_profile(buf, layout);
-            }
-            cryptex::Received::Clear if self.cryptex.require => {
-                cipher.decrypt_rtp(buf, header, roc, options)?;
-                if !self.cryptex_violation_reported {
-                    self.cryptex_violation_reported = true;
-                    self.events
-                        .push_back(ContextEvent::CryptexRequiredViolation { ssrc: header.ssrc });
-                }
-                return Err(Error::Other(format!(
-                    "SRTP packet (SSRC {}, sequence number {}) carries CSRCs or header \
-                     extensions without Cryptex, which is required",
-                    header.ssrc, header.sequence_number
-                )));
-            }
-            _ => cipher.decrypt_rtp_in_place(buf, header, roc, options)?,
-        }
+
         if let Some(state) = self.srtp_ssrc_states.get_mut(&header.ssrc) {
+            let (roc, diff, overflow) = state.next_rollover_count(header.sequence_number);
+            if overflow {
+                return Err(Error::ErrExceededMaxPackets);
+            }
+            if let Some(replay_detector) = &mut state.replay_detector
+                && !replay_detector.check(header.sequence_number as u64)
+            {
+                return Err(Error::SrtpSsrcDuplicated(
+                    header.ssrc,
+                    header.sequence_number,
+                ));
+            }
+            let options = PacketOptions {
+                mki: mki_slice,
+                header_extensions: &self.encrypted_header_extensions,
+            };
+            let cipher = &mut self.keys[key].cipher;
+            match cryptex::received(buf) {
+                cryptex::Received::Cryptex(layout) => {
+                    cipher.decrypt_rtp_cryptex_in_place(buf, header, roc, layout, options)?;
+                    cryptex::restore_profile(buf, layout);
+                }
+                cryptex::Received::Clear if self.cryptex.require => {
+                    cipher.decrypt_rtp(buf, header, roc, options)?;
+                    if !self.cryptex_violation_reported {
+                        self.cryptex_violation_reported = true;
+                        self.events
+                            .push_back(ContextEvent::CryptexRequiredViolation {
+                                ssrc: header.ssrc,
+                            });
+                    }
+                    return Err(Error::Other(format!(
+                        "SRTP packet (SSRC {}, sequence number {}) carries CSRCs or header \
+                         extensions without Cryptex, which is required",
+                        header.ssrc, header.sequence_number
+                    )));
+                }
+                _ => cipher.decrypt_rtp_in_place(buf, header, roc, options)?,
+            }
             if let Some(replay_detector) = &mut state.replay_detector {
                 replay_detector.accept();
             }
             state.update_rollover_count(header.sequence_number, diff);
         } else {
+            self.check_srtp_ssrc_capacity(header.ssrc)?;
+            let fresh = SrtpSsrcState {
+                ssrc: header.ssrc,
+                ..Default::default()
+            };
+            let (roc, diff, _) = fresh.next_rollover_count(header.sequence_number);
+            let options = PacketOptions {
+                mki: mki_slice,
+                header_extensions: &self.encrypted_header_extensions,
+            };
+            let cipher = &mut self.keys[key].cipher;
+            match cryptex::received(buf) {
+                cryptex::Received::Cryptex(layout) => {
+                    cipher.decrypt_rtp_cryptex_in_place(buf, header, roc, layout, options)?;
+                    cryptex::restore_profile(buf, layout);
+                }
+                cryptex::Received::Clear if self.cryptex.require => {
+                    cipher.decrypt_rtp(buf, header, roc, options)?;
+                    if !self.cryptex_violation_reported {
+                        self.cryptex_violation_reported = true;
+                        self.events
+                            .push_back(ContextEvent::CryptexRequiredViolation {
+                                ssrc: header.ssrc,
+                            });
+                    }
+                    return Err(Error::Other(format!(
+                        "SRTP packet (SSRC {}, sequence number {}) carries CSRCs or header \
+                         extensions without Cryptex, which is required",
+                        header.ssrc, header.sequence_number
+                    )));
+                }
+                _ => cipher.decrypt_rtp_in_place(buf, header, roc, options)?,
+            }
             let state = self.get_srtp_ssrc_state(header.ssrc)?;
             if let Some(replay_detector) = &mut state.replay_detector
                 && replay_detector.check(header.sequence_number as u64)
@@ -292,23 +313,94 @@ impl Context {
         } else {
             0
         };
-        let (roc, diff, index, used) = {
-            let state = self.get_srtp_ssrc_state(header.ssrc)?;
-            let (roc, diff, ovf) = state.next_rollover_count(header.sequence_number);
-            if ovf {
-                return Err(Error::ErrExceededMaxPackets);
+        let ssrc_count = self.srtp_ssrc_states.len();
+        let new_srtp_replay_detector = &self.new_srtp_replay_detector;
+        let state = match self.srtp_ssrc_states.entry(header.ssrc) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                if ssrc_count >= MAX_SSRC_STATES {
+                    return Err(Error::SrtpTooManySsrcs(header.ssrc, MAX_SSRC_STATES));
+                }
+                e.insert(SrtpSsrcState {
+                    ssrc: header.ssrc,
+                    replay_detector: Some(new_srtp_replay_detector()),
+                    ..Default::default()
+                })
             }
-            let index = ((roc as u64) << 16) | header.sequence_number as u64;
-            let sent = state.sent_indexes.get_or_insert_with(SentIndexes::new);
-            let used = match sent.check(index) {
-                SendIndexUse::New => None,
-                SendIndexUse::Used(slot) => Some(slot),
-                SendIndexUse::Refused => {
-                    return Err(Error::SrtpIndexReused(header.ssrc, header.sequence_number));
+        };
+        let (roc, diff, ovf) = state.next_rollover_count(header.sequence_number);
+        if ovf {
+            return Err(Error::ErrExceededMaxPackets);
+        }
+        let index = ((roc as u64) << 16) | header.sequence_number as u64;
+        let sent = state.sent_indexes.get_or_insert_with(SentIndexes::new);
+        let used = match sent.check(index) {
+            SendIndexUse::New => None,
+            SendIndexUse::Used(slot) => Some(slot),
+            SendIndexUse::Refused => {
+                return Err(Error::SrtpIndexReused(header.ssrc, header.sequence_number));
+            }
+        };
+
+        if used.is_none() {
+            // Fast path: new packet index — keep `state` borrowed across encryption so we
+            // avoid a second `srtp_ssrc_states` map lookup when recording the index and ROC.
+            let cryptex_layout = if self.cryptex.send {
+                cryptex::sender_packet_in_place(buf)
+            } else {
+                None
+            };
+            if cryptex_layout.is_none()
+                && self.cryptex.require
+                && cryptex::carries_csrcs_or_extension(buf)
+            {
+                return Err(Error::Other(format!(
+                    "RTP packet (SSRC {}, sequence number {}) has CSRCs or a header extension that \
+                     Cryptex, which is required, cannot protect",
+                    header.ssrc, header.sequence_number
+                )));
+            }
+            let header_extensions = self.encrypted_header_extensions;
+            let master_key = &mut self.keys[key];
+            let options = PacketOptions {
+                mki: &master_key.mki,
+                header_extensions: &header_extensions,
+            };
+            match cryptex_layout {
+                Some(layout) => {
+                    master_key
+                        .cipher
+                        .encrypt_rtp_cryptex_in_place(buf, header, roc, layout, options)?;
+                }
+                None => {
+                    master_key
+                        .cipher
+                        .encrypt_rtp_in_place(buf, header, roc, options)?;
+                }
+            }
+            let fingerprint = match digest {
+                Some(digest) => digest,
+                None => {
+                    let mki_len = master_key.mki.len();
+                    let tag_start = if self.profile.is_aead() {
+                        buf.len()
+                            .checked_sub(mki_len + self.profile.aead_auth_tag_len())
+                    } else {
+                        buf.len().checked_sub(self.profile.rtp_auth_tag_len())
+                    };
+                    match tag_start.and_then(|start| buf.get(start..start + 8)) {
+                        Some(tag) => u64::from_be_bytes(tag.try_into().unwrap_or_default()),
+                        None => self.sent_digest_hasher.hash_one(&buf[..]),
+                    }
                 }
             };
-            (roc, diff, index, used)
-        };
+            if let Some(sent) = state.sent_indexes.as_mut() {
+                sent.record(index, fingerprint, epoch);
+            }
+            state.update_rollover_count(header.sequence_number, diff);
+            self.count_packet(key, PacketKind::Rtp);
+            return Ok(());
+        }
 
         let mut again = None;
         if let Some(slot) = used {
@@ -366,17 +458,6 @@ impl Context {
             }
         }
 
-        if used.is_none() {
-            let fingerprint = match digest {
-                Some(digest) => digest,
-                None => self.tag_fingerprint(buf, key),
-            };
-            let state = self.get_srtp_ssrc_state(header.ssrc)?;
-            if let Some(sent) = state.sent_indexes.as_mut() {
-                sent.record(index, fingerprint, epoch);
-            }
-            state.update_rollover_count(header.sequence_number, diff);
-        }
         self.count_packet(key, PacketKind::Rtp);
         Ok(())
     }

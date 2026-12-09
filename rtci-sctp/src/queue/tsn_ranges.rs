@@ -34,98 +34,265 @@ pub(crate) fn steps() -> usize {
     STEPS.with(|s| s.get())
 }
 
+/// Storage for disjoint runs of extended TSN keys.
+///
+/// Steady-state in-order traffic (both single-packet RTT and contiguous bulk windows) always
+/// forms at most one run, so storing a single `(start, end)` inline avoids all `BTreeMap`
+/// lookups and root-node allocations/frees while keeping the exact same 24-byte footprint.
+#[derive(Default, Debug)]
+enum Runs {
+    #[default]
+    Empty,
+    Single(u64, u64),
+    #[allow(clippy::box_collection)]
+    Many(Box<BTreeMap<u64, u64>>),
+}
+
+enum RawRunsIter<'a> {
+    Empty,
+    Single(Option<(u64, u64)>),
+    Many(std::collections::btree_map::Iter<'a, u64, u64>),
+}
+
+impl Iterator for RawRunsIter<'_> {
+    type Item = (u64, u64);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::Single(slot) => slot.take(),
+            Self::Many(it) => it.next().map(|(&s, &e)| (s, e)),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Empty => (0, Some(0)),
+            Self::Single(slot) => {
+                let n = usize::from(slot.is_some());
+                (n, Some(n))
+            }
+            Self::Many(it) => it.size_hint(),
+        }
+    }
+
+    #[inline]
+    fn fold<B, F>(self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        match self {
+            Self::Empty => init,
+            Self::Single(Some(pair)) => f(init, pair),
+            Self::Single(None) => init,
+            Self::Many(it) => it.fold(init, |acc, (&s, &e)| f(acc, (s, e))),
+        }
+    }
+}
+
+impl ExactSizeIterator for RawRunsIter<'_> {}
+
 /// The TSNs held, as disjoint, non-adjacent runs `start -> end` (inclusive) of their serial
 /// extensions.
 #[derive(Default, Debug)]
 pub(crate) struct TsnRanges {
-    runs: BTreeMap<u64, u64>,
+    runs: Runs,
     keys: SerialKeys,
 }
 
 impl TsnRanges {
+    #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.runs.is_empty()
+        matches!(self.runs, Runs::Empty)
     }
 
     pub(crate) fn shrink_idle(&mut self) {
-        if self.runs.is_empty() {
-            self.runs = BTreeMap::new();
+        if let Runs::Many(map) = &self.runs
+            && map.is_empty()
+        {
+            self.runs = Runs::Empty;
         }
     }
 
     /// The run holding `key`, if any.
+    #[inline]
     fn run_at(&self, key: u64) -> Option<(u64, u64)> {
-        self.runs
-            .range(..=key)
-            .next_back()
-            .filter(|&(_, &end)| end >= key)
-            .map(|(&start, &end)| (start, end))
+        match &self.runs {
+            Runs::Empty => None,
+            &Runs::Single(start, end) => (key >= start && key <= end).then_some((start, end)),
+            Runs::Many(map) => map
+                .range(..=key)
+                .next_back()
+                .filter(|&(_, &end)| end >= key)
+                .map(|(&start, &end)| (start, end)),
+        }
+    }
+
+    fn raw_runs(&self) -> RawRunsIter<'_> {
+        match &self.runs {
+            Runs::Empty => RawRunsIter::Empty,
+            &Runs::Single(s, e) => RawRunsIter::Single(Some((s, e))),
+            Runs::Many(map) => RawRunsIter::Many(map.iter()),
+        }
+    }
+
+    /// Maps up to `max` runs in order into a pre-sized `Vec` without per-element enum dispatch.
+    #[inline]
+    pub(crate) fn collect_runs_mapped<T>(
+        &self,
+        max: usize,
+        mut f: impl FnMut(u32, u32) -> T,
+    ) -> Vec<T> {
+        if max == 0 {
+            return Vec::new();
+        }
+        match &self.runs {
+            Runs::Empty => Vec::new(),
+            &Runs::Single(s, e) => vec![f(s as u32, e as u32)],
+            Runs::Many(map) => {
+                let mut out = Vec::with_capacity(map.len().min(max));
+                for (&s, &e) in map.iter().take(max) {
+                    out.push(f(s as u32, e as u32));
+                }
+                out
+            }
+        }
     }
 
     /// Puts `tsn` in. Returns false when it was there already.
+    #[inline]
     pub(crate) fn insert(&mut self, tsn: u32) -> bool {
         step(1);
         let key = self.keys.key32(tsn);
-        let before = self.runs.range(..=key).next_back().map(|(&s, &e)| (s, e));
-        if before.is_some_and(|(_, end)| end >= key) {
-            return false;
-        }
-        self.keys.note(key);
-        let joins_before = before.filter(|&(_, end)| end + 1 == key).map(|(s, _)| s);
-        let after_end = self.runs.remove(&(key + 1));
-        match (joins_before, after_end) {
-            (Some(start), after_end) => {
-                if let Some(end) = self.runs.get_mut(&start) {
-                    *end = after_end.unwrap_or(key);
+        match &mut self.runs {
+            Runs::Empty => {
+                self.keys.note(key);
+                self.runs = Runs::Single(key, key);
+                true
+            }
+            Runs::Single(s, e) => {
+                if key >= *s && key <= *e {
+                    return false;
                 }
+                self.keys.note(key);
+                if key == *e + 1 {
+                    *e = key;
+                } else if key + 1 == *s {
+                    *s = key;
+                } else {
+                    let (old_s, old_e) = (*s, *e);
+                    let mut map = Box::new(BTreeMap::new());
+                    map.insert(old_s, old_e);
+                    map.insert(key, key);
+                    self.runs = Runs::Many(map);
+                }
+                true
             }
-            (None, after_end) => {
-                self.runs.insert(key, after_end.unwrap_or(key));
+            Runs::Many(map) => {
+                let before = map.range(..=key).next_back().map(|(&s, &e)| (s, e));
+                if before.is_some_and(|(_, end)| end >= key) {
+                    return false;
+                }
+                self.keys.note(key);
+                let joins_before = before.filter(|&(_, end)| end + 1 == key).map(|(s, _)| s);
+                let after_end = map.remove(&(key + 1));
+                match (joins_before, after_end) {
+                    (Some(start), after_end) => {
+                        if let Some(end) = map.get_mut(&start) {
+                            *end = after_end.unwrap_or(key);
+                        }
+                    }
+                    (None, after_end) => {
+                        map.insert(key, after_end.unwrap_or(key));
+                    }
+                }
+                true
             }
         }
-        true
     }
 
     /// Takes `tsn` out. Returns false when it was not there.
+    #[inline]
     pub(crate) fn remove(&mut self, tsn: u32) -> bool {
-        if self.runs.is_empty() {
+        if matches!(self.runs, Runs::Empty) {
             return false;
         }
         step(1);
         let key = self.keys.key32(tsn);
-        let Some((start, end)) = self.run_at(key) else {
-            return false;
-        };
-        if start == key {
-            self.runs.remove(&start);
-        } else if let Some(run_end) = self.runs.get_mut(&start) {
-            *run_end = key - 1;
+        match &mut self.runs {
+            Runs::Empty => unreachable!(),
+            Runs::Single(s, e) => {
+                if key < *s || key > *e {
+                    return false;
+                }
+                if *s == *e {
+                    self.runs = Runs::Empty;
+                    self.keys = SerialKeys::default();
+                } else if key == *s {
+                    *s += 1;
+                } else if key == *e {
+                    *e -= 1;
+                } else {
+                    let (old_s, old_e) = (*s, *e);
+                    let mut map = Box::new(BTreeMap::new());
+                    map.insert(old_s, key - 1);
+                    map.insert(key + 1, old_e);
+                    self.runs = Runs::Many(map);
+                }
+                true
+            }
+            Runs::Many(map) => {
+                let Some((start, end)) = map
+                    .range(..=key)
+                    .next_back()
+                    .filter(|&(_, &end)| end >= key)
+                    .map(|(&start, &end)| (start, end))
+                else {
+                    return false;
+                };
+                if start == key {
+                    map.remove(&start);
+                } else if let Some(run_end) = map.get_mut(&start) {
+                    *run_end = key - 1;
+                }
+                if key < end {
+                    map.insert(key + 1, end);
+                }
+                if map.is_empty() {
+                    self.runs = Runs::Empty;
+                    self.keys = SerialKeys::default();
+                }
+                true
+            }
         }
-        if key < end {
-            self.runs.insert(key + 1, end);
-        }
-        if self.runs.is_empty() {
-            // Nothing held: the next TSN put in starts the extension afresh.
-            self.keys = SerialKeys::default();
-        }
-        true
     }
 
     /// The lowest TSN held.
+    #[inline]
     pub(crate) fn first(&self) -> Option<u32> {
-        self.runs.first_key_value().map(|(&start, _)| start as u32)
+        match &self.runs {
+            Runs::Empty => None,
+            &Runs::Single(start, _) => Some(start as u32),
+            Runs::Many(map) => map.first_key_value().map(|(&start, _)| start as u32),
+        }
     }
 
     /// The highest TSN held.
+    #[inline]
     pub(crate) fn last(&self) -> Option<u32> {
-        self.runs.last_key_value().map(|(_, &end)| end as u32)
+        match &self.runs {
+            Runs::Empty => None,
+            &Runs::Single(_, end) => Some(end as u32),
+            Runs::Many(map) => map.last_key_value().map(|(_, &end)| end as u32),
+        }
     }
 
     /// The TSNs held, lowest first.
     pub(crate) fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        self.runs
-            .iter()
-            .flat_map(|(&start, &end)| start..=end)
+        self.raw_runs()
+            .flat_map(|(start, end)| start..=end)
             .map(|key| {
                 step(1);
                 key as u32
@@ -134,7 +301,7 @@ impl TsnRanges {
 
     /// The runs of consecutive TSNs held, `(first, last)`, lowest first.
     pub(crate) fn runs(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.runs.iter().map(|(&start, &end)| {
+        self.raw_runs().map(|(start, end)| {
             step(1);
             (start as u32, end as u32)
         })
@@ -150,43 +317,75 @@ impl TsnRanges {
     /// per run touched and per TSN listed.
     pub(crate) fn in_range(&self, first: u32, len: u64) -> Vec<u32> {
         let mut out = vec![];
-        if len == 0 || self.runs.is_empty() {
+        if len == 0 {
             return out;
         }
-        let (low, high) = self.key_span(first, len);
-        let before = self
-            .runs
-            .range(..low)
-            .next_back()
-            .filter(|&(_, &end)| end >= low)
-            .map(|(&start, &end)| (start, end));
-        for (start, end) in before
-            .into_iter()
-            .chain(self.runs.range(low..=high).map(|(&s, &e)| (s, e)))
-        {
-            step(1);
-            for key in start.max(low)..=end.min(high) {
-                step(1);
-                out.push(key as u32);
+        match &self.runs {
+            Runs::Empty => out,
+            &Runs::Single(start, end) => {
+                let (low, high) = self.key_span(first, len);
+                if end >= low && start <= high {
+                    step(1);
+                    for key in start.max(low)..=end.min(high) {
+                        step(1);
+                        out.push(key as u32);
+                    }
+                }
+                out
+            }
+            Runs::Many(map) => {
+                let (low, high) = self.key_span(first, len);
+                let before = map
+                    .range(..low)
+                    .next_back()
+                    .filter(|&(_, &end)| end >= low)
+                    .map(|(&start, &end)| (start, end));
+                for (start, end) in before
+                    .into_iter()
+                    .chain(map.range(low..=high).map(|(&s, &e)| (s, e)))
+                {
+                    step(1);
+                    for key in start.max(low)..=end.min(high) {
+                        step(1);
+                        out.push(key as u32);
+                    }
+                }
+                out
             }
         }
-        out
     }
 
     /// The lowest TSN held at or after `tsn` (in serial order, within 2^31 after it).
     pub(crate) fn next_from(&self, tsn: u32) -> Option<u32> {
-        if self.runs.is_empty() {
+        if matches!(self.runs, Runs::Empty) {
             return None;
         }
         step(1);
         let key = self.keys.key32(tsn);
-        if self.run_at(key).is_some() {
-            return Some(tsn);
+        match &self.runs {
+            Runs::Empty => unreachable!(),
+            &Runs::Single(start, end) => {
+                if key >= start && key <= end {
+                    Some(tsn)
+                } else if start >= key && start < key + (1 << 31) {
+                    Some(start as u32)
+                } else {
+                    None
+                }
+            }
+            Runs::Many(map) => {
+                if map
+                    .range(..=key)
+                    .next_back()
+                    .is_some_and(|(_, &end)| end >= key)
+                {
+                    return Some(tsn);
+                }
+                map.range(key..key + (1 << 31))
+                    .next()
+                    .map(|(&start, _)| start as u32)
+            }
         }
-        self.runs
-            .range(key..key + (1 << 31))
-            .next()
-            .map(|(&start, _)| start as u32)
     }
 
     /// The first of the `len` TSNs from `first` on that is not held, if any.
@@ -195,11 +394,10 @@ impl TsnRanges {
             return None;
         }
         step(1);
-        let (low, high) = if self.runs.is_empty() {
+        if matches!(self.runs, Runs::Empty) {
             return Some(first);
-        } else {
-            self.key_span(first, len)
-        };
+        }
+        let (low, high) = self.key_span(first, len);
         match self.run_at(low) {
             None => Some(first),
             Some((_, end)) if end < high => Some((end + 1) as u32),
@@ -208,13 +406,14 @@ impl TsnRanges {
     }
 
     /// Whether `tsn` is held.
+    #[inline]
     pub(crate) fn contains(&self, tsn: u32) -> bool {
-        !self.runs.is_empty() && self.run_at(self.keys.key32(tsn)).is_some()
+        !self.is_empty() && self.run_at(self.keys.key32(tsn)).is_some()
     }
 
     /// Empties the set.
     pub(crate) fn clear(&mut self) {
-        self.runs.clear();
+        self.runs = Runs::Empty;
         self.keys = SerialKeys::default();
     }
 }

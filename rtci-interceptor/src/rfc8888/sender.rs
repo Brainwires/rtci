@@ -506,6 +506,16 @@ impl Rfc8888Interceptor {
             self.next_timeout = Some(due.max(now));
         }
     }
+
+    /// Direct fast path for a `SendEstimate` update from `CongestionControl`.
+    pub(crate) fn on_send_estimate_direct(&mut self, now: Instant, bits_per_second: f64) {
+        self.cadence.on_send_estimate_direct(bits_per_second);
+        if let (Some(due), Some(next)) = (self.cadence.stretched_deadline(now), self.next_timeout)
+            && due < next
+        {
+            self.next_timeout = Some(due.max(now));
+        }
+    }
 }
 
 impl Protocol<TaggedPacket, TaggedPacket, ()> for Rfc8888Interceptor {

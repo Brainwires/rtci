@@ -910,7 +910,10 @@ fn a_certificate_request_with_a_context_in_the_handshake_is_an_illegal_parameter
             "a context of {} bytes",
             context.len()
         );
-        assert!(conn.certificate_requested.is_none());
+        assert!(
+            conn.hs()
+                .is_none_or(|hs| hs.certificate_requested.is_none())
+        );
         assert_eq!(conn.state, HandshakeState::ClientWaitCertificateOrRequest);
     }
     let mut pair = client_after_server_hello(
@@ -927,8 +930,8 @@ fn a_certificate_request_with_a_context_in_the_handshake_is_an_illegal_parameter
         None
     );
     assert_eq!(
-        conn.certificate_requested
-            .as_deref()
+        conn.hs()
+            .and_then(|hs| hs.certificate_requested.as_deref())
             .map(|(schemes, _, _)| schemes.clone()),
         Some(vec![0x0403])
     );
@@ -956,7 +959,10 @@ fn a_certificate_request_without_signature_algorithms_is_a_missing_extension() -
             Some(alert::MISSING_EXTENSION),
             "{body:02x?}"
         );
-        assert!(conn.certificate_requested.is_none());
+        assert!(
+            conn.hs()
+                .is_none_or(|hs| hs.certificate_requested.is_none())
+        );
     }
     // The control: the same unassigned extension next to signature_algorithms is ignored.
     let with_both: &[u8] = &[
@@ -974,8 +980,8 @@ fn a_certificate_request_without_signature_algorithms_is_a_missing_extension() -
         None
     );
     assert_eq!(
-        conn.certificate_requested
-            .as_deref()
+        conn.hs()
+            .and_then(|hs| hs.certificate_requested.as_deref())
             .map(|(schemes, _, _)| schemes.clone()),
         Some(vec![0x0403, 0x0807])
     );
@@ -1000,7 +1006,7 @@ fn a_certificate_that_was_not_requested_is_neither_sent_nor_taken() -> Result<()
     )?
     .complete();
     assert!(pair.server_error.is_none() && pair.client_error.is_none());
-    assert!(pair.server_conn().peer_certificates.is_empty());
+    assert!(pair.server_conn().peer_certificates().is_empty());
     assert_eq!(
         pair.client_sends(b"no certificate"),
         vec![b"no certificate".to_vec()]
@@ -1020,7 +1026,7 @@ fn a_certificate_that_was_not_requested_is_neither_sent_nor_taken() -> Result<()
         )),
         Some(alert::UNEXPECTED_MESSAGE)
     );
-    assert!(conn.peer_certificates.is_empty());
+    assert!(conn.peer_certificates().is_empty());
     // An empty Certificate is no different: none was asked for.
     assert_eq!(
         refusal_of(conn.on_handshake_message(CERTIFICATE, &certificate(&[], &[]), EPOCH_HANDSHAKE)),
@@ -1045,7 +1051,7 @@ fn a_certificate_that_was_not_requested_is_neither_sent_nor_taken() -> Result<()
         )),
         None
     );
-    assert_eq!(conn.peer_certificates, vec![der]);
+    assert_eq!(conn.peer_certificates(), vec![der].as_slice());
     Ok(())
 }
 

@@ -218,7 +218,11 @@ impl Flight for Flight4 {
             verified_key.push(h.algorithm.hash as u8);
             verified_key.push(h.algorithm.signature as u8);
             verified_key.extend_from_slice(&h.signature);
-            if state.verified_certificate_verify.as_deref() != Some(verified_key.as_slice()) {
+            if state
+                .v12_hs()
+                .and_then(|hs| hs.verified_certificate_verify.as_deref())
+                != Some(verified_key.as_slice())
+            {
                 let plain_text = &verified_key[..verified_key.len() - 2 - h.signature.len()];
 
                 // Without chain verification the peer-certificate callback (the WebRTC
@@ -301,7 +305,7 @@ impl Flight for Flight4 {
                     }
                 }
                 state.peer_certificates_verified = verified;
-                state.verified_certificate_verify = Some(verified_key);
+                state.v12_hs_mut().verified_certificate_verify = Some(verified_key);
             }
         } else if !state.peer_certificates.is_empty() {
             // A certificate was received, but we haven't seen a CertificateVerify
@@ -359,7 +363,11 @@ impl Flight for Flight4 {
                         .identity_hint
                         .clone_from(&client_key_exchange.identity_hint);
                     pre_master_secret = prf_psk_pre_master_secret(psk.as_ref());
-                } else if let Some(local_keypair) = &mut state.local_keypair {
+                } else if let Some(local_keypair) = state
+                    .v12_hs
+                    .as_deref_mut()
+                    .and_then(|hs| hs.local_keypair.as_mut())
+                {
                     let curve = local_keypair.curve;
                     pre_master_secret = match prf_pre_master_secret(
                         &client_key_exchange.public_key,
@@ -590,7 +598,9 @@ impl Flight for Flight4 {
                 Content::Handshake(Handshake::new(HandshakeMessage::ServerHello(
                     HandshakeMessageServerHello {
                         // RFC 5246 7.4.1.3: the new session's id, if this server keeps it.
-                        session_id: state.session_id.clone(),
+                        session_id: state
+                            .v12_hs()
+                            .map_or_else(Vec::new, |hs| hs.session_id.clone()),
                         version: PROTOCOL_VERSION1_2,
                         random: state.local_random.clone(),
                         cipher_suite: {
@@ -667,11 +677,15 @@ impl Flight for Flight4 {
                 }
             };
 
-            if let Some(local_keypair) = &state.local_keypair {
+            if let Some(public_key) = state
+                .v12_hs()
+                .and_then(|hs| hs.local_keypair.as_ref())
+                .map(|kp| kp.public_key.clone())
+            {
                 let signature = match generate_key_signature(
                     &client_random,
                     &server_random,
-                    &local_keypair.public_key,
+                    &public_key,
                     state.named_curve,
                     &signature_hash_algo,
                     &certificate.private_key,
@@ -688,7 +702,7 @@ impl Flight for Flight4 {
                     }
                 };
 
-                state.local_key_signature = signature;
+                state.v12_hs_mut().local_key_signature = signature.clone();
 
                 pkts.push(Packet {
                     record: RecordLayer::new(
@@ -699,12 +713,12 @@ impl Flight for Flight4 {
                                 identity_hint: vec![],
                                 elliptic_curve_type: EllipticCurveType::NamedCurve,
                                 named_curve: state.named_curve,
-                                public_key: local_keypair.public_key.clone(),
+                                public_key,
                                 algorithm: SignatureHashAlgorithm {
                                     hash: signature_hash_algo.hash,
                                     signature: signature_hash_algo.signature,
                                 },
-                                signature: state.local_key_signature.clone(),
+                                signature,
                             },
                         ))),
                     ),
@@ -801,8 +815,9 @@ pub(crate) fn server_hello_extensions(state: &mut State, cfg: &HandshakeConfig) 
         }
     }
     // RFC 7301 section 3.1: the protocol selected from the client's list (flight 0).
-    if let Some(protocol) = &state.application_protocol {
-        extensions.push(Extension::alpn(std::slice::from_ref(protocol)));
+    if let Some(protocol) = state.application_protocol.as_str() {
+        let protocol = protocol.to_owned();
+        extensions.push(Extension::alpn(std::slice::from_ref(&protocol)));
     }
     if state.secure_renegotiation {
         extensions.push(Extension::RenegotiationInfo(
@@ -1158,7 +1173,11 @@ mod tests {
             assert!(matches!(res, Err((None, None))));
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(state.verified_certificate_verify.is_some());
+        assert!(
+            state
+                .v12_hs()
+                .is_some_and(|hs| hs.verified_certificate_verify.is_some())
+        );
     }
 
     /// Without chain verification the peer-certificate callback (the WebRTC fingerprint check)
@@ -1187,7 +1206,11 @@ mod tests {
             Ok(next) => panic!("unexpected flight {next}"),
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(state.verified_certificate_verify.is_none());
+        assert!(
+            state
+                .v12_hs()
+                .is_none_or(|hs| hs.verified_certificate_verify.is_none())
+        );
     }
 
     /// A junk CertificateVerify fails the flight, and is never remembered as verified.
@@ -1204,6 +1227,10 @@ mod tests {
 
         let res = Flight4 {}.parse(&mut state, &cache, &cfg);
         assert!(matches!(res, Err((Some(_), Some(_)))));
-        assert!(state.verified_certificate_verify.is_none());
+        assert!(
+            state
+                .v12_hs()
+                .is_none_or(|hs| hs.verified_certificate_verify.is_none())
+        );
     }
 }

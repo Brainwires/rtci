@@ -947,6 +947,31 @@ fn with_rtcp_session(registry: Registry, setting_engine: &SettingEngine) -> Regi
 /// [`handle_timeout`]: sansio::Protocol::handle_timeout
 /// [`handle_write`]: sansio::Protocol::handle_write
 /// [`handle_event`]: sansio::Protocol::handle_event
+/// Cold/infrequent peer-connection fields boxed lazily so steady-state DataChannel peers
+/// pay 8 bytes instead of ~152 bytes inline.
+#[derive(Default)]
+pub(crate) struct PeerConnectionCold {
+    /// The transceivers removed since `take_removed_transceivers` was last called, each by the
+    /// id it had when it was removed, in removal order.
+    pub(super) removed_transceivers: Vec<RTCRtpTransceiverId>,
+    /// The id of the "default" remote MediaStream of the session (RFC 9429 section 5.8), once
+    /// a media section without `a=msid` needed one.
+    pub(super) default_remote_stream_id: Option<crate::media_stream::MediaStreamId>,
+    /// W3C `[[LocalIceCredentialsToReplace]]`: the username fragments of the local
+    /// descriptions `restart_ice` was called with. Offers restart ICE while the current local
+    /// description still has one of them (`ice_restart_pending`).
+    pub(crate) ice_credentials_to_replace: Vec<String>,
+    /// `set_multicast_dns_on_link_subnets`, for the transports made later.
+    pub(crate) mdns_on_link_subnets: Vec<(std::net::IpAddr, u8)>,
+    /// The local addresses the application marked as RFC 4941 temporary
+    /// ([`RTCPeerConnection::set_temporary_ipv6_addresses`]); given to every transport's agent,
+    /// those made later included.
+    pub(crate) temporary_ipv6_addresses: Vec<std::net::Ipv6Addr>,
+    /// The value of the `a=identity` attribute offers and answers carry (RFC 8827 section 5);
+    /// see `dtls_sdp`.
+    pub(crate) identity_assertion: Option<String>,
+}
+
 /// [`close`]: sansio::Protocol::close
 /// [`RTCEvent`]: crate::peer_connection::event::RTCEvent
 pub struct RTCPeerConnection {
@@ -959,9 +984,9 @@ pub struct RTCPeerConnection {
     pub(crate) interceptor: Box<dyn Interceptor>,
 
     current_local_description: Option<RTCSessionDescription>,
-    pending_local_description: Option<RTCSessionDescription>,
+    pending_local_description: Option<Box<RTCSessionDescription>>,
     current_remote_description: Option<RTCSessionDescription>,
-    pending_remote_description: Option<RTCSessionDescription>,
+    pending_remote_description: Option<Box<RTCSessionDescription>>,
 
     pub(crate) signaling_state: RTCSignalingState,
     pub(crate) peer_connection_state: RTCPeerConnectionState,
@@ -976,12 +1001,9 @@ pub struct RTCPeerConnection {
     pub(crate) pipeline_context: PipelineContext,
     pub(crate) data_channels: DataChannelRegistry,
     pub(super) rtp_transceivers: Vec<RTCRtpTransceiverInternal>,
-    /// The transceivers removed since `take_removed_transceivers` was last called, each by the
-    /// id it had when it was removed, in removal order.
-    pub(super) removed_transceivers: Vec<RTCRtpTransceiverId>,
-    /// The id of the "default" remote MediaStream of the session (RFC 9429 section 5.8), once
-    /// a media section without `a=msid` needed one.
-    pub(super) default_remote_stream_id: Option<crate::media_stream::MediaStreamId>,
+    /// Lazily allocated cold fields (removed transceivers, default remote stream id,
+    /// ICE restart credentials, mDNS subnets, temporary IPv6 addresses, identity assertion).
+    pub(crate) cold: Option<Box<PeerConnectionCold>>,
 
     greater_mid: isize,
     sdp_origin: Origin,
@@ -991,27 +1013,18 @@ pub struct RTCPeerConnection {
     last_offer: String,
     last_answer: String,
 
-    /// W3C `[[LocalIceCredentialsToReplace]]`: the username fragments of the local
-    /// descriptions `restart_ice` was called with. Offers restart ICE while the current local
-    /// description still has one of them (`ice_restart_pending`).
-    pub(crate) ice_credentials_to_replace: Vec<String>,
     /// For which address families the application can send mDNS
     /// ([`Self::set_multicast_dns_publishing`]); given to every transport's agent, those made
     /// later included.
     pub(crate) mdns_publishing: ice::mdns::MulticastDnsPublishing,
     /// `set_multicast_dns_destination_reported`, for the transports made later.
     pub(crate) mdns_destination_reported: Option<bool>,
-    /// `set_multicast_dns_on_link_subnets`, for the transports made later.
-    pub(crate) mdns_on_link_subnets: Vec<(std::net::IpAddr, u8)>,
-    /// The local addresses the application marked as RFC 4941 temporary
-    /// ([`Self::set_temporary_ipv6_addresses`]); given to every transport's agent, those made
-    /// later included.
-    pub(crate) temporary_ipv6_addresses: Vec<std::net::Ipv6Addr>,
     /// Every SSRC a local description of this connection has described for a local stream
     /// (RFC 5576 section 5: an SSRC is not reused for another source, "SHOULD NOT" ever; and
     /// section 8: an updated offer's new SSRCs differ from any used before): new SSRCs are
     /// drawn outside it. Bounded by `internal::MAX_SSRC_HISTORY`.
-    pub(crate) ssrc_history: std::collections::HashSet<crate::rtp_transceiver::SSRC>,
+    #[allow(clippy::box_collection)]
+    pub(crate) ssrc_history: Option<Box<std::collections::HashSet<crate::rtp_transceiver::SSRC>>>,
     /// Whether `set_local_description` has succeeded once (a rollback included): from then
     /// on `set_configuration` refuses another `iceCandidatePoolSize` (W3C 4.4.1.5).
     pub(crate) local_description_was_set: bool,
@@ -1022,12 +1035,9 @@ pub struct RTCPeerConnection {
     /// How many selected-pair changes of the ICE handler were looked at for the RFC 8839
     /// section 4.3.4 alignment offer (`announce_lite_candidate_update`).
     seen_selected_pair_changes: u64,
-    /// The value of the `a=identity` attribute offers and answers carry (RFC 8827 section 5);
-    /// see `dtls_sdp`.
-    identity_assertion: Option<String>,
     /// The peer's identity the application established (RFC 8827 sections 5.1.4, 7.4); see
     /// `identity`.
-    peer_identity: Option<identity::EstablishedIdentity>,
+    peer_identity: Option<Box<identity::EstablishedIdentity>>,
     /// What a rollback restores: set while an offer applied in the stable state is pending.
     last_stable_state: Option<Box<internal::LastStableState>>,
     /// The transport part of the pending remote offer, applied with the local answer.
@@ -1951,7 +1961,7 @@ impl RTCPeerConnection {
     pub fn discarded_rtp_packets(&self) -> u64 {
         self.pipeline_context
             .endpoint_handler_context
-            .discarded_rtp_packets
+            .discarded_rtp_packets()
     }
 
     /// How many RTP packets of a received stream were ignored because their payload type is
@@ -1965,7 +1975,7 @@ impl RTCPeerConnection {
     pub fn unnegotiated_payload_type_rtp_packets(&self) -> u64 {
         self.pipeline_context
             .endpoint_handler_context
-            .unnegotiated_payload_type_rtp_packets
+            .unnegotiated_payload_type_rtp_packets()
     }
 
     /// How many RTP packets the connection's senders sent with a payload type
@@ -2034,7 +2044,7 @@ impl RTCPeerConnection {
     ///
     /// See [pendingLocalDescription](https://www.w3.org/TR/webrtc/#dom-peerconnection-pendinglocaldesc)
     pub fn pending_local_description(&self) -> Option<RTCSessionDescription> {
-        self.populate_local_candidates(self.pending_local_description.as_ref())
+        self.populate_local_candidates(self.pending_local_description.as_deref())
     }
 
     /// Returns whether the remote peer supports trickle ICE.
@@ -2521,6 +2531,7 @@ impl RTCPeerConnection {
                 let replaced_path = self.ice_transport().agent.media_path();
                 let replaced_established =
                     self.dtls_transport().state() == RTCDtlsTransportState::Connected;
+                self.pipeline_context.hydrate_certificate_ders();
                 let association = self.dtls_transport_mut().update_remote(
                     local_ice_role,
                     remote_dtls_parameters.clone(),
@@ -2536,7 +2547,7 @@ impl RTCPeerConnection {
                     // The path of the association just kept; none when nothing is kept. A
                     // replaced association that was not established leaves the kept one, and
                     // its path, as they were.
-                    let kept = self.dtls_transport().previous_association.is_open();
+                    let kept = self.dtls_transport().previous_association().is_open();
                     let ice = &mut self
                         .pipeline_context
                         .transports
@@ -2546,7 +2557,7 @@ impl RTCPeerConnection {
                         ice.previous_association_path = None;
                     } else if replaced_established {
                         ice.previous_association_path =
-                            replaced_path.map(PreviousAssociationPath::new);
+                            replaced_path.map(|p| Box::new(PreviousAssociationPath::new(p)));
                     }
                     // The peer may complete the new handshake first and protect with its keys
                     // before this side has them: such packets are held, not dropped
@@ -2571,7 +2582,7 @@ impl RTCPeerConnection {
                             .connect_requested = Some(now);
                     }
                     self.update_connection_state(false);
-                } else if ice_restart && !self.dtls_transport().previous_association.is_open() {
+                } else if ice_restart && !self.dtls_transport().previous_association().is_open() {
                     // An ICE restart that keeps the association: the path of an association
                     // replaced before, closed by now, says nothing about the paths to come.
                     self.pipeline_context
@@ -2616,7 +2627,9 @@ impl RTCPeerConnection {
                 // this offer is kept if it matches the new pair, closed otherwise
                 // (`settle_lite_tcp_updates`, once the agent has selected the pair again).
                 let active = self.pipeline_context.transports.active_id();
-                self.streams.lite_updates.insert(active);
+                if let Some(inner) = self.streams.inner_mut() {
+                    inner.lite_updates.insert(active);
+                }
             } else {
                 // The agent learns that the peer is lite (`a=ice-lite`) before the first
                 // description's candidates: two lite agents keep the peer's active TCP
@@ -3240,8 +3253,7 @@ impl RTCPeerConnection {
             .clear();
         self.pipeline_context
             .endpoint_handler_context
-            .ssrc_owners
-            .clear();
+            .clear_ssrc_owners();
 
         if let Some(parsed_remote_description) = &remote_description.parsed {
             // Detect trickle ICE support from remote SDP (RFC 8838/RFC 9429 section 4.1.17)
@@ -3635,7 +3647,7 @@ impl RTCPeerConnection {
     /// See [remoteDescription](https://www.w3.org/TR/webrtc/#dom-peerconnection-remotedescription)
     pub fn remote_description(&self) -> Option<&RTCSessionDescription> {
         if self.pending_remote_description.is_some() {
-            self.pending_remote_description.as_ref()
+            self.pending_remote_description.as_deref()
         } else {
             self.current_remote_description.as_ref()
         }
@@ -3668,7 +3680,7 @@ impl RTCPeerConnection {
     ///
     /// See [pendingRemoteDescription](https://www.w3.org/TR/webrtc/#dom-peerconnection-pendingremotedesc)
     pub fn pending_remote_description(&self) -> Option<&RTCSessionDescription> {
-        self.pending_remote_description.as_ref()
+        self.pending_remote_description.as_deref()
     }
 
     /// Adds a remote ICE candidate to the peer connection.
@@ -3973,7 +3985,7 @@ impl RTCPeerConnection {
     ) -> Vec<transport::RTCIceCandidate> {
         let Some(parsed) = self
             .pending_remote_description
-            .as_ref()
+            .as_deref()
             .or(self.current_remote_description.as_ref())
             .and_then(|d| d.parsed_cow())
         else {
@@ -4021,7 +4033,7 @@ impl RTCPeerConnection {
     ) -> Option<transport::RTCIceParameters> {
         let parsed = self
             .pending_local_description
-            .as_ref()
+            .as_deref()
             .or(self.current_local_description.as_ref())?
             .parsed_cow()?;
         let transports = &self.pipeline_context.transports;
@@ -4052,7 +4064,7 @@ impl RTCPeerConnection {
         value: Option<&str>,
     ) {
         for description in [
-            self.pending_remote_description.as_mut(),
+            self.pending_remote_description.as_deref_mut(),
             self.current_remote_description.as_mut(),
         ]
         .into_iter()
@@ -4188,11 +4200,11 @@ impl RTCPeerConnection {
             // is the configured MTU or less, which the handshake keeps to, while the records
             // of application data (SCTP's packets) are as large as the upper layer makes them.
             let path = (transport.local_addr, transport.peer_addr);
-            let path_mtu = match dtls.reported_path_mtu {
-                Some((local, peer, earlier)) if (local, peer) == path => earlier.min(path_mtu),
+            let path_mtu = match dtls.reported_path_mtu.as_deref() {
+                Some(&(local, peer, earlier)) if (local, peer) == path => earlier.min(path_mtu),
                 _ => path_mtu,
             };
-            dtls.reported_path_mtu = Some((path.0, path.1, path_mtu));
+            dtls.reported_path_mtu = Some(Box::new((path.0, path.1, path_mtu)));
             taken = Some((
                 path_mtu,
                 bundle.id == data_transport,
@@ -4452,7 +4464,10 @@ impl RTCPeerConnection {
             && self.current_local_description.is_some()
             && self.ice_transport().gathering_state() == RTCIceGatheringState::Complete
             && !self.ice_transport().has_pending_restart()
-            && self.ice_credentials_to_replace.is_empty()
+            && self
+                .cold
+                .as_ref()
+                .is_none_or(|c| c.ice_credentials_to_replace.is_empty())
         {
             return Err(Error::InvalidStateError);
         }
@@ -4472,12 +4487,14 @@ impl RTCPeerConnection {
                 && let Ok(c) = ice::candidate::unmarshal_candidate(candidate_value)
                 && let Ok(ip) = c.address().parse::<std::net::IpAddr>()
             {
-                self.streams.history.interface(ip);
-                self.nat64_note_host(ip);
-                // The address is the host's again (`withdraw_local_candidates_of_base`).
-                if c.network_type().is_udp() {
-                    self.streams.lost_bases.retain(|b| *b != c.addr());
+                if let Some(inner) = self.streams.inner_mut() {
+                    inner.history.interface(ip);
+                    // The address is the host's again (`withdraw_local_candidates_of_base`).
+                    if c.network_type().is_udp() {
+                        inner.lost_bases.retain(|b| *b != c.addr());
+                    }
                 }
+                self.nat64_note_host(ip);
             }
             self.add_ice_local_candidate(
                 candidate_value,
@@ -4553,8 +4570,9 @@ impl RTCPeerConnection {
         if self.is_closed() {
             return 0;
         }
-        if !self.streams.lost_bases.contains(&base) {
-            self.streams.lost_bases.push(base);
+        let lost_bases = &mut self.streams_inner_mut().lost_bases;
+        if !lost_bases.contains(&base) {
+            lost_bases.push(base);
         }
         let mut withdrawn = 0;
         let mut address_gone = Vec::new();
@@ -4690,7 +4708,12 @@ impl RTCPeerConnection {
     pub fn restart_ice(&mut self) {
         // W3C restartIce: every ICE credential of the current and pending local descriptions
         // is to be replaced, and the negotiation-needed flag is updated.
-        self.ice_credentials_to_replace = self.local_ice_ufrags();
+        let ufrags = self.local_ice_ufrags();
+        if !ufrags.is_empty() || self.cold.is_some() {
+            self.cold
+                .get_or_insert_with(Box::default)
+                .ice_credentials_to_replace = ufrags;
+        }
         self.trigger_negotiation_needed();
     }
 
@@ -4809,8 +4832,9 @@ impl RTCPeerConnection {
     pub fn remote_rtcp_cname(&self, ssrc: crate::rtp_transceiver::SSRC) -> Option<&str> {
         self.pipeline_context
             .interceptor_handler_context
-            .remote_cnames
-            .get(&ssrc)
+            .cold
+            .as_ref()
+            .and_then(|c| c.remote_cnames.get(&ssrc))
             .map(String::as_str)
     }
 
@@ -4970,8 +4994,7 @@ impl RTCPeerConnection {
         // engine's own STUN and TURN gathering take the new list for the generations that
         // begin from now on (an ICE restart, a new transport); one already gathering keeps
         // its list.
-        self.streams.srflx.set_servers(&urls);
-        self.streams.turn.set_servers(&urls);
+        self.set_stream_servers(&urls);
         crate::peer_connection::configuration::erase_ice_server_credentials(
             &mut self.configuration.ice_servers,
         );
@@ -4985,7 +5008,7 @@ impl RTCPeerConnection {
             // Before any local description there are no described credentials to replace:
             // the ones the agents gathered with are (the first offer then has new ones).
             if !self.local_description_was_set {
-                self.ice_credentials_to_replace = self
+                let ufrags: Vec<String> = self
                     .pipeline_context
                     .transports
                     .ids()
@@ -4998,6 +5021,11 @@ impl RTCPeerConnection {
                             .clone()
                     })
                     .collect();
+                if !ufrags.is_empty() || self.cold.is_some() {
+                    self.cold
+                        .get_or_insert_with(Box::default)
+                        .ice_credentials_to_replace = ufrags;
+                }
             }
         }
 
@@ -5295,7 +5323,10 @@ impl RTCPeerConnection {
     /// when it was removed, in removal order: removing them in this order from a list that
     /// mirrors the transceivers keeps it in step.
     pub fn take_removed_transceivers(&mut self) -> Vec<RTCRtpTransceiverId> {
-        std::mem::take(&mut self.removed_transceivers)
+        self.cold
+            .as_mut()
+            .map(|c| std::mem::take(&mut c.removed_transceivers))
+            .unwrap_or_default()
     }
 
     /// Adds a media track to the peer connection.
@@ -5837,7 +5868,12 @@ impl RTCPeerConnection {
                 dtls.renewal_for_srtp_rekeying = srtp_rekeying;
             });
         }
-        self.ice_credentials_to_replace = self.local_ice_ufrags();
+        let ufrags = self.local_ice_ufrags();
+        if !ufrags.is_empty() || self.cold.is_some() {
+            self.cold
+                .get_or_insert_with(Box::default)
+                .ice_credentials_to_replace = ufrags;
+        }
         self.trigger_negotiation_needed();
     }
 
@@ -6057,6 +6093,7 @@ impl RTCPeerConnection {
         self.update_codec_stats();
         // The media source of each track a sender has attached
         self.update_media_source_stats();
+        self.pipeline_context.hydrate_certificate_ders();
         self.pipeline_context
             .stats
             .snapshot_with_selector(now, selector)

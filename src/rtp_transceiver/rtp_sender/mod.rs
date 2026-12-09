@@ -1147,16 +1147,6 @@ impl RTCRtpSender<'_> {
         }
         // The frame size the application's encoder reported for the stream
         // (`update_encoder_stats`: `frameWidth`, `frameHeight`), for a rid's `max-pps` when
-        // the engine cannot read the size from the payload.
-        let reported_size = self
-            .peer_connection
-            .stats()
-            .outbound_rtp_streams
-            .get(&packet.header.ssrc)
-            .and_then(|stream| {
-                let encoder = &stream.encoder_stats;
-                Some((encoder.frame_width?, encoder.frame_height?))
-            });
         // Only read when the sender's parameters are made again (`get_parameters` keeps them
         // until something changes them): not copied for every packet. Decided here, after the
         // move to another clock rate's SSRC above, which makes them again: decided before it,
@@ -1175,6 +1165,43 @@ impl RTCRtpSender<'_> {
                 transceiver.negotiated_header_extensions().to_vec()
             }
         };
+        let (max_framerate_enc, max_pps, max_fps, max_bitrate) =
+            self.peer_connection.rtp_transceivers[self.id.0]
+                .sender()
+                .as_ref()
+                .expect("every transceiver has a sender")
+                .send_encodings()
+                .iter()
+                .find(|e| e.rtp_coding_parameters.ssrc == Some(packet.header.ssrc))
+                .map_or((None, None, None, 0), |e| {
+                    let restrictions = &e.rtp_coding_parameters.rid_restrictions;
+                    let rid_max = restrictions
+                        .max_br
+                        .and_then(|br| u32::try_from(br).ok())
+                        .filter(|br| *br > 0);
+                    let max_br = match (e.max_bitrate, rid_max) {
+                        (0, Some(rid)) => rid,
+                        (own, Some(rid)) => own.min(rid),
+                        (own, None) => own,
+                    };
+                    (
+                        e.max_framerate,
+                        restrictions.max_pps,
+                        restrictions.max_fps,
+                        max_br,
+                    )
+                });
+        // Encoder-reported frame size is only consulted when `max_pps` is active.
+        let reported_size = max_pps.and_then(|_| {
+            self.peer_connection
+                .stats()
+                .outbound_rtp_streams
+                .get(&packet.header.ssrc)
+                .and_then(|stream| {
+                    let encoder = &stream.encoder_stats;
+                    Some((encoder.frame_width?, encoder.frame_height?))
+                })
+        });
         let (sender, media_engine) = (
             self.peer_connection.rtp_transceivers[self.id.0]
                 .sender_mut()
@@ -1182,30 +1209,6 @@ impl RTCRtpSender<'_> {
                 .expect("every transceiver has a sender"),
             &mut self.peer_connection.media_engine,
         );
-
-        // Look up the sending encoding once for all rate/restriction checks.
-        let (max_framerate_enc, max_pps, max_fps, max_bitrate) = sender
-            .send_encodings()
-            .iter()
-            .find(|e| e.rtp_coding_parameters.ssrc == Some(packet.header.ssrc))
-            .map_or((None, None, None, 0), |e| {
-                let restrictions = &e.rtp_coding_parameters.rid_restrictions;
-                let rid_max = restrictions
-                    .max_br
-                    .and_then(|br| u32::try_from(br).ok())
-                    .filter(|br| *br > 0);
-                let max_br = match (e.max_bitrate, rid_max) {
-                    (0, Some(rid)) => rid,
-                    (own, Some(rid)) => own.min(rid),
-                    (own, None) => own,
-                };
-                (
-                    e.max_framerate,
-                    restrictions.max_pps,
-                    restrictions.max_fps,
-                    max_br,
-                )
-            });
 
         // W3C webrtc 5.2.5 maxFramerate (video): frames above the encoding's maximum rate are
         // dropped whole.
@@ -1236,10 +1239,14 @@ impl RTCRtpSender<'_> {
                     };
                     (vp8, vp9, av1, fr, fs)
                 });
-            let key_dims = if is_vp8 {
-                internal::vp8_key_frame_size(&packet.payload)
-            } else if is_vp9 {
-                internal::vp9_key_picture_size(&packet.payload)
+            let key_dims = if max_fs.is_some() || max_pps.is_some() {
+                if is_vp8 {
+                    internal::vp8_key_frame_size(&packet.payload)
+                } else if is_vp9 {
+                    internal::vp9_key_picture_size(&packet.payload)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1449,9 +1456,10 @@ impl RTCRtpSender<'_> {
         let two_byte_ids = !mixed && sender.cached_has_two_byte_ids();
 
         let app_set_sdes = !packet.header.extensions.is_empty()
-            && ((sdes_ids.mid != 0 && packet.header.get_extension(sdes_ids.mid).is_some())
-                || (sdes_ids.rid != 0 && packet.header.get_extension(sdes_ids.rid).is_some())
-                || (sdes_ids.rrid != 0 && packet.header.get_extension(sdes_ids.rrid).is_some()));
+            && ((sdes_ids.mid != 0 && packet.header.get_extension_ref(sdes_ids.mid).is_some())
+                || (sdes_ids.rid != 0 && packet.header.get_extension_ref(sdes_ids.rid).is_some())
+                || (sdes_ids.rrid != 0
+                    && packet.header.get_extension_ref(sdes_ids.rrid).is_some()));
 
         // RFC 4733 section 2.5.1.2: DTMF events share the stream's sequence numbers. The
         // first encoding's stream carries them; the application's packets there move past
@@ -1494,19 +1502,19 @@ impl RTCRtpSender<'_> {
                     rid_bytes,
                 );
         if !sdes_already_acked && !app_set_sdes {
-            if let Some(mid) = mid_shared
-                && packet.header.get_extension(sdes_ids.mid).is_none()
+            if let Some(mid) = mid_bytes
+                && packet.header.get_extension_ref(sdes_ids.mid).is_none()
             {
                 packet
                     .header
-                    .set_extension_upgrading(sdes_ids.mid, mid.clone())?;
+                    .set_extension_upgrading_slice(sdes_ids.mid, mid)?;
             }
             if let Some(rid) = rid_bytes
-                && packet.header.get_extension(sdes_ids.rid).is_none()
+                && packet.header.get_extension_ref(sdes_ids.rid).is_none()
             {
                 packet
                     .header
-                    .set_extension_upgrading(sdes_ids.rid, bytes::Bytes::copy_from_slice(rid))?;
+                    .set_extension_upgrading_slice(sdes_ids.rid, rid)?;
             }
         }
 

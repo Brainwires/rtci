@@ -613,7 +613,7 @@ fn a_client_certificate_without_certificate_verify_never_completes() {
             let seq = seq_of(items, CERTIFICATE_VERIFY);
             items.remove(at);
             items.retain(|item| !is_protected(item));
-            let verify_data = client.state.local_verify_data.clone();
+            let verify_data = client.state.v12_hs().unwrap().local_verify_data.clone();
             let finished = handshake_message(FINISHED, seq, &verify_data);
             items.push(Item::Record(protected_by(
                 client,
@@ -1151,12 +1151,17 @@ fn a_server_hello_after_the_server_flight_is_an_unexpected_message() {
         Side::Server,
         |items| items.iter().any(is_change_cipher_spec),
         |items, server| {
-            let server_hello = server.cache.pull_and_merge(&[HandshakeCachePullRule {
-                typ: HandshakeType::ServerHello,
-                epoch: 0,
-                is_client: false,
-                optional: false,
-            }]);
+            let server_hello =
+                server
+                    .v12()
+                    .unwrap()
+                    .cache
+                    .pull_and_merge(&[HandshakeCachePullRule {
+                        typ: HandshakeType::ServerHello,
+                        epoch: 0,
+                        is_client: false,
+                        optional: false,
+                    }]);
             assert!(server_hello.len() > HANDSHAKE_HEADER_LENGTH);
             let seq = (server.state.handshake_send_sequence - 1) as u16;
             items.insert(
@@ -1441,7 +1446,7 @@ fn a_finished_of_the_wrong_length_is_a_decode_error() {
                     items.retain(|item| !is_protected(item));
                     assert_eq!(items.len(), before - 1, "one protected Finished");
                     let seq = (sender.state.handshake_send_sequence - 1) as u16;
-                    let mut verify_data = sender.state.local_verify_data.clone();
+                    let mut verify_data = sender.state.v12_hs().unwrap().local_verify_data.clone();
                     assert_eq!(verify_data.len(), 12);
                     verify_data.resize(length, 0x5a);
                     let finished = handshake_message(FINISHED, seq, &verify_data);

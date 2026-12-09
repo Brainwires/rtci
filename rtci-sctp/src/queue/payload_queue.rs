@@ -217,7 +217,8 @@ pub(crate) struct PayloadQueue {
     n_wire_bytes: usize,
     /// Sent fragments of messages eligible for abandonment. A whole message
     /// uses its candidate TSN directly; only fragmented messages need a group.
-    message_tsns: FxHashMap<MessageId, MessageTsns>,
+    #[allow(clippy::box_collection)]
+    message_tsns: Option<Box<FxHashMap<MessageId, MessageTsns>>>,
     /// The chunks by state, for a queue of sent chunks ([`PayloadQueue::for_sending`]).
     /// Boxed and allocated lazily so receive queues and idle associations pay 8 B instead of ~240 B.
     send_index: Option<Box<SendIndex>>,
@@ -256,8 +257,8 @@ impl PayloadQueue {
             if self.chunk_map.capacity() > 0 {
                 self.chunk_map = FxHashMap::default();
             }
-            if self.message_tsns.is_empty() && self.message_tsns.capacity() > 0 {
-                self.message_tsns = FxHashMap::default();
+            if self.message_tsns.as_ref().is_some_and(|m| m.is_empty()) {
+                self.message_tsns = None;
             }
             if self.dup_tsn.is_empty() && self.dup_tsn.capacity() > 0 {
                 self.dup_tsn = Vec::new();
@@ -311,6 +312,7 @@ impl PayloadQueue {
     pub(crate) fn push_no_check(&mut self, p: ChunkPayloadData) {
         if let Some(id) = Self::abandonment_id(&p) {
             self.message_tsns
+                .get_or_insert_with(Box::default)
                 .entry(id)
                 .and_modify(|tsns| tsns.insert(p.tsn))
                 .or_insert(MessageTsns::One(p.tsn));
@@ -350,9 +352,10 @@ impl PayloadQueue {
         };
         // Validate the message index before removing DATA or updating accounting.
         if let Some(id) = Self::abandonment_id(entry.get()) {
-            let tsns = self.message_tsns.get_mut(&id)?;
+            let map = self.message_tsns.as_mut()?;
+            let tsns = map.get_mut(&id)?;
             if tsns.pop(tsn)? {
-                self.message_tsns.remove(&id);
+                map.remove(&id);
             }
         }
         let c = entry.remove();
@@ -379,10 +382,11 @@ impl PayloadQueue {
             self.note(tsn, Some(ChunkState::of(&c)), None);
         }
         if let Some(id) = Self::abandonment_id(&c)
-            && let Some(tsns) = self.message_tsns.get_mut(&id)
+            && let Some(map) = self.message_tsns.as_mut()
+            && let Some(tsns) = map.get_mut(&id)
             && tsns.remove(tsn)
         {
-            self.message_tsns.remove(&id);
+            map.remove(&id);
         }
         if !c.payload_held {
             self.n_bytes -= c.user_data.len();
@@ -393,7 +397,8 @@ impl PayloadQueue {
 
     pub(crate) fn message_tsns(&self, id: MessageId) -> Vec<u32> {
         self.message_tsns
-            .get(&id)
+            .as_ref()
+            .and_then(|m| m.get(&id))
             .map_or_else(Vec::new, MessageTsns::to_vec)
     }
 
@@ -433,13 +438,10 @@ impl PayloadQueue {
     /// two runs are never adjacent in them: the blocks are those a walk of every TSN held made.
     pub(crate) fn get_gap_ack_blocks(&self, cumulative_tsn: u32, max: usize) -> Vec<GapAckBlock> {
         self.tsns
-            .runs()
-            .take(max)
-            .map(|(first, last)| GapAckBlock {
+            .collect_runs_mapped(max, |first, last| GapAckBlock {
                 start: first.wrapping_sub(cumulative_tsn) as u16,
                 end: last.wrapping_sub(cumulative_tsn) as u16,
             })
-            .collect()
     }
 
     /// Whether any TSN is held, so that a SACK would carry a Gap Ack Block.
@@ -675,7 +677,7 @@ impl PayloadQueue {
             self.send_index = None;
         }
         let mut chunks = std::mem::take(&mut self.chunk_map);
-        self.message_tsns.clear();
+        self.message_tsns = None;
         self.n_bytes = 0;
         sorted
             .into_iter()
@@ -793,9 +795,12 @@ mod tests {
                 });
             }
             if let Some(index) = invalid_index {
-                queue.message_tsns.insert(id, index);
-            } else {
-                queue.message_tsns.remove(&id);
+                queue
+                    .message_tsns
+                    .get_or_insert_with(Box::default)
+                    .insert(id, index);
+            } else if let Some(map) = queue.message_tsns.as_mut() {
+                map.remove(&id);
             }
             let before = queue.message_tsns(id);
             assert!(queue.pop(100).is_none());
@@ -813,6 +818,7 @@ mod tests {
             // Repairing only the index must leave both DATA chunks removable.
             queue
                 .message_tsns
+                .get_or_insert_with(Box::default)
                 .insert(id, MessageTsns::Fragmented(VecDeque::from([100, 101])));
             assert!(queue.pop(100).is_some());
             assert!(queue.pop(101).is_some());

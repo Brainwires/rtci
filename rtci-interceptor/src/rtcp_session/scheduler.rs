@@ -100,16 +100,30 @@ pub(crate) fn update_avg_rtcp_size(avg_rtcp_size: f64, packet_size: f64) -> f64 
     packet_size / 16.0 + avg_rtcp_size * 15.0 / 16.0
 }
 
-/// `base + seconds`, saturating far in the future for an infinite or absurd interval.
-pub(crate) fn after(base: Instant, seconds: f64) -> Instant {
+/// Fast conversion from non-negative seconds (clamped to `[0.0, FAR]`) to `Duration`,
+/// avoiding `Duration::try_from_secs_f64` IEEE-754 mantissa decoding on hot paths.
+#[inline]
+pub(crate) fn duration_from_nonneg_secs(seconds: f64) -> Duration {
     /// Ten years: further than any timer needs to reach, and safely inside `Instant`.
     const FAR: f64 = 315_360_000.0;
-    let seconds = if seconds.is_finite() {
+    let s = if seconds.is_finite() {
         seconds.clamp(0.0, FAR)
     } else {
         FAR
     };
-    base + Duration::from_secs_f64(seconds)
+    let whole = s as u64;
+    let nanos = ((s - whole as f64) * 1_000_000_000.0 + 0.5) as u32;
+    if nanos >= 1_000_000_000 {
+        Duration::new(whole + 1, nanos - 1_000_000_000)
+    } else {
+        Duration::new(whole, nanos)
+    }
+}
+
+/// `base + seconds`, saturating far in the future for an infinite or absurd interval.
+#[inline]
+pub(crate) fn after(base: Instant, seconds: f64) -> Instant {
+    base + duration_from_nonneg_secs(seconds)
 }
 
 /// The seconds from `from` to `to`, negative when `to` is earlier.
@@ -200,7 +214,7 @@ impl Timing {
         // tp = tc - (members / pmembers) * (tc - tp); tp can lie after tc (RFC 8108 5.3.2).
         let since_last = seconds_between(self.tp, tc);
         self.tp = if since_last >= 0.0 {
-            tc - Duration::from_secs_f64(ratio * since_last)
+            tc - duration_from_nonneg_secs(ratio * since_last)
         } else {
             after(tc, ratio * -since_last)
         };

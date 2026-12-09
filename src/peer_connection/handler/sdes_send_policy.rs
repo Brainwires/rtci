@@ -85,7 +85,8 @@ fn extend(reference: i64, sequence_number: u16) -> i64 {
 #[derive(Debug, Default)]
 pub(crate) struct SdesSendPolicy {
     every_packet: bool,
-    streams: HashMap<SSRC, SentSdes>,
+    #[allow(clippy::box_collection)]
+    streams: Option<Box<HashMap<SSRC, SentSdes>>>,
 }
 
 impl SdesSendPolicy {
@@ -93,7 +94,7 @@ impl SdesSendPolicy {
     pub(crate) fn new(every_packet: bool) -> Self {
         Self {
             every_packet,
-            streams: HashMap::new(),
+            streams: None,
         }
     }
 
@@ -111,7 +112,7 @@ impl SdesSendPolicy {
         if self.every_packet {
             return false;
         }
-        let Some(stream) = self.streams.get_mut(&ssrc) else {
+        let Some(stream) = self.streams.as_mut().and_then(|s| s.get_mut(&ssrc)) else {
             return false;
         };
         if !stream.acknowledged
@@ -134,22 +135,23 @@ impl SdesSendPolicy {
         }
         let values = ids
             .ids()
-            .map(|id| (id != 0).then(|| header.get_extension(id)).flatten());
+            .map(|id| (id != 0).then(|| header.get_extension_ref(id)).flatten());
         if values.iter().all(Option::is_none) {
             return false;
         }
 
         let ssrc = header.ssrc;
         let sequence_number = header.sequence_number;
-        if !self.streams.contains_key(&ssrc) {
-            if self.streams.len() >= MAX_SDES_SEND_STREAMS {
+        let streams = self.streams.get_or_insert_with(Box::default);
+        if !streams.contains_key(&ssrc) {
+            if streams.len() >= MAX_SDES_SEND_STREAMS {
                 return false;
             }
             let first = (1i64 << 32) + i64::from(sequence_number);
-            self.streams.insert(
+            streams.insert(
                 ssrc,
                 SentSdes {
-                    values,
+                    values: values.map(|v| v.map(Bytes::copy_from_slice)),
                     first,
                     highest: first,
                     acknowledged: false,
@@ -157,14 +159,17 @@ impl SdesSendPolicy {
             );
             return false;
         }
-        let Some(stream) = self.streams.get_mut(&ssrc) else {
+        let Some(stream) = streams.get_mut(&ssrc) else {
             return false;
         };
         let extended = extend(stream.highest, sequence_number);
         stream.highest = stream.highest.max(extended);
-        if stream.values != values {
+        if stream.values[0].as_deref() != values[0]
+            || stream.values[1].as_deref() != values[1]
+            || stream.values[2].as_deref() != values[2]
+        {
             // RFC 7941 section 4.2.4.3: new values go out until they are acknowledged.
-            stream.values = values;
+            stream.values = values.map(|v| v.map(Bytes::copy_from_slice));
             stream.first = extended;
             stream.acknowledged = false;
             return false;
@@ -174,7 +179,7 @@ impl SdesSendPolicy {
         }
         let mut taken = false;
         for id in ids.ids() {
-            if id != 0 && header.get_extension(id).is_some() {
+            if id != 0 && header.get_extension_ref(id).is_some() {
                 taken |= header.del_extension(id).is_ok();
             }
         }
@@ -184,7 +189,7 @@ impl SdesSendPolicy {
     /// A report block (RFC 3550 section 6.4) the peer sent about `ssrc`, with the extended
     /// highest sequence number it received.
     pub(crate) fn on_report_block(&mut self, ssrc: SSRC, extended_highest: u32) {
-        let Some(stream) = self.streams.get_mut(&ssrc) else {
+        let Some(stream) = self.streams.as_mut().and_then(|s| s.get_mut(&ssrc)) else {
             return;
         };
         let reported = extend(stream.highest, extended_highest as u16);
@@ -201,20 +206,21 @@ impl SdesSendPolicy {
     /// mozilla-firefox/firefox 924ba8a8, `HasBundleLevel`), so a section that joins a group by
     /// renegotiation starts with no MID binding for an SSRC it was receiving unbundled.
     pub(crate) fn restart(&mut self) {
-        self.streams.clear();
+        self.streams = None;
     }
 
     /// Whether the receiver of `ssrc` has acknowledged its current values.
     #[cfg(test)]
     pub(crate) fn acknowledged(&self, ssrc: SSRC) -> bool {
         self.streams
-            .get(&ssrc)
+            .as_ref()
+            .and_then(|s| s.get(&ssrc))
             .is_some_and(|stream| stream.acknowledged)
     }
 
     /// The report blocks of the SRs and RRs in a compound RTCP packet the peer sent.
     pub(crate) fn on_rtcp(&mut self, packets: &[Box<dyn rtcp::Packet>]) {
-        if self.every_packet || self.streams.is_empty() {
+        if self.every_packet || self.streams.as_deref().is_none_or(HashMap::is_empty) {
             return;
         }
         for packet in packets {
@@ -235,7 +241,7 @@ impl SdesSendPolicy {
 
     /// Zero-allocation fast path for validated compound RTCP packets (`SR | RR | SDES | XR`).
     pub(crate) fn on_raw_rtcp(&mut self, wire: &[u8]) {
-        if self.every_packet || self.streams.is_empty() {
+        if self.every_packet || self.streams.as_deref().is_none_or(HashMap::is_empty) {
             return;
         }
         interceptor::rtcp_wire::for_each_subpacket(wire, |sub| {

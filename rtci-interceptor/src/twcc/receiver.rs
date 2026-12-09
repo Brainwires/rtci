@@ -217,6 +217,8 @@ pub struct TwccReceiverInterceptor {
     rereport_received: bool,
     /// See [`TwccReceiverBuilder::with_feedback_on_extension_alone`].
     extension_alone: bool,
+    /// Reusable scratch buffer for zero-box raw TWCC wire serialization.
+    scratch_wire: Vec<u8>,
 }
 
 impl TwccReceiverInterceptor {
@@ -233,6 +235,7 @@ impl TwccReceiverInterceptor {
             rereport_received: false,
             extension_alone: false,
             next_timeout: None,
+            scratch_wire: Vec::new(),
         }
     }
 
@@ -251,6 +254,18 @@ impl TwccReceiverInterceptor {
                 message: AttributedPacket::new(Packet::Rtcp(vec![pkt])),
             });
         }
+    }
+
+    fn generate_feedback_raw(&mut self, now: Instant, mut on_wire: impl FnMut(&[u8])) {
+        self.cadence.reported(now);
+        let Some(recorder) = self.recorder.as_mut() else {
+            return;
+        };
+        let cadence = &mut self.cadence;
+        recorder.for_each_feedback_wire(&mut self.scratch_wire, |wire| {
+            cadence.on_feedback(wire.len());
+            on_wire(wire);
+        });
     }
 }
 
@@ -282,10 +297,10 @@ impl TwccReceiverInterceptor {
                 .map(|stream| stream.hdr_ext_id)
                 .or(self.transport_hdr_ext_id);
             if let Some(hdr_ext_id) = hdr_ext_id
-                && let Some(ext_data) = rtp_packet.header.get_extension(hdr_ext_id)
+                && let Some(mut ext_data) = rtp_packet.header.get_extension_ref(hdr_ext_id)
                 && let Ok(tcc) =
                     rtp::extension::transport_cc_extension::TransportCcExtension::unmarshal(
-                        &mut ext_data.as_ref(),
+                        &mut ext_data,
                     )
             {
                 if self.recorder.is_none() {
@@ -312,9 +327,90 @@ impl TwccReceiverInterceptor {
         !self.write_queue.is_empty()
     }
 
+    /// Zero-box timeout handler when `RtcpSession` can transmit raw congestion feedback directly.
+    pub(crate) fn on_timeout_raw(&mut self, now: Instant, on_wire: impl FnMut(&[u8])) {
+        if let Some(timeout) = self.next_timeout
+            && now >= timeout
+        {
+            self.generate_feedback_raw(now, on_wire);
+            self.next_timeout = Some(now + self.cadence.interval(now));
+        }
+    }
+
+    /// Zero-box inbound RTP fast path when `RtcpSession` can transmit raw congestion feedback
+    /// directly. Returns `true` if any feedback was emitted.
+    pub(crate) fn on_read_rtp_direct_raw(
+        &mut self,
+        now: Instant,
+        rtp_packet: &rtp::Packet,
+        wire_len: usize,
+        mut on_wire: impl FnMut(&[u8]),
+    ) -> bool {
+        if self.streams.is_empty() && self.transport_hdr_ext_id.is_none() {
+            return false;
+        }
+        let frame_ended = self
+            .cadence
+            .on_rtp_direct(now, &rtp_packet.header, wire_len);
+        if let (Some(due), Some(next)) = (self.cadence.stretched_deadline(now), self.next_timeout)
+            && due < next
+        {
+            self.next_timeout = Some(due.max(now));
+        }
+        let mut emitted = false;
+        if !self.rfc8888_ssrcs.contains(&rtp_packet.header.ssrc) {
+            let hdr_ext_id = self
+                .streams
+                .get(&rtp_packet.header.ssrc)
+                .map(|stream| stream.hdr_ext_id)
+                .or(self.transport_hdr_ext_id);
+            if let Some(hdr_ext_id) = hdr_ext_id
+                && let Some(mut ext_data) = rtp_packet.header.get_extension_ref(hdr_ext_id)
+                && let Ok(tcc) =
+                    rtp::extension::transport_cc_extension::TransportCcExtension::unmarshal(
+                        &mut ext_data,
+                    )
+            {
+                if self.recorder.is_none() {
+                    self.recorder = Some(
+                        Recorder::new(shared::random::random())
+                            .with_rereport_received(self.rereport_received),
+                    );
+                    self.start_time = Some(now);
+                    self.next_timeout = Some(now + self.cadence.interval(now));
+                }
+                let arrival_time = self
+                    .start_time
+                    .map(|start| now.duration_since(start).as_micros() as i64)
+                    .unwrap_or(0);
+                if let Some(recorder) = self.recorder.as_mut() {
+                    recorder.record(rtp_packet.header.ssrc, tcc.transport_sequence, arrival_time);
+                }
+                if frame_ended {
+                    self.generate_feedback_raw(now, |wire| {
+                        emitted = true;
+                        on_wire(wire);
+                    });
+                    self.next_timeout = Some(now + self.cadence.interval(now));
+                }
+            }
+        }
+        emitted || !self.write_queue.is_empty()
+    }
+
     /// Direct fast path for an RTCP bandwidth share update from `RtcpSession`.
     pub(crate) fn on_rtcp_share_direct(&mut self, now: Instant, share: crate::RtcpBandwidthShare) {
         self.cadence.on_rtcp_share_direct(share);
+        if let (Some(due), Some(next)) = (self.cadence.stretched_deadline(now), self.next_timeout)
+            && due < next
+        {
+            self.next_timeout = Some(due.max(now));
+        }
+    }
+
+    /// Direct fast path for a `SendEstimate` update from `CongestionControl`.
+    pub(crate) fn on_send_estimate_direct(&mut self, now: Instant, bits_per_second: f64) {
+        self.cadence.on_send_estimate_direct(bits_per_second);
         if let (Some(due), Some(next)) = (self.cadence.stretched_deadline(now), self.next_timeout)
             && due < next
         {
@@ -355,10 +451,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccReceiverInterceptor {
 
             // Extract transport CC sequence number
             if let Some(hdr_ext_id) = hdr_ext_id
-                && let Some(ext_data) = rtp_packet.header.get_extension(hdr_ext_id)
+                && let Some(mut ext_data) = rtp_packet.header.get_extension_ref(hdr_ext_id)
                 && let Ok(tcc) =
                     rtp::extension::transport_cc_extension::TransportCcExtension::unmarshal(
-                        &mut ext_data.as_ref(),
+                        &mut ext_data,
                     )
             {
                 // Initialize recorder on the first packet carrying transport-wide CC

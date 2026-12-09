@@ -316,7 +316,9 @@ pub use circuit_breaker::{
     DEFAULT_RTCP_INTERVAL as CIRCUIT_BREAKER_RTCP_INTERVAL, MediaUsability,
     PacketSize as CircuitBreakerPacketSize,
 };
-pub use default_chain::{DefaultMediaChainConfig, DefaultRedAudioConfig};
+pub use default_chain::{
+    DefaultChainHandles, DefaultMediaChainConfig, DefaultMediaChainOptions, DefaultRedAudioConfig,
+};
 pub use fec_sent::FecSent;
 pub use fec_session::FecSessionSsrcMap;
 pub use flexfec::bit_array::BitArray;

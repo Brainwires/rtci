@@ -189,7 +189,7 @@ impl crate::conn::DTLSConnInner {
     }
 
     fn prepare(&mut self) -> Result<HandshakeState> {
-        self.flights = None;
+        self.v12_mut().flights = None;
 
         // Prepare flights
         self.current_retransmit_count = 0;
@@ -199,7 +199,7 @@ impl crate::conn::DTLSConnInner {
 
         let result = self.current_flight.generate(
             &mut self.state,
-            &self.cache,
+            &self.v12.as_deref().expect("DTLS 1.2 state").cache,
             self.handshake_config
                 .as_ref()
                 .expect("DTLS 1.2 handshake config"),
@@ -214,12 +214,14 @@ impl crate::conn::DTLSConnInner {
                     return Err(err);
                 }
             }
-            Ok(pkts) => self.flights = Some(pkts),
+            Ok(pkts) => self.v12_mut().flights = Some(pkts),
         };
 
         let epoch = self.handshake_config().initial_epoch;
         let mut next_epoch = epoch;
-        if let Some(pkts) = &mut self.flights {
+        if let Some(v12) = &mut self.v12
+            && let Some(pkts) = &mut v12.flights
+        {
             for p in pkts {
                 p.record.record_layer_header.epoch += epoch;
                 if p.record.record_layer_header.epoch > next_epoch {
@@ -244,7 +246,7 @@ impl crate::conn::DTLSConnInner {
     }
     fn send(&mut self, now: Instant) -> Result<HandshakeState> {
         // Send flights
-        if let Some(pkts) = self.flights.clone() {
+        if let Some(pkts) = self.v12().and_then(|v12| v12.flights.clone()) {
             self.write_packets(pkts);
         }
 
@@ -273,9 +275,13 @@ impl crate::conn::DTLSConnInner {
 
     /// When this association next needs [`Self::handle_timeout`]: its retransmission timer or,
     /// if sooner, the handshake deadline.
+    #[inline]
     pub(crate) fn next_timeout(&self) -> Option<Instant> {
         if let Some(v13) = &self.v13 {
             return v13.next_timeout();
+        }
+        if self.is_handshake_completed() && self.current_retransmit_timer.is_none() {
+            return None;
         }
         match (self.current_retransmit_timer, self.handshake_deadline()) {
             (Some(timer), Some(deadline)) => Some(timer.min(deadline)),
@@ -327,7 +333,7 @@ impl crate::conn::DTLSConnInner {
             );
             let result = self.current_flight.parse(
                 /*&mut self.handle_queue_tx,*/ &mut self.state,
-                &self.cache,
+                &self.v12.as_deref().expect("DTLS 1.2 state").cache,
                 self.handshake_config
                     .as_ref()
                     .expect("DTLS 1.2 handshake config"),
@@ -395,12 +401,16 @@ impl crate::conn::DTLSConnInner {
     /// must not be able to cause: its ECDHE key pair.
     fn on_peer_address_verified(&mut self) -> Result<()> {
         self.address_verified = true;
-        if self.state.local_keypair.is_none() {
+        if self
+            .state
+            .v12_hs()
+            .is_none_or(|hs| hs.local_keypair.is_none())
+        {
             let keypair = self
                 .state
                 .named_curve
                 .generate_keypair_with_crypto(self.handshake_config().provider().crypto())?;
-            self.state.local_keypair = Some(keypair);
+            self.state.v12_hs_mut().local_keypair = Some(Box::new(keypair));
         }
         Ok(())
     }
@@ -415,7 +425,7 @@ impl crate::conn::DTLSConnInner {
             self.current_retransmit_timer = None;
             let result = self.current_flight.parse(
                 /*&mut self.handle_queue_tx,*/ &mut self.state,
-                &self.cache,
+                &self.v12.as_deref().expect("DTLS 1.2 state").cache,
                 self.handshake_config
                     .as_ref()
                     .expect("DTLS 1.2 handshake config"),

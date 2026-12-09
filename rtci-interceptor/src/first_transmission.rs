@@ -42,14 +42,19 @@ impl<V> Stream<V> {
 
 /// What an interceptor wrote on the first transmission of each recent packet, by SSRC and
 /// sequence number.
+///
+/// Keeps the first SSRC inline in `primary` so steady-state single-SSRC media avoids `BTreeMap`
+/// lookups on every outbound RTP packet.
 #[derive(Debug)]
 pub(crate) struct FirstTransmissions<V> {
+    primary: Option<(u32, Stream<V>)>,
     streams: BTreeMap<u32, Stream<V>>,
 }
 
 impl<V> Default for FirstTransmissions<V> {
     fn default() -> Self {
         Self {
+            primary: None,
             streams: BTreeMap::new(),
         }
     }
@@ -57,17 +62,38 @@ impl<V> Default for FirstTransmissions<V> {
 
 impl<V> FirstTransmissions<V> {
     /// Remembers `value` as what the packet `sequence_number` of `ssrc` was given.
+    #[inline]
     pub(crate) fn remember(&mut self, ssrc: u32, sequence_number: u16, value: V) {
-        let stream = self.streams.entry(ssrc).or_insert_with(Stream::new);
         let idx = usize::from(sequence_number) & RING_MASK;
+        if let Some((primary_ssrc, stream)) = &mut self.primary {
+            if *primary_ssrc == ssrc {
+                stream.slots[idx] = Some((sequence_number, value));
+                return;
+            }
+        } else if self.streams.is_empty() {
+            let mut stream = Stream::new();
+            stream.slots[idx] = Some((sequence_number, value));
+            self.primary = Some((ssrc, stream));
+            return;
+        }
+        let stream = self.streams.entry(ssrc).or_insert_with(Stream::new);
         stream.slots[idx] = Some((sequence_number, value));
     }
 
     /// What the packet `sequence_number` of `ssrc` was given when it first passed, if it is
     /// still remembered.
+    #[inline]
     pub(crate) fn of(&self, ssrc: u32, sequence_number: u16) -> Option<&V> {
-        let stream = self.streams.get(&ssrc)?;
         let idx = usize::from(sequence_number) & RING_MASK;
+        if let Some((primary_ssrc, stream)) = &self.primary
+            && *primary_ssrc == ssrc
+        {
+            return match &stream.slots[idx] {
+                Some((seq, value)) if *seq == sequence_number => Some(value),
+                _ => None,
+            };
+        }
+        let stream = self.streams.get(&ssrc)?;
         match &stream.slots[idx] {
             Some((seq, value)) if *seq == sequence_number => Some(value),
             _ => None,
@@ -76,16 +102,32 @@ impl<V> FirstTransmissions<V> {
 
     /// Forgets the stream `ssrc`.
     pub(crate) fn forget(&mut self, ssrc: u32) {
+        if self
+            .primary
+            .as_ref()
+            .is_some_and(|(primary_ssrc, _)| *primary_ssrc == ssrc)
+        {
+            self.primary = None;
+            if let Some((next_ssrc, next_stream)) = self.streams.pop_first() {
+                self.primary = Some((next_ssrc, next_stream));
+            }
+            return;
+        }
         self.streams.remove(&ssrc);
     }
 
     /// How many packets are remembered, over all streams.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.streams
-            .values()
-            .map(|stream| stream.slots.iter().filter(|slot| slot.is_some()).count())
-            .sum()
+        let primary_len = self.primary.as_ref().map_or(0, |(_, stream)| {
+            stream.slots.iter().filter(|slot| slot.is_some()).count()
+        });
+        primary_len
+            + self
+                .streams
+                .values()
+                .map(|stream| stream.slots.iter().filter(|slot| slot.is_some()).count())
+                .sum::<usize>()
     }
 }
 

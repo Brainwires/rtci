@@ -80,7 +80,11 @@ fn a_data_chunk_looks_each_stored_request_up_once() -> Result<()> {
     for i in 0..REQUESTS {
         a.handle_reconfig(&outgoing(base.wrapping_add(1 + i), slt, named.clone()))?;
     }
-    assert_eq!(REQUESTS as usize, a.reconfig_requests.len(), "precondition");
+    assert_eq!(
+        REQUESTS as usize,
+        a.reconfig.as_ref().map_or(0, |r| r.reconfig_requests.len()),
+        "precondition"
+    );
     let before = reset_work();
     for i in 0..N {
         // Past the requests' last TSN, above a gap: each is asked about.
@@ -127,7 +131,11 @@ fn a_request_performed_looks_only_at_the_streams_it_names() -> Result<()> {
         assert_eq!(tsn, a.peer_last_tsn, "precondition: request {i} reached");
     }
     let work = reset_work() - before;
-    assert_eq!(1, a.reconfig_requests.len(), "precondition: each performed");
+    assert_eq!(
+        1,
+        a.reconfig.as_ref().map_or(0, |r| r.reconfig_requests.len()),
+        "precondition: each performed"
+    );
     assert_eq!(HELD as usize, a.held_reset_data.len(), "nothing released");
     bound(
         "requests performed later with DATA held for another",
@@ -185,7 +193,11 @@ fn an_every_stream_request_performed_at_once_looks_at_nothing_held() -> Result<(
         a.handle_reconfig(&outgoing(base.wrapping_add(2 + i), base, vec![]))?;
     }
     let work = reset_work() - before;
-    assert_eq!(1, a.reconfig_requests.len(), "precondition: each performed");
+    assert_eq!(
+        1,
+        a.reconfig.as_ref().map_or(0, |r| r.reconfig_requests.len()),
+        "precondition: each performed"
+    );
     assert_eq!(
         usize::from(STREAMS),
         a.held_reset_data.len(),
@@ -244,14 +256,14 @@ fn an_every_stream_request_performed_later_visits_only_what_it_releases() -> Res
         a.handle_reconfig(&outgoing(base.wrapping_add(2 + i), tsn, vec![]))?;
         assert_eq!(
             2,
-            a.reconfig_requests.len(),
+            a.reconfig.as_ref().map_or(0, |r| r.reconfig_requests.len()),
             "precondition: round {i} stored"
         );
         a.handle_data(&first_fragment(tsn, REACHER))?;
         assert_eq!(tsn, a.peer_last_tsn, "precondition: round {i} reached");
         assert_eq!(
             1,
-            a.reconfig_requests.len(),
+            a.reconfig.as_ref().map_or(0, |r| r.reconfig_requests.len()),
             "precondition: round {i} performed"
         );
     }
@@ -317,7 +329,7 @@ fn an_every_stream_request_waiting_for_its_tsn_looks_at_no_stream() -> Result<()
     let work = reset_work() - before;
     assert_eq!(
         REQUESTS as usize,
-        a.reconfig_requests.len(),
+        a.reconfig.as_ref().map_or(0, |r| r.reconfig_requests.len()),
         "precondition: each stored"
     );
     assert_eq!(usize::from(STREAMS), a.streams.len(), "none performed");
@@ -351,7 +363,7 @@ fn streams_still_to_drain_are_not_looked_at_again_as_others_drain() -> Result<()
     let kept = reset_work() - before;
     assert_eq!(
         REQUESTS as usize,
-        a.reconfig_requests.len(),
+        a.reconfig.as_ref().map_or(0, |r| r.reconfig_requests.len()),
         "precondition: each kept"
     );
     eprintln!(
@@ -369,7 +381,9 @@ fn streams_still_to_drain_are_not_looked_at_again_as_others_drain() -> Result<()
     }
     let work = reset_work() - before;
     assert!(
-        a.reconfig_requests.is_empty(),
+        a.reconfig
+            .as_ref()
+            .is_none_or(|r| r.reconfig_requests.is_empty()),
         "every request performed once its streams drained"
     );
     let n = usize::from(STREAMS) * REQUESTS as usize;
@@ -420,12 +434,16 @@ fn an_incoming_request_for_every_stream_looks_at_no_stream() -> Result<()> {
     }
     assert_eq!(
         REQUESTS as usize,
-        a.incoming_resets_waiting.len(),
+        a.reconfig
+            .as_ref()
+            .map_or(0, |r| r.incoming_resets_waiting.len()),
         "precondition: each accepted"
     );
     let _ = a.gather_outbound(now);
     let work = reset_work() - before;
-    let answers = a.reconfig_queue.len() + usize::from(a.reconfig_in_flight.is_some());
+    let answers = a.reconfig.as_ref().map_or(0, |r| {
+        r.reconfig_queue.len() + usize::from(r.reconfig_in_flight.is_some())
+    });
     assert_eq!(
         REQUESTS as usize, answers,
         "precondition: each answered once its resets left"
@@ -459,14 +477,15 @@ fn echoed_streams_join_the_waiting_request_by_set() -> Result<()> {
         ))?;
     }
     let work = reset_work() - before;
-    let waiting: usize = a
-        .reconfig_queue
-        .iter()
-        .map(|r| match r {
-            OwnRequest::OutgoingReset { streams, .. } => streams.len(),
-            _ => 0,
-        })
-        .sum();
+    let waiting: usize = a.reconfig.as_ref().map_or(0, |r| {
+        r.reconfig_queue
+            .iter()
+            .map(|r| match r {
+                OwnRequest::OutgoingReset { streams, .. } => streams.len(),
+                _ => 0,
+            })
+            .sum()
+    });
     assert!(
         waiting >= usize::from((REQUESTS - 2) * L),
         "precondition: the echoes wait in one request ({waiting} streams)"
@@ -543,9 +562,9 @@ fn the_streams_to_drain_are_looked_up_not_searched() -> Result<()> {
     let work = reset_work() - before;
     assert_eq!(
         Some(usize::from(L)),
-        a.reconfig_requests
-            .values()
-            .next()
+        a.reconfig
+            .as_ref()
+            .and_then(|r| r.reconfig_requests.values().next())
             .map(|p| p.stream_identifiers.len()),
         "precondition: every stream still to drain"
     );
@@ -578,7 +597,9 @@ fn a_request_takes_out_only_its_streams_from_those_skipped() -> Result<()> {
     })?;
     assert_eq!(
         usize::from(K),
-        a.skipped_on_absent_streams.len(),
+        a.recovery
+            .as_ref()
+            .map_or(0, |r| r.skipped_on_absent_streams.len()),
         "precondition"
     );
     let cum = a.peer_last_tsn;
@@ -593,7 +614,9 @@ fn a_request_takes_out_only_its_streams_from_those_skipped() -> Result<()> {
     let work = reset_work() - before;
     assert_eq!(
         usize::from(K),
-        a.skipped_on_absent_streams.len(),
+        a.recovery
+            .as_ref()
+            .map_or(0, |r| r.skipped_on_absent_streams.len()),
         "none named"
     );
     bound(
@@ -613,7 +636,7 @@ fn an_incoming_request_is_checked_against_the_request_in_flight_by_set() -> Resu
     const SENT: u16 = 600;
     const WANTED: usize = 8000;
     let mut a = receiver();
-    a.reconfig_in_flight = Some(OwnRequest::OutgoingReset {
+    a.reconfig_mut().reconfig_in_flight = Some(OwnRequest::OutgoingReset {
         streams: (0..SENT).map(|id| (id, None)).collect(),
         response_to: None,
     });
@@ -626,7 +649,9 @@ fn an_incoming_request_is_checked_against_the_request_in_flight_by_set() -> Resu
     let work = reset_work() - before;
     assert!(!packets.is_empty(), "precondition: answered");
     assert!(
-        a.incoming_resets_waiting.is_empty(),
+        a.reconfig
+            .as_ref()
+            .is_none_or(|r| r.incoming_resets_waiting.is_empty()),
         "covered: nothing to do"
     );
     bound(
@@ -660,14 +685,19 @@ fn the_answer_to_an_incoming_request_looks_each_generation_up_once() -> Result<(
     }))?;
     let now = Instant::now();
     for _ in 0..100 {
-        if a.incoming_resets_waiting.is_empty() {
+        if a.reconfig
+            .as_ref()
+            .is_none_or(|r| r.incoming_resets_waiting.is_empty())
+        {
             break;
         }
         a.gather_outbound(now);
     }
     let work = reset_work() - before;
     assert!(
-        a.incoming_resets_waiting.is_empty(),
+        a.reconfig
+            .as_ref()
+            .is_none_or(|r| r.incoming_resets_waiting.is_empty()),
         "precondition: the answer was sent"
     );
     bound(
@@ -702,12 +732,12 @@ fn an_every_stream_request_kept_for_streams_to_drain_copies_none_of_them() -> Re
     let work = reset_work() - before;
     assert_eq!(
         REQUESTS as usize,
-        a.reconfig_requests.len(),
+        a.reconfig.as_ref().map_or(0, |r| r.reconfig_requests.len()),
         "precondition: each kept"
     );
     assert_eq!(
         REQUESTS as usize,
-        a.deferred_resets.len(),
+        a.reconfig.as_ref().map_or(0, |r| r.deferred_resets.len()),
         "precondition: each kept for the streams to drain"
     );
     bound(
@@ -724,10 +754,16 @@ fn an_every_stream_request_kept_for_streams_to_drain_copies_none_of_them() -> Re
         );
     }
     assert!(
-        a.reconfig_requests.is_empty(),
+        a.reconfig
+            .as_ref()
+            .is_none_or(|r| r.reconfig_requests.is_empty()),
         "every request performed once its streams drained"
     );
-    assert!(a.every_stream.drain_entered.is_empty() && a.deferred_listing.is_empty());
+    assert!(
+        a.reconfig.as_ref().is_none_or(
+            |r| r.every_stream.drain_entered.is_empty() && r.deferred_listing.is_empty()
+        )
+    );
     Ok(())
 }
 
@@ -776,16 +812,23 @@ fn an_answer_to_the_reset_of_every_stream_visits_only_the_streams_it_changes() -
         let _ = a.gather_outbound(now);
         assert!(
             matches!(
-                &a.reconfig_in_flight,
+                a.reconfig.as_ref().and_then(|r| r.reconfig_in_flight.as_ref()),
                 Some(OwnRequest::OutgoingReset { streams, .. }) if streams.is_empty()
             ),
             "precondition: round {k}: the reset of every stream is in flight"
         );
-        let own = *a.reconfigs.keys().next().expect("a request in flight");
+        let own = *a
+            .reconfig
+            .as_ref()
+            .and_then(|r| r.reconfigs.keys().next())
+            .expect("a request in flight");
         let before = reset_work();
         a.handle_reconfig(&response(own, ReconfigResult::SuccessPerformed))?;
         work += reset_work() - before;
-        assert!(a.reconfigs.is_empty(), "round {k}: answered");
+        assert!(
+            a.reconfig.as_ref().is_none_or(|r| r.reconfigs.is_empty()),
+            "round {k}: answered"
+        );
         assert_eq!(
             0, a.streams[&0].sequence_number,
             "round {k}: the stream that sent starts over"

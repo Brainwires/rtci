@@ -385,6 +385,18 @@ impl Extensions {
         }
     }
 
+    /// Returns the payload of the first extension matching `id` as an owned [`Bytes`],
+    /// cloning without copying when stored on the heap.
+    #[inline]
+    pub fn get_payload_bytes(&self, id: u8) -> Option<Bytes> {
+        match &self.0 {
+            ExtensionsInner::Inline { .. } => self.get_payload(id).map(Bytes::copy_from_slice),
+            ExtensionsInner::Heap(vec) => {
+                vec.iter().find(|e| e.id == id).map(|e| e.payload.clone())
+            }
+        }
+    }
+
     /// Appends an extension from a byte slice, staying inline whenever it fits.
     #[inline]
     pub fn push_slice(&mut self, id: u8, payload: &[u8]) {
@@ -1275,6 +1287,13 @@ impl Header {
         self.set_extension_in(id, payload, false)
     }
 
+    /// Sets an RTP header extension from a byte slice without allocating a `Bytes` buffer
+    /// when the extension fits inline.
+    #[inline]
+    pub fn set_extension_slice(&mut self, id: u8, payload: &[u8]) -> Result<()> {
+        self.set_extension_slice_in(id, payload, false)
+    }
+
     /// Sets an RTP header extension, converting a one-byte header to the two-byte form when the
     /// element needs it (an id above 14, an empty element or one over 16 bytes).
     ///
@@ -1289,6 +1308,13 @@ impl Header {
     /// carries an RFC 3550 extension that is not RFC 8285.
     pub fn set_extension_upgrading(&mut self, id: u8, payload: Bytes) -> Result<()> {
         self.set_extension_in(id, payload, true)
+    }
+
+    /// Sets an RTP header extension from a byte slice, upgrading to two-byte form if needed,
+    /// without allocating a `Bytes` buffer when the extension fits inline.
+    #[inline]
+    pub fn set_extension_upgrading_slice(&mut self, id: u8, payload: &[u8]) -> Result<()> {
+        self.set_extension_slice_in(id, payload, true)
     }
 
     /// Converts a one-byte extension block to the two-byte form, with `appbits` 0. Every
@@ -1310,20 +1336,25 @@ impl Header {
         }
     }
 
-    fn set_extension_in(&mut self, id: u8, payload: Bytes, upgrade: bool) -> Result<()> {
-        let payload_len = payload.len();
-        let form = match self.extension_form() {
+    #[inline]
+    fn prepare_set_extension(
+        &mut self,
+        id: u8,
+        payload_len: usize,
+        upgrade: bool,
+    ) -> Result<ExtensionForm> {
+        match self.extension_form() {
             Some(ExtensionForm::OneByte) => {
                 if ExtensionForm::one_byte_fits(id, payload_len) {
-                    ExtensionForm::OneByte
+                    Ok(ExtensionForm::OneByte)
                 } else if upgrade && id != 0 && payload_len <= TWO_BYTE_EXTENSION_MAX_LEN {
                     self.extension_profile = EXTENSION_PROFILE_TWO_BYTE;
-                    ExtensionForm::TwoByte
+                    Ok(ExtensionForm::TwoByte)
                 } else if !(1..=ONE_BYTE_EXTENSION_MAX_ID).contains(&id) {
-                    return Err(Error::ErrRfc8285oneByteHeaderIdrange);
+                    Err(Error::ErrRfc8285oneByteHeaderIdrange)
                 } else {
                     // RFC 8285 section 4.2: the element is 1 to 16 bytes.
-                    return Err(Error::ErrRfc8285oneByteHeaderSize);
+                    Err(Error::ErrRfc8285oneByteHeaderSize)
                 }
             }
             Some(ExtensionForm::TwoByte) => {
@@ -1333,13 +1364,13 @@ impl Header {
                 if payload_len > TWO_BYTE_EXTENSION_MAX_LEN {
                     return Err(Error::ErrRfc8285twoByteHeaderSize);
                 }
-                ExtensionForm::TwoByte
+                Ok(ExtensionForm::TwoByte)
             }
             Some(ExtensionForm::Rfc3550) => {
                 if id != 0 {
                     return Err(Error::ErrRfc3550headerIdrange);
                 }
-                ExtensionForm::Rfc3550
+                Ok(ExtensionForm::Rfc3550)
             }
             None => {
                 // No extension yet: the smallest form the element fits (RFC 8285 sections
@@ -1354,16 +1385,28 @@ impl Header {
                 self.extension = true;
                 if ExtensionForm::one_byte_fits(id, payload_len) {
                     self.extension_profile = EXTENSION_PROFILE_ONE_BYTE;
-                    ExtensionForm::OneByte
+                    Ok(ExtensionForm::OneByte)
                 } else {
                     self.extension_profile = EXTENSION_PROFILE_TWO_BYTE;
-                    ExtensionForm::TwoByte
+                    Ok(ExtensionForm::TwoByte)
                 }
             }
-        };
+        }
+    }
 
+    fn set_extension_in(&mut self, id: u8, payload: Bytes, upgrade: bool) -> Result<()> {
+        let form = self.prepare_set_extension(id, payload.len(), upgrade)?;
         // Update the element if it exists, else add it.
         self.extensions.set_or_push(id, payload);
+        debug_assert_eq!(form, ExtensionForm::of_profile(self.extension_profile));
+        self.extensions_padding = self.canonical_extensions_padding();
+        Ok(())
+    }
+
+    #[inline]
+    fn set_extension_slice_in(&mut self, id: u8, payload: &[u8], upgrade: bool) -> Result<()> {
+        let form = self.prepare_set_extension(id, payload.len(), upgrade)?;
+        self.extensions.set_or_push_slice(id, payload);
         debug_assert_eq!(form, ExtensionForm::of_profile(self.extension_profile));
         self.extensions_padding = self.canonical_extensions_padding();
         Ok(())
@@ -1392,7 +1435,7 @@ impl Header {
     /// returns an RTP header extension
     pub fn get_extension(&self, id: u8) -> Option<Bytes> {
         if self.extension {
-            self.extensions.get_payload(id).map(Bytes::copy_from_slice)
+            self.extensions.get_payload_bytes(id)
         } else {
             None
         }

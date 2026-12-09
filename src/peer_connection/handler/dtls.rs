@@ -54,7 +54,7 @@ pub(crate) struct DtlsHandlerContext {
     /// (`DtlsSessionGroup::ready_at`), and with a full handshake at the latest at the second
     /// instant (`leader_wait_bound`: `LEADER_WAIT_FLIGHTS` of its initial flight intervals
     /// after the first, the instant it was due at, and at most `LEADER_WAIT_MAX`).
-    pub(crate) waiting_for_session: Option<(Instant, Instant)>,
+    pub(crate) waiting_for_session: Option<Box<(Instant, Instant)>>,
 
     /// Set when the client's first flight was left in the endpoint on a pair change (see
     /// `start_client_handshake`), to the instant the handshake started: `poll_timeout` names
@@ -66,7 +66,7 @@ pub(crate) struct DtlsHandlerContext {
     /// The smallest path MTU a datagram-too-big report gave for the path DTLS sends on (its
     /// local and remote addresses), as `RTCPeerConnection::handle_datagram_too_big` took it:
     /// a later report lowers it, never raises it (RFC 8201 section 4).
-    pub(crate) reported_path_mtu: Option<(std::net::SocketAddr, std::net::SocketAddr, u32)>,
+    pub(crate) reported_path_mtu: Option<Box<(std::net::SocketAddr, std::net::SocketAddr, u32)>>,
 
     /// The remotes `handle_timeout` runs the timers of, kept between timeouts (empty) so that
     /// one does not allocate the list again.
@@ -87,6 +87,50 @@ impl DtlsHandlerContext {
             || self.waiting_for_session.is_some()
             || self.connect_requested.is_some()
             || self.close_requested.is_some()
+    }
+
+    /// Direct `poll_timeout` without constructing a [`DtlsHandler`] wrapper.
+    pub(crate) fn poll_timeout_direct(&self) -> Option<Instant> {
+        let ep_timeout = self
+            .dtls_transport
+            .dtls_endpoint
+            .as_ref()
+            .and_then(|ep| ep.next_timeout());
+        if self.dtls_transport.cold.is_none()
+            && self.waiting_for_session.is_none()
+            && self.first_flight_due.is_none()
+        {
+            return ep_timeout;
+        }
+        // The leader stops waiting for the rest of the session's tickets; a waiting transport
+        // stops waiting for the leader.
+        let leader = self
+            .dtls_transport
+            .session_group()
+            .and_then(|group| group.leader_deadline(&self.dtls_transport.resumption_token));
+        let waiter = self
+            .waiting_for_session
+            .as_deref()
+            .map(|&(_, deadline)| deadline);
+        // The replaced association's bound, and its own timer.
+        let previous = match self.dtls_transport.previous_association() {
+            PreviousAssociation::Open { endpoint, until } => [
+                Some(*until),
+                endpoint.poll_timeout(&TransportContext::default().peer_addr),
+            ]
+            .into_iter()
+            .flatten()
+            .min(),
+            _ => None,
+        };
+        let mut deadline = ep_timeout;
+        for candidate in [leader, waiter, self.first_flight_due, previous]
+            .into_iter()
+            .flatten()
+        {
+            deadline = Some(deadline.map_or(candidate, |curr| curr.min(candidate)));
+        }
+        deadline
     }
 
     pub(crate) fn new(dtls_transport: DtlsTransport) -> Self {
@@ -177,7 +221,7 @@ impl<'a> DtlsHandler<'a> {
             if self.ctx.waiting_for_session.is_none() {
                 let bound = leader_wait_bound(self.initial_flight_interval());
                 debug!("dtls handshake waits for the connection's session, at most {bound:?}");
-                self.ctx.waiting_for_session = Some((now, now + bound));
+                self.ctx.waiting_for_session = Some(Box::new((now, now + bound)));
             }
             return Ok(());
         }
@@ -208,7 +252,7 @@ impl<'a> DtlsHandler<'a> {
             None => dtls_handshake_config,
         };
         self.ctx.dtls_transport.flight_interval = Some(dtls_handshake_config.flight_interval());
-        self.ctx.dtls_transport.handshake_began = Some(now);
+        self.ctx.dtls_transport.set_handshake_began(now);
         let token = self.ctx.dtls_transport.resumption_token.clone();
         let group = self.ctx.dtls_transport.session_group().cloned();
         let connected = match self.ctx.dtls_transport.dtls_endpoint.as_mut() {
@@ -266,8 +310,12 @@ impl<'a> DtlsHandler<'a> {
     /// and dropped, nothing more. Returns whether the replaced association took anything from
     /// the datagram (data, its close, any record it authenticated that gave an event).
     fn read_previous_association(&mut self, now: Instant, datagram: bytes::BytesMut) -> bool {
-        let PreviousAssociation::Open { endpoint, until } =
-            &mut self.ctx.dtls_transport.previous_association
+        let Some(PreviousAssociation::Open { endpoint, until }) = self
+            .ctx
+            .dtls_transport
+            .cold
+            .as_deref_mut()
+            .map(|c| &mut c.previous_association)
         else {
             debug!("drop a datagram of the closed previous dtls association");
             return false;
@@ -312,7 +360,9 @@ impl<'a> DtlsHandler<'a> {
         if ended {
             // The peer closed it (its reply is queued above) or it failed: dropped.
             debug!("the previous dtls association ended");
-            self.ctx.dtls_transport.previous_association = PreviousAssociation::Closed;
+            self.ctx
+                .dtls_transport
+                .set_previous_association(PreviousAssociation::Closed);
         }
         took
     }
@@ -322,8 +372,12 @@ impl<'a> DtlsHandler<'a> {
     ///
     /// [`PREVIOUS_ASSOCIATION_MAX`]: crate::peer_connection::transport::dtls::PREVIOUS_ASSOCIATION_MAX
     fn previous_association_timeout(&mut self, now: Instant) {
-        let PreviousAssociation::Open { endpoint, until } =
-            &mut self.ctx.dtls_transport.previous_association
+        let Some(PreviousAssociation::Open { endpoint, until }) = self
+            .ctx
+            .dtls_transport
+            .cold
+            .as_deref_mut()
+            .map(|c| &mut c.previous_association)
         else {
             return;
         };
@@ -345,7 +399,9 @@ impl<'a> DtlsHandler<'a> {
             });
         }
         if failed {
-            self.ctx.dtls_transport.previous_association = PreviousAssociation::Closed;
+            self.ctx
+                .dtls_transport
+                .set_previous_association(PreviousAssociation::Closed);
         }
     }
 
@@ -354,11 +410,11 @@ impl<'a> DtlsHandler<'a> {
     /// and its endpoint is dropped, which erases its keys (docs/key-erasure.md). What still
     /// arrives on its addresses is refused from now on.
     fn close_previous_association(&mut self, now: Instant) {
-        if !self.ctx.dtls_transport.previous_association.is_open() {
+        if !self.ctx.dtls_transport.previous_association().is_open() {
             return;
         }
         let PreviousAssociation::Open { mut endpoint, .. } = std::mem::replace(
-            &mut self.ctx.dtls_transport.previous_association,
+            &mut self.ctx.dtls_transport.cold_mut().previous_association,
             PreviousAssociation::Closed,
         ) else {
             return;
@@ -382,12 +438,14 @@ impl<'a> DtlsHandler<'a> {
     /// association that sends connection ids switches to a fresh one (RFC 9147 sections 9
     /// and 11), so that the records on the new path cannot be linked to the old by it.
     fn on_new_path(&mut self, now: Instant) {
-        let current = self.stats.transport.selected_candidate_pair_id.clone();
-        let previous = self
-            .ctx
-            .dtls_transport
-            .selected_pair_id
-            .replace(current.clone());
+        use std::hash::{Hash, Hasher};
+        let mut hasher = rustc_hash::FxHasher::default();
+        self.stats
+            .transport
+            .selected_candidate_pair_id
+            .hash(&mut hasher);
+        let current = hasher.finish();
+        let previous = self.ctx.dtls_transport.selected_pair_hash.replace(current);
         if previous.is_none_or(|previous| previous == current) {
             return;
         }
@@ -433,8 +491,24 @@ impl<'a> DtlsHandler<'a> {
             .transport
             .on_dtls_state_changed(RTCDtlsTransportState::Connected);
 
-        // Retain the peer's chain for `DtlsTransport::get_remote_certificates()`. The stats
-        // registration below keeps only a fingerprint-derived id, which is not reversible.
+        // Retain the peer's chain for `DtlsTransport::get_remote_certificates()`. Before
+        // replacing any prior chain, re-materialize any certificate stats entry that was
+        // borrowing its DER bytes from `remote_certificates`.
+        if !self.ctx.dtls_transport.remote_certificates.is_empty() {
+            for cert in self.stats.certificates.values_mut() {
+                if cert.der.is_none()
+                    && let Some((true, idx)) = cert.der_source
+                    && let Some(raw) = self
+                        .ctx
+                        .dtls_transport
+                        .remote_certificates
+                        .get(idx as usize)
+                {
+                    cert.der = Some(std::sync::Arc::from(raw.as_slice()));
+                    cert.der_source = None;
+                }
+            }
+        }
         self.ctx.dtls_transport.remote_certificates = peer_certificates.to_vec();
 
         // Update DTLS role from transport
@@ -450,7 +524,7 @@ impl<'a> DtlsHandler<'a> {
             SrtpProtectionProfile::Unsupported => "",
             _ => "Unknown",
         };
-        self.stats.transport.srtp_cipher = srtp_cipher.to_string();
+        self.stats.transport.srtp_cipher = std::borrow::Cow::Borrowed(srtp_cipher);
 
         // webrtc-stats `tlsVersion`: the negotiated version as the uppercase hex of its two
         // bytes: "FEFD" for DTLS 1.2 (RFC 6347 section 4.1, `{254, 253}`), "FEFC" for DTLS
@@ -458,7 +532,12 @@ impl<'a> DtlsHandler<'a> {
         let version = version
             .unwrap_or(dtls::config::DtlsVersion::Dtls1_2)
             .protocol_version();
-        self.stats.transport.tls_version = format!("{:02X}{:02X}", version.major, version.minor);
+        self.stats.transport.tls_version = match (version.major, version.minor) {
+            (0xFE, 0xFC) => std::borrow::Cow::Borrowed("FEFC"),
+            (0xFE, 0xFD) => std::borrow::Cow::Borrowed("FEFD"),
+            (0xFE, 0xFF) => std::borrow::Cow::Borrowed("FEFF"),
+            (maj, min) => std::borrow::Cow::Owned(format!("{maj:02X}{min:02X}")),
+        };
 
         // Update DTLS cipher from the negotiated cipher suite
         if let Some(cipher) = dtls_cipher {
@@ -468,10 +547,8 @@ impl<'a> DtlsHandler<'a> {
         // webrtc-provisional-stats `tlsGroup`: the key exchange group by its IANA TLS Supported
         // Groups name (the DTLS 1.3 key_share group, the DTLS 1.2 ECDHE curve); none without an
         // (EC)DHE exchange.
-        self.stats.transport.tls_group = group
-            .and_then(|group| group.iana_name())
-            .unwrap_or_default()
-            .to_owned();
+        self.stats.transport.tls_group =
+            std::borrow::Cow::Borrowed(group.and_then(|group| group.iana_name()).unwrap_or(""));
 
         // Register the local certificate and the certificates it was issued through, and set
         // local_certificate_id
@@ -493,9 +570,14 @@ impl<'a> DtlsHandler<'a> {
                         fp.value.clone(),
                         CertificateStatsAccumulator {
                             fingerprint: fp.value.clone(),
-                            fingerprint_algorithm: fp.algorithm.clone(),
+                            fingerprint_algorithm: if fp.algorithm == "sha-256" {
+                                std::borrow::Cow::Borrowed("sha-256")
+                            } else {
+                                std::borrow::Cow::Owned(fp.algorithm.clone())
+                            },
                             base64_certificate: String::new(),
                             der: Some(std::sync::Arc::from(der.as_ref())),
+                            der_source: None,
                             issuer_certificate_id,
                         },
                     );
@@ -522,9 +604,10 @@ impl<'a> DtlsHandler<'a> {
                 cert_id.clone(),
                 CertificateStatsAccumulator {
                     fingerprint,
-                    fingerprint_algorithm: "sha-256".to_string(),
+                    fingerprint_algorithm: std::borrow::Cow::Borrowed("sha-256"),
                     base64_certificate: String::new(),
                     der: Some(std::sync::Arc::from(peer_cert_der.as_slice())),
+                    der_source: None,
                     issuer_certificate_id,
                 },
             );
@@ -572,9 +655,10 @@ impl<'a> DtlsHandler<'a> {
                 id.clone(),
                 CertificateStatsAccumulator {
                     fingerprint,
-                    fingerprint_algorithm: "sha-256".to_string(),
+                    fingerprint_algorithm: std::borrow::Cow::Borrowed("sha-256"),
                     base64_certificate: String::new(),
                     der: Some(std::sync::Arc::from(der)),
+                    der_source: None,
                     issuer_certificate_id,
                 },
             );
@@ -601,7 +685,7 @@ impl<'a>
         let msg = match msg.message {
             RTCMessageInternal::Dtls(DTLSMessage::PreviousAssociation(datagram)) => {
                 if !matches!(
-                    self.ctx.dtls_transport.previous_association,
+                    self.ctx.dtls_transport.previous_association(),
                     PreviousAssociation::None
                 ) {
                     let _ = self.read_previous_association(msg.now, datagram);
@@ -616,7 +700,7 @@ impl<'a>
             // is kept; what it takes nothing from is the current association's (a record
             // authenticates under one association's keys only).
             RTCMessageInternal::Dtls(DTLSMessage::PreviousPath(datagram)) => {
-                if self.ctx.dtls_transport.previous_association.is_open()
+                if self.ctx.dtls_transport.previous_association().is_open()
                     && self.read_previous_association(msg.now, datagram.clone())
                 {
                     return Ok(());
@@ -663,15 +747,16 @@ impl<'a>
             // The server's handshake begins with the first datagram it reads for the
             // association (the client's begins with its first flight, `connect_client`).
             if self.ctx.dtls_transport.state != RTCDtlsTransportState::Connected
-                && self.ctx.dtls_transport.handshake_began.is_none()
+                && self.ctx.dtls_transport.handshake_began().is_none()
             {
-                self.ctx.dtls_transport.handshake_began = Some(msg.now);
+                self.ctx.dtls_transport.set_handshake_began(msg.now);
             }
             let round_trip_time = self.selected_pair_round_trip_time();
             if let Some(group) = self.ctx.dtls_transport.session_group() {
                 group.observe(msg.now);
             }
             let srtp_required = self.ctx.dtls_transport.srtp_required;
+            let srtp_key_lifetime = self.ctx.dtls_transport.srtp_key_lifetime();
             let mut events = std::mem::take(&mut self.ctx.events_scratch);
             events.clear();
             let dtls_endpoint = self
@@ -724,7 +809,7 @@ impl<'a>
                                 DtlsHandler::export_deferred_srtp_keys(
                                     state,
                                     &self.ctx.dtls_transport.replay_protection,
-                                    self.ctx.dtls_transport.srtp_key_lifetime,
+                                    srtp_key_lifetime,
                                     &self.ctx.dtls_transport.crypto_provider,
                                 )
                                 .map(Some)
@@ -742,8 +827,11 @@ impl<'a>
                                         state.cipher_suite().map(|cs| cs.to_string());
                                     dtls_version_for_stats = state.negotiated_version();
                                     dtls_group_for_stats = state.key_exchange_group();
-                                    application_protocol =
-                                        Some(state.application_protocol().map(str::to_owned));
+                                    application_protocol = Some(
+                                        crate::peer_connection::transport::dtls::DtlsAlpn::from_option(
+                                            state.application_protocol(),
+                                        ),
+                                    );
 
                                     handshake_complete = Some(srtp_contexts);
                                 }
@@ -801,7 +889,7 @@ impl<'a>
             if let Some(srtp_contexts) = handshake_complete {
                 // What a re-keying needs, measured on this handshake
                 // (`DtlsTransport::rekeying_handshake_time`).
-                if let Some(began) = self.ctx.dtls_transport.handshake_began.take() {
+                if let Some(began) = self.ctx.dtls_transport.take_handshake_began() {
                     let dtls = &mut self.ctx.dtls_transport;
                     // The ICE checks of the restart (a check and its nomination, two round
                     // trips) take no longer than the handshake's own round trips, so the
@@ -816,7 +904,9 @@ impl<'a>
                 // association it replaced (its lifetime warning came while this handshake ran)
                 // is met, not carried over to ask for yet another association.
                 self.ctx.dtls_transport.srtp_rekeying = SrtpRekeying::Idle;
-                self.ctx.dtls_transport.srtp_rekeying_deferred_until = None;
+                self.ctx
+                    .dtls_transport
+                    .set_srtp_rekeying_deferred_until(None);
                 self.ctx
                     .dtls_transport
                     .state_change(RTCDtlsTransportState::Connected);
@@ -951,7 +1041,7 @@ impl<'a>
     }
 
     fn poll_write(&mut self) -> Option<Self::Wout> {
-        if let Some((due, _)) = self.ctx.waiting_for_session
+        if let Some((due, _)) = self.ctx.waiting_for_session.as_deref().copied()
             && let Some(ready) = self
                 .ctx
                 .dtls_transport
@@ -997,7 +1087,7 @@ impl<'a>
             group.poll_leader(&self.ctx.dtls_transport.resumption_token, now);
         }
         // The leader's handshake is not complete within the bound: a full handshake.
-        if let Some((_, deadline)) = self.ctx.waiting_for_session
+        if let Some((_, deadline)) = self.ctx.waiting_for_session.as_deref().copied()
             && now >= deadline
         {
             debug!("dtls: the connection's first handshake is not complete; a full handshake");
@@ -1052,37 +1142,7 @@ impl<'a>
     }
 
     fn poll_timeout(&mut self) -> Option<Instant> {
-        // The leader stops waiting for the rest of the session's tickets; a waiting transport
-        // stops waiting for the leader.
-        let leader = self
-            .ctx
-            .dtls_transport
-            .session_group()
-            .and_then(|group| group.leader_deadline(&self.ctx.dtls_transport.resumption_token));
-        let waiter = self.ctx.waiting_for_session.map(|(_, deadline)| deadline);
-        // The replaced association's bound, and its own timer.
-        let previous = match &self.ctx.dtls_transport.previous_association {
-            PreviousAssociation::Open { endpoint, until } => [
-                Some(*until),
-                endpoint.poll_timeout(&TransportContext::default().peer_addr),
-            ]
-            .into_iter()
-            .flatten()
-            .min(),
-            _ => None,
-        };
-        let deadline = [leader, waiter, self.ctx.first_flight_due, previous]
-            .into_iter()
-            .flatten()
-            .min();
-        if let Some(dtls_endpoint) = self.ctx.dtls_transport.dtls_endpoint.as_ref() {
-            match (deadline, dtls_endpoint.next_timeout()) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            }
-        } else {
-            deadline
-        }
+        self.ctx.poll_timeout_direct()
     }
 
     fn close(&mut self) -> Result<()> {
@@ -1108,7 +1168,7 @@ impl<'a> DtlsHandler<'a> {
     ) {
         self.fail_transport(now);
         if self.ctx.dtls_transport.state == RTCDtlsTransportState::Failed {
-            self.ctx.dtls_transport.failure = Some(Box::new(error));
+            self.ctx.dtls_transport.set_failure(error);
         }
     }
 
@@ -1121,7 +1181,8 @@ impl<'a> DtlsHandler<'a> {
         }
         warn!("dtls transport failed");
         self.close_previous_association(now);
-        self.ctx.dtls_transport.failure = Some(Box::new(self.ctx.dtls_transport.failure_error()));
+        let err = self.ctx.dtls_transport.failure_error();
+        self.ctx.dtls_transport.set_failure(err);
         self.ctx
             .dtls_transport
             .state_change(RTCDtlsTransportState::Failed);
@@ -1747,7 +1808,7 @@ mod tests {
                     crypto_provider: provider.clone(),
                 },
             )?;
-            transport.resumption = Some(group.clone());
+            transport.set_resumption(Some(group.clone()));
             transport.start(RTCIceRole::Controlling, params.clone())?;
             Ok::<_, Error>(transport)
         };
@@ -1880,7 +1941,7 @@ mod tests {
                     crypto_provider: provider.clone(),
                 },
             )?;
-            transport.resumption = Some(group.clone());
+            transport.set_resumption(Some(group.clone()));
             transport.start(RTCIceRole::Controlled, params.clone())?;
             transports.push(transport);
         }
@@ -1958,7 +2019,7 @@ mod tests {
                     crypto_provider: provider.clone(),
                 },
             )?;
-            transport.resumption = Some(group.clone());
+            transport.set_resumption(Some(group.clone()));
             transport.start(RTCIceRole::Controlled, params.clone())?;
             contexts.push(transport);
         }
@@ -1993,7 +2054,7 @@ mod tests {
         let bound = LEADER_WAIT_FLIGHTS
             * crate::peer_connection::transport::dtls::DTLS_SRTP_FLIGHT_INTERVAL;
         assert_eq!(
-            handler.ctx.waiting_for_session,
+            handler.ctx.waiting_for_session.as_deref().copied(),
             Some((now, now + bound)),
             "it waits, at most {bound:?} (no round trip measured: 400 ms flights)"
         );
@@ -2069,7 +2130,7 @@ mod tests {
             let mut handler = DtlsHandler::new(&mut other, &mut stats);
             handler.handle_event(pair_selected())?;
             assert_eq!(
-                handler.ctx.waiting_for_session,
+                handler.ctx.waiting_for_session.as_deref().copied(),
                 Some((now, now + expected)),
                 "{rule:?}, round trip {round_trip_time} s"
             );

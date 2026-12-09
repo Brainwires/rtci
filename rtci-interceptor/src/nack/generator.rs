@@ -517,11 +517,16 @@ impl NackGeneratorInterceptor {
             receive_log.add(rtp_packet.header.sequence_number);
             let ssrc = rtp_packet.header.ssrc;
             let seq = rtp_packet.header.sequence_number;
-            let was_asked_for = self
-                .asked_for
-                .get_mut(&ssrc)
-                .is_some_and(|asked_for| asked_for.remove(&seq));
-            let rtx_payload_type = self.rtx_payload_types.get(&ssrc).copied();
+            let was_asked_for = !self.asked_for.is_empty()
+                && self
+                    .asked_for
+                    .get_mut(&ssrc)
+                    .is_some_and(|asked_for| asked_for.remove(&seq));
+            let rtx_payload_type = if self.rtx_payload_types.is_empty() {
+                None
+            } else {
+                self.rtx_payload_types.get(&ssrc).copied()
+            };
             let repair = (was_asked_for && rtx_payload_type.is_none())
                 || rtx_payload_type == Some(rtp_packet.header.payload_type);
             let advanced = self
@@ -595,11 +600,16 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
             // reads as reordering of the whole wait, and the allowance it earns (up to
             // 500 ms) holds every first request back for ten seconds. On a stream with RTX an
             // original that was asked for is still the path's: it came late, unrepaired.
-            let was_asked_for = self
-                .asked_for
-                .get_mut(&ssrc)
-                .is_some_and(|asked_for| asked_for.remove(&seq));
-            let rtx_payload_type = self.rtx_payload_types.get(&ssrc).copied();
+            let was_asked_for = !self.asked_for.is_empty()
+                && self
+                    .asked_for
+                    .get_mut(&ssrc)
+                    .is_some_and(|asked_for| asked_for.remove(&seq));
+            let rtx_payload_type = if self.rtx_payload_types.is_empty() {
+                None
+            } else {
+                self.rtx_payload_types.get(&ssrc).copied()
+            };
             let repair = (was_asked_for && rtx_payload_type.is_none())
                 || rtx_payload_type == Some(rtp_packet.header.payload_type)
                 || msg.message.attributes.iter().any(|attribute| {

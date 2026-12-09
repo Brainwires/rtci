@@ -38,12 +38,10 @@ impl<V: Copy> TsnEntries<V> {
     }
 }
 
-/// A FIFO of `(tsn, value)` holding at most `cap` entries (the oldest goes when a new one comes
-/// with it full), from which the oldest entry of a TSN is taken out by TSN. A TSN may be in it
-/// more than once. What a `VecDeque` with `iter().position()` and `remove()` gave, without the
-/// pass.
+/// General-purpose backing store used when TSNs arrive non-consecutively, repeat, or an
+/// interior entry is taken out via [`RecentTsns::take`].
 #[derive(Debug, Clone)]
-pub(crate) struct RecentTsns<V, const CAP: usize> {
+struct RecentTsnsGeneral<V, const CAP: usize> {
     order: VecDeque<(u32, u64)>,
     /// Direct-mapped fast ring (allocated lazily when `CAP.is_power_of_two()`) storing unique
     /// entries at `(tsn as usize) & (CAP - 1)` with O(1) array indexing and zero hashing.
@@ -56,9 +54,9 @@ pub(crate) struct RecentTsns<V, const CAP: usize> {
     len: usize,
 }
 
-impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
-    pub(crate) fn new() -> Self {
-        RecentTsns {
+impl<V: Copy, const CAP: usize> RecentTsnsGeneral<V, CAP> {
+    fn new() -> Self {
+        Self {
             order: VecDeque::new(),
             ring: Vec::new(),
             live: FxHashMap::default(),
@@ -68,38 +66,19 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
         }
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub(crate) fn shrink_idle(&mut self) {
-        if self.len == 0 {
-            self.order = VecDeque::new();
-            self.ring = Vec::new();
-            self.live = FxHashMap::default();
+    fn shrink_idle(&mut self) {
+        if self.dead.is_empty() && self.dead.capacity() > 0 {
             self.dead = FxHashSet::default();
-        } else {
-            if self.dead.is_empty() && self.dead.capacity() > 0 {
-                self.dead = FxHashSet::default();
-            }
-            if self.live.is_empty() && self.live.capacity() > 0 {
-                self.live = FxHashMap::default();
-            }
-            if self.order.capacity() > self.order.len() {
-                self.order.shrink_to_fit();
-            }
+        }
+        if self.live.is_empty() && self.live.capacity() > 0 {
+            self.live = FxHashMap::default();
+        }
+        if self.order.capacity() > self.order.len() {
+            self.order.shrink_to_fit();
         }
     }
 
-    /// Remembers `tsn`, dropping the oldest entry first when full.
-    pub(crate) fn push(&mut self, tsn: u32, value: V) {
-        if CAP == 0 {
-            return;
-        }
+    fn push(&mut self, tsn: u32, value: V) {
         if self.len >= CAP {
             self.evict_oldest();
         }
@@ -108,7 +87,7 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
         self.order.push_back((tsn, seq));
         if CAP.is_power_of_two() {
             if self.ring.is_empty() {
-                self.ring = vec![None; CAP.min(16)];
+                self.ring = vec![None; CAP.min(2)];
             }
             let mut slot = (tsn as usize) & (self.ring.len() - 1);
             if let Some((r_tsn, _, _)) = self.ring[slot]
@@ -124,7 +103,8 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
                 self.ring = grown;
                 slot = (tsn as usize) & new_mask;
             }
-            if self.ring[slot].is_none() && !self.live.contains_key(&tsn) {
+            if self.ring[slot].is_none() && (self.live.is_empty() || !self.live.contains_key(&tsn))
+            {
                 self.ring[slot] = Some((tsn, seq, value));
             } else {
                 match self.live.get_mut(&tsn) {
@@ -180,9 +160,8 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
         }
     }
 
-    /// Takes out the oldest entry of `tsn`, if one is held, and gives its value.
     #[inline]
-    pub(crate) fn take(&mut self, tsn: u32) -> Option<V> {
+    fn take(&mut self, tsn: u32) -> Option<V> {
         if self.len == 0 {
             return None;
         }
@@ -211,6 +190,194 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
         self.dead.insert(seq);
         self.len -= 1;
         Some(value)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RecentTsnsInner<V, const CAP: usize> {
+    /// Fast path for strictly consecutive TSNs (`[head_tsn, head_tsn + len)`): compact
+    /// power-of-two ring of values (`4 * CAP` bytes vs `40 * CAP` bytes for `order + ring`)
+    /// with O(1) push+evict in a single store and no separate `order` queue.
+    Seq {
+        head_tsn: u32,
+        len: u32,
+        values: Vec<V>,
+    },
+    /// Boxed fallback for non-consecutive TSNs, duplicates, or interior removals.
+    General(Box<RecentTsnsGeneral<V, CAP>>),
+}
+
+/// A FIFO of `(tsn, value)` holding at most `cap` entries (the oldest goes when a new one comes
+/// with it full), from which the oldest entry of a TSN is taken out by TSN. A TSN may be in it
+/// more than once. What a `VecDeque` with `iter().position()` and `remove()` gave, without the
+/// pass.
+#[derive(Debug, Clone)]
+pub(crate) struct RecentTsns<V, const CAP: usize> {
+    inner: RecentTsnsInner<V, CAP>,
+}
+
+impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
+    pub(crate) fn new() -> Self {
+        RecentTsns {
+            inner: RecentTsnsInner::Seq {
+                head_tsn: 0,
+                len: 0,
+                values: Vec::new(),
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match &self.inner {
+            RecentTsnsInner::Seq { len, .. } => *len as usize,
+            RecentTsnsInner::General(g) => g.len,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn shrink_idle(&mut self) {
+        match &mut self.inner {
+            RecentTsnsInner::Seq { len, values, .. } => {
+                if *len == 0 && values.capacity() > 0 {
+                    *values = Vec::new();
+                }
+            }
+            RecentTsnsInner::General(g) => {
+                if g.len == 0 {
+                    self.inner = RecentTsnsInner::Seq {
+                        head_tsn: 0,
+                        len: 0,
+                        values: Vec::new(),
+                    };
+                } else {
+                    g.shrink_idle();
+                }
+            }
+        }
+    }
+
+    #[cold]
+    fn promote_to_general(&mut self) -> &mut RecentTsnsGeneral<V, CAP> {
+        if let RecentTsnsInner::Seq {
+            head_tsn,
+            len,
+            values,
+        } = &mut self.inner
+        {
+            let mut g = Box::new(RecentTsnsGeneral::new());
+            if *len > 0 {
+                let mask = values.len() - 1;
+                let head = *head_tsn;
+                for i in 0..*len {
+                    let t = head.wrapping_add(i);
+                    g.push(t, values[(t as usize) & mask]);
+                }
+            }
+            self.inner = RecentTsnsInner::General(g);
+        }
+        match &mut self.inner {
+            RecentTsnsInner::General(g) => g,
+            RecentTsnsInner::Seq { .. } => unreachable!(),
+        }
+    }
+
+    /// Remembers `tsn`, dropping the oldest entry first when full.
+    #[inline]
+    pub(crate) fn push(&mut self, tsn: u32, value: V) {
+        if CAP == 0 {
+            return;
+        }
+        match &mut self.inner {
+            RecentTsnsInner::Seq {
+                head_tsn,
+                len,
+                values,
+            } => {
+                if !CAP.is_power_of_two() || CAP > u32::MAX as usize {
+                    self.promote_to_general().push(tsn, value);
+                    return;
+                }
+                let cur_len = *len;
+                if cur_len == 0 {
+                    if values.is_empty() {
+                        *values = vec![value; CAP.min(2)];
+                    }
+                    let mask = values.len() - 1;
+                    values[(tsn as usize) & mask] = value;
+                    *head_tsn = tsn;
+                    *len = 1;
+                    return;
+                }
+                if tsn == head_tsn.wrapping_add(cur_len) {
+                    if cur_len as usize == CAP {
+                        // Full sequential ring: since CAP is a power of two, `tsn & (CAP - 1)`
+                        // is the exact slot of `head_tsn`, so one write evicts the oldest
+                        // entry and stores the new one simultaneously.
+                        values[(tsn as usize) & (CAP - 1)] = value;
+                        *head_tsn = head_tsn.wrapping_add(1);
+                        return;
+                    }
+                    if cur_len as usize == values.len() {
+                        let old_mask = values.len() - 1;
+                        let new_len = (values.len() * 2).min(CAP);
+                        let new_mask = new_len - 1;
+                        let mut grown = vec![value; new_len];
+                        let head = *head_tsn;
+                        for i in 0..cur_len {
+                            let t = head.wrapping_add(i);
+                            grown[(t as usize) & new_mask] = values[(t as usize) & old_mask];
+                        }
+                        *values = grown;
+                    }
+                    let mask = values.len() - 1;
+                    values[(tsn as usize) & mask] = value;
+                    *len = cur_len + 1;
+                    return;
+                }
+                self.promote_to_general().push(tsn, value);
+            }
+            RecentTsnsInner::General(g) => g.push(tsn, value),
+        }
+    }
+
+    /// Takes out the oldest entry of `tsn`, if one is held, and gives its value.
+    #[inline]
+    pub(crate) fn take(&mut self, tsn: u32) -> Option<V> {
+        match &mut self.inner {
+            RecentTsnsInner::Seq {
+                head_tsn,
+                len,
+                values,
+            } => {
+                let cur_len = *len;
+                if cur_len == 0 {
+                    return None;
+                }
+                let offset = tsn.wrapping_sub(*head_tsn);
+                if offset >= cur_len {
+                    return None;
+                }
+                let mask = values.len() - 1;
+                if offset == 0 {
+                    let val = values[(*head_tsn as usize) & mask];
+                    *head_tsn = head_tsn.wrapping_add(1);
+                    *len = cur_len - 1;
+                    return Some(val);
+                }
+                if offset + 1 == cur_len {
+                    let val = values[(tsn as usize) & mask];
+                    *len = cur_len - 1;
+                    return Some(val);
+                }
+                self.promote_to_general().take(tsn)
+            }
+            RecentTsnsInner::General(g) => g.take(tsn),
+        }
     }
 }
 

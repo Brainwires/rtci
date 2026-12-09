@@ -90,7 +90,9 @@ impl Flight for Flight4b {
             version: PROTOCOL_VERSION1_2,
             random: state.local_random.clone(),
             // RFC 5246 7.4.1.3: the session id and cipher suite of the session resumed.
-            session_id: state.session_id.clone(),
+            session_id: state
+                .v12_hs()
+                .map_or_else(Vec::new, |hs| hs.session_id.clone()),
             cipher_suite: state
                 .cipher_suite
                 .as_ref()
@@ -141,14 +143,18 @@ impl Flight for Flight4b {
                 Error::ErrCipherSuiteUnset,
             ));
         };
-        if state.local_verify_data.is_empty() {
-            state.local_verify_data = prf_verify_data_server(
+        if state
+            .v12_hs()
+            .is_none_or(|hs| hs.local_verify_data.is_empty())
+        {
+            let verify_data = prf_verify_data_server(
                 cfg.provider().crypto(),
                 state.master_secret.as_ref(),
                 &transcript,
                 cipher_suite.hash_func(),
             )
             .map_err(|err| fatal(AlertDescription::InternalError, err))?;
+            state.v12_hs_mut().local_verify_data = verify_data;
         }
 
         pkts.push(Packet {
@@ -166,7 +172,9 @@ impl Flight for Flight4b {
                 1,
                 Content::Handshake(Handshake::new(HandshakeMessage::Finished(
                     HandshakeMessageFinished {
-                        verify_data: state.local_verify_data.clone(),
+                        verify_data: state
+                            .v12_hs()
+                            .map_or_else(Vec::new, |hs| hs.local_verify_data.clone()),
                     },
                 ))),
             ),

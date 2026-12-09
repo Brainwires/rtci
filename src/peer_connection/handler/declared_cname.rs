@@ -45,16 +45,23 @@ impl InterceptorHandlerContext {
     /// contradicted stays so only while the description still declares it with the same
     /// CNAME.
     pub(crate) fn set_declared_cnames(&mut self, declared: HashMap<SSRC, String>) {
-        self.contradicted_declarations
+        if declared.is_empty() && self.cold.is_none() {
+            return;
+        }
+        let cold = self.cold_mut();
+        cold.contradicted_declarations
             .retain(|ssrc, cname| declared.get(ssrc) == Some(cname));
-        self.declared_cnames = declared;
+        cold.declared_cnames = declared;
     }
 
     /// Whether the remote description declares `ssrc` with another CNAME than the one its
     /// RTCP SDES named.
     pub(crate) fn declaration_contradicted(&self, ssrc: SSRC) -> bool {
+        let Some(cold) = self.cold.as_ref() else {
+            return false;
+        };
         matches!(
-            (self.declared_cnames.get(&ssrc), self.remote_cnames.get(&ssrc)),
+            (cold.declared_cnames.get(&ssrc), cold.remote_cnames.get(&ssrc)),
             (Some(declared), Some(heard)) if declared != heard
         )
     }
@@ -69,12 +76,18 @@ impl InterceptorHandlerContext {
         transceivers: &mut [RTCRtpTransceiverInternal],
         mid_negotiated: bool,
     ) -> Vec<SSRC> {
-        let mut contradicted: Vec<(SSRC, String)> = self
+        let Some(cold) = self.cold.as_ref() else {
+            return vec![];
+        };
+        let mut contradicted: Vec<(SSRC, String)> = cold
             .declared_cnames
             .iter()
             .filter(|(ssrc, _)| self.declaration_contradicted(**ssrc))
             .map(|(ssrc, cname)| (*ssrc, cname.clone()))
             .collect();
+        if contradicted.is_empty() {
+            return vec![];
+        }
         contradicted.sort_unstable();
         let placeable = transceivers.len() == 1 || mid_negotiated;
         let mut new = vec![];
@@ -85,13 +98,14 @@ impl InterceptorHandlerContext {
                 }
             }
             self.ssrc_owners.remove(ssrc);
-            if self.contradicted_declarations.get(&ssrc) != Some(&declared) {
+            let cold = self.cold_mut();
+            if cold.contradicted_declarations.get(&ssrc) != Some(&declared) {
                 log::warn!(
                     "ssrc {ssrc}: its RTCP SDES names the CNAME {:?}, the remote description \
                      {declared:?}; the description is not the source's (RFC 5576 section 6.1)",
-                    self.remote_cnames.get(&ssrc)
+                    cold.remote_cnames.get(&ssrc)
                 );
-                self.contradicted_declarations.insert(ssrc, declared);
+                cold.contradicted_declarations.insert(ssrc, declared);
                 new.push(ssrc);
             }
         }

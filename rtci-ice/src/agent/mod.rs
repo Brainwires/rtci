@@ -65,6 +65,7 @@ use crypto::{RTCCrypto, RTCCryptoProvider};
 use log::{debug, error, info, trace, warn};
 use mdns::{Mdns, QueryId};
 use sansio::Protocol;
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -359,11 +360,224 @@ pub(crate) fn erase_url_passwords(urls: &mut [Url]) {
     }
 }
 
-/// The agent's copies of the TURN passwords are overwritten when it is dropped (its ICE
-/// passwords are in `ErasedCredentials`).
-impl Drop for Agent {
+/// Default `MdnsOptions` for an `Agent` constructed with default `AgentConfig`.
+fn default_agent_mdns_options() -> MdnsOptions {
+    MdnsOptions {
+        first_query_delay: true,
+        multi_question_delay: true,
+        destination_reported: false,
+        unicast_response: false,
+        rate_limit: None,
+    }
+}
+
+fn is_default_agent_mdns_options(options: &MdnsOptions) -> bool {
+    options.first_query_delay
+        && options.multi_question_delay
+        && !options.destination_reported
+        && !options.unicast_response
+        && options.rate_limit.is_none()
+}
+
+/// Lazily-allocated mDNS state on [`Agent`]. Absent (`None`) on idle/default agents that do not
+/// publish or query `.local` names and keep default mDNS options.
+pub(crate) struct AgentMdnsState {
+    pub(crate) mdns_queries: HashMap<QueryId, Candidate>,
+    pub(crate) mdns_query_timeout: Option<Duration>,
+    pub(crate) mdns_options: MdnsOptions,
+    pub(crate) mdns_on_link_subnets: Vec<(IpAddr, u8)>,
+    pub(crate) mdns_local_name: String,
+    pub(crate) mdns_local_ip: Option<IpAddr>,
+    /// `QueryAndGather` without a fixed `mdns_local_ip`: the `<uuid>.local` name each local
+    /// address is published under, one per address, made when its first host candidate is added.
+    pub(crate) mdns_local_names: Vec<(IpAddr, String)>,
+    /// mDNS names lost to another host (RFC 6762 section 9) after this session's candidates
+    /// could no longer be conveyed (end-of-candidates, or a nominated pair; RFC 8838 section
+    /// 13): the lost name and its replacement. The session's candidates keep the name they
+    /// were conveyed with; the next ICE restart gives the kept ones the new name.
+    pub(crate) mdns_deferred_renames: Vec<(String, String)>,
+    /// `QueryAndGather`: the `<uuid>.local` name each local address whose name could not be
+    /// registered goes out under (never published), reused for its other candidates.
+    pub(crate) mdns_unpublished_names: Vec<(IpAddr, String)>,
+    /// `QueryAndGather` with [`AgentConfig::multicast_dns_fail_closed`]: the local addresses
+    /// whose host candidates the agent withheld (their name could not be registered).
+    pub(crate) mdns_withheld: Vec<IpAddr>,
+    /// The local addresses gatherings showed to be public (draft Section 3.1.2.2), for
+    /// `mdns_expose_known_public`.
+    pub(crate) mdns_known_public: KnownPublicAddresses,
+    /// The addresses the application marked as RFC 4941 temporary
+    /// ([`Agent::set_temporary_ipv6_addresses`]).
+    pub(crate) temporary_ipv6_addresses: Vec<Ipv6Addr>,
+}
+
+impl Default for AgentMdnsState {
+    fn default() -> Self {
+        Self {
+            mdns_queries: HashMap::new(),
+            mdns_query_timeout: None,
+            mdns_options: default_agent_mdns_options(),
+            mdns_on_link_subnets: Vec::new(),
+            mdns_local_name: String::new(),
+            mdns_local_ip: None,
+            mdns_local_names: Vec::new(),
+            mdns_deferred_renames: Vec::new(),
+            mdns_unpublished_names: Vec::new(),
+            mdns_withheld: Vec::new(),
+            mdns_known_public: KnownPublicAddresses::default(),
+            temporary_ipv6_addresses: Vec::new(),
+        }
+    }
+}
+
+impl AgentMdnsState {
+    fn is_default_empty(&self) -> bool {
+        self.mdns_queries.is_empty()
+            && self.mdns_query_timeout.is_none()
+            && is_default_agent_mdns_options(&self.mdns_options)
+            && self.mdns_on_link_subnets.is_empty()
+            && self.mdns_local_name.is_empty()
+            && self.mdns_local_ip.is_none()
+            && self.mdns_local_names.is_empty()
+            && self.mdns_deferred_renames.is_empty()
+            && self.mdns_unpublished_names.is_empty()
+            && self.mdns_withheld.is_empty()
+            && self.mdns_known_public.is_empty()
+            && self.temporary_ipv6_addresses.is_empty()
+    }
+}
+
+/// Lazily-allocated cold state on [`Agent`] for ICE restarts, lite mode, 1:1 NAT mapping,
+/// address ranking plans, candidate-pair proposals, early STUN requests, and non-default
+/// `software` / `candidate_types` / `urls`.
+pub(crate) struct AgentCold {
+    /// The selected pair's path at the moment an ICE restart was applied, kept until the
+    /// restart selects a pair (or the agent fails or closes). See [`Agent::media_path`].
+    pub(crate) previous_media_path: Option<MediaPath>,
+    /// `previous_media_path` once the restart selected a pair, with until when data is still
+    /// taken on it ([`RETIRED_MEDIA_PATH_GRACE`]). Nothing is sent on it.
+    pub(crate) retired_media_path: Option<(MediaPath, Instant)>,
+    /// The type of the local candidate `previous_media_path` leaves from (a learned one's: its
+    /// base's), so that a later restart can tell whether the candidate types then allowed
+    /// still allow it ([`Agent::set_candidate_types`]).
+    pub(crate) previous_media_path_type: Option<CandidateType>,
+    /// The same for `retired_media_path`.
+    pub(crate) retired_media_path_type: Option<CandidateType>,
+    /// Pairs whose nomination the application declined (this ICE session).
+    pub(crate) declined_nominations: Vec<usize>,
+    /// The pair proposed for nomination, waiting for the application's decision.
+    pub(crate) nomination_proposal: Option<usize>,
+    /// When the controlling agent nominated `nominated_pair`.
+    pub(crate) nomination_started: Option<Instant>,
+    /// The pair data goes on before any pair is selected, with
+    /// [`AgentConfig::send_data_before_nomination`] (RFC 8445 Section 12.1): the "selected
+    /// candidate pair" of W3C webrtc-pc until the nomination selects one. See
+    /// [`Agent::update_preselection`].
+    pub(crate) preselected_pair: Option<usize>,
+    /// When the next consent request on `preselected_pair` goes (RFC 7675 Section 5.1: data
+    /// goes on the pair, so its consent is kept fresh).
+    pub(crate) preselected_consent_at: Option<Instant>,
+    /// The peer's signalled candidates of this generation that are not paired but whose
+    /// checks can still create a pair (each kind once).
+    pub(crate) unpaired_remotes: Vec<UnpairedRemote>,
+    /// Requests answered before the peer's credentials arrived, to finish processing then.
+    pub(crate) early_requests: Vec<EarlyRequest>,
+    /// The checks have failed, but without the indications [`Agent::may_report_failed`]
+    /// needs the agent reports `Disconnected`, not `Failed`: what ended them. Cleared by any
+    /// other state (a new pair makes the agent check again).
+    pub(crate) failure_held: Option<HeldFailure>,
+    /// Two lite agents, controlled: the local transport address an updated candidate
+    /// exchange named in `a=remote-candidates` (RFC 8839 Section 4.4.2.2), which the pair
+    /// takes as its local candidate. See [`Agent::replace_remote_candidates_pinning`].
+    pub(crate) pinned_local_addr: Option<SocketAddr>,
+    /// Ta as configured, before the peer's proposal (Section 14.2).
+    pub(crate) configured_ta: Option<Duration>,
+    /// The addresses of a gathering in RFC 8421 Section 4's order
+    /// ([`Agent::plan_local_candidate_addresses`]): candidates on them come one at a time and
+    /// are ranked in this order.
+    pub(crate) rank_plan: Vec<IpAddr>,
+    /// For each rank group ([`rank_group`]) a candidate of which came since the plan: the rank
+    /// reserved for each address of the plan, `None` once given out.
+    pub(crate) rank_plan_groups: Vec<(RankGroup, Vec<Option<u16>>)>,
+    /// A lite agent with a selected pair: when it frees the candidates that did not become
+    /// selected ones (RFC 8445 Section 8.3.2), [`LITE_FREE_DELAY`] after the selection.
+    pub(crate) lite_free_at: Option<Instant>,
+    /// [`AgentConfig::software`], resolved: `None` sends no SOFTWARE attribute.
+    pub(crate) software: Option<Cow<'static, str>>,
+    /// The 1:1 NAT mapping applied to the host candidates the application adds.
+    pub(crate) ext_ip_mapper: Option<ExternalIpMapper>,
+    /// Credentials generated for an ICE restart that has not been applied yet.
+    ///
+    /// JSEP requires `createOffer` to be free of side effects, so the offer advertises these
+    /// while the live session keeps authenticating with `local_credentials`. They are installed
+    /// by [`Agent::apply_restart`] when the local description is set. If the offer is discarded,
+    /// they are simply dropped and the existing session is undisturbed.
+    pub(crate) pending_local_credentials: Option<ErasedCredentials>,
+    /// Custom candidate types (`None` means [`DEFAULT_CANDIDATE_TYPES`]).
+    pub(crate) candidate_types: Option<Vec<CandidateType>>,
+    pub(crate) urls: Vec<Url>,
+}
+
+impl Default for AgentCold {
+    fn default() -> Self {
+        Self {
+            previous_media_path: None,
+            retired_media_path: None,
+            previous_media_path_type: None,
+            retired_media_path_type: None,
+            declined_nominations: Vec::new(),
+            nomination_proposal: None,
+            nomination_started: None,
+            preselected_pair: None,
+            preselected_consent_at: None,
+            unpaired_remotes: Vec::new(),
+            early_requests: Vec::new(),
+            failure_held: None,
+            pinned_local_addr: None,
+            configured_ta: None,
+            rank_plan: Vec::new(),
+            rank_plan_groups: Vec::new(),
+            lite_free_at: None,
+            software: Some(Cow::Borrowed(DEFAULT_SOFTWARE)),
+            ext_ip_mapper: None,
+            pending_local_credentials: None,
+            candidate_types: None,
+            urls: Vec::new(),
+        }
+    }
+}
+
+/// The agent's copies of the TURN passwords are overwritten when its cold state is dropped (its
+/// ICE passwords are in `ErasedCredentials`).
+impl Drop for AgentCold {
     fn drop(&mut self) {
         erase_url_passwords(&mut self.urls);
+    }
+}
+
+impl AgentCold {
+    fn is_default_empty(&self) -> bool {
+        self.previous_media_path.is_none()
+            && self.retired_media_path.is_none()
+            && self.previous_media_path_type.is_none()
+            && self.retired_media_path_type.is_none()
+            && self.declined_nominations.is_empty()
+            && self.nomination_proposal.is_none()
+            && self.nomination_started.is_none()
+            && self.preselected_pair.is_none()
+            && self.preselected_consent_at.is_none()
+            && self.unpaired_remotes.is_empty()
+            && self.early_requests.is_empty()
+            && self.failure_held.is_none()
+            && self.pinned_local_addr.is_none()
+            && self.configured_ta.is_none()
+            && self.rank_plan.is_empty()
+            && self.rank_plan_groups.is_empty()
+            && self.lite_free_at.is_none()
+            && matches!(&self.software, Some(Cow::Borrowed(s)) if *s == DEFAULT_SOFTWARE)
+            && self.ext_ip_mapper.is_none()
+            && self.pending_local_credentials.is_none()
+            && self.candidate_types.is_none()
+            && self.urls.is_empty()
     }
 }
 
@@ -385,13 +599,6 @@ impl Drop for ErasedCredentials {
 pub(crate) struct UfragPwd {
     pub(crate) local_credentials: ErasedCredentials,
     pub(crate) remote_credentials: Option<ErasedCredentials>,
-    /// Credentials generated for an ICE restart that has not been applied yet.
-    ///
-    /// JSEP requires `createOffer` to be free of side effects, so the offer advertises these
-    /// while the live session keeps authenticating with `local_credentials`. They are installed
-    /// by [`Agent::apply_restart`] when the local description is set. If the offer is discarded,
-    /// they are simply dropped and the existing session is undisturbed.
-    pub(crate) pending_local_credentials: Option<ErasedCredentials>,
 }
 
 /// RFC 8445 Section 7.3: "the agent MUST consider the username to be valid if it consists of
@@ -588,41 +795,20 @@ pub struct Agent {
     pub(crate) nominated_pair: Option<usize>,
     /// [`AgentConfig::candidate_pair_proposals`].
     pub(crate) candidate_pair_proposals: bool,
-    /// The pair proposed for nomination, waiting for the application's decision.
-    pub(crate) nomination_proposal: Option<usize>,
-    /// Pairs whose nomination the application declined (this ICE session).
-    pub(crate) declined_nominations: Vec<usize>,
-    /// When the controlling agent nominated `nominated_pair`.
-    pub(crate) nomination_started: Option<Instant>,
     pub(crate) selected_pair: Option<usize>,
+    /// Cached [`MediaPath`] for the currently selected (or preselected) pair so per-packet
+    /// `media_path()` / `data_path()` avoid indexing `candidate_pairs`, `local_candidates`,
+    /// and `remote_candidates`. Updated whenever `selected_pair`, `preselected_pair`, or
+    /// candidate addresses mutate.
+    pub(crate) cached_selected_media_path: Option<MediaPath>,
     /// Monotonic counter bumped whenever `selected_pair`, `preselected_pair`, or any candidate
     /// display/exposure input to `get_selected_candidate_pair` mutates.
     pub(crate) selected_pair_version: u64,
-    /// The pair data goes on before any pair is selected, with
-    /// [`AgentConfig::send_data_before_nomination`] (RFC 8445 Section 12.1): the "selected
-    /// candidate pair" of W3C webrtc-pc until the nomination selects one. See
-    /// [`Agent::update_preselection`].
-    pub(crate) preselected_pair: Option<usize>,
-    /// When the next consent request on `preselected_pair` goes (RFC 7675 Section 5.1: data
-    /// goes on the pair, so its consent is kept fresh).
-    pub(crate) preselected_consent_at: Option<Instant>,
     /// Whether a pair was selected in this ICE session (since the last `start`): Section 12.1
     /// lets data go on a valid pair only "before selected pairs have been produced".
     pub(crate) selection_produced: bool,
-    /// The selected pair's path at the moment an ICE restart was applied, kept until the
-    /// restart selects a pair (or the agent fails or closes). See [`Agent::media_path`].
-    pub(crate) previous_media_path: Option<MediaPath>,
-    /// `previous_media_path` once the restart selected a pair, with until when data is still
-    /// taken on it ([`RETIRED_MEDIA_PATH_GRACE`]). Nothing is sent on it.
-    pub(crate) retired_media_path: Option<(MediaPath, Instant)>,
     /// The credentials and consent state that go with `previous_media_path`.
     pub(crate) previous_generation: Option<Box<PreviousGeneration>>,
-    /// The type of the local candidate `previous_media_path` leaves from (a learned one's: its
-    /// base's), so that a later restart can tell whether the candidate types then allowed
-    /// still allow it ([`Agent::set_candidate_types`]).
-    pub(crate) previous_media_path_type: Option<CandidateType>,
-    /// The same for `retired_media_path`.
-    pub(crate) retired_media_path_type: Option<CandidateType>,
     /// The session an ICE restart replaced, while that restart can be taken back
     /// ([`Agent::apply_restart_revertible`]).
     pub(crate) restart_undo: Option<Box<restart_undo::RestartUndo>>,
@@ -649,15 +835,6 @@ pub struct Agent {
     pub(crate) remote_trickles: bool,
     /// See [`Agent::set_failed_without_end_of_candidates`]. Off by default.
     pub(crate) failed_without_end_of_candidates: bool,
-    /// The checks have failed, but without the indications [`Agent::may_report_failed`]
-    /// needs the agent reports `Disconnected`, not `Failed`: what ended them. Cleared by any
-    /// other state (a new pair makes the agent check again).
-    pub(crate) failure_held: Option<HeldFailure>,
-    /// The peer's signalled candidates of this generation that are not paired but whose
-    /// checks can still create a pair (each kind once).
-    pub(crate) unpaired_remotes: Vec<UnpairedRemote>,
-    /// Requests answered before the peer's credentials arrived, to finish processing then.
-    pub(crate) early_requests: Vec<EarlyRequest>,
 
     // the following variables won't be changed after init_with_defaults()
     pub(crate) max_binding_requests: u16,
@@ -695,50 +872,23 @@ pub struct Agent {
     pub(crate) force_candidate_contact: bool,
 
     pub(crate) mdns: Option<Box<Mdns>>,
-    pub(crate) mdns_queries: HashMap<QueryId, Candidate>,
+    pub(crate) mdns_state: Option<Box<AgentMdnsState>>,
 
     pub(crate) mdns_mode: MulticastDnsMode,
-    pub(crate) mdns_query_timeout: Option<Duration>,
-    pub(crate) mdns_options: MdnsOptions,
-    pub(crate) mdns_on_link_subnets: Vec<(IpAddr, u8)>,
-    pub(crate) mdns_local_name: String,
-    pub(crate) mdns_local_ip: Option<IpAddr>,
-    /// `QueryAndGather` without a fixed `mdns_local_ip`: the `<uuid>.local` name each local
-    /// address is published under, one per address, made when its first host candidate is added.
-    pub(crate) mdns_local_names: Vec<(IpAddr, String)>,
-    /// mDNS names lost to another host (RFC 6762 section 9) after this session's candidates
-    /// could no longer be conveyed (end-of-candidates, or a nominated pair; RFC 8838 section
-    /// 13): the lost name and its replacement. The session's candidates keep the name they
-    /// were conveyed with; the next ICE restart gives the kept ones the new name.
-    pub(crate) mdns_deferred_renames: Vec<(String, String)>,
-    /// `QueryAndGather`: the `<uuid>.local` name each local address whose name could not be
-    /// registered goes out under (never published), reused for its other candidates.
-    pub(crate) mdns_unpublished_names: Vec<(IpAddr, String)>,
     /// [`AgentConfig::multicast_dns_fail_closed`].
     pub(crate) mdns_fail_closed: bool,
     /// [`AgentConfig::multicast_dns_publishing`], or what [`Agent::set_multicast_dns_publishing`]
     /// set since.
     pub(crate) mdns_publishing: MulticastDnsPublishing,
-    /// `QueryAndGather` with [`AgentConfig::multicast_dns_fail_closed`]: the local addresses
-    /// whose host candidates the agent withheld (their name could not be registered).
-    pub(crate) mdns_withheld: Vec<IpAddr>,
     /// [`AgentConfig::multicast_dns_expose_known_public_addresses`].
     pub(crate) mdns_expose_known_public: bool,
-    /// The local addresses gatherings showed to be public (draft Section 3.1.2.2), for
-    /// `mdns_expose_known_public`.
-    pub(crate) mdns_known_public: KnownPublicAddresses,
     /// [`AgentConfig::multicast_dns_expose_temporary_ipv6_addresses`].
     pub(crate) mdns_expose_temporary_ipv6: bool,
-    /// The addresses the application marked as RFC 4941 temporary
-    /// ([`Agent::set_temporary_ipv6_addresses`]).
-    pub(crate) temporary_ipv6_addresses: Vec<Ipv6Addr>,
     /// Which ICE generation the agent is in: one more at each applied restart (the first one
     /// made by `new`).
     pub(crate) ice_generation: u64,
 
-    pub(crate) candidate_types: Vec<CandidateType>,
     pub(crate) network_types: Vec<NetworkType>,
-    pub(crate) urls: Vec<Url>,
 
     /// Which remote addresses checks may be sent to. See [`remote_policy`].
     pub(crate) remote_policy: RemotePolicy,
@@ -750,12 +900,6 @@ pub struct Agent {
     /// Two lite agents, controlled: the updated candidate exchange of this generation was
     /// taken ([`Agent::replace_remote_candidates`]).
     pub(crate) lite_update_taken: bool,
-    /// Two lite agents, controlled: the local transport address an updated candidate
-    /// exchange named in `a=remote-candidates` (RFC 8839 Section 4.4.2.2), which the pair
-    /// takes as its local candidate. See [`Agent::replace_remote_candidates_pinning`].
-    pub(crate) pinned_local_addr: Option<SocketAddr>,
-    /// Ta as configured, before the peer's proposal (Section 14.2).
-    pub(crate) configured_ta: Option<Duration>,
     /// Which of several nominations the controlled agent uses.
     pub(crate) nomination_acceptance: NominationAcceptance,
     /// What a nomination that times out leads to.
@@ -781,23 +925,11 @@ pub struct Agent {
     pub(crate) hold_local_candidates_until_conveyed: bool,
     /// [`AgentConfig::path_mtu`].
     pub(crate) path_mtu: Option<usize>,
-    /// The addresses of a gathering in RFC 8421 Section 4's order
-    /// ([`Agent::plan_local_candidate_addresses`]): candidates on them come one at a time and
-    /// are ranked in this order.
-    pub(crate) rank_plan: Vec<IpAddr>,
-    /// For each rank group ([`rank_group`]) a candidate of which came since the plan: the rank
-    /// reserved for each address of the plan, `None` once given out.
-    pub(crate) rank_plan_groups: Vec<(RankGroup, Vec<Option<u16>>)>,
     /// [`Agent::set_lite_keeps_unselected_candidates`].
     pub(crate) lite_keeps_unselected_candidates: bool,
-    /// A lite agent with a selected pair: when it frees the candidates that did not become
-    /// selected ones (RFC 8445 Section 8.3.2), [`LITE_FREE_DELAY`] after the selection.
-    pub(crate) lite_free_at: Option<Instant>,
-    /// [`AgentConfig::software`], resolved: `None` sends no SOFTWARE attribute.
-    pub(crate) software: Option<String>,
 
-    /// The 1:1 NAT mapping applied to the host candidates the application adds.
-    pub(crate) ext_ip_mapper: Option<ExternalIpMapper>,
+    /// Cold restart/lite/NAT/plan/rare-STUN state, lazily allocated.
+    pub(crate) cold: Option<Box<AgentCold>>,
 
     pub(crate) write_outs: VecDeque<TaggedBytesMut>,
     pub(crate) event_outs: VecDeque<TaggedEvent>,
@@ -904,25 +1036,69 @@ impl Agent {
             None
         };
 
-        let candidate_types = if config.candidate_types.is_empty() {
-            default_candidate_types()
+        let candidate_types_slice: &[CandidateType] = if config.candidate_types.is_empty() {
+            DEFAULT_CANDIDATE_TYPES
         } else {
-            config.candidate_types.clone()
+            &config.candidate_types
         };
 
-        if config.lite && (candidate_types.len() != 1 || candidate_types[0] != CandidateType::Host)
+        if config.lite
+            && (candidate_types_slice.len() != 1 || candidate_types_slice[0] != CandidateType::Host)
         {
             return Err(Error::ErrLiteUsingNonHostCandidates);
         }
 
         if !config.urls.is_empty()
-            && !contains_candidate_type(CandidateType::ServerReflexive, &candidate_types)
-            && !contains_candidate_type(CandidateType::Relay, &candidate_types)
+            && !contains_candidate_type(CandidateType::ServerReflexive, candidate_types_slice)
+            && !contains_candidate_type(CandidateType::Relay, candidate_types_slice)
         {
             return Err(Error::ErrUselessUrlsProvided);
         }
 
-        let ext_ip_mapper = config.init_ext_ip_mapping(mdns_mode, &candidate_types)?;
+        let ext_ip_mapper = config.init_ext_ip_mapping(mdns_mode, candidate_types_slice)?;
+
+        let mdns_state = if !mdns_local_name.is_empty()
+            || config.multicast_dns_local_ip.is_some()
+            || config.multicast_dns_query_timeout.is_some()
+            || !is_default_agent_mdns_options(&mdns_options)
+        {
+            Some(Box::new(AgentMdnsState {
+                mdns_query_timeout: config.multicast_dns_query_timeout,
+                mdns_options,
+                mdns_local_name,
+                mdns_local_ip: config.multicast_dns_local_ip,
+                ..AgentMdnsState::default()
+            }))
+        } else {
+            None
+        };
+
+        let custom_candidate_types = (candidate_types_slice != DEFAULT_CANDIDATE_TYPES)
+            .then(|| candidate_types_slice.to_vec());
+        let software: Option<Cow<'static, str>> = match &config.software {
+            None => Some(Cow::Borrowed(DEFAULT_SOFTWARE)),
+            Some(s) if s.is_empty() => None,
+            Some(s) if s == DEFAULT_SOFTWARE => Some(Cow::Borrowed(DEFAULT_SOFTWARE)),
+            Some(s) => Some(Cow::Owned(s.clone())),
+        };
+        let is_default_software =
+            matches!(&software, Some(Cow::Borrowed(s)) if *s == DEFAULT_SOFTWARE);
+        let cold = if custom_candidate_types.is_some()
+            || !config.urls.is_empty()
+            || ext_ip_mapper.is_some()
+            || config.ta.is_some()
+            || !is_default_software
+        {
+            let mut c = AgentCold::default();
+            c.configured_ta = config.ta;
+            c.software = software;
+            c.ext_ip_mapper = ext_ip_mapper;
+            c.candidate_types = custom_candidate_types;
+            c.urls = config.urls.clone();
+            Some(Box::new(c))
+        } else {
+            None
+        };
 
         let mut agent = Self {
             crypto_provider,
@@ -937,19 +1113,11 @@ impl Agent {
 
             nominated_pair: None,
             candidate_pair_proposals: config.candidate_pair_proposals,
-            nomination_proposal: None,
-            declined_nominations: Vec::new(),
-            nomination_started: None,
             selected_pair: None,
+            cached_selected_media_path: None,
             selected_pair_version: 0,
-            preselected_pair: None,
-            preselected_consent_at: None,
             selection_produced: false,
-            previous_media_path: None,
-            retired_media_path: None,
             previous_generation: None,
-            previous_media_path_type: None,
-            retired_media_path_type: None,
             restart_undo: None,
             candidate_pairs: vec![],
 
@@ -1033,24 +1201,13 @@ impl Agent {
             last_connection_state: ConnectionState::Unspecified,
 
             mdns,
-            mdns_queries: HashMap::new(),
+            mdns_state,
 
             mdns_mode,
-            mdns_query_timeout: config.multicast_dns_query_timeout,
-            mdns_options,
-            mdns_on_link_subnets: Vec::new(),
-            mdns_local_name,
-            mdns_local_ip: config.multicast_dns_local_ip,
-            mdns_local_names: Vec::new(),
-            mdns_deferred_renames: Vec::new(),
-            mdns_unpublished_names: Vec::new(),
             mdns_fail_closed: config.multicast_dns_fail_closed,
             mdns_publishing: config.multicast_dns_publishing,
-            mdns_withheld: Vec::new(),
             mdns_expose_known_public: config.multicast_dns_expose_known_public_addresses,
-            mdns_known_public: KnownPublicAddresses::default(),
             mdns_expose_temporary_ipv6: config.multicast_dns_expose_temporary_ipv6_addresses,
-            temporary_ipv6_addresses: Vec::new(),
             ice_generation: 0,
 
             ufrag_pwd: UfragPwd::default(),
@@ -1071,13 +1228,8 @@ impl Agent {
             local_gathering_complete: false,
             remote_trickles: true,
             failed_without_end_of_candidates: false,
-            failure_held: None,
-            unpaired_remotes: vec![],
-            early_requests: vec![],
 
-            candidate_types,
             network_types: config.network_types.clone(),
-            urls: config.urls.clone(),
 
             remote_policy: RemotePolicy {
                 allow_loopback: config.allow_loopback_remote_candidates,
@@ -1085,13 +1237,10 @@ impl Agent {
                 filter: config.remote_address_filter.clone(),
                 address: config.address_policy.clone(),
             },
-            ext_ip_mapper,
 
             remote_lite: false,
             lite_update_raised: false,
             lite_update_taken: false,
-            pinned_local_addr: None,
-            configured_ta: config.ta,
             nomination_acceptance: config.nomination_acceptance,
             failed_nomination: config.failed_nomination,
             pacing_group: config.pacing_group.clone(),
@@ -1105,15 +1254,9 @@ impl Agent {
             send_data_before_nomination: config.send_data_before_nomination,
             hold_local_candidates_until_conveyed: config.hold_local_candidates_until_conveyed,
             path_mtu: config.path_mtu,
-            rank_plan: Vec::new(),
-            rank_plan_groups: Vec::new(),
             lite_keeps_unselected_candidates: false,
-            lite_free_at: None,
-            software: match &config.software {
-                None => Some(DEFAULT_SOFTWARE.to_owned()),
-                Some(s) if s.is_empty() => None,
-                Some(s) => Some(s.clone()),
-            },
+
+            cold,
 
             write_outs: VecDeque::new(),
             event_outs: VecDeque::new(),
@@ -1132,6 +1275,91 @@ impl Agent {
         agent.new_tie_breaker_on_restart = config.new_tie_breaker_on_restart;
 
         Ok(agent)
+    }
+
+    #[inline]
+    pub(crate) fn mdns_state(&self) -> Option<&AgentMdnsState> {
+        self.mdns_state.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn mdns_state_mut(&mut self) -> &mut AgentMdnsState {
+        self.mdns_state
+            .get_or_insert_with(|| Box::new(AgentMdnsState::default()))
+    }
+
+    #[inline]
+    pub(crate) fn cold(&self) -> Option<&AgentCold> {
+        self.cold.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn cold_mut(&mut self) -> &mut AgentCold {
+        self.cold
+            .get_or_insert_with(|| Box::new(AgentCold::default()))
+    }
+
+    #[inline]
+    pub(crate) fn maybe_drop_cold(&mut self) {
+        if self
+            .cold
+            .as_deref()
+            .is_some_and(AgentCold::is_default_empty)
+        {
+            self.cold = None;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn maybe_drop_mdns_state(&mut self) {
+        if self
+            .mdns_state
+            .as_deref()
+            .is_some_and(AgentMdnsState::is_default_empty)
+        {
+            self.mdns_state = None;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn software(&self) -> Option<&str> {
+        match self.cold() {
+            Some(cold) => cold.software.as_deref(),
+            None => Some(DEFAULT_SOFTWARE),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn candidate_types(&self) -> &[CandidateType] {
+        self.cold()
+            .and_then(|c| c.candidate_types.as_deref())
+            .unwrap_or(DEFAULT_CANDIDATE_TYPES)
+    }
+
+    #[inline]
+    pub(crate) fn preselected_pair(&self) -> Option<usize> {
+        self.cold().and_then(|c| c.preselected_pair)
+    }
+
+    #[inline]
+    pub(crate) fn previous_media_path(&self) -> Option<MediaPath> {
+        self.cold().and_then(|c| c.previous_media_path)
+    }
+
+    #[inline]
+    pub(crate) fn failure_held(&self) -> Option<HeldFailure> {
+        self.cold().and_then(|c| c.failure_held)
+    }
+
+    #[inline]
+    pub(crate) fn has_early_requests(&self) -> bool {
+        self.cold().is_some_and(|c| !c.early_requests.is_empty())
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_mdns_queries(&self) -> bool {
+        self.mdns_state()
+            .is_some_and(|m| !m.mdns_queries.is_empty())
     }
 
     /// Adds a new local candidate that the caller conveys to the peer with this call (trickles
@@ -1281,7 +1509,9 @@ impl Agent {
             base,
             generation
         );
-        self.mdns_known_public.record(base, generation);
+        self.mdns_state_mut()
+            .mdns_known_public
+            .record(base, generation);
     }
 
     /// draft-ietf-mmusic-mdns-ice-candidates Section 3.1.1 step 1: whether the host candidate
@@ -1300,10 +1530,12 @@ impl Agent {
         if !crate::mdns::is_global_unicast(ip) {
             return false;
         }
-        let known_public =
-            self.mdns_expose_known_public && self.mdns_known_public.exposes(ip, generation);
+        let known_public = self.mdns_expose_known_public
+            && self
+                .mdns_state()
+                .is_some_and(|m| m.mdns_known_public.exposes(ip, generation));
         let temporary = self.mdns_expose_temporary_ipv6
-            && matches!(ip, IpAddr::V6(v6) if self.temporary_ipv6_addresses.contains(&v6));
+            && matches!(ip, IpAddr::V6(v6) if self.mdns_state().is_some_and(|m| m.temporary_ipv6_addresses.contains(&v6)));
         known_public || temporary
     }
 
@@ -1338,8 +1570,9 @@ impl Agent {
                     MdnsHostName::Hide(name) | MdnsHostName::Unpublished(name) => Some(name),
                     MdnsHostName::Literal => None,
                     MdnsHostName::Withhold => {
-                        if !self.mdns_withheld.contains(&ip) {
-                            self.mdns_withheld.push(ip);
+                        let withheld = &mut self.mdns_state_mut().mdns_withheld;
+                        if !withheld.contains(&ip) {
+                            withheld.push(ip);
                         }
                         self.local_candidates.remove(index);
                         continue;
@@ -1393,7 +1626,14 @@ impl Agent {
     /// a global unicast address keep the address (draft-ietf-mmusic-mdns-ice-candidates
     /// Section 3.1.2.3). Candidates added before keep their form.
     pub fn set_temporary_ipv6_addresses(&mut self, addresses: Vec<Ipv6Addr>) {
-        self.temporary_ipv6_addresses = addresses;
+        if addresses.is_empty() {
+            if let Some(m) = self.mdns_state.as_deref_mut() {
+                m.temporary_ipv6_addresses.clear();
+            }
+            self.maybe_drop_mdns_state();
+        } else {
+            self.mdns_state_mut().temporary_ipv6_addresses = addresses;
+        }
     }
 
     /// The STUN / TURN servers the application gathers with now (`AgentConfig::urls` at
@@ -1410,21 +1650,39 @@ impl Agent {
                 url.proto.to_string(),
             )
         }
-        let mut before: Vec<_> = self.urls.iter().map(key).collect();
+        let mut before: Vec<_> = self
+            .cold()
+            .map(|c| c.urls.as_slice())
+            .unwrap_or(&[])
+            .iter()
+            .map(key)
+            .collect();
         let mut after: Vec<_> = urls.iter().map(key).collect();
         before.sort();
         before.dedup();
         after.sort();
         after.dedup();
-        if before != after && !self.mdns_known_public.is_empty() {
+        if before != after
+            && self
+                .mdns_state()
+                .is_some_and(|m| !m.mdns_known_public.is_empty())
+        {
             debug!(
                 "[{}]: the STUN / TURN servers changed: public addresses forgotten",
                 self.get_name()
             );
-            self.mdns_known_public.clear();
+            if let Some(m) = self.mdns_state.as_deref_mut() {
+                m.mdns_known_public.clear();
+            }
+            self.maybe_drop_mdns_state();
         }
-        erase_url_passwords(&mut self.urls);
-        self.urls = urls;
+        if let Some(cold) = self.cold.as_deref_mut() {
+            erase_url_passwords(&mut cold.urls);
+            cold.urls = urls;
+        } else if !urls.is_empty() {
+            self.cold_mut().urls = urls;
+        }
+        self.maybe_drop_cold();
     }
 
     fn take_local_candidate(&mut self, mut c: Candidate, unconveyed: bool) -> Result<bool> {
@@ -1442,10 +1700,11 @@ impl Agent {
 
         // Filter by candidate type if candidate_types is configured.
         let candidate_type = c.candidate_type();
-        if !self.candidate_types.is_empty() && !self.candidate_types.contains(&candidate_type) {
+        let candidate_types = self.candidate_types();
+        if !candidate_types.is_empty() && !candidate_types.contains(&candidate_type) {
             debug!(
                 "Ignoring local candidate with type {:?} (not in configured candidate types: {:?})",
-                candidate_type, self.candidate_types
+                candidate_type, candidate_types
             );
             return Ok(false);
         }
@@ -1497,8 +1756,9 @@ impl Agent {
                         c.address
                     );
                     let ip = c.addr().ip();
-                    if !self.mdns_withheld.contains(&ip) {
-                        self.mdns_withheld.push(ip);
+                    let withheld = &mut self.mdns_state_mut().mdns_withheld;
+                    if !withheld.contains(&ip) {
+                        withheld.push(ip);
                     }
                     return Ok(false);
                 }
@@ -1610,7 +1870,7 @@ impl Agent {
         // relayed candidate when only relayed candidates are gathered (the W3C "relay" ICE
         // transport policy): RFC 8827 section 6.4, the mechanism that keeps the local
         // addresses from the peer "MUST also suppress the related address".
-        let relay_only = self.candidate_types == [CandidateType::Relay];
+        let relay_only = self.candidate_types() == [CandidateType::Relay];
         if (self.mdns_mode == MulticastDnsMode::QueryAndGather || relay_only)
             && c.candidate_type() != CandidateType::Host
             && c.related_address().is_some()
@@ -1678,11 +1938,20 @@ impl Agent {
                 unique.push(*ip);
             }
         }
-        self.rank_plan = crate::candidate::dual_stack_order(unique.len(), |i| unique[i].is_ipv6())
+        if unique.is_empty() {
+            if let Some(cold) = self.cold.as_deref_mut() {
+                cold.rank_plan.clear();
+                cold.rank_plan_groups.clear();
+            }
+            self.maybe_drop_cold();
+            return;
+        }
+        let cold = self.cold_mut();
+        cold.rank_plan = crate::candidate::dual_stack_order(unique.len(), |i| unique[i].is_ipv6())
             .into_iter()
             .map(|i| unique[i])
             .collect();
-        self.rank_plan_groups.clear();
+        cold.rank_plan_groups.clear();
     }
 
     /// Gives a local candidate that has neither a priority nor a rank of its own a local
@@ -1758,24 +2027,33 @@ impl Agent {
     /// address in its group, the group's ranks reserved at its first candidate since the plan.
     /// `None` when `c`'s address is not in the plan or its rank was given out.
     fn planned_rank(&mut self, c: &Candidate) -> Option<u16> {
-        let position = self
-            .rank_plan
-            .iter()
-            .position(|ip| *ip == c.base_addr().ip())?;
+        let (position, plan_len) = {
+            let cold = self.cold()?;
+            let pos = cold
+                .rank_plan
+                .iter()
+                .position(|ip| *ip == c.base_addr().ip())?;
+            (pos, cold.rank_plan.len())
+        };
         let group = rank_group(c);
-        if !self.rank_plan_groups.iter().any(|(g, _)| *g == group) {
+        let has_group = self
+            .cold()
+            .is_some_and(|cold| cold.rank_plan_groups.iter().any(|(g, _)| *g == group));
+        if !has_group {
             let taken = self.taken_ranks(group);
-            let mut reserved = Vec::with_capacity(self.rank_plan.len());
+            let mut reserved = Vec::with_capacity(plan_len);
             let mut rank = 0u16;
-            while reserved.len() < self.rank_plan.len() {
+            while reserved.len() < plan_len {
                 if !taken.contains(&rank) {
                     reserved.push(Some(rank));
                 }
                 rank = rank.checked_add(1)?;
             }
-            self.rank_plan_groups.push((group, reserved));
+            self.cold_mut().rank_plan_groups.push((group, reserved));
         }
         let (_, reserved) = self
+            .cold
+            .as_deref_mut()?
             .rank_plan_groups
             .iter_mut()
             .find(|(g, _)| *g == group)?;
@@ -1793,7 +2071,9 @@ impl Agent {
         };
         let ranked: Vec<&Candidate> = self.local_candidates.iter().filter(same_group).collect();
         let reserved: Vec<u16> = self
-            .rank_plan_groups
+            .cold()
+            .map(|c| c.rank_plan_groups.as_slice())
+            .unwrap_or(&[])
             .iter()
             .filter(|(g, _)| *g == group)
             .flat_map(|(_, ranks)| ranks.iter().flatten().copied())
@@ -1840,7 +2120,9 @@ impl Agent {
                 .any(|other| other.network_type().is_ipv6())
             // A gathering's addresses given beforehand say it too
             // (`plan_local_candidate_addresses`).
-            || self.rank_plan.iter().any(IpAddr::is_ipv6)
+            || self
+                .cold()
+                .is_some_and(|cold| cold.rank_plan.iter().any(IpAddr::is_ipv6))
     }
 
     /// Applies the 1:1 NAT mapping to a host candidate the application adds. With a `Host`
@@ -1848,7 +2130,7 @@ impl Agent {
     /// socket it is bound to, is kept, as an mDNS name keeps it); with a `ServerReflexive`
     /// mapping the server-reflexive candidate to add beside it is returned.
     fn apply_nat_1to1(&self, c: &mut Candidate) -> Option<Candidate> {
-        let mapper = self.ext_ip_mapper.as_ref()?;
+        let mapper = self.cold()?.ext_ip_mapper.as_ref()?;
         // An application-added `.local` candidate has no resolved address to map.
         if c.candidate_type() != CandidateType::Host || c.addr().ip().is_unspecified() {
             return None;
@@ -1908,27 +2190,30 @@ impl Agent {
     /// The `.local` name this agent gave the host address `ip` (published or not), if it hid
     /// it behind one.
     pub(crate) fn mdns_name_of_hidden(&self, ip: IpAddr) -> Option<String> {
-        if self.mdns_local_ip == Some(ip) {
-            return Some(self.mdns_local_name.clone());
+        let m = self.mdns_state()?;
+        if m.mdns_local_ip == Some(ip) {
+            return Some(m.mdns_local_name.clone());
         }
-        self.mdns_local_names
+        m.mdns_local_names
             .iter()
-            .chain(self.mdns_unpublished_names.iter())
+            .chain(m.mdns_unpublished_names.iter())
             .find(|(i, _)| *i == ip)
             .map(|(_, name)| name.clone())
     }
 
     fn mdns_name_for(&mut self, ip: IpAddr, network_type: NetworkType) -> MdnsHostName {
-        if let Some(local_ip) = self.mdns_local_ip {
-            let v4 = matches!(network_type, NetworkType::Udp4 | NetworkType::Tcp4);
-            return if v4 && local_ip == ip {
-                MdnsHostName::Hide(self.mdns_local_name.clone())
-            } else {
-                MdnsHostName::Literal
-            };
-        }
-        if let Some((_, name)) = self.mdns_local_names.iter().find(|(i, _)| *i == ip) {
-            return MdnsHostName::Hide(name.clone());
+        if let Some(m) = self.mdns_state() {
+            if let Some(local_ip) = m.mdns_local_ip {
+                let v4 = matches!(network_type, NetworkType::Udp4 | NetworkType::Tcp4);
+                return if v4 && local_ip == ip {
+                    MdnsHostName::Hide(m.mdns_local_name.clone())
+                } else {
+                    MdnsHostName::Literal
+                };
+            }
+            if let Some((_, name)) = m.mdns_local_names.iter().find(|(i, _)| *i == ip) {
+                return MdnsHostName::Hide(name.clone());
+            }
         }
         let name = generate_multicast_dns_name();
         // Section 3.1.1 step 4, register the name: on the network only where the application
@@ -1939,16 +2224,22 @@ impl Agent {
                 .as_mut()
                 .is_some_and(|mdns_conn| mdns_conn.add_local_name(&name, ip));
         if registered {
-            self.mdns_local_names.push((ip, name.clone()));
+            self.mdns_state_mut()
+                .mdns_local_names
+                .push((ip, name.clone()));
             return MdnsHostName::Hide(name);
         }
         if self.mdns_fail_closed {
             return MdnsHostName::Withhold;
         }
-        if let Some((_, name)) = self.mdns_unpublished_names.iter().find(|(i, _)| *i == ip) {
+        if let Some(m) = self.mdns_state()
+            && let Some((_, name)) = m.mdns_unpublished_names.iter().find(|(i, _)| *i == ip)
+        {
             return MdnsHostName::Unpublished(name.clone());
         }
-        self.mdns_unpublished_names.push((ip, name.clone()));
+        self.mdns_state_mut()
+            .mdns_unpublished_names
+            .push((ip, name.clone()));
         MdnsHostName::Unpublished(name)
     }
 
@@ -1965,17 +2256,28 @@ impl Agent {
     /// Materializes the `QueryOnly` mDNS resolver on first `.local` candidate or mDNS datagram.
     pub(crate) fn ensure_query_mdns(&mut self, now: Instant) -> Option<&mut Mdns> {
         if self.mdns.is_none() && self.mdns_mode == MulticastDnsMode::QueryOnly {
+            let (local_name, local_ip, query_timeout, options) = match self.mdns_state() {
+                Some(m) => (
+                    m.mdns_local_name.as_str(),
+                    m.mdns_local_ip,
+                    m.mdns_query_timeout,
+                    m.mdns_options.clone(),
+                ),
+                None => ("", None, None, default_agent_mdns_options()),
+            };
             match create_multicast_dns(
                 now,
                 self.mdns_mode,
-                &self.mdns_local_name,
-                &self.mdns_local_ip,
-                &self.mdns_query_timeout,
-                self.mdns_options.clone(),
+                local_name,
+                &local_ip,
+                &query_timeout,
+                options,
             ) {
                 Ok(Some(mut mdns_conn)) => {
-                    if !self.mdns_on_link_subnets.is_empty() {
-                        mdns_conn.set_on_link_subnets(self.mdns_on_link_subnets.clone());
+                    if let Some(m) = self.mdns_state()
+                        && !m.mdns_on_link_subnets.is_empty()
+                    {
+                        mdns_conn.set_on_link_subnets(m.mdns_on_link_subnets.clone());
                     }
                     self.mdns = Some(Box::new(mdns_conn));
                 }
@@ -1994,7 +2296,10 @@ impl Agent {
     /// arrived by multicast (on the link whatever its source, RFC 6762 section 11), the host's
     /// own for a unicast one, the unspecified address when it does not know.
     pub fn set_multicast_dns_destination_reported(&mut self, reported: bool) {
-        self.mdns_options.destination_reported = reported;
+        if reported || self.mdns_state.is_some() {
+            self.mdns_state_mut().mdns_options.destination_reported = reported;
+            self.maybe_drop_mdns_state();
+        }
         if let Some(mdns_conn) = self.mdns.as_mut() {
             mdns_conn.set_destination_reported(reported);
         }
@@ -2053,7 +2358,14 @@ impl Agent {
         if let Some(mdns_conn) = self.mdns.as_mut() {
             mdns_conn.set_on_link_subnets(subnets);
         } else if self.mdns_mode == MulticastDnsMode::QueryOnly {
-            self.mdns_on_link_subnets = subnets;
+            if subnets.is_empty() {
+                if let Some(m) = self.mdns_state.as_deref_mut() {
+                    m.mdns_on_link_subnets.clear();
+                }
+                self.maybe_drop_mdns_state();
+            } else {
+                self.mdns_state_mut().mdns_on_link_subnets = subnets;
+            }
         }
     }
 
@@ -2062,7 +2374,8 @@ impl Agent {
     /// still gather server-reflexive and relayed candidates from that address: they do not
     /// carry it (Section 3.1.2.2).
     pub fn multicast_dns_withholds(&self, ip: IpAddr) -> bool {
-        self.mdns_withheld.contains(&ip)
+        self.mdns_state()
+            .is_some_and(|m| m.mdns_withheld.contains(&ip))
     }
 
     /// Adds a new remote candidate.
@@ -2152,7 +2465,7 @@ impl Agent {
                 // Ignored (draft Section 3.2.1, step 5), but the peer's checks from behind
                 // the name still teach a peer-reflexive candidate (Section 5.3). (Not with
                 // the relay-only policy: see below.)
-                if self.candidate_types != [CandidateType::Relay] {
+                if self.candidate_types() != [CandidateType::Relay] {
                     self.note_unpaired_remote(&c);
                 }
                 return Ok(false);
@@ -2162,7 +2475,7 @@ impl Agent {
             // candidate policy is 'relay', as defined in [RFC8829], ignore the candidate":
             // it could only be paired with a relayed candidate, which Section 3.3.2 forbids,
             // and resolving it would tell the local network who is being called.
-            if self.candidate_types == [CandidateType::Relay] {
+            if self.candidate_types() == [CandidateType::Relay] {
                 debug!(
                     "[{}]: ignoring mDNS candidate {}: relay-only policy",
                     self.get_name(),
@@ -2189,7 +2502,9 @@ impl Agent {
             // A name signalled again (the same candidate trickled twice, or repeated in a later
             // description) is not looked up again: its query is pending, or it resolved and
             // the candidate is held.
-            if self.mdns_queries.values().any(|pending| pending.equal(&c))
+            if self
+                .mdns_state()
+                .is_some_and(|m| m.mdns_queries.values().any(|pending| pending.equal(&c)))
                 || self.remote_candidates.iter().any(|held| held.equal(&c))
             {
                 debug!(
@@ -2200,7 +2515,7 @@ impl Agent {
                 return Ok(false);
             }
 
-            if self.mdns_queries.len() >= MAX_PENDING_MDNS_QUERIES {
+            if self.mdns_state().map_or(0, |m| m.mdns_queries.len()) >= MAX_PENDING_MDNS_QUERIES {
                 warn!(
                     "[{}]: ignoring mDNS candidate {}: {} queries already pending (the cap)",
                     self.get_name(),
@@ -2214,7 +2529,7 @@ impl Agent {
             let now = self.clock;
             if let Some(mdns_conn) = self.ensure_query_mdns(now) {
                 let query_id = mdns_conn.schedule_query(c.address());
-                self.mdns_queries.insert(query_id, c);
+                self.mdns_state_mut().mdns_queries.insert(query_id, c);
             } else {
                 // No mDNS connection: the name is never resolved.
                 self.note_unpaired_remote(&c);
@@ -2345,7 +2660,10 @@ impl Agent {
             while let Some(event) = mdns_conn.poll_event() {
                 match event {
                     MdnsEvent::QueryAnswered(id, addr) => {
-                        if let Some(mut c) = self.mdns_queries.remove(&id)
+                        if let Some(mut c) = self
+                            .mdns_state
+                            .as_deref_mut()
+                            .and_then(|m| m.mdns_queries.remove(&id))
                             && c.set_ip(&addr).is_ok()
                         {
                             debug!(
@@ -2358,7 +2676,11 @@ impl Agent {
                         }
                     }
                     MdnsEvent::QueryTimeout(id) => {
-                        if let Some(c) = self.mdns_queries.remove(&id) {
+                        if let Some(c) = self
+                            .mdns_state
+                            .as_deref_mut()
+                            .and_then(|m| m.mdns_queries.remove(&id))
+                        {
                             // An expected outcome, not an engine error: a browser hides its
                             // host addresses behind `<uuid>.local` names, and on many
                             // networks they do not resolve. Logged once per query (its
@@ -2370,7 +2692,13 @@ impl Agent {
                             );
                             // Unresolved, and ignored (draft Section 3.2.1, step 5); the
                             // peer's checks may still come (Section 5.3).
-                            UnpairedRemote::note(&mut self.unpaired_remotes, &c);
+                            UnpairedRemote::note(
+                                &mut self
+                                    .cold
+                                    .get_or_insert_with(|| Box::new(AgentCold::default()))
+                                    .unpaired_remotes,
+                                &c,
+                            );
                         }
                     }
                     MdnsEvent::LocalNameConflict(name) => lost.push(name),
@@ -2390,14 +2718,16 @@ impl Agent {
     /// [`Event::LocalCandidateRenamed`] so that they are conveyed to the peer again: the
     /// name it holds resolves to the other host, or to nothing.
     fn replace_local_mdns_name(&mut self, now: Instant, lost: &str) {
-        let ip = if self.mdns_local_name == lost {
-            self.mdns_local_ip
-        } else {
-            self.mdns_local_names
-                .iter()
-                .find(|(_, name)| name == lost)
-                .map(|(ip, _)| *ip)
-        };
+        let ip = self.mdns_state().and_then(|m| {
+            if m.mdns_local_name == lost {
+                m.mdns_local_ip
+            } else {
+                m.mdns_local_names
+                    .iter()
+                    .find(|(_, name)| name == lost)
+                    .map(|(ip, _)| *ip)
+            }
+        });
         let (Some(ip), Some(mdns_conn)) = (ip, &mut self.mdns) else {
             return;
         };
@@ -2416,12 +2746,14 @@ impl Agent {
             lost,
             name
         );
-        if self.mdns_local_name == lost {
-            self.mdns_local_name = name.clone();
-        }
-        for (_, published) in &mut self.mdns_local_names {
-            if published == lost {
-                *published = name.clone();
+        if let Some(m) = self.mdns_state.as_deref_mut() {
+            if m.mdns_local_name == lost {
+                m.mdns_local_name = name.clone();
+            }
+            for (_, published) in &mut m.mdns_local_names {
+                if published == lost {
+                    *published = name.clone();
+                }
             }
         }
         // RFC 8838 section 13: "an agent MUST NOT trickle any new candidates within an ICE
@@ -2433,9 +2765,11 @@ impl Agent {
         let conveying_closed = (self.local_gathering_complete || self.selected_pair.is_some())
             && !self.has_pending_restart();
         if conveying_closed {
-            for (_, deferred) in &mut self.mdns_deferred_renames {
-                if deferred == lost {
-                    *deferred = name.clone();
+            if let Some(m) = self.mdns_state.as_deref_mut() {
+                for (_, deferred) in &mut m.mdns_deferred_renames {
+                    if deferred == lost {
+                        *deferred = name.clone();
+                    }
                 }
             }
             if self.local_candidates.iter().any(|c| c.address == lost) {
@@ -2444,7 +2778,9 @@ impl Agent {
                     self.get_name(),
                     lost
                 );
-                self.mdns_deferred_renames.push((lost.to_owned(), name));
+                self.mdns_state_mut()
+                    .mdns_deferred_renames
+                    .push((lost.to_owned(), name));
             }
             return;
         }
@@ -2462,13 +2798,16 @@ impl Agent {
     /// The remote mDNS candidates whose names have not resolved yet. They are held by no
     /// pair, but they were submitted: statistics list them (mDNS draft Section 3.3.1).
     pub fn pending_mdns_candidates(&self) -> impl Iterator<Item = &Candidate> {
-        self.mdns_queries.values()
+        self.mdns_state
+            .as_deref()
+            .into_iter()
+            .flat_map(|m| m.mdns_queries.values())
     }
 
     /// Notes a candidate the peer signalled that is not paired but whose checks may still
     /// arrive (see [`UnpairedRemote`]).
     fn note_unpaired_remote(&mut self, c: &Candidate) {
-        UnpairedRemote::note(&mut self.unpaired_remotes, c);
+        UnpairedRemote::note(&mut self.cold_mut().unpaired_remotes, c);
     }
 
     /// Whether a pair can still be formed by a check from the peer (RFC 8445 Section 7.3.1.3)
@@ -2478,10 +2817,12 @@ impl Agent {
     /// Section 8: "a Trickle ICE agent MUST keep each checklist in the Running state as long as
     /// it expects candidate pairs to be incrementally added to the checklist."
     pub(crate) fn pair_may_come_from_a_peer_check(&self) -> bool {
-        self.unpaired_remotes.iter().any(|remote| {
-            self.local_candidates
-                .iter()
-                .any(|local| !local.held_from_pairing() && remote.can_reach(local))
+        self.cold().is_some_and(|cold| {
+            cold.unpaired_remotes.iter().any(|remote| {
+                self.local_candidates
+                    .iter()
+                    .any(|local| !local.held_from_pairing() && remote.can_reach(local))
+            })
         })
     }
 
@@ -2589,7 +2930,7 @@ impl Agent {
             self.update_connection_state(Some(now), ConnectionState::Failed);
             return;
         }
-        if self.failure_held.is_none() {
+        if self.failure_held().is_none() {
             info!(
                 "[{}]: {why:?}, but the indication that there are no more candidates is missing (local gathering complete: {}, remote end-of-candidates: {}): disconnected, not failed",
                 self.get_name(),
@@ -2598,7 +2939,7 @@ impl Agent {
             );
         }
         self.update_connection_state(Some(now), ConnectionState::Disconnected);
-        self.failure_held.get_or_insert(why);
+        self.cold_mut().failure_held.get_or_insert(why);
     }
 
     /// Whether this IP address is one the peer's signalling led to: the address of a candidate
@@ -2672,9 +3013,8 @@ impl Agent {
     /// does *not* go through here — it reads `local_credentials` directly, so the live session
     /// keeps working until [`Agent::apply_restart`] installs the new pair.
     pub fn get_local_credentials(&self) -> &Credentials {
-        self.ufrag_pwd
-            .pending_local_credentials
-            .as_ref()
+        self.cold()
+            .and_then(|c| c.pending_local_credentials.as_ref())
             .unwrap_or(&self.ufrag_pwd.local_credentials)
     }
 
@@ -2730,7 +3070,7 @@ impl Agent {
     /// Whether a nomination proposal waits for [`Self::resolve_nomination_proposal`]
     /// (webrtc-extensions 7 `[[ProposalPending]]`).
     pub fn proposal_pending(&self) -> bool {
-        self.nomination_proposal.is_some()
+        self.cold().is_some_and(|c| c.nomination_proposal.is_some())
     }
 
     /// Answers the pending nomination proposal: `accept` nominates the pair (a check with
@@ -2738,7 +3078,11 @@ impl Agent {
     /// (webrtc-extensions 7, a cancelled `icecandidatepairnominate`). Nothing when no
     /// proposal is pending.
     pub fn resolve_nomination_proposal(&mut self, now: Instant, accept: bool) {
-        let Some(pair_index) = self.nomination_proposal.take() else {
+        let Some(pair_index) = self
+            .cold
+            .as_deref_mut()
+            .and_then(|c| c.nomination_proposal.take())
+        else {
             return;
         };
         if accept && self.selected_pair.is_none() && self.nominated_pair.is_none() {
@@ -2746,7 +3090,7 @@ impl Agent {
             self.nominated_pair = Some(pair_index);
             self.enqueue_triggered(pair_index);
         } else if !accept {
-            self.declined_nominations.push(pair_index);
+            self.cold_mut().declined_nominations.push(pair_index);
         }
         let _ = now;
     }
@@ -2986,8 +3330,10 @@ impl Agent {
             pair.nominate = false;
         }
         self.nominated_pair = None;
-        self.nomination_proposal = None;
-        self.declined_nominations.clear();
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.nomination_proposal = None;
+            cold.declined_nominations.clear();
+        }
     }
 
     /// The tiebreaker the agent's checks carry (RFC 8445 Section 5.2).
@@ -3003,8 +3349,8 @@ impl Agent {
     /// Turned on, a wait already running frees nothing. A full agent is not affected.
     pub fn set_lite_keeps_unselected_candidates(&mut self, keep: bool) {
         self.lite_keeps_unselected_candidates = keep;
-        if keep {
-            self.lite_free_at = None;
+        if keep && let Some(cold) = self.cold.as_deref_mut() {
+            cold.lite_free_at = None;
         }
     }
 
@@ -3053,7 +3399,8 @@ impl Agent {
     /// proposed value to its peer during the establishment of the ICE session" (RFC 8445
     /// Section 14.2; in SDP, `a=ice-pacing`, RFC 8839 Section 5.5, in milliseconds).
     pub fn proposed_pacing(&self) -> Option<Duration> {
-        self.configured_ta
+        self.cold()
+            .and_then(|c| c.configured_ta)
             .map(|ta| ta.max(MIN_TA))
             .filter(|ta| *ta != DEFAULT_TA)
     }
@@ -3066,7 +3413,10 @@ impl Agent {
     /// that the peer was told. An application that configures a Ta under 50 ms and never
     /// calls this is pacing faster than the peer agreed to.
     pub fn set_remote_pacing(&mut self, proposed: Option<Duration>) {
-        let own = self.configured_ta.unwrap_or(DEFAULT_TA);
+        let own = self
+            .cold()
+            .and_then(|c| c.configured_ta)
+            .unwrap_or(DEFAULT_TA);
         self.ta = own.max(proposed.unwrap_or(DEFAULT_TA)).max(MIN_TA);
     }
 
@@ -3094,17 +3444,21 @@ impl Agent {
         if !(self.lite && self.remote_lite) {
             return false;
         }
-        self.pinned_local_addr = local;
+        if local.is_some() || self.cold.is_some() {
+            self.cold_mut().pinned_local_addr = local;
+        }
         self.lite_update_taken = true;
         self.set_selected_pair(Some(now), None);
         self.announce_all_pairs_removed();
         self.candidate_pairs = Vec::new();
         self.nominated_pair = None;
-        self.nomination_proposal = None;
-        self.declined_nominations.clear();
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.nomination_proposal = None;
+            cold.declined_nominations.clear();
+            cold.unpaired_remotes.clear();
+        }
         self.triggered_queue.clear();
         self.remote_candidates.clear();
-        self.unpaired_remotes.clear();
         self.remote_end_of_candidates = false;
         self.trigger_request_connectivity_check(candidates);
         self.request_connectivity_check();
@@ -3126,11 +3480,15 @@ impl Agent {
         if self.lite {
             return;
         }
-        self.candidate_types = if candidate_types.is_empty() {
-            default_candidate_types()
+        let custom = if candidate_types.is_empty() || candidate_types == DEFAULT_CANDIDATE_TYPES {
+            None
         } else {
-            candidate_types
+            Some(candidate_types)
         };
+        if custom.is_some() || self.cold.is_some() {
+            self.cold_mut().candidate_types = custom;
+            self.maybe_drop_cold();
+        }
     }
 
     /// The agent's current connection state.
@@ -3203,9 +3561,21 @@ impl Agent {
     ///
     /// With [`AgentConfig::send_data_before_nomination`], and before the first pair is
     /// selected, it is the best valid pair's (Section 12.1).
+    #[inline]
     pub fn media_path(&self) -> Option<MediaPath> {
-        self.selected_media_path()
-            .or(self.previous_media_path)
+        debug_assert_eq!(
+            self.cached_selected_media_path,
+            self.compute_selected_media_path()
+        );
+        if let Some(path) = self.cached_selected_media_path {
+            return Some(path);
+        }
+        self.media_path_fallback()
+    }
+
+    #[cold]
+    fn media_path_fallback(&self) -> Option<MediaPath> {
+        self.previous_media_path()
             .or_else(|| self.nominating_media_path())
             .or_else(|| self.valid_media_path())
     }
@@ -3213,7 +3583,8 @@ impl Agent {
     /// The path an ICE restart replaced, while data on it is still taken after the restart's
     /// pair was selected (`RETIRED_MEDIA_PATH_GRACE`); nothing is sent on it.
     pub fn retired_media_path(&self) -> Option<MediaPath> {
-        self.retired_media_path
+        self.cold()
+            .and_then(|c| c.retired_media_path)
             .filter(|(_, until)| self.clock < *until)
             .map(|(path, _)| path)
     }
@@ -3291,7 +3662,7 @@ impl Agent {
     /// `validate_preselected_pair` (`Disconnected`, then its expiry), as before.
     fn may_carry_data_before_selection(&self, index: usize) -> bool {
         let in_use = self
-            .preselected_pair
+            .preselected_pair()
             .is_some_and(|in_use| self.same_five_tuple(in_use, index));
         self.may_back_up_data_before_selection(index)
             && (in_use || !self.consent_lost_evidence(index, self.clock))
@@ -3336,11 +3707,13 @@ impl Agent {
     /// `media_path` finds the path. A learned (peer-reflexive) local candidate is of its base's
     /// type: its packets leave from that candidate's base (RFC 8445 Section 7.2.5.3.1).
     fn media_path_local_type(&self) -> Option<CandidateType> {
-        if let Some(pair_index) = self.get_selected_pair().or(self.preselected_pair) {
+        if let Some(pair_index) = self.get_selected_pair().or_else(|| self.preselected_pair()) {
             return Some(self.path_local_type(self.candidate_pairs[pair_index].local_index));
         }
-        if self.previous_media_path.is_some() {
-            return self.previous_media_path_type;
+        if let Some(cold) = self.cold()
+            && cold.previous_media_path.is_some()
+        {
+            return cold.previous_media_path_type;
         }
         if self.nominating_media_path().is_some() {
             let pair = self.candidate_pairs[self.nominated_pair?];
@@ -3395,12 +3768,14 @@ impl Agent {
     ///
     /// With [`AgentConfig::data_from_selected_pair_only`] only the remote address of the path
     /// data is sent on is accepted.
+    #[inline]
     pub fn accepts_data(&self, transport: TransportContext) -> bool {
         self.data_path(transport).is_some()
     }
 
     /// As [`Agent::accepts_data`], saying which pair the data arrived on: the one in use, or
     /// another valid pair (its local and remote candidates).
+    #[inline]
     pub fn data_path(&self, transport: TransportContext) -> Option<DataPath<'_>> {
         // Nothing from a source the embedder's address policy refuses.
         if !self.remote_policy.allows_source(transport.peer_addr) {
@@ -3417,14 +3792,23 @@ impl Agent {
         {
             return Some(DataPath::InUse);
         }
+        self.data_path_slow(transport, path)
+    }
+
+    #[cold]
+    fn data_path_slow(&self, transport: TransportContext, path: MediaPath) -> Option<DataPath<'_>> {
         // The path an ICE restart replaced, for a while after the new pair was selected: the
         // peer's packets sent before its own selection switched.
-        if self.retired_media_path.is_some_and(|(retired, until)| {
-            self.clock < until
-                && transport.peer_addr == retired.peer_addr
-                && transport.local_addr == retired.local_addr
-                && transport.transport_protocol == retired.transport_protocol
-        }) {
+        if self
+            .cold()
+            .and_then(|c| c.retired_media_path)
+            .is_some_and(|(retired, until)| {
+                self.clock < until
+                    && transport.peer_addr == retired.peer_addr
+                    && transport.local_addr == retired.local_addr
+                    && transport.transport_protocol == retired.transport_protocol
+            })
+        {
             return Some(DataPath::InUse);
         }
         // "On any of the candidates provided": the datagram arrived on one of them.
@@ -3456,16 +3840,26 @@ impl Agent {
             .then_some(DataPath::InUse)
     }
 
-    fn selected_media_path(&self) -> Option<MediaPath> {
-        self.get_selected_candidate_pair()
-            .map(|(local, remote)| MediaPath {
-                // The local candidate's base: for a (server/peer-)reflexive candidate the
-                // candidate address is the NAT mapping, not a bound local socket
-                // (RFC 8445 Section 5.1.1).
-                local_addr: local.base_addr(),
-                peer_addr: remote.addr(),
-                transport_protocol: local.network_type().to_protocol(),
-            })
+    fn compute_selected_media_path(&self) -> Option<MediaPath> {
+        let pair_index = self
+            .get_selected_pair()
+            .or_else(|| self.preselected_pair())?;
+        let candidate_pair = self.candidate_pairs.get(pair_index)?;
+        let local = self.local_candidates.get(candidate_pair.local_index)?;
+        let remote = self.remote_candidates.get(candidate_pair.remote_index)?;
+        Some(MediaPath {
+            // The local candidate's base: for a (server/peer-)reflexive candidate the
+            // candidate address is the NAT mapping, not a bound local socket
+            // (RFC 8445 Section 5.1.1).
+            local_addr: local.base_addr(),
+            peer_addr: remote.addr(),
+            transport_protocol: local.network_type().to_protocol(),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn refresh_cached_media_path(&mut self) {
+        self.cached_selected_media_path = self.compute_selected_media_path();
     }
 
     /// Whether a `poll_write` may hand out a datagram: one is queued, in the agent or in its
@@ -3508,6 +3902,58 @@ impl Agent {
         if self.candidate_pairs.capacity() > self.candidate_pairs.len() {
             self.candidate_pairs.shrink_to_fit();
         }
+        if let Some(cold) = self.cold.as_deref_mut() {
+            if cold
+                .retired_media_path
+                .is_some_and(|(_, until)| self.clock >= until)
+            {
+                cold.retired_media_path = None;
+                cold.retired_media_path_type = None;
+            }
+            if cold.declined_nominations.is_empty() && cold.declined_nominations.capacity() > 0 {
+                cold.declined_nominations = Vec::new();
+            }
+            if cold.unpaired_remotes.is_empty() && cold.unpaired_remotes.capacity() > 0 {
+                cold.unpaired_remotes = Vec::new();
+            }
+            if cold.early_requests.is_empty() && cold.early_requests.capacity() > 0 {
+                cold.early_requests = Vec::new();
+            }
+            if cold.rank_plan.is_empty() && cold.rank_plan.capacity() > 0 {
+                cold.rank_plan = Vec::new();
+            }
+            if cold.rank_plan_groups.is_empty() && cold.rank_plan_groups.capacity() > 0 {
+                cold.rank_plan_groups = Vec::new();
+            }
+            if cold.urls.is_empty() && cold.urls.capacity() > 0 {
+                cold.urls = Vec::new();
+            }
+        }
+        self.maybe_drop_cold();
+        if let Some(m) = self.mdns_state.as_deref_mut() {
+            if m.mdns_queries.is_empty() && m.mdns_queries.capacity() > 0 {
+                m.mdns_queries = HashMap::new();
+            }
+            if m.mdns_on_link_subnets.is_empty() && m.mdns_on_link_subnets.capacity() > 0 {
+                m.mdns_on_link_subnets = Vec::new();
+            }
+            if m.mdns_local_names.is_empty() && m.mdns_local_names.capacity() > 0 {
+                m.mdns_local_names = Vec::new();
+            }
+            if m.mdns_deferred_renames.is_empty() && m.mdns_deferred_renames.capacity() > 0 {
+                m.mdns_deferred_renames = Vec::new();
+            }
+            if m.mdns_unpublished_names.is_empty() && m.mdns_unpublished_names.capacity() > 0 {
+                m.mdns_unpublished_names = Vec::new();
+            }
+            if m.mdns_withheld.is_empty() && m.mdns_withheld.capacity() > 0 {
+                m.mdns_withheld = Vec::new();
+            }
+            if m.temporary_ipv6_addresses.is_empty() && m.temporary_ipv6_addresses.capacity() > 0 {
+                m.temporary_ipv6_addresses = Vec::new();
+            }
+        }
+        self.maybe_drop_mdns_state();
     }
 
     /// Returns the selected pair (local_candidate, remote_candidate) or none
@@ -3526,11 +3972,12 @@ impl Agent {
     #[inline]
     pub(crate) fn bump_selected_pair_version(&mut self) {
         self.selected_pair_version = self.selected_pair_version.wrapping_add(1);
+        self.refresh_cached_media_path();
     }
 
     /// Returns the currently selected (or preselected) candidate pair, if any.
     pub fn get_selected_candidate_pair(&self) -> Option<(&Candidate, &Candidate)> {
-        if let Some(pair_index) = self.get_selected_pair().or(self.preselected_pair) {
+        if let Some(pair_index) = self.get_selected_pair().or_else(|| self.preselected_pair()) {
             let candidate_pair = &self.candidate_pairs[pair_index];
             Some((
                 &self.local_candidates[candidate_pair.local_index],
@@ -3627,21 +4074,25 @@ impl Agent {
 
         check_local_credentials(&ufrag, &pwd)?;
 
-        self.ufrag_pwd.pending_local_credentials = Some(Credentials { ufrag, pwd }.into());
+        self.cold_mut().pending_local_credentials = Some(Credentials { ufrag, pwd }.into());
 
         Ok(())
     }
 
     /// Whether [`Agent::generate_restart_credentials`] has staged a restart that is not yet applied.
     pub fn has_pending_restart(&self) -> bool {
-        self.ufrag_pwd.pending_local_credentials.is_some()
+        self.cold()
+            .is_some_and(|c| c.pending_local_credentials.is_some())
     }
 
     /// Forgets the credentials [`Agent::generate_restart_credentials`] staged, so that no
     /// restart is pending: the description they were staged for was abandoned (a rolled-back
     /// remote offer, RFC 9429 section 5.7). The live session is untouched.
     pub fn discard_restart_credentials(&mut self) {
-        self.ufrag_pwd.pending_local_credentials = None;
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.pending_local_credentials = None;
+        }
+        self.maybe_drop_cold();
         // What was gathered for it belongs to no generation now; a candidate that could not
         // join the current session (it had nominated) still does not.
         for c in &mut self.local_candidates {
@@ -3682,7 +4133,9 @@ impl Agent {
         // A new generation: what the gathering just before showed public is what it unwraps
         // (draft-ietf-mmusic-mdns-ice-candidates Section 3.1.2.2).
         self.ice_generation += 1;
-        self.mdns_known_public.restarted(self.ice_generation);
+        if let Some(m) = self.mdns_state.as_deref_mut() {
+            m.mdns_known_public.restarted(self.ice_generation);
+        }
         // Data keeps the path it has until the new generation selects a pair (RFC 8445
         // Section 9), whether or not the local candidates are kept: discarding them forgets
         // what was signalled, not the socket the path's packets leave from. An application
@@ -3740,9 +4193,13 @@ impl Agent {
         // the address the policy hides, and receiving from it), so the agent checks until the
         // new generation selects a pair. Nor is a retired one.
         let previous_media_path_type = previous_media_path.and(self.media_path_local_type());
-        let allowed =
-            |t: Option<CandidateType>| t.is_some_and(|t| self.candidate_types.contains(&t));
-        let (previous_media_path, previous_generation) = if allowed(previous_media_path_type) {
+        let allowed = |t: Option<CandidateType>, types: &[CandidateType]| {
+            t.is_some_and(|t| types.contains(&t))
+        };
+        let (previous_media_path, previous_generation) = if allowed(
+            previous_media_path_type,
+            self.candidate_types(),
+        ) {
             (previous_media_path, previous_generation)
         } else {
             if let Some(path) = previous_media_path {
@@ -3752,28 +4209,38 @@ impl Agent {
                     path.local_addr,
                     path.peer_addr,
                     previous_media_path_type,
-                    self.candidate_types
+                    self.candidate_types()
                 );
             }
             (None, None)
         };
-        if self.retired_media_path.is_some() && !allowed(self.retired_media_path_type) {
-            self.retired_media_path = None;
-            self.retired_media_path_type = None;
+        let drop_retired = self.cold().is_some_and(|c| {
+            c.retired_media_path.is_some()
+                && !allowed(c.retired_media_path_type, self.candidate_types())
+        });
+        if drop_retired && let Some(cold) = self.cold.as_deref_mut() {
+            cold.retired_media_path = None;
+            cold.retired_media_path_type = None;
         }
 
-        if let Some(credentials) = self.ufrag_pwd.pending_local_credentials.take() {
+        if let Some(credentials) = self
+            .cold
+            .as_deref_mut()
+            .and_then(|c| c.pending_local_credentials.take())
+        {
             self.ufrag_pwd.local_credentials = credentials;
         }
         self.ufrag_pwd.remote_credentials = None;
 
         self.pending_binding_requests = vec![];
-        self.early_requests = vec![];
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.early_requests = vec![];
+            cold.pinned_local_addr = None;
+        }
         self.triggered_queue.clear();
         // A new generation: its candidates and its end-of-candidates are still to come.
         self.lite_update_raised = false;
         self.lite_update_taken = false;
-        self.pinned_local_addr = None;
         self.remote_end_of_candidates = false;
         self.local_gathering_complete = false;
 
@@ -3793,7 +4260,7 @@ impl Agent {
         // Section 4.1.18), and the "relay" policy allows "only media relay candidates" (W3C
         // webrtc-pc `RTCIceTransportPolicy`). Kept, the new generation would pair it, check it
         // and select the very path the policy rules out.
-        let candidate_types = self.candidate_types.clone();
+        let candidate_types = self.candidate_types().to_vec();
         self.local_candidates
             .retain(|c| candidate_types.contains(&c.candidate_type()));
         self.delete_all_candidates(true);
@@ -3806,15 +4273,24 @@ impl Agent {
         self.reevaluate_kept_host_candidates();
         // The names lost while the previous session could convey nothing: the new
         // generation's candidates take the new ones (`replace_local_mdns_name`).
-        for (lost, name) in std::mem::take(&mut self.mdns_deferred_renames) {
-            for c in &mut self.local_candidates {
-                if c.address == lost {
-                    c.address = name.clone();
+        if let Some(deferred) = self
+            .mdns_state
+            .as_deref_mut()
+            .map(|m| std::mem::take(&mut m.mdns_deferred_renames))
+        {
+            for (lost, name) in deferred {
+                for c in &mut self.local_candidates {
+                    if c.address == lost {
+                        c.address = name.clone();
+                    }
                 }
             }
         }
-        self.previous_media_path = previous_media_path;
-        self.previous_media_path_type = previous_media_path.and(previous_media_path_type);
+        if previous_media_path.is_some() || self.cold.is_some() {
+            let cold = self.cold_mut();
+            cold.previous_media_path = previous_media_path;
+            cold.previous_media_path_type = previous_media_path.and(previous_media_path_type);
+        }
         self.previous_generation = previous_media_path.and(previous_generation);
         self.start(now);
 
@@ -3828,11 +4304,13 @@ impl Agent {
             self.connection_state,
             ConnectionState::Connected | ConnectionState::Completed
         );
-        if was_connected && self.previous_media_path.is_some() {
+        if was_connected && self.previous_media_path().is_some() {
             self.update_connection_state(Some(now), ConnectionState::Connected);
         } else if self.connection_state != ConnectionState::New {
             self.update_connection_state(Some(now), ConnectionState::Checking);
         }
+        self.maybe_drop_cold();
+        self.maybe_drop_mdns_state();
 
         Ok(())
     }
@@ -3884,7 +4362,7 @@ impl Agent {
         }
         // Checks that failed while the indications were missing: failed once they are in (W3C
         // webrtc-pc 5.6.4).
-        if let Some(why) = self.failure_held
+        if let Some(why) = self.failure_held()
             && self.may_report_failed(now)
         {
             self.fail_or_hold(now, why);
@@ -3936,7 +4414,7 @@ impl Agent {
         // Connected through the pair data goes on before the selection: the nomination still
         // runs to its end (the state is `Connected`, so the `Checking` branch above does not
         // see it), and the pair's consent is kept fresh while data goes on it.
-        if self.selected_pair.is_none() && self.preselected_pair.is_some() {
+        if self.selected_pair.is_none() && self.preselected_pair().is_some() {
             self.expire_unanswered_nomination(now);
             if self.validate_preselected_pair(now) {
                 self.preselected_keepalive(now);
@@ -3994,8 +4472,8 @@ impl Agent {
         }
         // Connected through the pair data goes on before the selection: its next consent
         // request, and the moment its consent expires.
-        if let Some(pair_index) = self.preselected_pair {
-            if let Some(at) = self.preselected_consent_at {
+        if let Some(pair_index) = self.preselected_pair() {
+            if let Some(at) = self.cold().and_then(|c| c.preselected_consent_at) {
                 by(at);
             }
             let consent = self.pair_consent(pair_index);
@@ -4040,8 +4518,10 @@ impl Agent {
         now: Option<Instant>,
         new_state: ConnectionState,
     ) {
-        if new_state != ConnectionState::Disconnected {
-            self.failure_held = None;
+        if new_state != ConnectionState::Disconnected
+            && let Some(cold) = self.cold.as_deref_mut()
+        {
+            cold.failure_held = None;
         }
         if self.connection_state != new_state {
             // Connection has gone to failed, release all gathered candidates
@@ -4053,8 +4533,12 @@ impl Agent {
             // open transactions (RFC 7675 Section 5.1: "All outstanding STUN consent
             // transactions for a candidate pair MUST be discarded when consent expires").
             if matches!(new_state, ConnectionState::Failed | ConnectionState::Closed) {
-                self.previous_media_path = None;
-                self.retired_media_path = None;
+                if let Some(cold) = self.cold.as_deref_mut() {
+                    cold.previous_media_path = None;
+                    cold.retired_media_path = None;
+                    cold.previous_media_path_type = None;
+                    cold.retired_media_path_type = None;
+                }
                 self.previous_generation = None;
                 self.pending_binding_requests.clear();
                 self.triggered_queue.clear();
@@ -4093,9 +4577,13 @@ impl Agent {
 
     pub(crate) fn set_selected_pair(&mut self, now: Option<Instant>, selected_pair: Option<usize>) {
         // The nomination ends the time before the selection (and a cleared selection with it).
-        let preselected = self.preselected_pair.take();
-        self.bump_selected_pair_version();
-        self.preselected_consent_at = None;
+        let preselected = if let Some(cold) = self.cold.as_deref_mut() {
+            cold.preselected_consent_at = None;
+            cold.nomination_started = None;
+            cold.preselected_pair.take()
+        } else {
+            None
+        };
         if let Some(pair_index) = selected_pair {
             // The nomination selected the pair data already went on: the pair in use is the
             // same, announced already (`update_preselection`); it is now nominated.
@@ -4128,16 +4616,21 @@ impl Agent {
                 && self.lite
                 && !self.lite_keeps_unselected_candidates
             {
-                self.lite_free_at = Some(now.unwrap_or(self.clock) + LITE_FREE_DELAY);
+                let at = now.unwrap_or(self.clock) + LITE_FREE_DELAY;
+                self.cold_mut().lite_free_at = Some(at);
             }
             self.selected_pair = Some(pair_index);
+            self.bump_selected_pair_version();
             // The restart (if any) has its pair: the previous generation's path is retired. The
             // peer may still send on it until its own selection switches: data on it is taken
             // a little longer (`RETIRED_MEDIA_PATH_GRACE`).
-            if let Some(previous) = self.previous_media_path.take() {
-                let now = now.unwrap_or(self.clock);
-                self.retired_media_path = Some((previous, now + RETIRED_MEDIA_PATH_GRACE));
-                self.retired_media_path_type = self.previous_media_path_type.take();
+            let clock = self.clock;
+            if let Some(cold) = self.cold.as_deref_mut()
+                && let Some(previous) = cold.previous_media_path.take()
+            {
+                let now = now.unwrap_or(clock);
+                cold.retired_media_path = Some((previous, now + RETIRED_MEDIA_PATH_GRACE));
+                cold.retired_media_path_type = cold.previous_media_path_type.take();
             }
             self.previous_generation = None;
 
@@ -4166,9 +4659,12 @@ impl Agent {
             }
         } else {
             self.selected_pair = None;
+            self.bump_selected_pair_version();
             self.next_consent_at = None;
             self.consent_unanswered_since = None;
-            self.lite_free_at = None;
+            if let Some(cold) = self.cold.as_deref_mut() {
+                cold.lite_free_at = None;
+            }
         }
     }
 
@@ -4201,7 +4697,10 @@ impl Agent {
         };
         self.clock = self.clock.max(now);
         let kept_local = self.candidate_pairs[selected].local_index;
-        let retired = self.retired_media_path.map(|(path, _)| path);
+        let retired = self
+            .cold()
+            .and_then(|c| c.retired_media_path)
+            .map(|(path, _)| path);
         let mut freed = vec![false; self.local_candidates.len()];
         for (index, c) in self.local_candidates.iter_mut().enumerate() {
             let on_retired_path = retired.is_some_and(|path| {
@@ -4240,12 +4739,14 @@ impl Agent {
         self.selected_pair = remap(self.selected_pair);
         self.bump_selected_pair_version();
         self.nominated_pair = remap(self.nominated_pair);
-        self.nomination_proposal = remap(self.nomination_proposal);
-        self.declined_nominations = self
-            .declined_nominations
-            .iter()
-            .filter_map(|&i| remap(Some(i)))
-            .collect();
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.nomination_proposal = remap(cold.nomination_proposal);
+            cold.declined_nominations = cold
+                .declined_nominations
+                .iter()
+                .filter_map(|&i| remap(Some(i)))
+                .collect();
+        }
         for (index, was_freed) in freed.into_iter().enumerate() {
             if was_freed {
                 self.event_outs.push_back(TaggedEvent {
@@ -4295,7 +4796,7 @@ impl Agent {
             || self.candidate_pair_proposals
             || self.selected_pair.is_some()
             || self.selection_produced
-            || self.previous_media_path.is_some()
+            || self.previous_media_path().is_some()
             || matches!(
                 self.connection_state,
                 ConnectionState::New | ConnectionState::Failed | ConnectionState::Closed
@@ -4305,11 +4806,13 @@ impl Agent {
             self.leave_a_silent_preselected_pair(now);
             self.best_pre_selection_pair()
         };
-        if wanted == self.preselected_pair {
+        if wanted == self.preselected_pair() {
             return;
         }
-        let had = self.preselected_pair.is_some();
-        self.preselected_pair = wanted;
+        let had = self.preselected_pair().is_some();
+        if wanted.is_some() || self.cold.is_some() {
+            self.cold_mut().preselected_pair = wanted;
+        }
         self.bump_selected_pair_version();
         if self.selected_pair.is_none() {
             // Another pair in use (or none): its consent is judged afresh.
@@ -4325,10 +4828,10 @@ impl Agent {
                 // Consent was given by the response that validated the pair; the first
                 // consent request follows one interval after it.
                 let interval = self.next_consent_interval();
-                self.preselected_consent_at = Some(
-                    self.pair_consent(pair_index)
-                        .map_or(now, |at| (at + interval).max(now)),
-                );
+                let next_at = self
+                    .pair_consent(pair_index)
+                    .map_or(now, |at| (at + interval).max(now));
+                self.cold_mut().preselected_consent_at = Some(next_at);
                 if !matches!(
                     self.connection_state,
                     ConnectionState::Connected | ConnectionState::Completed
@@ -4345,7 +4848,9 @@ impl Agent {
                 });
             }
             None => {
-                self.preselected_consent_at = None;
+                if let Some(cold) = self.cold.as_deref_mut() {
+                    cold.preselected_consent_at = None;
+                }
                 if had
                     && self.selected_pair.is_none()
                     && matches!(
@@ -4385,7 +4890,7 @@ impl Agent {
     /// session" (Section 8.1.1). A response on the left pair later gives it consent again, and
     /// it is a candidate once more.
     fn leave_a_silent_preselected_pair(&mut self, now: Instant) {
-        let Some(in_use) = self.preselected_pair else {
+        let Some(in_use) = self.preselected_pair() else {
             return;
         };
         if self.selected_pair.is_some()
@@ -4407,7 +4912,7 @@ impl Agent {
     /// A consent request on the pair data goes on before the selection has gone unanswered for
     /// `disconnected_timeout` (with no consent requests, consent itself is that old).
     fn preselected_pair_silent(&self, now: Instant) -> bool {
-        let Some(pair_index) = self.preselected_pair else {
+        let Some(pair_index) = self.preselected_pair() else {
             return false;
         };
         if self.disconnected_timeout == ZERO_DURATION {
@@ -4467,7 +4972,7 @@ impl Agent {
     /// (basic_ice_controller.cc). Before, the pair never reported `Disconnected` and the agent
     /// failed only by its checking timer, about 60 seconds after the path went dark.
     fn validate_preselected_pair(&mut self, now: Instant) -> bool {
-        let Some(pair_index) = self.preselected_pair else {
+        let Some(pair_index) = self.preselected_pair() else {
             return false;
         };
         let last_consent = self.pair_consent(pair_index).unwrap_or(self.start_time);
@@ -4494,14 +4999,14 @@ impl Agent {
             // Another valid pair with consent takes its place (`leave_a_silent_preselected_pair`):
             // the agent is not `Disconnected`.
             self.update_preselection(now);
-            if self.preselected_pair != Some(pair_index) {
-                return self.preselected_pair.is_some();
+            if self.preselected_pair() != Some(pair_index) {
+                return self.preselected_pair().is_some();
             }
             if self.connection_state == ConnectionState::Connected {
                 self.update_connection_state(Some(now), ConnectionState::Disconnected);
             }
         } else if self.connection_state == ConnectionState::Disconnected
-            && self.failure_held.is_none()
+            && self.failure_held().is_none()
         {
             // Not `Completed`: the checks have not ended without a nomination.
             self.update_connection_state(Some(now), ConnectionState::Connected);
@@ -4516,14 +5021,17 @@ impl Agent {
         if self.keepalive_interval == ZERO_DURATION {
             return;
         }
-        let (Some(pair_index), Some(at)) = (self.preselected_pair, self.preselected_consent_at)
-        else {
+        let (Some(pair_index), Some(at)) = (
+            self.preselected_pair(),
+            self.cold().and_then(|c| c.preselected_consent_at),
+        ) else {
             return;
         };
         if now < at {
             return;
         }
-        self.preselected_consent_at = Some(now + self.next_consent_interval());
+        let next_at = now + self.next_consent_interval();
+        self.cold_mut().preselected_consent_at = Some(next_at);
         self.consent_unanswered_since.get_or_insert(now);
         self.candidate_pairs[pair_index].on_consent_request_sent_at(now);
         self.send_check(now, pair_index, false, true);
@@ -4536,7 +5044,7 @@ impl Agent {
     /// agent, or without consent requests (`keepalive_interval` zero). A pair whose consent has
     /// expired, or that was left for its silence, is not one: its consent is kept, not sought.
     fn backup_pairs(&self) -> Vec<usize> {
-        let Some(in_use) = self.preselected_pair else {
+        let Some(in_use) = self.preselected_pair() else {
             return Vec::new();
         };
         if self.lite
@@ -4873,7 +5381,7 @@ impl Agent {
     /// Consent on the path an ICE restart left in use (RFC 7675 Section 5.1): sends the consent
     /// requests of the replaced generation, and retires the path when its consent expires.
     pub(crate) fn maintain_previous_generation(&mut self, now: Instant) {
-        let Some(path) = self.previous_media_path else {
+        let Some(path) = self.previous_media_path() else {
             self.previous_generation = None;
             return;
         };
@@ -4897,7 +5405,10 @@ impl Agent {
                 "consent expired on the path kept across the ICE restart ({} -> {}): no longer sending on it",
                 path.local_addr, path.peer_addr
             );
-            self.previous_media_path = None;
+            if let Some(cold) = self.cold.as_deref_mut() {
+                cold.previous_media_path = None;
+                cold.previous_media_path_type = None;
+            }
             self.previous_generation = None;
             // The kept path was what made the agent connected through the restart; without it
             // and with no pair of the new generation selected, the agent is checking.
@@ -4912,27 +5423,41 @@ impl Agent {
         }
         previous.next_consent_at = now + interval;
 
-        let username = previous.remote_credentials.ufrag.clone()
-            + ":"
-            + previous.local_credentials.ufrag.as_str();
-        let role: Box<dyn Setter> = if controlling {
-            Box::new(crate::attributes::control::AttrControlling(tie_breaker))
-        } else {
-            Box::new(crate::attributes::control::AttrControlled(tie_breaker))
-        };
         let mut msg = Message::new();
-        if let Err(err) = msg.build(&[
-            Box::new(BINDING_REQUEST),
-            Box::new(TransactionId::new()),
-            Box::new(Username::new(ATTR_USERNAME, username)),
-            role,
-            Box::new(crate::attributes::priority::PriorityAttr(previous.priority)),
-            Box::new(MessageIntegrity::new_short_term_integrity_with_provider(
+        let built = (|| -> Result<()> {
+            msg.reset();
+            msg.write_header();
+            apply_setter(&mut msg, &BINDING_REQUEST)?;
+            apply_setter(&mut msg, &TransactionId::new())?;
+            add_username_parts(
+                &mut msg,
+                &previous.remote_credentials.ufrag,
+                &previous.local_credentials.ufrag,
+            )?;
+            if controlling {
+                apply_setter(
+                    &mut msg,
+                    &crate::attributes::control::AttrControlling(tie_breaker),
+                )?;
+            } else {
+                apply_setter(
+                    &mut msg,
+                    &crate::attributes::control::AttrControlled(tie_breaker),
+                )?;
+            }
+            apply_setter(
+                &mut msg,
+                &crate::attributes::priority::PriorityAttr(previous.priority),
+            )?;
+            let integrity = MessageIntegrity::new_short_term_integrity_with_provider(
                 previous.remote_credentials.pwd.clone(),
                 self.crypto_provider.crypto(),
-            )),
-            Box::new(FINGERPRINT),
-        ]) {
+            );
+            apply_setter(&mut msg, &integrity)?;
+            apply_setter(&mut msg, &FINGERPRINT)?;
+            Ok(())
+        })();
+        if let Err(err) = built {
             error!("{}", err);
             return;
         }
@@ -4960,7 +5485,7 @@ impl Agent {
     /// When `maintain_previous_generation` next has something to do.
     pub(crate) fn previous_generation_deadline(&self) -> Option<Instant> {
         let previous = self.previous_generation.as_ref()?;
-        self.previous_media_path?;
+        self.previous_media_path()?;
         let expires = previous.last_consent + self.consent_expiry();
         if self.lite || self.keepalive_interval == ZERO_DURATION {
             Some(expires)
@@ -4973,7 +5498,7 @@ impl Agent {
     /// the peer's consent requests, which name the old local fragment and are answered with
     /// the old password, and the responses to ours. Returns whether `msg` was one of them.
     pub(crate) fn handle_previous_generation(&mut self, msg: &TaggedBytesMut) -> bool {
-        let (Some(path), Some(previous)) = (self.previous_media_path, &self.previous_generation)
+        let (Some(path), Some(previous)) = (self.previous_media_path(), &self.previous_generation)
         else {
             return false;
         };
@@ -5004,19 +5529,27 @@ impl Agent {
                 return false;
             }
             let mut out = Message::new();
-            if let Err(err) = out.build(&[
-                Box::new(m.clone()),
-                Box::new(BINDING_SUCCESS),
-                Box::new(XorMappedAddress {
-                    ip: path.peer_addr.ip(),
-                    port: path.peer_addr.port(),
-                }),
-                Box::new(MessageIntegrity::new_short_term_integrity_with_provider(
+            let built = (|| -> Result<()> {
+                out.reset();
+                out.write_header();
+                apply_setter(&mut out, &m.transaction_id)?;
+                apply_setter(&mut out, &BINDING_SUCCESS)?;
+                apply_setter(
+                    &mut out,
+                    &XorMappedAddress {
+                        ip: path.peer_addr.ip(),
+                        port: path.peer_addr.port(),
+                    },
+                )?;
+                let integrity = MessageIntegrity::new_short_term_integrity_with_provider(
                     previous.local_credentials.pwd.clone(),
                     self.crypto_provider.crypto(),
-                )),
-                Box::new(FINGERPRINT),
-            ]) {
+                );
+                apply_setter(&mut out, &integrity)?;
+                apply_setter(&mut out, &FINGERPRINT)?;
+                Ok(())
+            })();
+            if let Err(err) = built {
                 error!("{}", err);
                 return true;
             }
@@ -5103,14 +5636,18 @@ impl Agent {
                 .retain(|c| c.candidate_type() != CandidateType::PeerReflexive);
         }
         self.remote_candidates.clear();
-        self.unpaired_remotes.clear();
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.unpaired_remotes.clear();
+        }
         self.triggered_queue.clear();
         // The names the old generation's candidates gave are not looked up any more: a query
         // left pending would keep the failed-check gate open and its answer would add a
         // candidate of the old generation.
-        for (query_id, _) in self.mdns_queries.drain() {
-            if let Some(mdns_conn) = &mut self.mdns {
-                mdns_conn.cancel_query(query_id);
+        if let Some(m) = self.mdns_state.as_deref_mut() {
+            for (query_id, _) in m.mdns_queries.drain() {
+                if let Some(mdns_conn) = &mut self.mdns {
+                    mdns_conn.cancel_query(query_id);
+                }
             }
         }
 
@@ -5122,12 +5659,14 @@ impl Agent {
         self.announce_all_pairs_removed();
         self.candidate_pairs = Vec::new();
         self.selected_pair = None;
-        self.preselected_pair = None;
-        self.bump_selected_pair_version();
-        self.preselected_consent_at = None;
         self.nominated_pair = None;
-        self.nomination_proposal = None;
-        self.declined_nominations.clear();
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.preselected_pair = None;
+            cold.preselected_consent_at = None;
+            cold.nomination_proposal = None;
+            cold.declined_nominations.clear();
+        }
+        self.bump_selected_pair_version();
     }
 
     pub(crate) fn find_remote_candidate(&self, addr: SocketAddr) -> Option<usize> {
@@ -5200,24 +5739,21 @@ impl Agent {
     ) {
         let (ip, port) = (remote_addr.ip(), remote_addr.port());
 
-        let (out, result) = {
-            let mut out = Message::new();
-            let result = self.answer_integrity_setter().and_then(|integrity| {
-                let mut setters: Vec<Box<dyn Setter + '_>> = vec![
-                    Box::new(m.clone()),
-                    Box::new(BINDING_SUCCESS),
-                    Box::new(XorMappedAddress { ip, port }),
-                ];
-                // RFC 8489 Section 6.3.1.1: a success response SHOULD carry SOFTWARE.
-                if let Some(software) = &self.software {
-                    setters.push(Box::new(Software::new(ATTR_SOFTWARE, software.clone())));
-                }
-                setters.push(integrity);
-                setters.push(Box::new(FINGERPRINT));
-                out.build(&setters)
-            });
-            (out, result)
-        };
+        let mut out = Message::new();
+        let result = (|| -> Result<()> {
+            out.reset();
+            out.write_header();
+            apply_setter(&mut out, &m.transaction_id)?;
+            apply_setter(&mut out, &BINDING_SUCCESS)?;
+            apply_setter(&mut out, &XorMappedAddress { ip, port })?;
+            // RFC 8489 Section 6.3.1.1: a success response SHOULD carry SOFTWARE.
+            if let Some(software) = self.software() {
+                add_software(&mut out, software)?;
+            }
+            self.add_answer_integrity(&mut out)?;
+            apply_setter(&mut out, &FINGERPRINT)?;
+            Ok(())
+        })();
 
         if let Err(err) = result {
             warn!(
@@ -5235,6 +5771,25 @@ impl Agent {
                 self.candidate_pairs[pair_index].on_response_sent();
             }
             self.send_stun_to(now, &out, local_index, remote_addr);
+        }
+    }
+
+    /// Appends the response integrity attribute directly onto `out` without boxing a `Setter`.
+    fn add_answer_integrity(&self, out: &mut Message) -> Result<()> {
+        let local_pwd = &self.ufrag_pwd.local_credentials.pwd;
+        let crypto = self.crypto_provider.crypto();
+        match self.answer_integrity {
+            IntegrityAlgorithm::Sha1 => {
+                let integrity = MessageIntegrity::new_short_term_integrity_with_provider(
+                    local_pwd.clone(),
+                    crypto,
+                );
+                apply_setter(out, &integrity)
+            }
+            IntegrityAlgorithm::Sha256 => {
+                let integrity = MessageIntegritySha256::short_term(local_pwd, crypto)?;
+                apply_setter(out, &integrity)
+            }
         }
     }
 
@@ -5267,19 +5822,17 @@ impl Agent {
     ) {
         use stun::error_code::*;
 
-        let (out, result) = {
-            let mut out = Message::new();
-            let result = self.answer_integrity_setter().and_then(|integrity| {
-                out.build(&[
-                    Box::new(m.clone()),
-                    Box::new(stun::message::BINDING_ERROR),
-                    Box::new(CODE_ROLE_CONFLICT),
-                    integrity,
-                    Box::new(FINGERPRINT),
-                ])
-            });
-            (out, result)
-        };
+        let mut out = Message::new();
+        let result = (|| -> Result<()> {
+            out.reset();
+            out.write_header();
+            apply_setter(&mut out, &m.transaction_id)?;
+            apply_setter(&mut out, &stun::message::BINDING_ERROR)?;
+            apply_setter(&mut out, &CODE_ROLE_CONFLICT)?;
+            self.add_answer_integrity(&mut out)?;
+            apply_setter(&mut out, &FINGERPRINT)?;
+            Ok(())
+        })();
 
         if let Err(err) = result {
             warn!(
@@ -5342,8 +5895,10 @@ impl Agent {
 
         // Clear nominated pair when switching roles: only the controlling agent nominates.
         self.nominated_pair = None;
-        self.nomination_proposal = None;
-        self.declined_nominations.clear();
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.nomination_proposal = None;
+            cold.declined_nominations.clear();
+        }
         for pair in &mut self.candidate_pairs {
             pair.nominate = false;
         }
@@ -5705,15 +6260,24 @@ impl Agent {
         }
 
         let mut out = Message::new();
-        let built = out.build(&[
-            Box::new(MessageType::new(METHOD_BINDING, CLASS_ERROR_RESPONSE)),
-            Box::new(m.transaction_id),
-            Box::new(stun::error_code::ErrorCodeAttribute {
-                code,
-                reason: vec![],
-            }),
-            Box::new(FINGERPRINT),
-        ]);
+        let built = (|| -> Result<()> {
+            out.reset();
+            out.write_header();
+            apply_setter(
+                &mut out,
+                &MessageType::new(METHOD_BINDING, CLASS_ERROR_RESPONSE),
+            )?;
+            apply_setter(&mut out, &m.transaction_id)?;
+            apply_setter(
+                &mut out,
+                &stun::error_code::ErrorCodeAttribute {
+                    code,
+                    reason: vec![],
+                },
+            )?;
+            apply_setter(&mut out, &FINGERPRINT)?;
+            Ok(())
+        })();
         if let Err(err) = built {
             warn!(
                 "[{}]: cannot build the {} response for {}: {}",
@@ -5743,7 +6307,8 @@ impl Agent {
             transport_protocol: local.network_type().to_protocol(),
             remote_addr,
         };
-        if let Some(known) = self.early_requests.iter_mut().find(|r| {
+        let early_requests = &mut self.cold_mut().early_requests;
+        if let Some(known) = early_requests.iter_mut().find(|r| {
             r.local_addr == request.local_addr
                 && r.transport_protocol == request.transport_protocol
                 && r.remote_addr == remote_addr
@@ -5752,8 +6317,8 @@ impl Agent {
             if nomination_of(&request.message) >= nomination_of(&known.message) {
                 *known = request;
             }
-        } else if self.early_requests.len() < MAX_EARLY_REQUESTS {
-            self.early_requests.push(request);
+        } else if early_requests.len() < MAX_EARLY_REQUESTS {
+            early_requests.push(request);
         }
     }
 
@@ -5763,7 +6328,14 @@ impl Agent {
         if self.ufrag_pwd.remote_credentials.is_none() {
             return;
         }
-        for request in std::mem::take(&mut self.early_requests) {
+        let Some(early_requests) = self
+            .cold
+            .as_deref_mut()
+            .map(|c| std::mem::take(&mut c.early_requests))
+        else {
+            return;
+        };
+        for request in early_requests {
             let Some(local_index) =
                 self.find_local_candidate(request.local_addr, request.transport_protocol)
             else {
@@ -6198,4 +6770,57 @@ pub(crate) fn rfc6724_precedence(ip: IpAddr) -> u8 {
     } else {
         40
     }
+}
+
+/// Applies a STUN [`Setter`] directly onto `msg` without heap-allocating `Box<dyn Setter>`,
+/// enforcing RFC 8489 §5's 16-bit attribute length limit identically to [`Message::build`].
+#[inline]
+pub(crate) fn apply_setter<S: Setter>(msg: &mut Message, setter: &S) -> Result<()> {
+    setter.add_to(msg)?;
+    if msg.length > u32::from(u16::MAX) {
+        return Err(Error::ErrPacketTooBig);
+    }
+    Ok(())
+}
+
+/// Encodes `USERNAME = "<remote_ufrag>:<local_ufrag>"` onto `msg` using a stack buffer,
+/// matching [`stun::textattrs::Username::add_to`]'s RFC 8489 §14.3 length check with zero
+/// heap allocation.
+#[inline]
+pub(crate) fn add_username_parts(
+    msg: &mut Message,
+    remote_ufrag: &str,
+    local_ufrag: &str,
+) -> Result<()> {
+    let total_len = remote_ufrag.len() + 1 + local_ufrag.len();
+    if total_len > stun::textattrs::MAX_USERNAME_B {
+        return Err(Error::ErrAttributeSizeOverflow);
+    }
+    let mut buf = [0u8; stun::textattrs::MAX_USERNAME_B];
+    buf[..remote_ufrag.len()].copy_from_slice(remote_ufrag.as_bytes());
+    buf[remote_ufrag.len()] = b':';
+    buf[remote_ufrag.len() + 1..total_len].copy_from_slice(local_ufrag.as_bytes());
+    msg.add(stun::attributes::ATTR_USERNAME, &buf[..total_len]);
+    if msg.length > u32::from(u16::MAX) {
+        return Err(Error::ErrPacketTooBig);
+    }
+    Ok(())
+}
+
+/// Encodes a `SOFTWARE` text attribute onto `msg` directly from `&str`, matching
+/// [`stun::textattrs::Software::add_to`]'s RFC 8489 §14.14 byte and character limits with
+/// zero `String` allocation.
+#[inline]
+pub(crate) fn add_software(msg: &mut Message, software: &str) -> Result<()> {
+    let bytes = software.as_bytes();
+    if bytes.len() > stun::textattrs::MAX_TEXT_B
+        || software.chars().count() >= stun::textattrs::MAX_TEXT_CHARS
+    {
+        return Err(Error::ErrAttributeSizeOverflow);
+    }
+    msg.add(stun::attributes::ATTR_SOFTWARE, bytes);
+    if msg.length > u32::from(u16::MAX) {
+        return Err(Error::ErrPacketTooBig);
+    }
+    Ok(())
 }

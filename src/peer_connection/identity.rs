@@ -80,10 +80,10 @@ impl RTCPeerConnection {
         if !self.certificate_in_use_is_among(&verified.fingerprints) {
             return Err(Error::ErrIdentityCertificateNotCovered);
         }
-        self.peer_identity = Some(EstablishedIdentity {
+        self.peer_identity = Some(Box::new(EstablishedIdentity {
             identity: verified,
             description_fingerprints: described,
-        });
+        }));
         Ok(())
     }
 

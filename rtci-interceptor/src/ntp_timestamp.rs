@@ -153,34 +153,51 @@ impl NtpTimestampInterceptor {
         packet: &mut rtp::Packet,
         wire_len: &mut usize,
     ) {
-        if let Some(mut stream) = self.streams.get(&packet.header.ssrc).copied() {
-            let (ssrc, sequence_number) = (packet.header.ssrc, packet.header.sequence_number);
-            let mut written = None;
-            let ntp = self
-                .wall_clock
-                .unwrap_or_else(|| SystemInstant::shared(now))
-                .ntp(now);
-            if !near_leap_second(ntp) && self.wanted(&mut stream, packet.header.timestamp, now) {
-                let be = ntp.to_be_bytes();
-                let slice: &[u8] = if stream.short { &be[1..8] } else { &be[..] };
-                if self.ext_slab.capacity() < slice.len() {
-                    self.ext_slab = bytes::BytesMut::with_capacity(4096);
-                }
-                self.ext_slab.extend_from_slice(slice);
-                let value = self.ext_slab.split().freeze();
-                let before_hdr = packet.header.marshal_size();
-                let _ = packet
-                    .header
-                    .set_extension_upgrading(stream.id, value.clone());
-                let after_hdr = packet.header.marshal_size();
-                *wire_len = (*wire_len + after_hdr).saturating_sub(before_hdr);
-                written = Some(value);
-            }
-            self.first.remember(ssrc, sequence_number, written);
-            if let Some(slot) = self.streams.get_mut(&ssrc) {
-                *slot = stream;
-            }
+        if self.streams.is_empty() {
+            return;
         }
+        let ssrc = packet.header.ssrc;
+        let Some(stream) = self.streams.get_mut(&ssrc) else {
+            return;
+        };
+        let sequence_number = packet.header.sequence_number;
+        let mut written = None;
+        let ntp = self
+            .wall_clock
+            .unwrap_or_else(|| SystemInstant::shared(now))
+            .ntp(now);
+        let want = {
+            let first = *stream.first_packet.get_or_insert(now);
+            if now.saturating_duration_since(first) < self.initial_window {
+                true
+            } else {
+                match stream.last_frame {
+                    Some((frame, _)) if frame == packet.header.timestamp => true,
+                    Some((_, at)) if now.saturating_duration_since(at) < self.interval => false,
+                    _ => {
+                        stream.last_frame = Some((packet.header.timestamp, now));
+                        true
+                    }
+                }
+            }
+        };
+        if !near_leap_second(ntp) && want {
+            let be = ntp.to_be_bytes();
+            let slice: &[u8] = if stream.short { &be[1..8] } else { &be[..] };
+            if self.ext_slab.capacity() < slice.len() {
+                self.ext_slab = bytes::BytesMut::with_capacity(4096);
+            }
+            self.ext_slab.extend_from_slice(slice);
+            let value = self.ext_slab.split().freeze();
+            let before_hdr = packet.header.marshal_size();
+            let _ = packet
+                .header
+                .set_extension_upgrading_slice(stream.id, slice);
+            let after_hdr = packet.header.marshal_size();
+            *wire_len = (*wire_len + after_hdr).saturating_sub(before_hdr);
+            written = Some(value);
+        }
+        self.first.remember(ssrc, sequence_number, written);
     }
 
     /// Whether the packet of RTP timestamp `timestamp` of `stream` sent at `now` carries it.
@@ -242,7 +259,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NtpTimestampInterceptor {
                 if let Some(Some(value)) = self.first.of(ssrc, sequence_number) {
                     let _ = packet
                         .header
-                        .set_extension_upgrading(stream.id, value.clone());
+                        .set_extension_upgrading_slice(stream.id, value);
                 }
             } else {
                 let mut written = None;
@@ -267,7 +284,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NtpTimestampInterceptor {
                     let value = self.ext_slab.split().freeze();
                     let _ = packet
                         .header
-                        .set_extension_upgrading(stream.id, value.clone());
+                        .set_extension_upgrading_slice(stream.id, slice);
                     written = Some(value);
                 }
                 self.first.remember(ssrc, sequence_number, written);

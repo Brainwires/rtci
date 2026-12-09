@@ -17,7 +17,8 @@ mod sctp_port_test;
 
 use std::{
     collections::{HashMap, VecDeque},
-    fmt, iter,
+    fmt,
+    hash::{BuildHasher, Hash},
     net::SocketAddr,
     ops::{Index, IndexMut},
     sync::Arc,
@@ -25,7 +26,7 @@ use std::{
     time::Instant,
 };
 
-use rustc_hash::FxHashMap;
+use rustc_hash::FxBuildHasher;
 
 use crate::Payload;
 use crate::association::Association;
@@ -51,6 +52,128 @@ use log::{debug, trace, warn};
 use slab::Slab;
 use thiserror::Error;
 
+/// Inline-1 map spilling to a boxed `HashMap` on the second distinct entry.
+///
+/// WebRTC runs a single SCTP association per DTLS transport, so keeping 1 entry inline avoids
+/// three heap-allocated hash tables per peer connection while preserving full `HashMap`
+/// (SipHash for peer-controlled keys) behavior whenever more than one association is present.
+#[allow(clippy::box_collection)]
+#[derive(Default)]
+enum SmallMap<K, V, S = std::collections::hash_map::RandomState> {
+    #[default]
+    Empty,
+    One(K, V),
+    Many(Box<HashMap<K, V, S>>),
+}
+
+impl<K: fmt::Debug, V: fmt::Debug, S> fmt::Debug for SmallMap<K, V, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.debug_map().finish(),
+            Self::One(k, v) => f.debug_map().entry(k, v).finish(),
+            Self::Many(m) => fmt::Debug::fmt(m, f),
+        }
+    }
+}
+
+impl<K: Eq + Hash, V, S: BuildHasher + Default> SmallMap<K, V, S> {
+    #[inline]
+    fn get(&self, key: &K) -> Option<&V> {
+        match self {
+            Self::Empty => None,
+            Self::One(k, v) => (k == key).then_some(v),
+            Self::Many(m) => m.get(key),
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &K) -> bool {
+        self.get(key).is_some()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_, _) => 1,
+            Self::Many(m) => m.len(),
+        }
+    }
+
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        match std::mem::replace(self, Self::Empty) {
+            Self::Empty => {
+                *self = Self::One(key, value);
+                None
+            }
+            Self::One(k, v) => {
+                if k == key {
+                    *self = Self::One(k, value);
+                    Some(v)
+                } else {
+                    let mut map = HashMap::with_capacity_and_hasher(4, S::default());
+                    map.insert(k, v);
+                    map.insert(key, value);
+                    *self = Self::Many(Box::new(map));
+                    None
+                }
+            }
+            Self::Many(mut map) => {
+                let prev = map.insert(key, value);
+                *self = Self::Many(map);
+                prev
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        match std::mem::replace(self, Self::Empty) {
+            Self::Empty => None,
+            Self::One(k, v) => {
+                if &k == key {
+                    Some(v)
+                } else {
+                    *self = Self::One(k, v);
+                    None
+                }
+            }
+            Self::Many(mut map) => {
+                let prev = map.remove(key);
+                if map.is_empty() {
+                    *self = Self::Empty;
+                } else {
+                    *self = Self::Many(map);
+                }
+                prev
+            }
+        }
+    }
+
+    fn for_each_value(&self, mut f: impl FnMut(&V)) {
+        match self {
+            Self::Empty => {}
+            Self::One(_, v) => f(v),
+            Self::Many(m) => {
+                for v in m.values() {
+                    f(v);
+                }
+            }
+        }
+    }
+
+    fn for_each_value_mut(&mut self, mut f: impl FnMut(&mut V)) {
+        match self {
+            Self::Empty => {}
+            Self::One(_, v) => f(v),
+            Self::Many(m) => {
+                for v in m.values_mut() {
+                    f(v);
+                }
+            }
+        }
+    }
+}
+
 /// The main entry point to the library
 ///
 /// This object performs no I/O whatsoever. Instead, it generates a stream of packets to send via
@@ -61,19 +184,19 @@ pub struct Endpoint {
     transport_protocol: TransportProtocol,
     /// Identifies associations based on the INIT Dst AID the peer utilized
     ///
-    /// Uses a standard `HashMap` to protect against hash collision attacks:
+    /// Uses a standard `HashMap` on overflow to protect against hash collision attacks:
     /// keys are remote-chosen initiate-tags.
-    association_ids_init: HashMap<AssociationId, AssociationHandle>,
+    association_ids_init: SmallMap<AssociationId, AssociationHandle>,
     /// Identifies associations based on locally created CIDs
     ///
-    /// Uses a cheaper hash function since keys are locally created
-    association_ids: FxHashMap<AssociationId, AssociationHandle>,
+    /// Uses a cheaper hash function on overflow since keys are locally created
+    association_ids: SmallMap<AssociationId, AssociationHandle, FxBuildHasher>,
     /// Identifies associations by the peer's address and the two SCTP ports, which is what an
     /// association is between (RFC 9260 1.3). An INIT with an Initiate Tag not seen before
     /// finds the association it is for here.
     ///
-    /// A standard `HashMap`: the keys are the peer's.
-    association_peers: HashMap<PeerKey, AssociationHandle>,
+    /// A standard `HashMap` on overflow: the keys are the peer's.
+    association_peers: SmallMap<PeerKey, AssociationHandle>,
 
     associations: Slab<AssociationMeta>,
     /// Associations that have not ended: what `concurrent_associations` bounds. An ended
@@ -130,9 +253,9 @@ impl Endpoint {
         Self {
             local_addr,
             transport_protocol,
-            association_ids_init: HashMap::default(),
-            association_ids: FxHashMap::default(),
-            association_peers: HashMap::default(),
+            association_ids_init: SmallMap::default(),
+            association_ids: SmallMap::default(),
+            association_peers: SmallMap::default(),
             associations: Slab::new(),
             live: 0,
             local_cid_generator: (endpoint_config.aid_generator_factory.as_ref())(),
@@ -177,11 +300,11 @@ impl Endpoint {
                 if meta.released {
                     return;
                 }
-                for cid in meta.loc_cids.values_mut() {
+                meta.loc_cids.for_each_value_mut(|cid| {
                     if *cid == old_local {
                         *cid = new_local;
                     }
-                }
+                });
                 if self.association_ids.get(&old_local) == Some(&ch) {
                     self.association_ids.remove(&old_local);
                 }
@@ -217,9 +340,9 @@ impl Endpoint {
         if self.association_peers.get(&meta.peer) == Some(&ch) {
             self.association_peers.remove(&meta.peer);
         }
-        for cid in meta.loc_cids.values() {
+        meta.loc_cids.for_each_value(|cid| {
             self.association_ids.remove(cid);
-        }
+        });
     }
 
     /// Whether the association behind `ch` has ended (RFC 9260 9.1: it is then removed from
@@ -917,7 +1040,7 @@ impl Endpoint {
         let id = self.associations.insert(AssociationMeta {
             init_cid: remote_aid,
             cids_issued: 0,
-            loc_cids: iter::once((0, local_aid)).collect(),
+            loc_cids: SmallMap::One(0, local_aid),
             initial_remote: remote_addr,
             peer,
             ended: conn.ended_flag(),
@@ -959,7 +1082,7 @@ pub(crate) struct AssociationMeta {
     init_cid: AssociationId,
     /// Number of local association IDs.
     cids_issued: u64,
-    loc_cids: HashMap<u64, AssociationId>,
+    loc_cids: SmallMap<u64, AssociationId>,
     /// Remote address the association began with
     ///
     /// Only needed to support associations with zero-length AIDs, which cannot migrate, so we don't

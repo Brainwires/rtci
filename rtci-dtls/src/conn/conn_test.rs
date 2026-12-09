@@ -184,7 +184,7 @@ fn test_read_does_not_enqueue_after_handshake_completed() {
     // Mark handshake as completed.
     conn.set_handshake_completed();
     assert!(conn.is_handshake_completed());
-    assert!(conn.incoming_encrypted_packets.is_empty());
+    assert!(conn.v12().unwrap().incoming_encrypted_packets.is_empty());
 
     // Build a minimal valid DTLS record with epoch=1 (next-epoch packet).
     // unpack_datagram reads content_len from the last 2 bytes of the 13-byte header.
@@ -200,7 +200,7 @@ fn test_read_does_not_enqueue_after_handshake_completed() {
     // read() with handshake completed: should NOT enqueue the epoch=1 packet.
     let _ = conn.read(&datagram);
     assert!(
-        conn.incoming_encrypted_packets.is_empty(),
+        conn.v12().unwrap().incoming_encrypted_packets.is_empty(),
         "After handshake completion, future-epoch packets must be discarded, not queued"
     );
 }
@@ -215,7 +215,7 @@ fn test_read_enqueues_during_handshake() {
     let mut conn = DTLSConn::new(config, false, None);
 
     assert!(!conn.is_handshake_completed());
-    assert!(conn.incoming_encrypted_packets.is_empty());
+    assert!(conn.v12().unwrap().incoming_encrypted_packets.is_empty());
 
     // Build epoch=1 packet while remote_epoch is still 0 → should be queued.
     let datagram = vec![
@@ -229,7 +229,7 @@ fn test_read_enqueues_during_handshake() {
 
     let _ = conn.read(&datagram);
     assert_eq!(
-        conn.incoming_encrypted_packets.len(),
+        conn.v12().unwrap().incoming_encrypted_packets.len(),
         1,
         "During handshake, future-epoch packets must be queued for later processing"
     );
@@ -262,13 +262,15 @@ fn test_handle_incoming_queued_packets_drains_when_cipher_ready() {
         0x00, 0x01, // content_len: 1
         0x00, // payload
     ];
-    conn.incoming_encrypted_packets.push_back(pkt.clone());
-    assert_eq!(conn.incoming_encrypted_packets.len(), 1);
+    conn.v12_mut()
+        .incoming_encrypted_packets
+        .push_back(pkt.clone());
+    assert_eq!(conn.v12().unwrap().incoming_encrypted_packets.len(), 1);
 
     // Without cipher suite initialized: should NOT drain.
     conn.handle_incoming_queued_packets().unwrap();
     assert_eq!(
-        conn.incoming_encrypted_packets.len(),
+        conn.v12().unwrap().incoming_encrypted_packets.len(),
         1,
         "Queue must not be drained when cipher suite is not yet initialized"
     );
@@ -289,7 +291,7 @@ fn test_handle_incoming_queued_packets_drains_when_cipher_ready() {
     // Now drain: cipher is ready, queue should be processed and emptied.
     conn.handle_incoming_queued_packets().unwrap();
     assert!(
-        conn.incoming_encrypted_packets.is_empty(),
+        conn.v12().unwrap().incoming_encrypted_packets.is_empty(),
         "Queue must be drained once the cipher suite is initialized"
     );
 }
@@ -334,13 +336,13 @@ fn test_handle_incoming_queued_packets_sets_handshake_rx() {
         0x00, 0x01, // content_len: 1
         0x00, // payload
     ];
-    conn.incoming_encrypted_packets.push_back(pkt);
+    conn.v12_mut().incoming_encrypted_packets.push_back(pkt);
 
     conn.handle_incoming_queued_packets().unwrap();
 
     // Queue must be empty regardless of whether hs was true or false.
     assert!(
-        conn.incoming_encrypted_packets.is_empty(),
+        conn.v12().unwrap().incoming_encrypted_packets.is_empty(),
         "Queue must be fully drained by handle_incoming_queued_packets"
     );
     // handshake_rx is set if and only if the packet was recognized as a handshake
@@ -380,12 +382,13 @@ fn test_queued_packets_drained_when_cipher_ready() {
         0x00, 0x01, // content_len: 1
         0x00, // payload (dummy)
     ];
-    conn.incoming_encrypted_packets
+    conn.v12_mut()
+        .incoming_encrypted_packets
         .push_back(fake_epoch1_packet);
 
     // Without cipher suite: queue is not drained.
     conn.handle_incoming_queued_packets().unwrap();
-    assert_eq!(conn.incoming_encrypted_packets.len(), 1);
+    assert_eq!(conn.v12().unwrap().incoming_encrypted_packets.len(), 1);
 
     // Initialize cipher suite (simulates ChangeCipherSpec having been processed).
     let mut cs = Box::new(CipherSuiteAes128GcmSha256::new(false));
@@ -402,7 +405,7 @@ fn test_queued_packets_drained_when_cipher_ready() {
     // After fix: queue IS drained once cipher suite is initialized.
     conn.handle_incoming_queued_packets().unwrap();
     assert!(
-        conn.incoming_encrypted_packets.is_empty(),
+        conn.v12().unwrap().incoming_encrypted_packets.is_empty(),
         "After fix: queued packets must be drained once cipher suite is initialized"
     );
 }
@@ -450,7 +453,8 @@ fn test_handshake_rx_set_after_queue_processing() {
         0x00, 0x00, 0x04, // fragment_length: 4
         0xfe, 0xfd, 0x00, 0x00, // body (version + dummy)
     ];
-    conn.incoming_encrypted_packets
+    conn.v12_mut()
+        .incoming_encrypted_packets
         .push_back(fake_handshake_packet);
 
     conn.handle_incoming_queued_packets().unwrap();
@@ -493,7 +497,7 @@ fn test_old_epoch_alert_honoured_until_handshake_completes() {
         "an old-epoch alert must be discarded once the handshake has completed"
     );
     assert!(
-        conn.outgoing_packets.is_empty(),
+        conn.v12().unwrap().outgoing_packets.is_empty(),
         "a discarded alert was answered"
     );
 }
@@ -518,7 +522,7 @@ fn test_early_encrypted_queue_is_bounded() {
         let _ = conn.read(&datagram);
     }
     assert_eq!(
-        conn.incoming_encrypted_packets.len(),
+        conn.v12().unwrap().incoming_encrypted_packets.len(),
         MAX_EARLY_ENCRYPTED_PACKETS,
         "the early encrypted queue must stop growing at its cap"
     );
@@ -596,9 +600,9 @@ fn test_change_cipher_spec_after_handshake_is_ignored() {
         "a spoofed ChangeCipherSpec moved the epoch"
     );
     assert!(
-        conn.replay_detector.len() <= usize::from(MAX_REMOTE_EPOCH) + 2,
+        conn.v12().unwrap().replay_detector.len() <= usize::from(MAX_REMOTE_EPOCH) + 2,
         "{} replay detectors",
-        conn.replay_detector.len()
+        conn.v12().unwrap().replay_detector.len()
     );
 }
 
@@ -687,12 +691,15 @@ fn test_pre_handshake_application_data_is_bounded() {
         let datagram = encrypt_epoch1_application_data(&mut client_cs, sequence_number, &payload);
         let _ = conn.read(&datagram);
         assert!(
-            conn.incoming_decrypted_packets.len() <= MAX_PRE_HANDSHAKE_APPLICATION_DATA_PACKETS,
+            conn.v12().unwrap().incoming_decrypted_packets.len()
+                <= MAX_PRE_HANDSHAKE_APPLICATION_DATA_PACKETS,
             "pre-handshake application data grew to {} records",
-            conn.incoming_decrypted_packets.len()
+            conn.v12().unwrap().incoming_decrypted_packets.len()
         );
         assert!(
-            conn.incoming_decrypted_packets
+            conn.v12()
+                .unwrap()
+                .incoming_decrypted_packets
                 .iter()
                 .map(|p| p.len())
                 .sum::<usize>()
@@ -704,19 +711,19 @@ fn test_pre_handshake_application_data_is_bounded() {
         );
     }
     assert!(
-        !conn.incoming_decrypted_packets.is_empty(),
+        !conn.v12().unwrap().incoming_decrypted_packets.is_empty(),
         "the first records after the peer's Finished must still be kept"
     );
 
     // Once the handshake has completed, application data is no longer capped.
     conn.set_handshake_completed();
-    let held = conn.incoming_decrypted_packets.len();
+    let held = conn.v12().unwrap().incoming_decrypted_packets.len();
     for sequence_number in 10_000..10_000 + 2 * MAX_PRE_HANDSHAKE_APPLICATION_DATA_PACKETS as u64 {
         let datagram = encrypt_epoch1_application_data(&mut client_cs, sequence_number, &payload);
         conn.read(&datagram).unwrap();
     }
     assert_eq!(
-        conn.incoming_decrypted_packets.len(),
+        conn.v12().unwrap().incoming_decrypted_packets.len(),
         held + 2 * MAX_PRE_HANDSHAKE_APPLICATION_DATA_PACKETS
     );
     assert_eq!(
@@ -738,7 +745,7 @@ fn test_a_wrong_cookie_does_not_end_the_flight() {
     let mut conn = setup_dtls_conn_server_handshake_in_progress();
     conn.current_flight = Box::new(Flight2 {});
     conn.current_handshake_state = HandshakeState::Waiting;
-    conn.state.cookie = vec![1; COOKIE_LENGTH];
+    conn.state.v12_hs_mut().cookie = vec![1; COOKIE_LENGTH];
     conn.state.handshake_recv_sequence = 1;
 
     let mut handshake =
@@ -755,7 +762,8 @@ fn test_a_wrong_cookie_does_not_end_the_flight() {
     let mut data = vec![];
     handshake.marshal(&mut data).unwrap();
     assert!(
-        conn.cache
+        conn.v12_mut()
+            .cache
             .push(data, 0, 1, HandshakeType::ClientHello, true)
     );
 

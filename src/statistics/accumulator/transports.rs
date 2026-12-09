@@ -21,10 +21,8 @@ pub(crate) fn transport_stats_name(key: usize) -> String {
     }
 }
 
-/// The statistics of the transports that are not the active one, and which transport each m=
-/// section runs over.
 #[derive(Debug, Default)]
-pub(crate) struct ParkedTransports {
+struct ParkedTransportsInner {
     /// The key of the transport whose statistics are in `RTCStatsAccumulator::transport`.
     active: usize,
     /// Every other transport's, by key.
@@ -35,40 +33,67 @@ pub(crate) struct ParkedTransports {
     default: usize,
 }
 
+/// The statistics of the transports that are not the active one, and which transport each m=
+/// section runs over. Lazily boxed so single-transport bundled connections pay 8 bytes.
+#[derive(Debug, Default)]
+pub(crate) struct ParkedTransports {
+    inner: Option<Box<ParkedTransportsInner>>,
+}
+
+impl ParkedTransports {
+    #[inline]
+    fn active(&self) -> usize {
+        self.inner.as_ref().map_or(0, |i| i.active)
+    }
+
+    #[inline]
+    fn default_key(&self) -> usize {
+        self.inner.as_ref().map_or(0, |i| i.default)
+    }
+
+    #[inline]
+    fn inner_mut(&mut self) -> &mut ParkedTransportsInner {
+        self.inner.get_or_insert_with(Default::default)
+    }
+}
+
 impl RTCStatsAccumulator {
     /// Has the handlers' updates go to the statistics of transport `key` from now on: the
     /// active transport's are parked, and `key`'s (new ones the first time) take their place.
     pub(crate) fn activate_transport(&mut self, key: usize) {
-        if key == self.transports.active {
+        if key == self.transports.active() {
             return;
         }
-        let incoming =
-            self.transports
-                .parked
-                .remove(&key)
-                .unwrap_or_else(|| TransportStatsAccumulator {
-                    transport_id: transport_stats_name(key),
-                    local_certificate_id: self.transport.local_certificate_id.clone(),
-                    ..Default::default()
-                });
+        let inner = self.transports.inner_mut();
+        let incoming = inner
+            .parked
+            .remove(&key)
+            .unwrap_or_else(|| TransportStatsAccumulator {
+                transport_id: transport_stats_name(key),
+                local_certificate_id: self.transport.local_certificate_id.clone(),
+                ..Default::default()
+            });
         let outgoing = std::mem::replace(&mut self.transport, incoming);
-        let previous = std::mem::replace(&mut self.transports.active, key);
-        self.transports.parked.insert(previous, outgoing);
+        let previous = std::mem::replace(&mut inner.active, key);
+        inner.parked.insert(previous, outgoing);
     }
 
     /// The key of the transport whose statistics the handlers update.
     pub(crate) fn active_transport(&self) -> usize {
-        self.transports.active
+        self.transports.active()
     }
 
     /// Transport `key` is gone: its `transport` object, and the candidate pairs and candidates
     /// that name it, are deleted (webrtc-stats 4.3: the objects of a closed transport are not
     /// reported once it is gone). The active transport is never retired.
     pub(crate) fn retire_transport(&mut self, key: usize) {
-        if key == self.transports.active {
+        if key == self.transports.active() {
             return;
         }
-        let Some(gone) = self.transports.parked.remove(&key) else {
+        let Some(inner) = self.transports.inner.as_mut() else {
+            return;
+        };
+        let Some(gone) = inner.parked.remove(&key) else {
             return;
         };
         let name = gone.transport_id;
@@ -78,15 +103,19 @@ impl RTCStatsAccumulator {
             .retain(|_, candidate| candidate.transport_id != name);
         self.remote_candidates
             .retain(|_, candidate| candidate.transport_id != name);
-        self.transports.sections.retain(|_, on| *on != key);
+        inner.sections.retain(|_, on| *on != key);
     }
 
     /// Records which transport each m= section runs over (`sections` names the sections
     /// assigned to a transport, with its key; any other is on transport `default`), and moves
     /// the RTP streams already counted onto the `transport` object of their section.
     pub(crate) fn set_section_transports(&mut self, sections: &[(String, usize)], default: usize) {
-        self.transports.sections = sections.iter().cloned().collect();
-        self.transports.default = default;
+        if sections.is_empty() && default == 0 && self.transports.inner.is_none() {
+            return;
+        }
+        let inner = self.transports.inner_mut();
+        inner.sections = sections.iter().cloned().collect();
+        inner.default = default;
         let names: HashMap<String, String> = self
             .inbound_rtp_streams
             .values()
@@ -111,37 +140,36 @@ impl RTCStatsAccumulator {
 
     /// The `transport` object name of the m= section `mid`.
     pub(crate) fn section_transport_id(&self, mid: &str) -> String {
-        let key = self
-            .transports
-            .sections
-            .get(mid)
-            .copied()
-            .unwrap_or(self.transports.default);
+        let key = self.section_transport_key(mid);
         self.transport_name(key)
     }
 
     /// The key of the transport the m= section `mid` runs over.
     pub(crate) fn section_transport_key(&self, mid: &str) -> usize {
         self.transports
-            .sections
-            .get(mid)
-            .copied()
-            .unwrap_or(self.transports.default)
+            .inner
+            .as_ref()
+            .and_then(|i| i.sections.get(mid).copied())
+            .unwrap_or_else(|| self.transports.default_key())
     }
 
     /// Whether the connection has one transport only (none parked).
     pub(crate) fn transports_are_one(&self) -> bool {
-        self.transports.parked.is_empty()
+        self.transports
+            .inner
+            .as_ref()
+            .is_none_or(|i| i.parked.is_empty())
     }
 
     /// The name of transport `key`'s `transport` object.
     pub(crate) fn transport_name(&self, key: usize) -> String {
-        if key == self.transports.active {
+        if key == self.transports.active() {
             self.transport.transport_id.clone()
         } else {
             self.transports
-                .parked
-                .get(&key)
+                .inner
+                .as_ref()
+                .and_then(|i| i.parked.get(&key))
                 .map_or_else(|| transport_stats_name(key), |t| t.transport_id.clone())
         }
     }
@@ -150,32 +178,37 @@ impl RTCStatsAccumulator {
     /// or names no transport the connection has.
     pub(crate) fn of_active_transport(&self, name: &str) -> bool {
         name == self.transport.transport_id
-            || !self
-                .transports
-                .parked
-                .values()
-                .any(|transport| transport.transport_id == name)
+            || !self.transports.inner.as_ref().is_some_and(|i| {
+                i.parked
+                    .values()
+                    .any(|transport| transport.transport_id == name)
+            })
     }
 
     /// Every transport's statistics, the active one's included, by key.
     pub(crate) fn every_transport(&self) -> Vec<&TransportStatsAccumulator> {
-        let mut all: Vec<(usize, &TransportStatsAccumulator)> = self
-            .transports
+        let Some(inner) = self.transports.inner.as_ref() else {
+            return vec![&self.transport];
+        };
+        let mut all: Vec<(usize, &TransportStatsAccumulator)> = inner
             .parked
             .iter()
             .map(|(key, transport)| (*key, transport))
             .collect();
-        all.push((self.transports.active, &self.transport));
+        all.push((inner.active, &self.transport));
         all.sort_by_key(|(key, _)| *key);
         all.into_iter().map(|(_, transport)| transport).collect()
     }
 
     /// The statistics of transport `key`, mutably, wherever they are.
     pub(crate) fn transport_mut(&mut self, key: usize) -> Option<&mut TransportStatsAccumulator> {
-        if key == self.transports.active {
+        if key == self.transports.active() {
             Some(&mut self.transport)
         } else {
-            self.transports.parked.get_mut(&key)
+            self.transports
+                .inner
+                .as_mut()
+                .and_then(|i| i.parked.get_mut(&key))
         }
     }
 }

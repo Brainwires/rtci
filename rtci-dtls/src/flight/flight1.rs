@@ -95,7 +95,7 @@ impl Flight for Flight1 {
                 ));
             }
 
-            state.cookie.clone_from(&h.cookie);
+            state.v12_hs_mut().cookie.clone_from(&h.cookie);
             state.handshake_recv_sequence = seq;
             Ok(Box::new(Flight3 {}))
         } else {
@@ -117,7 +117,9 @@ impl Flight for Flight1 {
         state.remote_epoch = 0;
 
         state.named_curve = DEFAULT_NAMED_CURVE;
-        state.cookie = vec![];
+        if let Some(hs) = &mut state.v12_hs {
+            hs.cookie = vec![];
+        }
         if let Err(error) = state.local_random.populate(cfg.provider().random()) {
             return Err((None, Some(error)));
         }
@@ -126,12 +128,12 @@ impl Flight for Flight1 {
         // ahead of the DTLS 1.2 ones, and supported_versions and key_share among the
         // extensions. The key shares are kept until the server has answered.
         state.tls13_offer = None;
+        let early_data = state
+            .v12_hs
+            .as_deref_mut()
+            .map_or_else(Vec::new, |hs| std::mem::take(&mut hs.early_data));
         if cfg.supports_dtls13() {
-            match crate::dtls13::hello::ClientOffer::new(
-                cfg,
-                state.clock,
-                &std::mem::take(&mut state.early_data),
-            ) {
+            match crate::dtls13::hello::ClientOffer::new(cfg, state.clock, &early_data) {
                 Ok(offer) => state.tls13_offer = Some(Box::new(offer)),
                 Err(error) => return Err((None, Some(error))),
             }
@@ -139,10 +141,13 @@ impl Flight for Flight1 {
         // RFC 9146 section 3: the connection id this client wants in the records it
         // receives. A ClientHello that also offers DTLS 1.3 carries one extension for both
         // versions (RFC 9147 section 5.1), the one of that offer.
-        state.connection_id_offer = match &state.tls13_offer {
+        let cid_offer = match &state.tls13_offer {
             Some(offer) => offer.connection_id.clone(),
             None => cfg.connection_id_offer(),
         };
+        if cid_offer.is_some() || state.v12_hs.is_some() {
+            state.v12_hs_mut().connection_id_offer = cid_offer;
+        }
         state.local_connection_id = None;
         state.remote_connection_id = None;
         // RFC 5246 7.4.1.2, RFC 5077 section 3.2: the DTLS 1.2 session to resume, if there is
@@ -154,15 +159,21 @@ impl Flight for Flight1 {
         let extensions = client_hello_extensions(
             cfg,
             state.tls13_offer.as_deref(),
-            state.connection_id_offer.as_deref(),
-            state.session_ticket_offer.as_deref(),
+            state
+                .v12_hs()
+                .and_then(|hs| hs.connection_id_offer.as_deref()),
+            state
+                .v12_hs()
+                .and_then(|hs| hs.session_ticket_offer.as_deref()),
         );
 
         let mut client_hello = HandshakeMessageClientHello {
             version: PROTOCOL_VERSION1_2,
             random: state.local_random.clone(),
-            session_id: state.session_id.clone(),
-            cookie: state.cookie.clone(),
+            session_id: state
+                .v12_hs()
+                .map_or_else(Vec::new, |hs| hs.session_id.clone()),
+            cookie: state.v12_hs().map_or_else(Vec::new, |hs| hs.cookie.clone()),
 
             cipher_suites: client_hello_cipher_suites(cfg),
             compression_methods: default_compression_methods(),
@@ -173,7 +184,9 @@ impl Flight for Flight1 {
             return Err((None, Some(error)));
         }
         // RFC 9147 section 6.1: the 0-RTT data, in epoch 1, goes out after the ClientHello.
-        state.early_datagrams.clear();
+        if let Some(hs) = &mut state.v12_hs {
+            hs.early_datagrams.clear();
+        }
         state.early_data_accepted = None;
         if let Some(offer) = &state.tls13_offer
             && let (Some(data), Some(psk)) = (&offer.early_data, offer.psks.first())
@@ -185,6 +198,7 @@ impl Flight for Flight1 {
             match record {
                 Ok(record) => {
                     state
+                        .v12_hs_mut()
                         .early_datagrams
                         .push(bytes::BytesMut::from(&record[..]));
                     state.early_data_accepted = Some(false);

@@ -3105,6 +3105,7 @@ impl ReassemblyQueue {
             None => self
                 .ready_ordered
                 .iter()
+                .skip(1)
                 .map(|(_, c)| c.tsn)
                 .reduce(|a, b| if sna32lt(a, b) { b } else { a }),
         }
@@ -3121,7 +3122,7 @@ impl ReassemblyQueue {
     pub(crate) fn is_held_for_reordering(&self, tsn: u32) -> bool {
         match self.core.as_deref() {
             Some(c) => c.is_held_for_reordering(tsn),
-            None => self.ready_ordered.iter().any(|(_, c)| c.tsn == tsn),
+            None => self.ready_ordered.iter().skip(1).any(|(_, c)| c.tsn == tsn),
         }
     }
 
@@ -3129,7 +3130,7 @@ impl ReassemblyQueue {
         if let Some(c) = self.core.as_deref_mut() {
             return c.remove_held(tsn);
         }
-        if !self.ready_ordered.iter().any(|(_, c)| c.tsn == tsn) {
+        if !self.ready_ordered.iter().skip(1).any(|(_, c)| c.tsn == tsn) {
             return None;
         }
         self.core_mut().remove_held(tsn)

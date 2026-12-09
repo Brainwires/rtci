@@ -62,15 +62,16 @@ impl RTCStatsAccumulator {
                         .iter()
                         .find(|item| item.sdes_type == SdesType::SdesCname)
                     {
-                        if let Some(existing) = self.remote_cname_of.get(&chunk.source)
+                        let remote_cname_of = &mut self.media_cold_mut().remote_cname_of;
+                        if let Some(existing) = remote_cname_of.get(&chunk.source)
                             && existing.as_bytes() == item.text.as_ref()
                         {
                             continue;
                         }
-                        if self.remote_cname_of.len() < 1024
-                            || self.remote_cname_of.contains_key(&chunk.source)
+                        if remote_cname_of.len() < 1024
+                            || remote_cname_of.contains_key(&chunk.source)
                         {
-                            self.remote_cname_of.insert(
+                            remote_cname_of.insert(
                                 chunk.source,
                                 String::from_utf8_lossy(&item.text).into_owned(),
                             );
@@ -93,7 +94,11 @@ impl RTCStatsAccumulator {
             .count();
         if report_count > 0 {
             let transport = self.active_transport();
-            *self.reception_report_packets.entry(transport).or_default() += report_count as u64;
+            *self
+                .media_cold_mut()
+                .reception_report_packets
+                .entry(transport)
+                .or_default() += report_count as u64;
             if self
                 .outbound_rtp_streams
                 .values()
@@ -186,8 +191,9 @@ impl RTCStatsAccumulator {
 
             if let Some(ccfb) = packet.as_any().downcast_ref::<CcFeedbackReport>() {
                 let reporter = self
-                    .remote_cname_of
-                    .get(&ccfb.sender_ssrc)
+                    .media_cold
+                    .as_ref()
+                    .and_then(|m| m.remote_cname_of.get(&ccfb.sender_ssrc))
                     .map(String::as_str);
                 for block in &ccfb.report_blocks {
                     if let Some(stream) = self.outbound_rtp_streams.get_mut(&block.media_ssrc) {
@@ -232,8 +238,9 @@ impl RTCStatsAccumulator {
             // reception report about the same SSRC in the compound packet gives it.
             if let Some(feedback) = packet.as_any().downcast_ref::<EcnFeedback>() {
                 let reporter = self
-                    .remote_cname_of
-                    .get(&feedback.sender_ssrc)
+                    .media_cold
+                    .as_ref()
+                    .and_then(|m| m.remote_cname_of.get(&feedback.sender_ssrc))
                     .map(String::as_str);
                 if let Some(stream) = self.outbound_rtp_streams.get_mut(&feedback.media_ssrc) {
                     stream.on_ecn_counters_received(
@@ -246,8 +253,9 @@ impl RTCStatsAccumulator {
             }
             if let Some(xr) = packet.as_any().downcast_ref::<ExtendedReport>() {
                 let reporter = self
-                    .remote_cname_of
-                    .get(&xr.sender_ssrc)
+                    .media_cold
+                    .as_ref()
+                    .and_then(|m| m.remote_cname_of.get(&xr.sender_ssrc))
                     .map(String::as_str);
                 let summaries = xr
                     .reports
@@ -382,15 +390,14 @@ impl RTCStatsAccumulator {
             rtcp_wire::PT_SDES => {
                 rtcp_wire::for_each_sdes_item(sub, |source, item_type, text| {
                     if item_type == rtcp_wire::SDES_CNAME {
-                        if let Some(existing) = self.remote_cname_of.get(&source)
+                        let remote_cname_of = &mut self.media_cold_mut().remote_cname_of;
+                        if let Some(existing) = remote_cname_of.get(&source)
                             && existing.as_bytes() == text
                         {
                             return;
                         }
-                        if self.remote_cname_of.len() < 1024
-                            || self.remote_cname_of.contains_key(&source)
-                        {
-                            self.remote_cname_of
+                        if remote_cname_of.len() < 1024 || remote_cname_of.contains_key(&source) {
+                            remote_cname_of
                                 .insert(source, String::from_utf8_lossy(text).into_owned());
                         }
                     }
@@ -432,7 +439,11 @@ impl RTCStatsAccumulator {
 
         if report_count > 0 {
             let transport = self.active_transport();
-            *self.reception_report_packets.entry(transport).or_default() += report_count;
+            *self
+                .media_cold_mut()
+                .reception_report_packets
+                .entry(transport)
+                .or_default() += report_count;
             if has_ecn_validation {
                 for (ssrc, stream) in self.outbound_rtp_streams.iter_mut() {
                     if let Some(validation) = stream.ecn_validation.as_deref_mut() {

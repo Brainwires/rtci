@@ -232,8 +232,11 @@ struct PendingRetransmission {
 
 impl RateWindow {
     fn expire(&mut self, now: Instant) {
+        let Some(cutoff) = now.checked_sub(RETRANSMISSION_RATE_WINDOW) else {
+            return;
+        };
         while let Some(&(at, octets)) = self.sent.front() {
-            if now.saturating_duration_since(at) < RETRANSMISSION_RATE_WINDOW {
+            if at > cutoff {
                 break;
             }
             self.sent.pop_front();
@@ -693,6 +696,9 @@ impl Repairs {
     /// The send buffer's place of `seq`, which held the packet `serial`, is written again: an
     /// entry of that packet is no longer of a packet held.
     fn written_over(&mut self, seq: u16, serial: u64) {
+        if self.entries.is_empty() {
+            return;
+        }
         if let Some(repair) = self.entries.get(&seq)
             && repair.packet == serial
         {
@@ -2758,8 +2764,8 @@ fn rtx_packet(
     // RFC 7941 section 4.2.4.1: the stream's MID and RID go on every RTX packet, also when the
     // original went without them (its stream was acknowledged).
     for (id, value) in identifiers {
-        if header.get_extension(*id).is_none() {
-            let _ = header.set_extension_upgrading(*id, value.clone());
+        if header.get_extension_ref(*id).is_none() {
+            let _ = header.set_extension_upgrading_slice(*id, value);
         }
     }
     // RFC 8852 3.2: a repair packet names the stream it repairs with the repaired-RID, not
@@ -2803,8 +2809,8 @@ fn padding_packet(
     header.padding = true;
     header.padding_size = PROBE_PADDING_OCTETS;
     for (id, value) in identifiers {
-        if header.get_extension(*id).is_none() {
-            let _ = header.set_extension_upgrading(*id, value.clone());
+        if header.get_extension_ref(*id).is_none() {
+            let _ = header.set_extension_upgrading_slice(*id, value);
         }
     }
     if let Some(rid_id) = rid_extension_id
@@ -2862,14 +2868,20 @@ impl NackResponderInterceptor {
                     .into_iter()
                     .flatten()
                 {
-                    if let Some(value) = rtp_packet.header.get_extension(id) {
+                    if let Some(value) = rtp_packet.header.get_extension_ref(id) {
                         match stream
                             .identifiers
                             .iter_mut()
                             .find(|(known, _)| *known == id)
                         {
-                            Some(entry) => entry.1 = value,
-                            None => stream.identifiers.push((id, value)),
+                            Some(entry) => {
+                                if entry.1.as_ref() != value {
+                                    entry.1 = bytes::Bytes::copy_from_slice(value);
+                                }
+                            }
+                            None => stream
+                                .identifiers
+                                .push((id, bytes::Bytes::copy_from_slice(value))),
                         }
                     }
                 }
@@ -2887,6 +2899,40 @@ impl NackResponderInterceptor {
         }
         self.release_at = None;
         true
+    }
+
+    /// Direct fast path for a `TargetBitrateChanged` update from `CongestionControl` in
+    /// `DefaultMediaChain`, returning `(effective_target_bps, wrote_any)`.
+    pub(crate) fn on_target_bitrate_direct(
+        &mut self,
+        now: Instant,
+        mut bits_per_second: f64,
+        minimum_bps: Option<f64>,
+        pause: Option<crate::PacerPause>,
+    ) -> (f64, bool) {
+        if bits_per_second.is_finite() && bits_per_second >= 0.0 {
+            self.target_bps = Some(bits_per_second);
+            self.minimum_bps = minimum_bps.filter(|m| m.is_finite());
+            self.release_at = None;
+        }
+        self.paused = pause.is_some();
+        if let Some(pause) = pause
+            && pause.target_bits_per_second.is_finite()
+            && pause.target_bits_per_second >= 0.0
+        {
+            self.target_bps = Some(pause.target_bits_per_second);
+        }
+        if let Some(target) = self.target_bps {
+            self.note_target(now, target);
+            self.give_up_a_backlog(now);
+        }
+        self.release(now);
+        self.announce_reserve(now, false);
+        if self.announced_reserve > 0.0 {
+            let (reserve, minimum) = (self.announced_reserve, self.minimum_bps.unwrap_or(0.0));
+            bits_per_second = media_target(bits_per_second, reserve, minimum);
+        }
+        (bits_per_second, !self.write_queue.is_empty())
     }
 }
 
@@ -3125,14 +3171,20 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
                 .into_iter()
                 .flatten()
             {
-                if let Some(value) = rtp_packet.header.get_extension(id) {
+                if let Some(value) = rtp_packet.header.get_extension_ref(id) {
                     match stream
                         .identifiers
                         .iter_mut()
                         .find(|(known, _)| *known == id)
                     {
-                        Some(entry) => entry.1 = value,
-                        None => stream.identifiers.push((id, value)),
+                        Some(entry) => {
+                            if entry.1.as_ref() != value {
+                                entry.1 = bytes::Bytes::copy_from_slice(value);
+                            }
+                        }
+                        None => stream
+                            .identifiers
+                            .push((id, bytes::Bytes::copy_from_slice(value))),
                     }
                 }
             }

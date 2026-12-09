@@ -61,31 +61,14 @@ pub(crate) const RTX_REQUEST_LIFETIME: Duration = Duration::from_secs(3);
 /// unknown to the association while it is unresolved).
 pub(crate) const MAX_RTX_REQUESTS: usize = 8192;
 
-pub(crate) struct InterceptorHandlerContext {
-    pub(crate) is_dtls_handshake_complete: bool,
-    pub(crate) ssrc_owners: SsrcOwners,
+/// Lazily boxed cold media-demux / SDES / departure tracking tables inside
+/// [`InterceptorHandlerContext`], keeping DataChannel-only peer connections free of eight
+/// unused hash tables (~376 B saved inline per peer).
+#[derive(Default)]
+pub(crate) struct InterceptorColdState {
     /// When each (`mid`, `rid`) layer was last bound to an SSRC (first bind or move), for the
     /// binds of the last [`MIN_RID_SSRC_REBIND_INTERVAL`] only.
-    rid_rebinds: HashMap<(String, String), Instant>,
-
-    pub(crate) read_outs: VecDeque<TaggedRTCMessageInternal>,
-    pub(crate) write_outs: VecDeque<TaggedRTCMessageInternal>,
-    pub(crate) event_outs: VecDeque<TaggedRTCEventInternal>,
-    /// The RTCP CNAME of this connection (RFC 7022 4.2, RFC 8834 4.9): one for every SSRC it
-    /// sends from, senders, repair flows and receiver reports alike, generated with the
-    /// connection and kept for its life.
-    pub(crate) cname: String,
-    /// The CNAME each remote SSRC named in its SDES (RFC 3550 6.5.1), which is what binds the
-    /// streams of one remote endpoint together for synchronisation.
-    pub(crate) remote_cnames: HashMap<SSRC, String>,
-    /// The CNAME each SSRC of the remote description is declared with (`a=ssrc:<ssrc>
-    /// cname:`, RFC 5576 section 6.1), set with each remote description
-    /// ([`Self::set_declared_cnames`]).
-    pub(crate) declared_cnames: HashMap<SSRC, String>,
-    /// The declared SSRCs whose RTCP SDES named another CNAME than the description, with the
-    /// CNAME the description declared: the description of the source is not applicable to
-    /// the source received (RFC 5576 section 6.1; `declared_cname.rs`).
-    pub(crate) contradicted_declarations: HashMap<SSRC, String>,
+    pub(crate) rid_rebinds: HashMap<(String, String), Instant>,
     /// The MID each remote SSRC named in an RTCP SDES MID item (RFC 9143 sections 9.2 and
     /// 15.1): the m= section of a stream whose packets carry no MID header extension and whose
     /// SSRC no description declares.
@@ -93,9 +76,6 @@ pub(crate) struct InterceptorHandlerContext {
     /// The SSRCs `bind_undeclared_ssrc` placed by itself (no description declares them): only
     /// these move when a later MID names another section (RFC 9143 section 9.2).
     pub(crate) placed_ssrcs: HashSet<SSRC>,
-    /// A sender moved to another SSRC after a collision, and the negotiation-needed flag is
-    /// still to be updated for the description that signals it.
-    pub(crate) ssrcs_replaced: bool,
     /// The RtpStreamId and RepairedRtpStreamId each remote SSRC named in RTCP SDES items (RFC
     /// 8852 sections 3.1, 3.2): the rid of a stream whose packets carry no RID / RRID header
     /// extension.
@@ -103,16 +83,33 @@ pub(crate) struct InterceptorHandlerContext {
     /// Local SSRCs another source was heard using (RFC 3550 8.2), until their stream is
     /// replaced.
     pub(crate) ssrc_collisions: HashSet<SSRC>,
-    /// The wall clock paired with the engine's clock, taken once, for the timestamps of the
-    /// receivers' synchronization and contributing sources.
-    pub(crate) wall_clock: Option<SystemInstant>,
+    /// The sequence number of the packet whose MID last moved each SSRC to another m=
+    /// section (RFC 7941 section 4.2.6). Bounded by `MAX_REMOTE_CNAMES`.
+    pub(crate) mid_moves: HashMap<SSRC, u16>,
+    /// The remote SSRCs that left (BYE, timeout) since they were last heard, for
+    /// `source_departure_ends_track`: a track ends when every one of its SSRCs is here.
+    /// Bounded by `MAX_REMOTE_CNAMES`.
+    pub(crate) departed_sources: HashSet<SSRC>,
+    /// The declared remote sources that left (RTCP BYE, RFC 3550 6.6; or the RTCP session's
+    /// member timeout, RFC 3550 6.3.5) and have not been heard since, for RFC 5576 section
+    /// 5's inference ([`InterceptorHandler::replace_departed_source`]). Bounded by
+    /// `MAX_REMOTE_CNAMES`.
+    pub(crate) departed_declared: HashSet<SSRC>,
+    /// The CNAME each remote SSRC named in its SDES (RFC 3550 6.5.1), which is what binds the
+    /// streams of one remote endpoint together for synchronisation.
+    pub(crate) remote_cnames: HashMap<SSRC, String>,
+    /// The CNAME each SSRC of the remote description is declared with (`a=ssrc:<ssrc>
+    /// cname:`, RFC 5576 section 6.1), set with each remote description
+    /// ([`InterceptorHandlerContext::set_declared_cnames`]).
+    pub(crate) declared_cnames: HashMap<SSRC, String>,
+    /// The declared SSRCs whose RTCP SDES named another CNAME than the description, with the
+    /// CNAME the description declared: the description of the source is not applicable to
+    /// the source received (RFC 5576 section 6.1; `declared_cname.rs`).
+    pub(crate) contradicted_declarations: HashMap<SSRC, String>,
     /// With several transports, the m= sections of the one the packets being read arrived on:
     /// the payload type and MID tables an unknown SSRC is looked up in are that transport's
     /// (RFC 9143 section 9.2: the tables are prepared per BUNDLE group). `None` with one.
     pub(crate) arrival_mids: Option<Vec<String>>,
-    /// The congestion controllers' last targets summed over the transports, in bits per
-    /// second: the connection's figure.
-    pub(crate) target_bitrate: Option<f64>,
     /// Each transport's congestion controller's last target, by transport key: what
     /// `allocate_target_bitrate_on` divides among that transport's encodings, again when the
     /// encodings change.
@@ -146,6 +143,41 @@ pub(crate) struct InterceptorHandlerContext {
     /// them (RFC 5764 section 4.1). Kept while the transport lives, so that a new association
     /// on it (re-keying) does not end the RTP session.
     pub(crate) srtp_keyed: HashSet<usize>,
+    /// The retransmission requests (NACKs, RFC 4585 section 6.2.1) this endpoint sent and
+    /// that are still outstanding, by the original stream they asked and its sequence number,
+    /// with when each was last sent: for the original streams whose retransmission stream
+    /// nothing else associates (RFC 4588 section 5.3,
+    /// [`InterceptorHandler::awaiting_rtx_association`]). Bounded by [`MAX_RTX_REQUESTS`].
+    pub(crate) rtx_requests: HashMap<SSRC, HashMap<u16, Instant>>,
+    /// Reporting SSRCs the RTCP session retired, with a BYE, without a stream taking them
+    /// over (another local stream bound first), while a sender that has not started holds
+    /// one: `RTCPeerConnection::redraw_retired_reporting_ssrcs` gives that sender a new SSRC
+    /// (RFC 8108 section 6.2: "If an endpoint needs to restart an RTP stream after sending an
+    /// RTCP BYE for its SSRC, it needs to generate a new SSRC value for that stream").
+    pub(crate) retired_reporting_ssrcs: Vec<SSRC>,
+}
+
+pub(crate) struct InterceptorHandlerContext {
+    pub(crate) is_dtls_handshake_complete: bool,
+    pub(crate) ssrc_owners: SsrcOwners,
+    pub(crate) cold: Option<Box<InterceptorColdState>>,
+
+    pub(crate) read_outs: VecDeque<TaggedRTCMessageInternal>,
+    pub(crate) write_outs: VecDeque<TaggedRTCMessageInternal>,
+    pub(crate) event_outs: VecDeque<TaggedRTCEventInternal>,
+    /// The RTCP CNAME of this connection (RFC 7022 4.2, RFC 8834 4.9): one for every SSRC it
+    /// sends from, senders, repair flows and receiver reports alike, generated with the
+    /// connection and kept for its life.
+    pub(crate) cname: String,
+    /// A sender moved to another SSRC after a collision, and the negotiation-needed flag is
+    /// still to be updated for the description that signals it.
+    pub(crate) ssrcs_replaced: bool,
+    /// The wall clock paired with the engine's clock, taken once, for the timestamps of the
+    /// receivers' synchronization and contributing sources.
+    pub(crate) wall_clock: Option<SystemInstant>,
+    /// The congestion controllers' last targets summed over the transports, in bits per
+    /// second: the connection's figure.
+    pub(crate) target_bitrate: Option<f64>,
     /// When the SDES header extensions stop going out on each SSRC (RFC 7941 sections 4.2.3
     /// and 4.2.4): [`super::sdes_send_policy`]. Read here (the peer's reports), applied by
     /// `RTCRtpSender::write_rtp` before the interceptor chain.
@@ -159,35 +191,11 @@ pub(crate) struct InterceptorHandlerContext {
     /// `SettingEngineBuilder::with_rtp_timeout_mutes_track`: a remote source that timed out
     /// mutes its track as a BYE does.
     rtp_timeout_mutes_track: bool,
-    /// The sequence number of the packet whose MID last moved each SSRC to another m=
-    /// section (RFC 7941 section 4.2.6). Bounded by `MAX_REMOTE_CNAMES`.
-    mid_moves: HashMap<SSRC, u16>,
-    /// The remote SSRCs that left (BYE, timeout) since they were last heard, for
-    /// `source_departure_ends_track`: a track ends when every one of its SSRCs is here.
-    /// Bounded by `MAX_REMOTE_CNAMES`.
-    departed_sources: HashSet<SSRC>,
     /// The SSRC an RTCP session reports from while the connection sends no media, as the
     /// session announced it (`RtcpSessionEvent::ReportingSsrc`); the first media SSRC the
     /// connection mints is this one (RFC 8108 section 6.1,
     /// `RTCPeerConnection::unused_media_ssrc`).
     pub(crate) reporting_ssrc: Option<SSRC>,
-    /// The retransmission requests (NACKs, RFC 4585 section 6.2.1) this endpoint sent and
-    /// that are still outstanding, by the original stream they asked and its sequence number,
-    /// with when each was last sent: for the original streams whose retransmission stream
-    /// nothing else associates (RFC 4588 section 5.3,
-    /// [`InterceptorHandler::awaiting_rtx_association`]). Bounded by [`MAX_RTX_REQUESTS`].
-    rtx_requests: HashMap<SSRC, HashMap<u16, Instant>>,
-    /// The declared remote sources that left (RTCP BYE, RFC 3550 6.6; or the RTCP session's
-    /// member timeout, RFC 3550 6.3.5) and have not been heard since, for RFC 5576 section
-    /// 5's inference ([`InterceptorHandler::replace_departed_source`]). Bounded by
-    /// `MAX_REMOTE_CNAMES`.
-    departed_declared: HashSet<SSRC>,
-    /// Reporting SSRCs the RTCP session retired, with a BYE, without a stream taking them
-    /// over (another local stream bound first), while a sender that has not started holds
-    /// one: `RTCPeerConnection::redraw_retired_reporting_ssrcs` gives that sender a new SSRC
-    /// (RFC 8108 section 6.2: "If an endpoint needs to restart an RTP stream after sending an
-    /// RTCP BYE for its SSRC, it needs to generate a new SSRC value for that stream").
-    pub(crate) retired_reporting_ssrcs: Vec<SSRC>,
     /// Lazily populated O(1) cache of `MediaEngine` PT clock rates and hot header extension IDs
     /// (allocated only on first inbound RTP packet, so 0 bytes on DataChannel-only peers).
     media_hot_cache: Option<Box<MediaHotCache>>,
@@ -206,6 +214,12 @@ struct MediaHotCache {
     ntp_56_id: u8,
     /// Audio-level extension ID (`0` if not negotiated for audio).
     audio_level_id: u8,
+    /// CSRC audio-level extension ID (`0` if not negotiated for audio).
+    csrc_audio_level_id: u8,
+    /// Absolute capture time extension ID (`0` if not negotiated).
+    abs_capture_time_id: u8,
+    /// AV1 Dependency Descriptor video extension ID (`0` if not negotiated for video).
+    dependency_descriptor_video_id: u8,
 }
 
 impl MediaHotCache {
@@ -237,8 +251,26 @@ impl MediaHotCache {
         } else {
             0
         };
-        let (al_id, al_a, _) = media_engine.header_extension_id(rtp::extension::AUDIO_LEVEL_URI);
+        let (al_id, al_a, _) = media_engine.header_extension_id(::sdp::extmap::AUDIO_LEVEL_URI);
         let audio_level_id = if al_a && al_id != 0 { al_id as u8 } else { 0 };
+        let (cal_id, cal_a, _) = media_engine.header_extension_id(
+            crate::rtp_transceiver::rtp_receiver::internal::CSRC_AUDIO_LEVEL_URI,
+        );
+        let csrc_audio_level_id = if cal_a && cal_id != 0 {
+            cal_id as u8
+        } else {
+            0
+        };
+        let (act_id, act_a, act_v) =
+            media_engine.header_extension_id(rtp::extension::ABS_CAPTURE_TIME_URI);
+        let abs_capture_time_id = if (act_a || act_v) && act_id != 0 {
+            act_id as u8
+        } else {
+            0
+        };
+        let (dd_id, _, dd_v) = media_engine
+            .header_extension_id(rtp::codec::dependency_descriptor::DEPENDENCY_DESCRIPTOR_URI);
+        let dependency_descriptor_video_id = if dd_v && dd_id != 0 { dd_id as u8 } else { 0 };
         Self {
             key,
             pt_clock_rates,
@@ -246,11 +278,27 @@ impl MediaHotCache {
             ntp_64_id,
             ntp_56_id,
             audio_level_id,
+            csrc_audio_level_id,
+            abs_capture_time_id,
+            dependency_descriptor_video_id,
         }
     }
 }
 
 impl InterceptorHandlerContext {
+    #[inline]
+    pub(crate) fn cold_mut(&mut self) -> &mut InterceptorColdState {
+        self.cold.get_or_insert_with(Default::default)
+    }
+
+    pub(crate) fn forget_ssrc_demux(&mut self, ssrc: SSRC) {
+        if let Some(c) = self.cold.as_mut() {
+            c.placed_ssrcs.remove(&ssrc);
+            c.sdes_mids.remove(&ssrc);
+            c.sdes_rids.remove(&ssrc);
+        }
+    }
+
     /// `SettingEngineBuilder::with_source_departure_ends_track`.
     pub(crate) fn with_source_departure_ending_tracks(mut self, ends: bool) -> Self {
         self.source_departure_ends_track = ends;
@@ -291,41 +339,19 @@ impl Default for InterceptorHandlerContext {
         Self {
             is_dtls_handshake_complete: false,
             ssrc_owners: Default::default(),
-            rid_rebinds: Default::default(),
+            cold: None,
             read_outs: Default::default(),
             write_outs: Default::default(),
             event_outs: Default::default(),
             cname: interceptor::generate_rtcp_cname(),
-            remote_cnames: Default::default(),
-            declared_cnames: Default::default(),
-            contradicted_declarations: Default::default(),
-            sdes_mids: Default::default(),
             ssrcs_replaced: false,
-            placed_ssrcs: Default::default(),
-            sdes_rids: Default::default(),
-            ssrc_collisions: Default::default(),
             wall_clock: None,
-            arrival_mids: None,
             target_bitrate: None,
-            transport_targets: std::collections::BTreeMap::new(),
-            ceased_flows: std::collections::BTreeSet::new(),
-            data_channel_flows: std::collections::BTreeMap::new(),
-            rtcp_joined: Default::default(),
-            rtcp_leaving: Default::default(),
-            fec_session_map: None,
-            fec_session_transports: Default::default(),
-            fec_session_remote_streams: Default::default(),
-            srtp_keyed: Default::default(),
             sdes_send_policy: Default::default(),
             newly_bound: None,
             source_departure_ends_track: false,
             rtp_timeout_mutes_track: false,
-            mid_moves: Default::default(),
-            departed_sources: Default::default(),
             reporting_ssrc: None,
-            rtx_requests: Default::default(),
-            departed_declared: Default::default(),
-            retired_reporting_ssrcs: Vec::new(),
             media_hot_cache: None,
         }
     }
@@ -402,27 +428,36 @@ impl<'a> InterceptorHandler<'a> {
                 };
                 match item_type {
                     rtcp_wire::SDES_MID => {
-                        if self.ctx.sdes_mids.get(&source).map(String::as_str) == Some(text) {
+                        if self
+                            .ctx
+                            .cold
+                            .as_ref()
+                            .and_then(|c| c.sdes_mids.get(&source))
+                            .map(String::as_str)
+                            == Some(text)
+                        {
                             return;
                         }
                         let known = self
                             .rtp_transceivers
                             .iter()
                             .any(|t| t.mid().as_deref() == Some(text));
-                        if known
-                            && (self.ctx.sdes_mids.len() < MAX_REMOTE_CNAMES
-                                || self.ctx.sdes_mids.contains_key(&source))
-                        {
-                            self.ctx.sdes_mids.insert(source, text.to_owned());
+                        if known {
+                            let sdes_mids = &mut self.ctx.cold_mut().sdes_mids;
+                            if sdes_mids.len() < MAX_REMOTE_CNAMES
+                                || sdes_mids.contains_key(&source)
+                            {
+                                sdes_mids.insert(source, text.to_owned());
+                            }
                         }
                     }
                     rtcp_wire::SDES_RID | rtcp_wire::SDES_RRID if is_rid(text) => {
-                        if self.ctx.sdes_rids.len() >= MAX_REMOTE_CNAMES
-                            && !self.ctx.sdes_rids.contains_key(&source)
+                        let sdes_rids = &mut self.ctx.cold_mut().sdes_rids;
+                        if sdes_rids.len() >= MAX_REMOTE_CNAMES && !sdes_rids.contains_key(&source)
                         {
                             return;
                         }
-                        let ids = self.ctx.sdes_rids.entry(source).or_default();
+                        let ids = sdes_rids.entry(source).or_default();
                         if item_type == rtcp_wire::SDES_RID {
                             if ids.0 != text {
                                 text.clone_into(&mut ids.0);
@@ -537,11 +572,13 @@ impl<'a> InterceptorHandler<'a> {
     ) {
         self.ctx.newly_bound = None;
         // A source heard again has not left.
-        if !self.ctx.departed_sources.is_empty() {
-            self.ctx.departed_sources.remove(&rtp_header.ssrc);
-        }
-        if !self.ctx.departed_declared.is_empty() {
-            self.ctx.departed_declared.remove(&rtp_header.ssrc);
+        if let Some(c) = self.ctx.cold.as_mut() {
+            if !c.departed_sources.is_empty() {
+                c.departed_sources.remove(&rtp_header.ssrc);
+            }
+            if !c.departed_declared.is_empty() {
+                c.departed_declared.remove(&rtp_header.ssrc);
+            }
         }
         self.bind_remote_stream_of(now, rtp_header, first_payload_bytes);
         // RFC 3264 section 5.1: a stream that arrives while this endpoint's offer is pending
@@ -645,7 +682,11 @@ impl<'a> InterceptorHandler<'a> {
         if !rid.is_empty() || !rrid.is_empty() {
             return false;
         }
-        let arrival = self.ctx.arrival_mids.as_deref();
+        let arrival = self
+            .ctx
+            .cold
+            .as_ref()
+            .and_then(|c| c.arrival_mids.as_deref());
         let wire_ssrc = rtp_header.ssrc;
         let Some((index, primary, is_repair)) =
             self.rtp_transceivers
@@ -742,7 +783,11 @@ impl<'a> InterceptorHandler<'a> {
             // number another section of the offer has for it (RFC 9143 section 9.1.1), and
             // counting it would take that section's payload type out of the table. A
             // stream that switches to an added format was bound with its first packet.
-            let arrival = self.ctx.arrival_mids.as_deref();
+            let arrival = self
+                .ctx
+                .cold
+                .as_ref()
+                .and_then(|c| c.arrival_mids.as_deref());
             let mut receiving = self.rtp_transceivers.iter().enumerate().filter(|(_, t)| {
                 !t.stopped()
                     && arrival
@@ -763,8 +808,9 @@ impl<'a> InterceptorHandler<'a> {
             // BUNDLE group's section names no section here.
             if self
                 .ctx
-                .arrival_mids
+                .cold
                 .as_ref()
+                .and_then(|c| c.arrival_mids.as_ref())
                 .is_some_and(|mids| !mids.contains(&mid))
             {
                 return None;
@@ -879,10 +925,10 @@ impl<'a> InterceptorHandler<'a> {
         if mid_extension_id == 0 {
             return;
         }
-        let Some(payload) = rtp_header.get_extension(mid_extension_id as u8) else {
+        let Some(payload) = rtp_header.get_extension_ref(mid_extension_id as u8) else {
             return;
         };
-        let Ok(mid) = std::str::from_utf8(payload.as_ref()) else {
+        let Ok(mid) = std::str::from_utf8(payload) else {
             return;
         };
         if mid.is_empty() {
@@ -898,12 +944,16 @@ impl<'a> InterceptorHandler<'a> {
         if target == current {
             return;
         }
-        if let Some(&last) = self.ctx.mid_moves.get(&ssrc)
+        if let Some(&last) = self.ctx.cold.as_ref().and_then(|c| c.mid_moves.get(&ssrc))
             && (rtp_header.sequence_number.wrapping_sub(last) as i16) <= 0
         {
             return;
         }
-        let placed = self.ctx.placed_ssrcs.contains(&ssrc);
+        let placed = self
+            .ctx
+            .cold
+            .as_ref()
+            .is_some_and(|c| c.placed_ssrcs.contains(&ssrc));
         // The receiver's only stream, placed by the engine or declared; or one stream of
         // several (a simulcast layer, bound by its rid or declared by an `a=ssrc-group:SIM`).
         let movable = |t: &RTCRtpTransceiverInternal| {
@@ -965,9 +1015,10 @@ impl<'a> InterceptorHandler<'a> {
             }
         }
         self.ctx.ssrc_owners.remove(ssrc);
-        self.ctx.placed_ssrcs.remove(&ssrc);
-        if self.ctx.mid_moves.len() < MAX_REMOTE_CNAMES || self.ctx.mid_moves.contains_key(&ssrc) {
-            self.ctx.mid_moves.insert(ssrc, rtp_header.sequence_number);
+        let cold = self.ctx.cold_mut();
+        cold.placed_ssrcs.remove(&ssrc);
+        if cold.mid_moves.len() < MAX_REMOTE_CNAMES || cold.mid_moves.contains_key(&ssrc) {
+            cold.mid_moves.insert(ssrc, rtp_header.sequence_number);
         }
     }
 
@@ -997,22 +1048,25 @@ impl<'a> InterceptorHandler<'a> {
                                 .rtp_transceivers
                                 .iter()
                                 .any(|t| t.mid().as_deref() == Some(text));
-                            if known
-                                && (self.ctx.sdes_mids.len() < MAX_REMOTE_CNAMES
-                                    || self.ctx.sdes_mids.contains_key(&chunk.source))
-                            {
-                                self.ctx.sdes_mids.insert(chunk.source, text.to_owned());
+                            if known {
+                                let sdes_mids = &mut self.ctx.cold_mut().sdes_mids;
+                                if sdes_mids.len() < MAX_REMOTE_CNAMES
+                                    || sdes_mids.contains_key(&chunk.source)
+                                {
+                                    sdes_mids.insert(chunk.source, text.to_owned());
+                                }
                             }
                         }
                         SdesType::SdesRtpStreamId | SdesType::SdesRepairedRtpStreamId
                             if is_rid(text) =>
                         {
-                            if self.ctx.sdes_rids.len() >= MAX_REMOTE_CNAMES
-                                && !self.ctx.sdes_rids.contains_key(&chunk.source)
+                            let sdes_rids = &mut self.ctx.cold_mut().sdes_rids;
+                            if sdes_rids.len() >= MAX_REMOTE_CNAMES
+                                && !sdes_rids.contains_key(&chunk.source)
                             {
                                 continue;
                             }
-                            let ids = self.ctx.sdes_rids.entry(chunk.source).or_default();
+                            let ids = sdes_rids.entry(chunk.source).or_default();
                             if item.sdes_type == SdesType::SdesRtpStreamId {
                                 text.clone_into(&mut ids.0);
                             } else {
@@ -1034,13 +1088,21 @@ impl<'a> InterceptorHandler<'a> {
             .get_rtp_header_extension_ids(rtp_header)
             .unwrap_or_default();
         if mid.is_empty()
-            && let Some(learned) = self.ctx.sdes_mids.get(&rtp_header.ssrc)
+            && let Some(learned) = self
+                .ctx
+                .cold
+                .as_ref()
+                .and_then(|c| c.sdes_mids.get(&rtp_header.ssrc))
         {
             mid.clone_from(learned);
         }
         if rid.is_empty()
             && rrid.is_empty()
-            && let Some((learned_rid, learned_rrid)) = self.ctx.sdes_rids.get(&rtp_header.ssrc)
+            && let Some((learned_rid, learned_rrid)) = self
+                .ctx
+                .cold
+                .as_ref()
+                .and_then(|c| c.sdes_rids.get(&rtp_header.ssrc))
         {
             rid.clone_from(learned_rid);
             rrid.clone_from(learned_rrid);
@@ -1072,7 +1134,9 @@ impl<'a> InterceptorHandler<'a> {
     /// timeout"), unless `with_rtp_timeout_mutes_track`.
     fn source_left(&mut self, now: Instant, source: SSRC, timed_out: bool) {
         // RFC 4588 section 5.3: no more requests for it, so none outstanding.
-        self.ctx.rtx_requests.remove(&source);
+        if let Some(c) = self.ctx.cold.as_mut() {
+            c.rtx_requests.remove(&source);
+        }
         // RFC 5576 section 5: a declared source that left, by a BYE or the member timeout
         // (`timed_out`, whatever the track does about it).
         if self
@@ -1080,16 +1144,17 @@ impl<'a> InterceptorHandler<'a> {
             .iter()
             .any(|transceiver| receiver_declares_ssrc(transceiver, source))
         {
-            if self.ctx.departed_declared.len() >= MAX_REMOTE_CNAMES {
+            let departed_declared = &mut self.ctx.cold_mut().departed_declared;
+            if departed_declared.len() >= MAX_REMOTE_CNAMES {
                 let transceivers = &*self.rtp_transceivers;
-                self.ctx.departed_declared.retain(|departed| {
+                departed_declared.retain(|departed| {
                     transceivers
                         .iter()
                         .any(|transceiver| receiver_declares_ssrc(transceiver, *departed))
                 });
             }
-            if self.ctx.departed_declared.len() < MAX_REMOTE_CNAMES {
-                self.ctx.departed_declared.insert(source);
+            if departed_declared.len() < MAX_REMOTE_CNAMES {
+                departed_declared.insert(source);
             }
         }
         // The source left, whether it was a stream of its own or a contributor to a mixer's
@@ -1114,10 +1179,10 @@ impl<'a> InterceptorHandler<'a> {
         // ended (BYE, timeout)", under `with_source_departure_ends_track(true)`. By default
         // W3C webrtc 9.3 governs the track's state in this API: the track is muted.
         if self.ctx.source_departure_ends_track {
-            if self.ctx.departed_sources.len() < MAX_REMOTE_CNAMES {
-                self.ctx.departed_sources.insert(source);
+            let departed = &mut self.ctx.cold_mut().departed_sources;
+            if departed.len() < MAX_REMOTE_CNAMES {
+                departed.insert(source);
             }
-            let departed = &self.ctx.departed_sources;
             let all_gone = receiver
                 .track()
                 .ssrcs()
@@ -1197,10 +1262,9 @@ impl<'a> InterceptorHandler<'a> {
         match event {
             RtcpSessionEvent::RemoteCname { ssrc, cname } => {
                 self.stats.on_remote_cname(now, *ssrc, cname);
-                if self.ctx.remote_cnames.len() < MAX_REMOTE_CNAMES
-                    || self.ctx.remote_cnames.contains_key(ssrc)
-                {
-                    self.ctx.remote_cnames.insert(*ssrc, cname.clone());
+                let remote_cnames = &mut self.ctx.cold_mut().remote_cnames;
+                if remote_cnames.len() < MAX_REMOTE_CNAMES || remote_cnames.contains_key(ssrc) {
+                    remote_cnames.insert(*ssrc, cname.clone());
                 }
                 // RFC 5576 section 6.1: an SDES CNAME other than the description's for a
                 // declared SSRC (`declared_cname.rs`).
@@ -1241,7 +1305,7 @@ impl<'a> InterceptorHandler<'a> {
                 if Some(*ssrc) == self.ctx.reporting_ssrc {
                     self.ctx.reporting_ssrc = Some(*replacement);
                 }
-                if is_sender && self.ctx.ssrc_collisions.insert(*ssrc) {
+                if is_sender && self.ctx.cold_mut().ssrc_collisions.insert(*ssrc) {
                     for transceiver in self.rtp_transceivers.iter_mut() {
                         let Some(sender) = transceiver.sender_mut() else {
                             continue;
@@ -1298,8 +1362,15 @@ impl<'a> InterceptorHandler<'a> {
                             }
                         }
                     }
-                    if waiting && !taken_over && !self.ctx.retired_reporting_ssrcs.contains(&old) {
-                        self.ctx.retired_reporting_ssrcs.push(old);
+                    if waiting
+                        && !taken_over
+                        && !self
+                            .ctx
+                            .cold
+                            .as_ref()
+                            .is_some_and(|c| c.retired_reporting_ssrcs.contains(&old))
+                    {
+                        self.ctx.cold_mut().retired_reporting_ssrcs.push(old);
                     }
                 }
                 self.ctx.reporting_ssrc = *ssrc;
@@ -1352,7 +1423,12 @@ impl<'a> InterceptorHandler<'a> {
     /// the transports are torn down, while the BYE can still be routed.
     pub(crate) fn request_goodbye(&mut self, now: Instant) {
         if self.ctx.is_dtls_handshake_complete
-            && (!self.rtp_transceivers.is_empty() || !self.ctx.rtcp_joined.is_empty())
+            && (!self.rtp_transceivers.is_empty()
+                || self
+                    .ctx
+                    .cold
+                    .as_ref()
+                    .is_some_and(|c| !c.rtcp_joined.is_empty()))
         {
             let _ = self
                 .interceptor
@@ -1666,7 +1742,9 @@ impl<'a> InterceptorHandler<'a> {
             }
             if let Some(old) = old {
                 self.ctx.ssrc_owners.remove(old);
-                self.ctx.placed_ssrcs.remove(&old);
+                if let Some(c) = self.ctx.cold.as_mut() {
+                    c.placed_ssrcs.remove(&old);
+                }
             }
             takeover = true;
         }
@@ -1704,8 +1782,9 @@ impl<'a> InterceptorHandler<'a> {
             ..Default::default()
         }];
         receiver.set_coding_parameters(receive_codings);
-        if self.ctx.placed_ssrcs.len() < MAX_REMOTE_CNAMES {
-            self.ctx.placed_ssrcs.insert(ssrc);
+        let placed = &mut self.ctx.cold_mut().placed_ssrcs;
+        if placed.len() < MAX_REMOTE_CNAMES {
+            placed.insert(ssrc);
         }
 
         let parameters = receiver.stream_parameters(self.media_engine);
@@ -1785,18 +1864,27 @@ impl<'a> InterceptorHandler<'a> {
             return false;
         };
         let cname_of = |source: SSRC| {
-            self.ctx
-                .remote_cnames
+            let c = self.ctx.cold.as_ref()?;
+            c.remote_cnames
                 .get(&source)
-                .or_else(|| self.ctx.declared_cnames.get(&source))
+                .or_else(|| c.declared_cnames.get(&source))
         };
-        let new_cname = self.ctx.remote_cnames.get(&ssrc);
+        let new_cname = self
+            .ctx
+            .cold
+            .as_ref()
+            .and_then(|c| c.remote_cnames.get(&ssrc));
         let departed: Vec<SSRC> = receiver
             .get_coding_parameters()
             .iter()
             .filter(|coding| coding.rid.is_empty())
             .filter_map(|coding| coding.ssrc)
-            .filter(|source| self.ctx.departed_declared.contains(source))
+            .filter(|source| {
+                self.ctx
+                    .cold
+                    .as_ref()
+                    .is_some_and(|c| c.departed_declared.contains(source))
+            })
             .filter(|source| match (new_cname, cname_of(*source)) {
                 (Some(new), Some(old)) => new == old,
                 _ => true,
@@ -1883,8 +1971,12 @@ impl<'a> InterceptorHandler<'a> {
             self.ctx.ssrc_owners.remove(repair);
         }
         self.ctx.ssrc_owners.remove(old);
-        self.ctx.departed_declared.remove(&old);
-        self.ctx.rtx_requests.remove(&old);
+        if let Some(c) = self.ctx.cold.as_mut() {
+            c.departed_declared.remove(&old);
+        }
+        if let Some(c) = self.ctx.cold.as_mut() {
+            c.rtx_requests.remove(&old);
+        }
         self.stats.remove_inbound_rtp_stream(old);
         self.stats
             .get_or_create_inbound_rtp_streams(ssrc, kind, &track_id, &mid, None, None, index);
@@ -1918,19 +2010,19 @@ impl<'a> InterceptorHandler<'a> {
         let Some(stream) = self.stats.inbound_rtp_streams.get_mut(&packet.header.ssrc) else {
             return;
         };
-        let ntp = if let Some(value) = (ntp_64_id != 0)
+        let ntp = if let Some(mut value) = (ntp_64_id != 0)
             .then_some(ntp_64_id)
-            .and_then(|id| packet.header.get_extension(id))
+            .and_then(|id| packet.header.get_extension_ref(id))
         {
-            rtp::extension::ntp_timestamp_extension::Ntp64Extension::unmarshal(&mut value.as_ref())
+            rtp::extension::ntp_timestamp_extension::Ntp64Extension::unmarshal(&mut value)
                 .ok()
                 .map(|extension| extension.ntp_time)
-        } else if let Some(value) = (ntp_56_id != 0)
+        } else if let Some(mut value) = (ntp_56_id != 0)
             .then_some(ntp_56_id)
-            .and_then(|id| packet.header.get_extension(id))
+            .and_then(|id| packet.header.get_extension_ref(id))
         {
             let report = stream.remote_ntp_time;
-            rtp::extension::ntp_timestamp_extension::Ntp56Extension::unmarshal(&mut value.as_ref())
+            rtp::extension::ntp_timestamp_extension::Ntp56Extension::unmarshal(&mut value)
                 .ok()
                 .zip(report)
                 .map(|(extension, report)| extension.ntp_time(report))
@@ -2062,7 +2154,9 @@ impl<'a> InterceptorHandler<'a> {
             self.ctx.ssrc_owners.remove(replaced);
         }
         // Resolved: its requests no longer bear on any association.
-        self.ctx.rtx_requests.remove(&primary);
+        if let Some(c) = self.ctx.cold.as_mut() {
+            c.rtx_requests.remove(&primary);
+        }
         self.stats.update_inbound_rtx_ssrc(primary, ssrc);
         true
     }
@@ -2134,18 +2228,17 @@ impl<'a> InterceptorHandler<'a> {
         let Some(osn) = first_payload_bytes else {
             return Some(false);
         };
-        let cname = self.ctx.remote_cnames.get(&ssrc);
+        let cold = self.ctx.cold.as_ref();
+        let cname = cold.and_then(|c| c.remote_cnames.get(&ssrc));
         let answered: Vec<SSRC> = awaiting
             .into_iter()
             .filter(|original| {
-                self.ctx
-                    .rtx_requests
-                    .get(original)
+                cold.and_then(|c| c.rtx_requests.get(original))
                     .and_then(|requests| requests.get(&osn))
                     .is_some_and(|sent| now.saturating_duration_since(*sent) < RTX_REQUEST_LIFETIME)
             })
             .filter(
-                |original| match (cname, self.ctx.remote_cnames.get(original)) {
+                |original| match (cname, cold.and_then(|c| c.remote_cnames.get(original))) {
                     (Some(rtx), Some(original)) => rtx == original,
                     _ => true,
                 },
@@ -2209,7 +2302,8 @@ impl<'a> InterceptorHandler<'a> {
             // association (another description declared its retransmission stream, say): left
             // in, they would count against `MAX_RTX_REQUESTS` for good and hold back the
             // requests of the streams that still await it.
-            self.ctx.rtx_requests.retain(|original, requests| {
+            let rtx_requests = &mut self.ctx.cold_mut().rtx_requests;
+            rtx_requests.retain(|original, requests| {
                 if !every_awaiting.iter().any(|ssrcs| ssrcs.contains(original)) {
                     return false;
                 }
@@ -2217,18 +2311,16 @@ impl<'a> InterceptorHandler<'a> {
                     .retain(|_, sent| now.saturating_duration_since(*sent) < RTX_REQUEST_LIFETIME);
                 !requests.is_empty()
             });
-            let mut remembered: usize = self.ctx.rtx_requests.values().map(HashMap::len).sum();
+            let mut remembered: usize = rtx_requests.values().map(HashMap::len).sum();
             let mut sent = Vec::with_capacity(asked.len());
             for sequence_number in asked {
                 let elsewhere = awaiting.iter().any(|original| {
                     *original != media_ssrc
-                        && self
-                            .ctx
-                            .rtx_requests
+                        && rtx_requests
                             .get(original)
                             .is_some_and(|requests| requests.contains_key(&sequence_number))
                 });
-                let requests = self.ctx.rtx_requests.entry(media_ssrc).or_default();
+                let requests = rtx_requests.entry(media_ssrc).or_default();
                 let known = requests.contains_key(&sequence_number);
                 if elsewhere || (!known && remembered >= MAX_RTX_REQUESTS) {
                     continue;
@@ -2239,13 +2331,8 @@ impl<'a> InterceptorHandler<'a> {
                 requests.insert(sequence_number, now);
                 sent.push(sequence_number);
             }
-            if self
-                .ctx
-                .rtx_requests
-                .get(&media_ssrc)
-                .is_some_and(HashMap::is_empty)
-            {
-                self.ctx.rtx_requests.remove(&media_ssrc);
+            if rtx_requests.get(&media_ssrc).is_some_and(HashMap::is_empty) {
+                rtx_requests.remove(&media_ssrc);
             }
             let total: usize = nack.nacks.iter().map(|pair| pair.packet_list().len()).sum();
             if sent.len() < total {
@@ -2434,9 +2521,14 @@ impl<'a> InterceptorHandler<'a> {
         // stream however often its SSRC changes.
         let key = (mid.clone(), rid.clone());
         if let Some(previous_ssrc) = previous_ssrc
-            && self.ctx.rid_rebinds.get(&key).is_some_and(|last| {
-                now.saturating_duration_since(*last) < MIN_RID_SSRC_REBIND_INTERVAL
-            })
+            && self
+                .ctx
+                .cold
+                .as_ref()
+                .and_then(|c| c.rid_rebinds.get(&key))
+                .is_some_and(|last| {
+                    now.saturating_duration_since(*last) < MIN_RID_SSRC_REBIND_INTERVAL
+                })
         {
             debug!(
                 "ignoring ssrc {ssrc} for mid={mid} rid={rid}: the layer was bound to ssrc \
@@ -2444,10 +2536,10 @@ impl<'a> InterceptorHandler<'a> {
             );
             return false;
         }
-        self.ctx
-            .rid_rebinds
+        let rid_rebinds = &mut self.ctx.cold_mut().rid_rebinds;
+        rid_rebinds
             .retain(|_, last| now.saturating_duration_since(*last) < MIN_RID_SSRC_REBIND_INTERVAL);
-        self.ctx.rid_rebinds.insert(key, now);
+        rid_rebinds.insert(key, now);
 
         if let Some(previous_ssrc) = previous_ssrc {
             let parameters = receiver.stream_parameters(self.media_engine);
@@ -2721,19 +2813,22 @@ impl<'a> InterceptorHandler<'a> {
         notice: &interceptor::CircuitBreakerNotice,
     ) {
         let changed = if notice.ceased.is_some() {
-            self.ctx.ceased_flows.insert(notice.ssrc)
+            self.ctx.cold_mut().ceased_flows.insert(notice.ssrc)
         } else {
-            self.ctx.ceased_flows.remove(&notice.ssrc)
+            self.ctx
+                .cold
+                .as_mut()
+                .is_some_and(|c| c.ceased_flows.remove(&notice.ssrc))
         };
-        if changed {
-            for (key, total) in self.ctx.transport_targets.clone() {
+        if changed && let Some(cold) = self.ctx.cold.as_ref() {
+            for (key, total) in cold.transport_targets.clone() {
                 let stats = &*self.stats;
                 let shares = crate::peer_connection::priority::allocate_target_bitrate_on(
                     self.rtp_transceivers,
                     total,
                     |mid: &str| stats.section_transport_key(mid) == key,
-                    &self.ctx.ceased_flows,
-                    self.ctx.data_channel_flows.get(&key).copied(),
+                    &cold.ceased_flows,
+                    cold.data_channel_flows.get(&key).copied(),
                 );
                 // The shares only: `total` is the target the streams were last given, zero
                 // while the pacer has the source paused, and not the path's estimate
@@ -2796,6 +2891,18 @@ impl<'a> InterceptorHandler<'a> {
         // (`[[NegotiatedHeaderExtensions]]`, set when an answer is applied) decides whether an
         // element is read. Before the section's first answer it has no such list and the
         // engine's mapping is used.
+        let (audio_level_id, csrc_audio_level_id, abs_capture_time_id, dependency_descriptor_id) =
+            if header.extension {
+                let cache = self.media_hot_cache();
+                (
+                    cache.audio_level_id,
+                    cache.csrc_audio_level_id,
+                    cache.abs_capture_time_id,
+                    cache.dependency_descriptor_video_id,
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
         let negotiated = self.rtp_transceivers[id].negotiated_header_extensions();
         let is_audio = self.rtp_transceivers[id].kind()
             == crate::rtp_transceiver::rtp_sender::RtpCodecKind::Audio;
@@ -2805,43 +2912,33 @@ impl<'a> InterceptorHandler<'a> {
                     .iter()
                     .any(|extension| extension.uri == uri && extension.direction.has_recv())
         };
-        let audio_extension = |uri: &str| {
-            if !is_audio || !header.extension || !signalled(uri) {
-                return None;
-            }
-            let (extension_id, audio, _) = self.media_engine.header_extension_id(uri);
-            (audio && extension_id != 0)
-                .then(|| header.get_extension(extension_id as u8))
-                .flatten()
-        };
         // RFC 6464: one octet, the voice activity flag and the level in -dBov.
-        let audio_level = audio_extension(::sdp::extmap::AUDIO_LEVEL_URI)
-            .and_then(|payload| payload.first().copied());
+        let audio_level =
+            (is_audio && audio_level_id != 0 && signalled(::sdp::extmap::AUDIO_LEVEL_URI))
+                .then(|| header.get_extension_ref(audio_level_id))
+                .flatten()
+                .and_then(|payload| payload.first().copied());
         // RFC 6465: one level per CSRC.
-        let csrc_levels =
-            audio_extension(crate::rtp_transceiver::rtp_receiver::internal::CSRC_AUDIO_LEVEL_URI)
-                .and_then(|payload| {
-                    use shared::marshal::Unmarshal;
-                    rtp::extension::csrc_audio_level_extension::CsrcAudioLevelExtension::unmarshal(
-                        &mut payload.as_ref(),
-                    )
-                    .ok()
-                });
+        let csrc_levels = (is_audio
+            && csrc_audio_level_id != 0
+            && signalled(crate::rtp_transceiver::rtp_receiver::internal::CSRC_AUDIO_LEVEL_URI))
+        .then(|| header.get_extension_ref(csrc_audio_level_id))
+        .flatten()
+        .and_then(|mut payload| {
+            use shared::marshal::Unmarshal;
+            rtp::extension::csrc_audio_level_extension::CsrcAudioLevelExtension::unmarshal(
+                &mut payload,
+            )
+            .ok()
+        });
         // webrtc-extensions 8: the absolute capture time, audio or video.
-        let capture = (header.extension && signalled(rtp::extension::ABS_CAPTURE_TIME_URI))
-            .then(|| {
-                let (extension_id, audio, video) = self
-                    .media_engine
-                    .header_extension_id(rtp::extension::ABS_CAPTURE_TIME_URI);
-                ((audio || video) && extension_id != 0)
-                    .then(|| header.get_extension(extension_id as u8))
-                    .flatten()
-            })
+        let capture = (abs_capture_time_id != 0 && signalled(rtp::extension::ABS_CAPTURE_TIME_URI))
+            .then(|| header.get_extension_ref(abs_capture_time_id))
             .flatten()
-            .and_then(|payload| {
+            .and_then(|mut payload| {
                 use shared::marshal::Unmarshal;
                 rtp::extension::abs_capture_time_extension::AbsCaptureTimeExtension::unmarshal(
-                    &mut payload.as_ref(),
+                    &mut payload,
                 )
                 .ok()
             })
@@ -2852,16 +2949,9 @@ impl<'a> InterceptorHandler<'a> {
         // The AV1 RTP specification's Dependency Descriptor (appendix A), on video: what
         // places the frame in the stream's frame numbering (webrtc-encoded-transform 4.2).
         let dependency_descriptor = (!is_audio
-            && header.extension
+            && dependency_descriptor_id != 0
             && signalled(rtp::codec::dependency_descriptor::DEPENDENCY_DESCRIPTOR_URI))
-        .then(|| {
-            let (extension_id, _, video) = self
-                .media_engine
-                .header_extension_id(rtp::codec::dependency_descriptor::DEPENDENCY_DESCRIPTOR_URI);
-            (video && extension_id != 0)
-                .then(|| header.get_extension(extension_id as u8))
-                .flatten()
-        })
+        .then(|| header.get_extension(dependency_descriptor_id))
         .flatten();
         // The format's clock rate is only needed when interpolating or updating abs-capture-time.
         let clock_rate = if capture.is_some()
@@ -3005,7 +3095,7 @@ impl<'a> InterceptorHandler<'a> {
         fec: crate::peer_connection::fec_session::FecSessionTransport,
         packet: Packet,
     ) -> Result<()> {
-        let Some(map) = self.ctx.fec_session_map else {
+        let Some(map) = self.ctx.cold.as_ref().and_then(|c| c.fec_session_map) else {
             return Ok(());
         };
         let mut message: AttributedPacket = match packet {
@@ -3035,13 +3125,11 @@ impl<'a> InterceptorHandler<'a> {
                 );
                 map.map_rtp(&mut rtp_packet);
                 let chain_ssrc = rtp_packet.header.ssrc;
-                if !self
-                    .ctx
-                    .fec_session_remote_streams
+                let remote_streams = &mut self.ctx.cold_mut().fec_session_remote_streams;
+                if !remote_streams
                     .iter()
                     .any(|(_, info)| info.ssrc == chain_ssrc)
-                    && self.ctx.fec_session_remote_streams.len()
-                        < Self::MAX_FEC_SESSION_REMOTE_STREAMS
+                    && remote_streams.len() < Self::MAX_FEC_SESSION_REMOTE_STREAMS
                 {
                     // Arrivals recorded and reported on the session's own transport, for
                     // the remote's congestion controller of that path.
@@ -3056,7 +3144,7 @@ impl<'a> InterceptorHandler<'a> {
                         ..Default::default()
                     };
                     self.interceptor.bind_remote_stream(&info);
-                    self.ctx.fec_session_remote_streams.push((session, info));
+                    remote_streams.push((session, info));
                 }
                 let mut message: AttributedPacket = Packet::Rtp(rtp_packet).into();
                 message.add(Attribute::Custom(std::sync::Arc::new(
@@ -3107,9 +3195,9 @@ impl<'a> InterceptorHandler<'a> {
         }
 
         let mid = if mid_extension_id != 0
-            && let Some(payload) = rtp_header.get_extension(mid_extension_id as u8)
+            && let Some(payload) = rtp_header.get_extension_ref(mid_extension_id as u8)
         {
-            String::from_utf8(payload.to_vec()).unwrap_or_default()
+            std::str::from_utf8(payload).unwrap_or_default().to_owned()
         } else {
             String::new()
         };
@@ -3120,7 +3208,7 @@ impl<'a> InterceptorHandler<'a> {
         // (`process_sdes_mids`).
         use shared::marshal::Unmarshal;
         let rid = if rid_extension_id != 0
-            && let Some(mut payload) = rtp_header.get_extension(rid_extension_id as u8)
+            && let Some(mut payload) = rtp_header.get_extension_ref(rid_extension_id as u8)
         {
             rtp::extension::sdes_extension::RtpStreamId::unmarshal(&mut payload)
                 .map(|rid| rid.as_str().to_owned())
@@ -3130,7 +3218,7 @@ impl<'a> InterceptorHandler<'a> {
         };
 
         let rrid = if rrid_extension_id != 0
-            && let Some(mut payload) = rtp_header.get_extension(rrid_extension_id as u8)
+            && let Some(mut payload) = rtp_header.get_extension_ref(rrid_extension_id as u8)
         {
             rtp::extension::sdes_extension::RepairedRtpStreamId::unmarshal(&mut payload)
                 .map(|rrid| rrid.as_str().to_owned())
@@ -3176,7 +3264,11 @@ impl<'a>
                 }
                 let packet = Packet::Rtcp(rtcp_packets);
                 if let Some(session) = self.rtp_session
-                    && let Some(fec) = self.ctx.fec_session_transports.get(&session).copied()
+                    && let Some(fec) = self
+                        .ctx
+                        .cold
+                        .as_ref()
+                        .and_then(|c| c.fec_session_transports.get(&session).copied())
                 {
                     return self.read_of_fec_session(msg.now, msg.transport, session, fec, packet);
                 }
@@ -3204,7 +3296,11 @@ impl<'a>
             // session's: FEC under the SSRC of the media stream it protects, and the RTCP of
             // an RTP session of its own. None of it is media of a receiver.
             if let Some(session) = self.rtp_session
-                && let Some(fec) = self.ctx.fec_session_transports.get(&session).copied()
+                && let Some(fec) = self
+                    .ctx
+                    .cold
+                    .as_ref()
+                    .and_then(|c| c.fec_session_transports.get(&session).copied())
             {
                 return self.read_of_fec_session(msg.now, msg.transport, session, fec, packet);
             }
@@ -3257,13 +3353,13 @@ impl<'a>
 
                     // A packet that was asked for is no longer outstanding (RFC 4588 section
                     // 5.3), whether it came again or late.
-                    if !self.ctx.rtx_requests.is_empty()
-                        && let Some(requests) =
-                            self.ctx.rtx_requests.get_mut(&rtp_packet.header.ssrc)
+                    if let Some(cold) = self.ctx.cold.as_mut()
+                        && !cold.rtx_requests.is_empty()
+                        && let Some(requests) = cold.rtx_requests.get_mut(&rtp_packet.header.ssrc)
                     {
                         requests.remove(&rtp_packet.header.sequence_number);
                         if requests.is_empty() {
-                            self.ctx.rtx_requests.remove(&rtp_packet.header.ssrc);
+                            cold.rtx_requests.remove(&rtp_packet.header.ssrc);
                         }
                     }
 
@@ -3282,7 +3378,7 @@ impl<'a>
                         if rtp_packet.header.extension {
                             let cd_id = self.media_hot_cache().corruption_detection_video_id;
                             if cd_id != 0
-                                && rtp_packet.header.get_extension(cd_id).is_some()
+                                && rtp_packet.header.get_extension_ref(cd_id).is_some()
                                 && let Some(stream) = self
                                     .stats
                                     .inbound_rtp_streams
@@ -3311,7 +3407,7 @@ impl<'a>
                         };
                         let has_cd = rtp_packet.header.extension
                             && cd_id != 0
-                            && rtp_packet.header.get_extension(cd_id).is_some();
+                            && rtp_packet.header.get_extension_ref(cd_id).is_some();
                         let ecn_enabled = self.stats.ecn;
                         if let Some(stream) = self.stats.inbound_rtp_streams.get_mut(&ssrc) {
                             stream.on_rtp_received(overhead_bytes, payload_bytes, msg.now);
@@ -3392,9 +3488,13 @@ impl<'a>
                             // sum over the transports.
                             let key = interceptor::RtpSession::of(&packet.message)
                                 .unwrap_or_else(|| self.stats.active_transport());
-                            self.ctx.transport_targets.insert(key, *bits_per_second);
-                            self.ctx.target_bitrate =
-                                Some(self.ctx.transport_targets.values().sum());
+                            let total_target = {
+                                let cold = self.ctx.cold_mut();
+                                cold.transport_targets.insert(key, *bits_per_second);
+                                cold.transport_targets.values().sum()
+                            };
+                            self.ctx.target_bitrate = Some(total_target);
+                            let cold = self.ctx.cold.as_ref().expect("just inserted");
                             let stats = &*self.stats;
                             let on_transport = |mid: &str| stats.section_transport_key(mid) == key;
                             let shares =
@@ -3402,8 +3502,8 @@ impl<'a>
                                     self.rtp_transceivers,
                                     *bits_per_second,
                                     on_transport,
-                                    &self.ctx.ceased_flows,
-                                    self.ctx.data_channel_flows.get(&key).copied(),
+                                    &cold.ceased_flows,
+                                    cold.data_channel_flows.get(&key).copied(),
                                 );
                             self.stats.on_target_bitrate(key, *bits_per_second, &shares);
                             // A pause of the source (the pacer's queue is long) is a target
@@ -3459,10 +3559,10 @@ impl<'a>
                 // Neither is a receiver's media or feedback for the application. (The
                 // endpoint would find no receiver for such a packet today; this keeps it so
                 // whatever the endpoint does with an SSRC it does not know.)
-                if !self.ctx.fec_session_transports.is_empty()
-                    && interceptor::RtpSession::of(&packet.message).is_some_and(|session| {
-                        self.ctx.fec_session_transports.contains_key(&session)
-                    })
+                if let Some(cold) = self.ctx.cold.as_ref()
+                    && !cold.fec_session_transports.is_empty()
+                    && interceptor::RtpSession::of(&packet.message)
+                        .is_some_and(|session| cold.fec_session_transports.contains_key(&session))
                 {
                     continue;
                 }
@@ -4845,7 +4945,7 @@ mod stream_binding_tests {
         assert!(stats.inbound_rtp_streams.contains_key(&20_000));
         assert_eq!(ctx.event_outs.len(), 2);
         assert!(ctx.ssrc_owners.len() <= 1);
-        assert!(ctx.rid_rebinds.len() <= 1);
+        assert!(ctx.cold.as_ref().map_or(0, |c| c.rid_rebinds.len()) <= 1);
     }
     /// RFC 8852 section 3: RtpStreamId values are 1 to 255 ASCII letters and digits only. A
     /// RID element that is anything else names no layer, even one whose rid has the same

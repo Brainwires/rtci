@@ -163,7 +163,7 @@ pub(crate) struct SctpTransport {
     pub(crate) dtls_transport_id: RTCTransportId,
 
     pub(crate) sctp_endpoint: Option<::sctp::Endpoint>,
-    pub(crate) sctp_transport_config: Option<::sctp::TransportConfig>,
+    pub(crate) sctp_transport_config: Option<Arc<::sctp::TransportConfig>>,
     /// Boxed: a B-tree node holds room for eleven values, and an association is about 4 KB, so
     /// the map of the one association a connection has took about 48 KB.
     pub(crate) sctp_associations: BTreeMap<AssociationHandle, Box<Association>>,
@@ -934,9 +934,10 @@ impl SctpTransport {
             .unwrap_or(DEFAULT_INBOUND_REASSEMBLY_LIMIT)
             .max(can_send_size as usize);
 
+        let sctp_transport_config = Arc::new(sctp_transport_config);
         // One association per DTLS transport: once this side has initiated its own, or has
         // taken the peer's INIT, the endpoint starts no other.
-        let mut server_config = ::sctp::ServerConfig::new(sctp_transport_config.clone());
+        let mut server_config = ::sctp::ServerConfig::from_arc(Arc::clone(&sctp_transport_config));
         server_config.concurrent_associations(MAX_SCTP_ASSOCIATIONS_PER_DTLS_TRANSPORT);
         // RFC 9260 sections 5.1 and 5.1.3: the State Cookie carries a MAC, and the endpoint
         // keeps nothing for an INIT it has answered. The association then appears with the

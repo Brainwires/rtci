@@ -542,7 +542,7 @@ fn usual_server_extensions() -> Vec<u8> {
 fn server_refuses_a_client_finished_with_wrong_verify_data() {
     let mut client = client(builder());
     // `Flight5::generate` reuses a cached value, so this is what the client's Finished carries.
-    client.state.local_verify_data = vec![0; 12];
+    client.state.v12_hs_mut().local_verify_data = vec![0; 12];
     let exchange = Exchange::run(client, server(builder()));
 
     assert_eq!(exchange.server_err, Some(Error::ErrVerifyDataMismatch));
@@ -559,7 +559,7 @@ fn server_refuses_a_client_finished_with_wrong_verify_data() {
 #[test]
 fn client_refuses_a_server_finished_with_wrong_verify_data() {
     let mut server = server(builder());
-    server.state.local_verify_data = vec![0; 12];
+    server.state.v12_hs_mut().local_verify_data = vec![0; 12];
     let exchange = Exchange::run(client(builder()), server);
 
     assert_eq!(exchange.client_err, Some(Error::ErrVerifyDataMismatch));
@@ -635,13 +635,13 @@ fn a_repeated_client_finished_is_verified_again() {
 
     assert!(
         Flight6 {}
-            .parse(&mut inner.state, &inner.cache, &cfg)
+            .parse(&mut inner.state, &inner.v12.as_deref().unwrap().cache, &cfg)
             .is_ok()
     );
 
     // Under another master secret the cached Finished is not this handshake's.
     inner.state.master_secret.as_mut()[0] ^= 1;
-    match (Flight6 {}).parse(&mut inner.state, &inner.cache, &cfg) {
+    match (Flight6 {}).parse(&mut inner.state, &inner.v12.as_deref().unwrap().cache, &cfg) {
         Err((Some(alert), Some(Error::ErrVerifyDataMismatch))) => {
             assert_eq!(alert.alert_level, AlertLevel::Fatal);
             assert_eq!(alert.alert_description, AlertDescription::DecryptError);

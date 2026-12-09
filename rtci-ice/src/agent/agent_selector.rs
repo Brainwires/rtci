@@ -28,7 +28,6 @@ use stun::attributes::*;
 use stun::fingerprint::*;
 use stun::integrity::*;
 use stun::message::*;
-use stun::textattrs::*;
 use stun::xoraddr::XorMappedAddress;
 
 use crate::attributes::{control::*, nomination::nomination_of, priority::*, use_candidate::*};
@@ -119,7 +118,7 @@ impl Agent {
     /// more candidates.
     pub fn checklist_state(&self) -> ChecklistState {
         if self.connection_state == ConnectionState::Failed
-            || self.failure_held == Some(HeldFailure::NominationFailed)
+            || self.failure_held() == Some(HeldFailure::NominationFailed)
         {
             ChecklistState::Failed
         } else if self.selected_pair.is_some() {
@@ -275,7 +274,7 @@ impl Agent {
         // W3C webrtc-pc 5.6.4: a transport that is "disconnected" with its checks failed
         // while candidates may still come checks again when one comes ("disconnected", new
         // local candidates: "checking").
-        if self.failure_held.is_some() {
+        if self.failure_held().is_some() {
             self.update_connection_state(Some(self.clock), ConnectionState::Checking);
             self.request_connectivity_check();
         }
@@ -706,41 +705,41 @@ impl Agent {
         let is_tcp = local.network_type().is_tcp();
 
         // Section 7.2.2: USERNAME is the peer's fragment, a colon, ours; the key is the peer's
-        // password.
-        let username = remote_credentials.ufrag.clone()
-            + ":"
-            + self.ufrag_pwd.local_credentials.ufrag.as_str();
+        // password. Build directly onto `msg` without allocating `Vec<Box<dyn Setter>>`.
         let mut msg = Message::new();
-        let built = {
-            let mut setters: Vec<Box<dyn Setter + '_>> = vec![
-                Box::new(BINDING_REQUEST),
-                Box::new(TransactionId::new()),
-                Box::new(Username::new(ATTR_USERNAME, username)),
-            ];
+        let built = (|| -> shared::error::Result<()> {
+            msg.reset();
+            msg.write_header();
+            super::apply_setter(&mut msg, &BINDING_REQUEST)?;
+            super::apply_setter(&mut msg, &TransactionId::new())?;
+            super::add_username_parts(
+                &mut msg,
+                &remote_credentials.ufrag,
+                &self.ufrag_pwd.local_credentials.ufrag,
+            )?;
             if use_candidate {
-                setters.push(Box::<UseCandidateAttr>::default());
+                super::apply_setter(&mut msg, &UseCandidateAttr)?;
             }
             // Section 7.1.3.
             if self.is_controlling {
-                setters.push(Box::new(AttrControlling(self.tie_breaker)));
+                super::apply_setter(&mut msg, &AttrControlling(self.tie_breaker))?;
             } else {
-                setters.push(Box::new(AttrControlled(self.tie_breaker)));
+                super::apply_setter(&mut msg, &AttrControlled(self.tie_breaker))?;
             }
-            setters.push(Box::new(PriorityAttr(priority)));
+            super::apply_setter(&mut msg, &PriorityAttr(priority))?;
             // RFC 8489 Section 6.1: a request SHOULD carry SOFTWARE.
-            if let Some(software) = &self.software {
-                setters.push(Box::new(Software::new(ATTR_SOFTWARE, software.clone())));
+            if let Some(software) = self.software() {
+                super::add_software(&mut msg, software)?;
             }
-            setters.push(Box::new(
-                MessageIntegrity::new_short_term_integrity_with_provider(
-                    remote_credentials.pwd.clone(),
-                    self.crypto_provider.crypto(),
-                ),
-            ));
+            let integrity = MessageIntegrity::new_short_term_integrity_with_provider(
+                remote_credentials.pwd.clone(),
+                self.crypto_provider.crypto(),
+            );
+            super::apply_setter(&mut msg, &integrity)?;
             // Section 7.2.4.
-            setters.push(Box::new(FINGERPRINT));
-            msg.build(&setters)
-        };
+            super::apply_setter(&mut msg, &FINGERPRINT)?;
+            Ok(())
+        })();
         if let Err(err) = built {
             // (A USERNAME of 509 bytes or more, say: the check can never be sent.)
             error!("{}", err);
@@ -791,7 +790,11 @@ impl Agent {
             local_index: pair.local_index,
             remote_index: pair.remote_index,
             sent_as_controlling: self.is_controlling,
-            raw: BytesMut::from(&msg.raw[..]),
+            raw: if retransmit {
+                BytesMut::from(&msg.raw[..])
+            } else {
+                BytesMut::new()
+            },
             rto,
             interval: rto,
             transmissions: 1,
@@ -1075,7 +1078,9 @@ impl Agent {
             self.candidate_pairs[pair_index]
         );
         self.fail_pair(pair_index);
-        self.nomination_started = None;
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.nomination_started = None;
+        }
         // The checklist is Failed; the transport is "failed" only once no candidate is to
         // come (W3C webrtc-pc 5.6.4), "disconnected" until then.
         self.fail_or_hold(now, HeldFailure::NominationFailed);
@@ -1201,7 +1206,7 @@ impl Agent {
         // (`update_preselection`), whose consent is judged the same way.
         if self
             .selected_pair
-            .or(self.preselected_pair)
+            .or(self.preselected_pair())
             .is_some_and(|in_use| self.same_five_tuple(in_use, checked))
         {
             self.consent_unanswered_since = None;
@@ -1953,10 +1958,13 @@ impl Agent {
 
         let p = &self.candidate_pairs[index];
         // RFC 8839 Section 4.4.2.2: the local candidate an updated exchange named wins.
-        let pinned = self.pinned_local_addr.is_some_and(|pinned| {
-            let candidate = &self.local_candidates[p.local_index];
-            candidate.addr() == pinned || candidate.base_addr() == pinned
-        });
+        let pinned = self
+            .cold()
+            .and_then(|c| c.pinned_local_addr)
+            .is_some_and(|pinned| {
+                let candidate = &self.local_candidates[p.local_index];
+                candidate.addr() == pinned || candidate.base_addr() == pinned
+            });
         let local = self.local_candidates[p.local_index].base_addr().ip();
         let remote = self.remote_candidates[p.remote_index].addr().ip();
         let matching_scope = ip_scope(local) == ip_scope(remote);
@@ -1993,7 +2001,7 @@ impl Agent {
         }
         // Checks that have failed (`Agent::fail_or_hold`, the agent `Disconnected` until no
         // candidate is to come) nominate nothing more until a new pair comes.
-        if self.failure_held.is_some() {
+        if self.failure_held().is_some() {
             return;
         }
         // The best valid pair with consent, while there is one (`best_pair_to_nominate`).
@@ -2031,11 +2039,12 @@ impl Agent {
         }
         if self.candidate_pair_proposals {
             // webrtc-extensions 7: propose the pair, once; the application decides.
-            if self.nomination_proposal.is_some() || self.declined_nominations.contains(&pair_index)
-            {
+            if self.cold().is_some_and(|c| {
+                c.nomination_proposal.is_some() || c.declined_nominations.contains(&pair_index)
+            }) {
                 return;
             }
-            self.nomination_proposal = Some(pair_index);
+            self.cold_mut().nomination_proposal = Some(pair_index);
             self.event_outs.push_back(crate::agent::TaggedEvent {
                 now,
                 event: crate::agent::Event::CandidatePairNominationProposed(
@@ -2051,7 +2060,7 @@ impl Agent {
         );
         self.candidate_pairs[pair_index].nominate = true;
         self.nominated_pair = Some(pair_index);
-        self.nomination_started = Some(now);
+        self.cold_mut().nomination_started = Some(now);
         self.enqueue_triggered(pair_index);
     }
 
@@ -2066,7 +2075,8 @@ impl Agent {
             .get(p.remote_index)
             .and_then(|r| r.last_authenticated);
         let started = self
-            .nomination_started
+            .cold()
+            .and_then(|c| c.nomination_started)
             .filter(|_| self.nominated_pair == Some(pair_index));
         heard
             .into_iter()
@@ -2102,7 +2112,9 @@ impl Agent {
         self.pending_binding_requests
             .retain(|r| !(r.local_index == p.local_index && r.remote_index == p.remote_index));
         self.fail_pair(nominated);
-        self.nomination_started = None;
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.nomination_started = None;
+        }
         self.maybe_nominate(now);
     }
 
@@ -2220,8 +2232,8 @@ impl Agent {
             || self.pac_running(now)
             || !self.no_more_remote_candidates()
             || !self.local_gathering_complete
-            || !self.mdns_queries.is_empty()
-            || !self.early_requests.is_empty()
+            || self.has_pending_mdns_queries()
+            || self.has_early_requests()
             || !self.triggered_queue.is_empty()
             || self.pair_may_come_from_a_peer_check()
         {
@@ -2278,11 +2290,18 @@ impl Agent {
             return;
         }
         let mut msg = Message::new();
-        if let Err(err) = msg.build(&[
-            Box::new(MessageType::new(METHOD_BINDING, CLASS_INDICATION)),
-            Box::new(TransactionId::new()),
-            Box::new(FINGERPRINT),
-        ]) {
+        let built = (|| -> shared::error::Result<()> {
+            msg.reset();
+            msg.write_header();
+            super::apply_setter(
+                &mut msg,
+                &MessageType::new(METHOD_BINDING, CLASS_INDICATION),
+            )?;
+            super::apply_setter(&mut msg, &TransactionId::new())?;
+            super::apply_setter(&mut msg, &FINGERPRINT)?;
+            Ok(())
+        })();
+        if let Err(err) = built {
             error!("{}", err);
             return;
         }

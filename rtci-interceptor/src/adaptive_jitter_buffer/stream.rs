@@ -229,8 +229,8 @@ impl JitterBufferStream {
         // not permanently clamped.
         let release = if let (Packet::Rtp(rtp), Some(ext_id)) =
             (&pkt.message.packet, self.playout_delay_ext_id)
-            && let Some(ext_bytes) = rtp.header.get_extension(ext_id)
-            && let Some((sender_min, sender_max)) = Self::parse_playout_delay(ext_bytes.as_ref())
+            && let Some(ext_bytes) = rtp.header.get_extension_ref(ext_id)
+            && let Some((sender_min, sender_max)) = Self::parse_playout_delay(ext_bytes)
         {
             // Sender's min raises our floor; sender's max lowers our ceiling.
             let effective_min = self.min_delay.max(sender_min);

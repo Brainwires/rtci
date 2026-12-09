@@ -500,7 +500,10 @@ fn a_remote_cname_is_recorded() {
     }
     assert_eq!(
         Some("the-peer"),
-        ctx.remote_cnames.get(&SSRC).map(String::as_str)
+        ctx.cold
+            .as_ref()
+            .and_then(|c| c.remote_cnames.get(&SSRC))
+            .map(String::as_str)
     );
 }
 

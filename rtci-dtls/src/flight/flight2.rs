@@ -89,7 +89,10 @@ impl Flight for Flight2 {
             // (statelessly, see `cookie.rs`) holds no cookie of its own to compare.
             if !state.cookie_verified_by_endpoint
                 && (client_hello.cookie.is_empty()
-                    || !crypto::constant_time_eq(&state.cookie, &client_hello.cookie))
+                    || !crypto::constant_time_eq(
+                        state.v12_hs().map_or(&[][..], |hs| hs.cookie.as_slice()),
+                        &client_hello.cookie,
+                    ))
             {
                 return Err((None, None));
             }
@@ -132,7 +135,7 @@ impl Flight for Flight2 {
                         // RFC 6347 4.2.1: the ServerHello's version (the MUST), unless the
                         // configuration asks for DTLS 1.0 (the SHOULD).
                         version: cfg.hello_verify_request_version,
-                        cookie: state.cookie.clone(),
+                        cookie: state.v12_hs().map_or_else(Vec::new, |hs| hs.cookie.clone()),
                     },
                 ))),
             ),
@@ -244,7 +247,7 @@ mod tests {
         assert!(state.cipher_suite.is_none());
 
         // The genuine client's ClientHello, answering our HelloVerifyRequest.
-        let cookie = state.cookie.clone();
+        let cookie = state.v12_hs().map_or_else(Vec::new, |hs| hs.cookie.clone());
         push_client_hello(
             &mut cache,
             1,
@@ -266,7 +269,10 @@ mod tests {
         );
         assert_eq!(state.named_curve, NamedCurve::X25519);
         assert_eq!(
-            state.local_keypair.as_ref().map(|keypair| keypair.curve),
+            state
+                .v12_hs()
+                .and_then(|hs| hs.local_keypair.as_ref())
+                .map(|keypair| keypair.curve),
             Some(NamedCurve::X25519)
         );
         assert_eq!(state.remote_random.random_bytes, [2u8; 28]);
@@ -294,7 +300,7 @@ mod tests {
             (fixed_1_0, PROTOCOL_VERSION1_0),
         ] {
             let mut state = State::new(provider.clone(), false);
-            state.cookie = vec![7; 20];
+            state.v12_hs_mut().cookie = vec![7; 20];
             let packets = Flight2 {}
                 .generate(&mut state, &HandshakeCache::new(), &cfg)
                 .unwrap();

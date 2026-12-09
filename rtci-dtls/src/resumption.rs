@@ -106,18 +106,20 @@ fn resumes(cfg: &HandshakeConfig) -> bool {
 /// that the server's echo of it says the ticket was accepted.
 pub(crate) fn client_offer(state: &mut State, cfg: &HandshakeConfig) -> Result<(), Error> {
     state.dtls12_offer = None;
-    state.session_id = vec![];
-    state.session_ticket_offer = None;
+    if let Some(hs) = &mut state.v12_hs {
+        hs.session_id = vec![];
+        hs.session_ticket_offer = None;
+        hs.received_ticket = None;
+    }
     state.resuming = None;
     state.new_session_ticket = false;
-    state.received_ticket = None;
     let Some(store) = &cfg.session_store else {
         return Ok(());
     };
     if !resumes(cfg) {
         return Ok(());
     }
-    state.session_ticket_offer = Some(vec![]);
+    state.v12_hs_mut().session_ticket_offer = Some(vec![]);
     let Some(now) = state.clock else {
         return Ok(());
     };
@@ -134,12 +136,17 @@ pub(crate) fn client_offer(state: &mut State, cfg: &HandshakeConfig) -> Result<(
             continue;
         }
         if let Some(ticket) = &session.ticket {
-            state.session_ticket_offer = Some(ticket.clone());
-            state.session_id = random_session_id(cfg)?;
+            let session_id = random_session_id(cfg)?;
+            let hs = state.v12_hs_mut();
+            hs.session_ticket_offer = Some(ticket.clone());
+            hs.session_id = session_id;
         } else {
-            state.session_id.clone_from(&session.session_id);
+            state
+                .v12_hs_mut()
+                .session_id
+                .clone_from(&session.session_id);
         }
-        state.dtls12_offer = Some(session);
+        state.dtls12_offer = Some(Box::new(session));
         break;
     }
     Ok(())
@@ -169,10 +176,12 @@ pub(crate) fn server_resume(
     cfg: &HandshakeConfig,
 ) -> Result<bool, FlightError> {
     state.resuming = None;
-    state.session_id = vec![];
+    if let Some(hs) = &mut state.v12_hs {
+        hs.session_id = vec![];
+        hs.issued_ticket = None;
+        hs.presented_ticket = None;
+    }
     state.new_session_ticket = false;
-    state.issued_ticket = None;
-    state.presented_ticket = None;
     if !resumes(cfg)
         || state
             .cipher_suite
@@ -245,7 +254,9 @@ pub(crate) fn server_resume(
                 };
                 if spendable {
                     resume(state, client_hello, cfg, session)?;
-                    state.presented_ticket = ticket_id;
+                    if ticket_id.is_some() || state.v12_hs.is_some() {
+                        state.v12_hs_mut().presented_ticket = ticket_id;
+                    }
                     // The client gets a new ticket.
                     state.new_session_ticket = issuer.is_some() && client_ticket.is_some();
                     return Ok(true);
@@ -263,7 +274,7 @@ pub(crate) fn server_resume(
         let ticket_instead =
             state.new_session_ticket && client_ticket.is_some_and(<[u8]>::is_empty);
         if cfg.session_cache.is_some() && !ticket_instead {
-            state.session_id = random_session_id(cfg)
+            state.v12_hs_mut().session_id = random_session_id(cfg)
                 .map_err(|err| fatal(AlertDescription::InternalError, err))?;
         }
     }
@@ -283,7 +294,7 @@ fn acceptable(
     let suite_ok = client_hello.cipher_suites.contains(&suite)
         && cfg.local_cipher_suites.contains(&suite)
         && cipher_suite_for_id(suite).is_ok_and(|cipher_suite| !cipher_suite.is_psk());
-    let name_ok = session.server_name == state.server_name;
+    let name_ok = session.server_name == state.v12_hs().map_or("", |hs| hs.server_name.as_str());
     // A configured peer-certificate check is run again on the session's certificates
     // (`resume`). A server that asks its clients for a certificate resumes no session
     // without one: the handshake is a full one, in which it asks again and the check runs on
@@ -334,10 +345,13 @@ fn resume(
         .peer_certificates
         .clone_from(&session.peer_certificates);
     state.peer_certificates_verified = session.peer_certificates_verified;
-    state.session_id.clone_from(&client_hello.session_id);
+    state
+        .v12_hs_mut()
+        .session_id
+        .clone_from(&client_hello.session_id);
     state.resumed = true;
     init_keys(state, cfg)?;
-    state.resuming = Some(session);
+    state.resuming = Some(Box::new(session));
     Ok(())
 }
 
@@ -389,7 +403,7 @@ pub(crate) fn init_keys(state: &mut State, cfg: &HandshakeConfig) -> Result<(), 
 /// chain unless that is switched off, and the configured peer-certificate check); then the
 /// keys are made from the session's master secret.
 pub(crate) fn client_resume(state: &mut State, cfg: &HandshakeConfig) -> Result<(), FlightError> {
-    let Some(session) = state.dtls12_offer.clone() else {
+    let Some(session) = state.dtls12_offer.as_deref().cloned() else {
         return Err(fatal(
             AlertDescription::InternalError,
             Error::Other("no session was offered".to_owned()),
@@ -452,7 +466,7 @@ pub(crate) fn client_resume(state: &mut State, cfg: &HandshakeConfig) -> Result<
             .peer_certificates
             .clone_from(&session.peer_certificates);
         state.resumed = true;
-        state.resuming = Some(session);
+        state.resuming = Some(Box::new(session));
     }
     init_keys(state, cfg)
 }
@@ -481,7 +495,7 @@ pub(crate) fn new_session_ticket(
     state: &mut State,
     cfg: &HandshakeConfig,
 ) -> Result<HandshakeMessageNewSessionTicket, FlightError> {
-    if let Some(ticket) = &state.pending_ticket {
+    if let Some(ticket) = state.pending_ticket.as_deref() {
         return Ok(ticket.clone());
     }
     // A ServerHello that announced a ticket is followed by one; an empty ticket says there
@@ -507,12 +521,12 @@ pub(crate) fn new_session_ticket(
     let expires_ms = issuer
         .ms(now)
         .saturating_add(issuer.lifetime.as_millis() as u64);
-    state.issued_ticket = Some((id, expires_ms));
+    state.v12_hs_mut().issued_ticket = Some((id, expires_ms));
     let message = HandshakeMessageNewSessionTicket {
         ticket_lifetime_hint: issuer.lifetime.as_secs() as u32,
         ticket,
     };
-    state.pending_ticket = Some(message.clone());
+    state.pending_ticket = Some(Box::new(message.clone()));
     Ok(message)
 }
 
@@ -523,7 +537,9 @@ pub(crate) fn session_of(
     now: std::time::Instant,
 ) -> Dtls12Session {
     Dtls12Session {
-        session_id: state.session_id.clone(),
+        session_id: state
+            .v12_hs()
+            .map_or_else(Vec::new, |hs| hs.session_id.clone()),
         ticket: None,
         master_secret: state.master_secret.clone(),
         cipher_suite: state
@@ -536,7 +552,9 @@ pub(crate) fn session_of(
         server_name: if state.is_client {
             cfg.server_name.clone()
         } else {
-            state.server_name.clone()
+            state
+                .v12_hs()
+                .map_or_else(String::new, |hs| hs.server_name.clone())
         },
         created: now,
         lifetime: cfg.session_lifetime,
@@ -590,7 +608,7 @@ pub(crate) fn on_completed(state: &mut State, cfg: &HandshakeConfig) {
     }
     if !state.is_client {
         if !state.resumed
-            && !state.session_id.is_empty()
+            && state.v12_hs().is_some_and(|hs| !hs.session_id.is_empty())
             && let Some(cache) = &cfg.session_cache
         {
             cache.put(session_of(state, cfg, now));
@@ -600,7 +618,12 @@ pub(crate) fn on_completed(state: &mut State, cfg: &HandshakeConfig) {
     let Some(store) = &cfg.session_store else {
         return;
     };
-    let session = match (state.received_ticket.take(), state.resuming.take()) {
+    let received_ticket = state
+        .v12_hs
+        .as_deref_mut()
+        .and_then(|hs| hs.received_ticket.take());
+    let has_session_id = state.v12_hs().is_some_and(|hs| !hs.session_id.is_empty());
+    let session = match (received_ticket, state.resuming.take().map(|b| *b)) {
         // A new ticket, for a new session or the one resumed. RFC 5077 section 3.4: with a
         // ticket the ServerHello's session id is discarded (the session is kept under a name of
         // this client's own). Section 3.3: kept no longer than the server's lifetime hint (0:
@@ -621,7 +644,7 @@ pub(crate) fn on_completed(state: &mut State, cfg: &HandshakeConfig) {
         // A session resumed by its id stays resumable.
         (None, Some(resumed)) if resumed.ticket.is_none() => resumed,
         (None, Some(_)) => return,
-        (None, None) if !state.session_id.is_empty() => session_of(state, cfg, now),
+        (None, None) if has_session_id => session_of(state, cfg, now),
         (None, None) => return,
     };
     // Kept under a name this association can forget it by, also when the server gave no id.
@@ -632,7 +655,7 @@ pub(crate) fn on_completed(state: &mut State, cfg: &HandshakeConfig) {
             Err(_) => return,
         }
     }
-    state.stored_session_id = Some(session.session_id.clone());
+    state.v12_hs_mut().stored_session_id = Some(session.session_id.clone());
     store.put_dtls12(&cfg.server_name, session);
 }
 
@@ -642,25 +665,32 @@ pub(crate) fn on_completed(state: &mut State, cfg: &HandshakeConfig) {
 /// a client forgets the one it stored.
 pub(crate) fn on_failed(state: &mut State, cfg: &HandshakeConfig) {
     if state.is_client {
-        if let (Some(store), Some(id)) = (&cfg.session_store, state.stored_session_id.take()) {
+        let stored_id = state
+            .v12_hs
+            .as_deref_mut()
+            .and_then(|hs| hs.stored_session_id.take());
+        if let (Some(store), Some(id)) = (&cfg.session_store, stored_id) {
             store.forget_dtls12(&cfg.server_name, &id);
         }
         state.dtls12_offer = None;
         return;
     }
-    if !state.session_id.is_empty()
+    if let Some(hs) = state.v12_hs()
+        && !hs.session_id.is_empty()
         && let Some(cache) = &cfg.session_cache
     {
-        cache.remove(&state.session_id);
+        cache.remove(&hs.session_id);
     }
     if let Some(now) = state.clock {
         spend_presented_ticket(state, cfg, now);
     }
-    if let (Some((id, expires_ms)), Some(issuer), Some(now)) = (
-        state.issued_ticket.take(),
-        cfg.ticket_issuer.as_ref(),
-        state.clock,
-    ) {
+    let issued = state
+        .v12_hs
+        .as_deref_mut()
+        .and_then(|hs| hs.issued_ticket.take());
+    if let (Some((id, expires_ms)), Some(issuer), Some(now)) =
+        (issued, cfg.ticket_issuer.as_ref(), state.clock)
+    {
         issuer.claim(id, issuer.ms(now), expires_ms);
     }
 }
@@ -668,9 +698,11 @@ pub(crate) fn on_failed(state: &mut State, cfg: &HandshakeConfig) {
 /// Server: records the ticket this association resumed as used, once: on completion (the
 /// client's Finished verified) or failure, never on the ClientHello (RFC 5077 section 3.3).
 fn spend_presented_ticket(state: &mut State, cfg: &HandshakeConfig, now: std::time::Instant) {
-    if let (Some((id, expires_ms)), Some(issuer)) =
-        (state.presented_ticket.take(), cfg.ticket_issuer.as_ref())
-    {
+    let presented = state
+        .v12_hs
+        .as_deref_mut()
+        .and_then(|hs| hs.presented_ticket.take());
+    if let (Some((id, expires_ms)), Some(issuer)) = (presented, cfg.ticket_issuer.as_ref()) {
         issuer.claim(id, issuer.ms(now), expires_ms);
     }
 }

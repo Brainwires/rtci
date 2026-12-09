@@ -42,8 +42,8 @@ use sansio::Protocol;
 use scheduler::{
     BYE_BACKOFF_MEMBERS, IntervalInput, LOWER_LAYER_OVERHEAD, RTCP_BW_FRACTION, RTCP_MIN_TIME,
     RTCP_SENDER_BW_FRACTION, RegularDecision, TIMEOUT_MULTIPLIER, Timing, after,
-    deterministic_interval, randomized_interval, reduced_minimum, regular_decision,
-    seconds_between, update_avg_rtcp_size,
+    deterministic_interval, duration_from_nonneg_secs, randomized_interval, reduced_minimum,
+    regular_decision, seconds_between, update_avg_rtcp_size,
 };
 use shared::TransportContext;
 use shared::error::Error;
@@ -767,6 +767,32 @@ impl RtcpSessionBuilder {
 
     /// Turns this builder into a reusable per-session factory sharing one CNAME (and sharing
     /// the RNG only when a custom RNG was installed; the default `ThreadRandom` needs no mutex).
+    pub(crate) fn clone_template(&self) -> Self {
+        Self {
+            profile: self.profile,
+            t_rr_interval: self.t_rr_interval,
+            bandwidth: self.bandwidth,
+            rtcp_fraction: self.rtcp_fraction,
+            reduced_minimum: self.reduced_minimum,
+            reduced_size: self.reduced_size,
+            mtu: self.mtu,
+            cname: self.cname.clone(),
+            point_to_point: self.point_to_point,
+            report_from_every_ssrc: self.report_from_every_ssrc,
+            report_aggregation_limit: self.report_aggregation_limit,
+            immediate_congestion_feedback: self.immediate_congestion_feedback,
+            congestion_feedback_in_budget: self.congestion_feedback_in_budget,
+            minimum_session_bandwidth: self.minimum_session_bandwidth,
+            share_follows_send_rate: self.share_follows_send_rate,
+            max_feedback_delay: self.max_feedback_delay,
+            joins_on_start: self.joins_on_start,
+            first_report_at_join: self.first_report_at_join,
+            random: Box::new(ThreadRandom),
+            custom_random: false,
+            wall_clock: self.wall_clock,
+        }
+    }
+
     pub(crate) fn into_factory(
         mut self,
     ) -> Box<dyn FnMut() -> RtcpSessionInterceptor + Send + Sync> {
@@ -887,6 +913,8 @@ impl RtcpSessionBuilder {
             write_queue: VecDeque::new(),
             wire_slab: bytes::BytesMut::new(),
             raw_wire_output: false,
+            needs_sync: true,
+            next_member_timeout: None,
         }
     }
 }
@@ -1032,12 +1060,12 @@ impl RateWindow {
             }
             _ => self.buckets.push_back((now, octets as u64)),
         }
-        while self
-            .buckets
-            .front()
-            .is_some_and(|(start, _)| now.saturating_duration_since(*start) > RATE_WINDOW)
-        {
-            if let Some((_, sum)) = self.buckets.pop_front() {
+        if let Some(cutoff) = now.checked_sub(RATE_WINDOW) {
+            while let Some(&(start, sum)) = self.buckets.front() {
+                if start >= cutoff {
+                    break;
+                }
+                self.buckets.pop_front();
                 self.total_octets = self.total_octets.saturating_sub(sum);
             }
         }
@@ -1256,7 +1284,29 @@ pub struct RtcpSessionInterceptor {
     /// When enabled by `DefaultMediaChain`, steady-state full compound reports are serialized
     /// directly to wire bytes instead of allocating `Vec<Box<dyn rtcp::Packet>>`.
     raw_wire_output: bool,
+    /// Set whenever local stream/session membership changes require `sync()` work.
+    needs_sync: bool,
+    /// Conservative earliest instant any member in `self.members` can reach `MIN_MEMBER_TIMEOUT`
+    /// (25 s) without being heard, letting `time_out_members` return in O(1) on 5 ms ticks.
+    next_member_timeout: Option<Instant>,
 }
+
+/// Precomputed per-instant bandwidth/membership snapshot reused across `run_timers`,
+/// `effective_t_rr_interval`, and `send_regular` so unchanged rate/member inputs are not
+/// recomputed multiple times for the same timer fire.
+#[derive(Clone, Copy)]
+struct IntervalContext {
+    rtcp_bw: f64,
+    sender_fraction: f64,
+    own_bw: f64,
+    own_sf: f64,
+    members: usize,
+    senders: usize,
+    horizon: f64,
+}
+
+/// RFC 3550 6.3.5 minimum member timeout: `TIMEOUT_MULTIPLIER * RTCP_MIN_TIME` = 5 * 5 s = 25 s.
+const MIN_MEMBER_TIMEOUT: Duration = Duration::from_secs(25);
 
 fn boxed<P: rtcp::Packet + 'static>(packet: P) -> Box<dyn rtcp::Packet> {
     Box::new(packet)
@@ -1755,8 +1805,8 @@ impl RtcpSessionInterceptor {
         }
     }
 
-    /// The calculated interval T of a local SSRC, randomised (RFC 3550 6.3.1).
-    fn interval(&mut self, index: usize, now: Instant) -> f64 {
+    /// Computes bandwidth, membership, and sender counts once for `now`.
+    fn interval_context(&self, now: Instant) -> IntervalContext {
         let (rtcp_bw, sender_fraction) = self.rtcp_bandwidth(now);
         let members = self.member_count().max(1);
         let horizon = 2.0 * self.report_interval_with(now, rtcp_bw, members);
@@ -1764,10 +1814,6 @@ impl RtcpSessionInterceptor {
             last_rtp
                 .is_some_and(|last| now.saturating_duration_since(last).as_secs_f64() <= horizon)
         };
-        let we_sent = sent_lately(self.locals[index].last_rtp);
-        let initial = self.locals[index]
-            .timing
-            .is_none_or(|timing| timing.initial);
         let senders = self
             .members
             .values()
@@ -1783,17 +1829,94 @@ impl RtcpSessionInterceptor {
         } else {
             (rtcp_bw, sender_fraction)
         };
-        let input = IntervalInput {
+        IntervalContext {
+            rtcp_bw,
+            sender_fraction,
+            own_bw,
+            own_sf,
             members,
             senders,
-            rtcp_bw: own_bw,
-            sender_fraction: own_sf,
+            horizon,
+        }
+    }
+
+    #[inline]
+    fn deterministic_for(
+        &self,
+        now: Instant,
+        we_sent: bool,
+        initial: bool,
+        ctx: &IntervalContext,
+    ) -> f64 {
+        let input = IntervalInput {
+            members: ctx.members,
+            senders: ctx.senders,
+            rtcp_bw: ctx.own_bw,
+            sender_fraction: ctx.own_sf,
+            we_sent,
+            avg_rtcp_size: self.avg_rtcp_size,
+            t_min: self.t_min(now, initial),
+            initial,
+        };
+        deterministic_interval(&input)
+    }
+
+    /// Calculates randomized interval reusing precomputed bandwidth/member figures from `ctx`
+    /// after `avg_rtcp_size` may have changed.
+    fn interval_with_ctx(&mut self, index: usize, now: Instant, ctx: &IntervalContext) -> f64 {
+        let horizon = 2.0 * self.report_interval_with(now, ctx.rtcp_bw, ctx.members);
+        let (we_sent, senders) = if horizon == ctx.horizon {
+            let we_sent = self.locals[index]
+                .last_rtp
+                .is_some_and(|last| now.saturating_duration_since(last).as_secs_f64() <= horizon);
+            (we_sent, ctx.senders)
+        } else {
+            let sent_lately = |last_rtp: Option<Instant>| {
+                last_rtp.is_some_and(|last| {
+                    now.saturating_duration_since(last).as_secs_f64() <= horizon
+                })
+            };
+            let we_sent = sent_lately(self.locals[index].last_rtp);
+            let senders = self
+                .members
+                .values()
+                .filter(|member| sent_lately(member.last_rtp))
+                .count()
+                + self
+                    .locals
+                    .iter()
+                    .filter(|local| local.participates() && sent_lately(local.last_rtp))
+                    .count();
+            (we_sent, senders)
+        };
+        let initial = self.locals[index]
+            .timing
+            .is_none_or(|timing| timing.initial);
+        let input = IntervalInput {
+            members: ctx.members,
+            senders,
+            rtcp_bw: ctx.own_bw,
+            sender_fraction: ctx.own_sf,
             we_sent,
             avg_rtcp_size: self.avg_rtcp_size,
             t_min: self.t_min(now, initial),
             initial,
         };
         let td = deterministic_interval(&input);
+        let random = self.unit();
+        randomized_interval(td, random).max(MIN_INTERVAL)
+    }
+
+    /// The calculated interval T of a local SSRC, randomised (RFC 3550 6.3.1).
+    fn interval(&mut self, index: usize, now: Instant) -> f64 {
+        let ctx = self.interval_context(now);
+        let we_sent = self.locals[index]
+            .last_rtp
+            .is_some_and(|last| now.saturating_duration_since(last).as_secs_f64() <= ctx.horizon);
+        let initial = self.locals[index]
+            .timing
+            .is_none_or(|timing| timing.initial);
+        let td = self.deterministic_for(now, we_sent, initial, &ctx);
         let random = self.unit();
         randomized_interval(td, random).max(MIN_INTERVAL)
     }
@@ -1812,10 +1935,15 @@ impl RtcpSessionInterceptor {
     }
 
     /// Td as the session calculates it now for a member that sends and for one that does not
-    /// ([`RtcpReportingInterval`]).
-    fn reporting_interval(&self, now: Instant) -> RtcpReportingInterval {
+    /// ([`RtcpReportingInterval`]), together with this endpoint's RTCP bandwidth share
+    /// ([`RtcpBandwidthShare`]), sharing a single bandwidth and membership pass.
+    fn reporting_interval_and_share(
+        &self,
+        now: Instant,
+    ) -> (RtcpReportingInterval, RtcpBandwidthShare) {
         let (rtcp_bw, sender_fraction) = self.rtcp_bandwidth(now);
-        let members = self.member_count().max(1);
+        let local_participants = self.locals.iter().filter(|l| l.participates()).count();
+        let members = (self.members.len() + local_participants).max(1);
         let horizon = 2.0 * self.report_interval_with(now, rtcp_bw, members);
         let sent_lately = |last_rtp: Option<Instant>| {
             last_rtp
@@ -1852,12 +1980,22 @@ impl RtcpSessionInterceptor {
             } else {
                 3600.0
             };
-            Duration::from_secs_f64(td.max(MIN_INTERVAL))
+            duration_from_nonneg_secs(td.max(MIN_INTERVAL))
         };
-        RtcpReportingInterval {
+        let interval = RtcpReportingInterval {
             sender: td(true),
             receiver: td(false),
-        }
+        };
+        let share = RtcpBandwidthShare {
+            bits_per_second: rtcp_bw * 8.0 * local_participants as f64 / members as f64,
+        };
+        (interval, share)
+    }
+
+    /// Td as the session calculates it now for a member that sends and for one that does not
+    /// ([`RtcpReportingInterval`]).
+    fn reporting_interval(&self, now: Instant) -> RtcpReportingInterval {
+        self.reporting_interval_and_share(now).0
     }
 
     /// This endpoint's share of the RTCP bandwidth ([`RtcpBandwidthShare`]).
@@ -1869,17 +2007,18 @@ impl RtcpSessionInterceptor {
         }
     }
 
-    /// The `T_rr_interval` regular reports keep (RFC 4585 3.5.3), seconds: the configured or
-    /// negotiated one, or with [`RtcpSessionBuilder::with_congestion_feedback_in_budget`] the
-    /// regular interval in what the RTCP bandwidth leaves after the congestion control
-    /// feedback, whichever is longer (at most [`MAX_BUDGET_T_RR_INTERVAL`]).
-    fn effective_t_rr_interval(&self, index: usize, now: Instant) -> f64 {
+    /// Variant of `effective_t_rr_interval` reusing a precomputed [`IntervalContext`].
+    fn effective_t_rr_interval_with(
+        &self,
+        now: Instant,
+        we_sent: bool,
+        ctx: &IntervalContext,
+    ) -> f64 {
         if !self.congestion_feedback_in_budget {
             return self.t_rr_interval;
         }
-        let (rtcp_bw, sender_fraction) = self.own_rtcp_bandwidth(now);
         let feedback = self.congestion_feedback_rate.bits_per_second(now) / 8.0;
-        let left = rtcp_bw - feedback;
+        let left = ctx.own_bw - feedback;
         let size = if self.regular_size > 0.0 {
             self.regular_size
         } else {
@@ -1889,11 +2028,11 @@ impl RtcpSessionInterceptor {
             MAX_BUDGET_T_RR_INTERVAL
         } else {
             let input = IntervalInput {
-                members: self.member_count().max(1),
-                senders: self.sender_count(now),
+                members: ctx.members,
+                senders: ctx.senders,
                 rtcp_bw: left,
-                sender_fraction,
-                we_sent: self.we_sent(index, now),
+                sender_fraction: ctx.own_sf,
+                we_sent,
                 avg_rtcp_size: size,
                 t_min: 0.0,
                 initial: false,
@@ -1901,6 +2040,15 @@ impl RtcpSessionInterceptor {
             deterministic_interval(&input).min(MAX_BUDGET_T_RR_INTERVAL)
         };
         self.t_rr_interval.max(budget)
+    }
+
+    #[cfg(test)]
+    fn effective_t_rr_interval(&self, index: usize, now: Instant) -> f64 {
+        let ctx = self.interval_context(now);
+        let we_sent = self.locals[index]
+            .last_rtp
+            .is_some_and(|last| now.saturating_duration_since(last).as_secs_f64() <= ctx.horizon);
+        self.effective_t_rr_interval_with(now, we_sent, &ctx)
     }
 
     // ---- joining ---------------------------------------------------------------------
@@ -1928,10 +2076,21 @@ impl RtcpSessionInterceptor {
         self.reference_times.clear();
         self.awaited = None;
         self.unanswered_reduced_nacks = 0;
+        self.needs_sync = true;
+        self.next_member_timeout = None;
     }
 
     /// Joins the session if it has not, and gives every participating SSRC its timer.
+    #[inline]
     fn sync(&mut self, now: Instant) {
+        if !self.needs_sync {
+            return;
+        }
+        self.sync_slow(now);
+    }
+
+    #[cold]
+    fn sync_slow(&mut self, now: Instant) {
         if self.left || !self.may_join() {
             return;
         }
@@ -1962,6 +2121,9 @@ impl RtcpSessionInterceptor {
         }
         self.flush_departing(now);
         self.announce_reporter(now);
+        if self.started && !self.left && self.departing.is_empty() {
+            self.needs_sync = false;
+        }
     }
 
     /// Tells the application of a change of the session's own reporting SSRC
@@ -1996,6 +2158,11 @@ impl RtcpSessionInterceptor {
             if rtp {
                 member.last_rtp = Some(now);
             }
+            let earliest = now + MIN_MEMBER_TIMEOUT;
+            self.next_member_timeout = Some(
+                self.next_member_timeout
+                    .map_or(earliest, |cur| cur.min(earliest)),
+            );
         } else if self.members.len() < MAX_MEMBERS {
             self.members.insert(
                 ssrc,
@@ -2004,6 +2171,11 @@ impl RtcpSessionInterceptor {
                     last_rtp: rtp.then_some(now),
                     cname: None,
                 },
+            );
+            let earliest = now + MIN_MEMBER_TIMEOUT;
+            self.next_member_timeout = Some(
+                self.next_member_timeout
+                    .map_or(earliest, |cur| cur.min(earliest)),
             );
         }
         if let Some(remote) = self.remotes.get_mut(&ssrc) {
@@ -2036,6 +2208,21 @@ impl RtcpSessionInterceptor {
     /// RFC 3550 6.3.5 with RFC 8108 7.1.4: a member not heard for five deterministic
     /// intervals (computed for a receiver, with a minimum of five seconds) is timed out.
     fn time_out_members(&mut self, now: Instant) {
+        // RFC 3550 6.3.5: member timeout is always at least `MIN_MEMBER_TIMEOUT` (25 s).
+        // O(1) fast exit on 5 ms timer ticks when no member can have been silent that long
+        // and no BYE is lingering.
+        if self.said_bye.is_empty() && self.next_member_timeout.is_none_or(|due| now < due) {
+            return;
+        }
+        let earliest = self
+            .members
+            .values()
+            .map(|m| m.last_heard + MIN_MEMBER_TIMEOUT)
+            .min();
+        self.next_member_timeout = earliest;
+        if self.said_bye.is_empty() && earliest.is_none_or(|due| now < due) {
+            return;
+        }
         let mut input = self.interval_input(now, false, false, self.sender_count(now), false);
         input.t_min = RTCP_MIN_TIME;
         let timeout = TIMEOUT_MULTIPLIER * deterministic_interval(&input);
@@ -2062,6 +2249,11 @@ impl RtcpSessionInterceptor {
             self.remove_member(ssrc);
             self.emit(now, RtcpSessionEvent::SourceTimedOut { ssrc });
         }
+        self.next_member_timeout = self
+            .members
+            .values()
+            .map(|m| m.last_heard + MIN_MEMBER_TIMEOUT)
+            .min();
         self.reverse_reconsider(now);
     }
 
@@ -2086,6 +2278,7 @@ impl RtcpSessionInterceptor {
                 self.wall_clock,
             ));
             self.emit(now, RtcpSessionEvent::SsrcCollision { ssrc, replacement });
+            self.needs_sync = true;
             self.sync(now);
         } else if self.collided.insert(ssrc) {
             // A stream's SSRC is the sender's to change: it is told, and the BYE for the old
@@ -3084,7 +3277,12 @@ impl RtcpSessionInterceptor {
     ///
     /// Returns `Some((included_indices, included_len))` when serialized directly to `wire_slab`
     /// and queued as `QueuedWrite::RawRtcp`, or `None` to fall back to the full boxed path.
-    fn send_compound_raw(&mut self, now: Instant, first: usize) -> Option<([usize; 8], usize)> {
+    fn send_compound_raw(
+        &mut self,
+        now: Instant,
+        first: usize,
+        horizon: f64,
+    ) -> Option<([usize; 8], usize)> {
         if !self.raw_wire_output
             || !self.pending.is_empty()
             || !self.repeats.is_empty()
@@ -3146,22 +3344,33 @@ impl RtcpSessionInterceptor {
             }
         }
 
-        // Generate reception report blocks on the stack (in the same round-robin order as
-        // `report_blocks` when all candidates fit).
-        let mut blocks: [ReceptionReport; MAX_REPORT_BLOCKS] =
-            std::array::from_fn(|_| ReceptionReport::default());
-        let mut blocks_len = 0usize;
-        if candidate_len > 0 {
+        // Generate reception report blocks without zeroing a 744 B `[ReceptionReport; 31]` array
+        // in the common 0- or 1-stream case.
+        let mut one_block = [ReceptionReport::default(); 1];
+        let mut many_blocks: Vec<ReceptionReport> = Vec::new();
+        let blocks: &[ReceptionReport] = if candidate_len == 0 {
+            &[]
+        } else if candidate_len == 1 {
+            self.report_cursor = 0;
+            if let Some(remote) = self.remotes.get_mut(&candidate_ssrcs[0]) {
+                one_block[0] = remote.stream.generate_reception_report(now);
+                &one_block[..1]
+            } else {
+                &[]
+            }
+        } else {
+            many_blocks.reserve(candidate_len);
             let start = self.report_cursor % candidate_len;
             self.report_cursor = (start + candidate_len) % candidate_len;
             for offset in 0..candidate_len {
                 let ssrc = candidate_ssrcs[(start + offset) % candidate_len];
                 if let Some(remote) = self.remotes.get_mut(&ssrc) {
-                    blocks[blocks_len] = remote.stream.generate_reception_report(now);
-                    blocks_len += 1;
+                    many_blocks.push(remote.stream.generate_reception_report(now));
                 }
             }
-        }
+            &many_blocks[..]
+        };
+        let blocks_len = blocks.len();
 
         let carries_blocks = |index: usize| Some(index) == reporter || reporter.is_none();
 
@@ -3173,11 +3382,13 @@ impl RtcpSessionInterceptor {
             self.wire_slab = bytes::BytesMut::with_capacity(16_384.max(needed));
         }
 
-        // Helper closure to write one local's SR or RR and return its wire size.
+        // Helper closure to write one local's SR or RR and return `(wire_size, we_sent)`.
         let write_local_report =
-            |this: &mut Self, index: usize, rbs: &[ReceptionReport]| -> usize {
-                let we_sent = this.we_sent(index, now);
+            |this: &mut Self, index: usize, rbs: &[ReceptionReport]| -> (usize, bool) {
                 let local = &mut this.locals[index];
+                let we_sent = local.last_rtp.is_some_and(|last| {
+                    now.saturating_duration_since(last).as_secs_f64() <= horizon
+                });
                 local.rtcp_sent = true;
                 let rc = rbs.len();
                 if we_sent
@@ -3207,7 +3418,7 @@ impl RtcpSessionInterceptor {
                     for rb in rbs {
                         Self::write_report_block(&mut this.wire_slab, rb);
                     }
-                    28 + 24 * rc
+                    (28 + 24 * rc, true)
                 } else {
                     let word_len = (1 + 6 * rc) as u16;
                     this.wire_slab.extend_from_slice(&[
@@ -3220,7 +3431,7 @@ impl RtcpSessionInterceptor {
                     for rb in rbs {
                         Self::write_report_block(&mut this.wire_slab, rb);
                     }
-                    8 + 24 * rc
+                    (8 + 24 * rc, we_sent)
                 }
             };
 
@@ -3233,46 +3444,52 @@ impl RtcpSessionInterceptor {
         } else {
             &[]
         };
-        let first_size = write_local_report(self, first, first_rbs);
+        let (first_size, mut any_sender) = write_local_report(self, first, first_rbs);
         budget = budget.saturating_sub(first_size + 4 + chunk);
 
         // Collect other participating locals on the stack in exact RFC 8108 5.3.2 order.
-        let mut others = [0usize; 8];
-        let mut others_len = 0usize;
-        for (index, local) in self.locals.iter().enumerate() {
-            if index != first && local.participates() && local.timing.is_some() {
-                others[others_len] = index;
-                others_len += 1;
+        if self.locals.len() > 1 {
+            let mut others = [0usize; 8];
+            let mut others_len = 0usize;
+            for (index, local) in self.locals.iter().enumerate() {
+                if index != first && local.participates() && local.timing.is_some() {
+                    others[others_len] = index;
+                    others_len += 1;
+                }
             }
-        }
-        others[..others_len].sort_by_key(|&index| {
-            (
-                !self.we_sent(index, now),
-                self.locals[index].timing.map(|timing| timing.tn),
-            )
-        });
-        if let Some(rep) = reporter
-            && let Some(pos) = others[..others_len].iter().position(|&idx| idx == rep)
-        {
-            others[..=pos].rotate_right(1);
-        }
-        for &index in &others[..others_len] {
-            if included_len >= limit {
-                break;
+            if others_len > 1 {
+                others[..others_len].sort_by_key(|&index| {
+                    let local = &self.locals[index];
+                    let sent = local.last_rtp.is_some_and(|last| {
+                        now.saturating_duration_since(last).as_secs_f64() <= horizon
+                    });
+                    (!sent, local.timing.map(|timing| timing.tn))
+                });
             }
-            let rbs = if carries_blocks(index) {
-                &blocks[..blocks_len]
-            } else {
-                &[]
-            };
-            let est_size = 28 + block * rbs.len() + chunk;
-            if est_size > budget && Some(index) != reporter {
-                continue;
+            if let Some(rep) = reporter
+                && let Some(pos) = others[..others_len].iter().position(|&idx| idx == rep)
+            {
+                others[..=pos].rotate_right(1);
             }
-            let actual_size = write_local_report(self, index, rbs);
-            budget = budget.saturating_sub(actual_size + chunk);
-            included[included_len] = index;
-            included_len += 1;
+            for &index in &others[..others_len] {
+                if included_len >= limit {
+                    break;
+                }
+                let rbs = if carries_blocks(index) {
+                    &blocks[..blocks_len]
+                } else {
+                    &[]
+                };
+                let est_size = 28 + block * rbs.len() + chunk;
+                if est_size > budget && Some(index) != reporter {
+                    continue;
+                }
+                let (actual_size, sent) = write_local_report(self, index, rbs);
+                any_sender |= sent;
+                budget = budget.saturating_sub(actual_size + chunk);
+                included[included_len] = index;
+                included_len += 1;
+            }
         }
 
         // Write SDES packet directly into `wire_slab`.
@@ -3324,9 +3541,6 @@ impl RtcpSessionInterceptor {
         } else {
             None
         };
-        let any_sender = included[..included_len]
-            .iter()
-            .any(|&index| self.we_sent(index, now));
         let want_dlrr = any_sender && !self.reference_times.is_empty();
         if rrtr_ntp.is_some() || want_dlrr {
             let xr_ssrc = self.locals[reporter
@@ -3861,15 +4075,24 @@ impl RtcpSessionInterceptor {
         self.run_bye_timer(now);
 
         for _ in 0..MAX_CATCH_UP {
-            let Some(index) = (0..self.locals.len())
-                .filter(|&index| {
-                    self.locals[index]
-                        .timing
-                        .is_some_and(|timing| timing.tn <= now)
-                })
-                .min_by_key(|&index| self.locals[index].timing.map(|timing| timing.tn))
-            else {
-                return;
+            let index = if self.locals.len() == 1 {
+                if self.locals[0].timing.is_some_and(|timing| timing.tn <= now) {
+                    0
+                } else {
+                    return;
+                }
+            } else {
+                let Some(index) = (0..self.locals.len())
+                    .filter(|&index| {
+                        self.locals[index]
+                            .timing
+                            .is_some_and(|timing| timing.tn <= now)
+                    })
+                    .min_by_key(|&index| self.locals[index].timing.map(|timing| timing.tn))
+                else {
+                    return;
+                };
+                index
             };
             let Some(mut timing) = self.locals[index].timing else {
                 return;
@@ -3877,10 +4100,15 @@ impl RtcpSessionInterceptor {
             // The timer expired at tn, which may be a while ago: a session nobody woke
             // catches up with the expiries it would have suppressed.
             let tc = timing.tn;
-            let t = self.interval(index, tc);
+            let ctx_tc = self.interval_context(tc);
+            let we_sent = self.locals[index].last_rtp.is_some_and(|last| {
+                tc.saturating_duration_since(last).as_secs_f64() <= ctx_tc.horizon
+            });
+            let td = self.deterministic_for(tc, we_sent, timing.initial, &ctx_tc);
+            let t = randomized_interval(td, self.unit()).max(MIN_INTERVAL);
             if !timing.immediate && !timing.reconsider(tc, t) {
                 self.locals[index].timing = Some(timing);
-                self.pmembers = self.member_count().max(1);
+                self.pmembers = ctx_tc.members;
                 continue;
             }
 
@@ -3888,7 +4116,7 @@ impl RtcpSessionInterceptor {
                 RtcpProfile::Avp => RegularDecision::Send,
                 RtcpProfile::Avpf => {
                     let random = self.unit();
-                    let t_rr_interval = self.effective_t_rr_interval(index, tc);
+                    let t_rr_interval = self.effective_t_rr_interval_with(tc, we_sent, &ctx_tc);
                     regular_decision(
                         t_rr_interval,
                         timing.t_rr_last,
@@ -3899,17 +4127,24 @@ impl RtcpSessionInterceptor {
                 }
             };
             match decision {
-                RegularDecision::Send => self.send_regular(now, index),
+                RegularDecision::Send => {
+                    self.send_regular(now, index, (tc == now).then_some(ctx_tc));
+                }
                 RegularDecision::SendFeedbackOnly => {
                     self.send_compound(now, index, Shape::Minimal);
-                    let t = self.interval(index, now);
+                    let t = if tc == now {
+                        self.interval_with_ctx(index, now, &ctx_tc)
+                    } else {
+                        self.interval(index, now)
+                    };
                     if let Some(timing) = self.locals[index].timing.as_mut() {
                         timing.rescheduled(now, t);
                     }
                 }
                 RegularDecision::Suppress => {
                     // RFC 8108 5.3.2: "tp is updated to tc as aggregation has not taken place".
-                    let t = self.interval(index, tc);
+                    // State is unchanged since `td` was computed at `tc`: reuse `td` directly.
+                    let t = randomized_interval(td, self.unit()).max(MIN_INTERVAL);
                     if let Some(timing) = self.locals[index].timing.as_mut() {
                         timing.rescheduled(tc, t);
                     }
@@ -3931,10 +4166,23 @@ impl RtcpSessionInterceptor {
 
     /// A Regular RTCP packet led by the local SSRC `first`, and the timers of every SSRC it
     /// carried (RFC 8108 5.3.2, steps a to d).
-    fn send_regular(&mut self, now: Instant, first: usize) {
+    fn send_regular(&mut self, now: Instant, first: usize, ctx_hint: Option<IntervalContext>) {
+        let ctx = ctx_hint.unwrap_or_else(|| self.interval_context(now));
         self.sending_regular = true;
-        if let Some((included, included_len)) = self.send_compound_raw(now, first) {
+        if let Some((included, included_len)) = self.send_compound_raw(now, first, ctx.horizon) {
             self.sending_regular = false;
+            if included_len == 1 {
+                let index = included[0];
+                if let Some(timing) = self.locals[index].timing.as_mut() {
+                    timing.initial = false;
+                    timing.t_rr_last = Some(now);
+                }
+                let t = self.interval_with_ctx(index, now, &ctx);
+                if let Some(timing) = self.locals[index].timing.as_mut() {
+                    timing.rescheduled(now, t);
+                }
+                return;
+            }
             let mut offsets = [0.0f64; 8];
             let mut offsets_len = 1usize;
             for &index in &included[1..included_len] {
@@ -3942,7 +4190,7 @@ impl RtcpSessionInterceptor {
                     continue;
                 };
                 for _ in 0..64 {
-                    let t = self.interval(index, now);
+                    let t = self.interval_with_ctx(index, now, &ctx);
                     if after(timing.tp, t) <= timing.tn {
                         break;
                     }
@@ -3958,7 +4206,7 @@ impl RtcpSessionInterceptor {
                     timing.initial = false;
                     timing.t_rr_last = Some(tt_avg);
                 }
-                let t = self.interval(index, now);
+                let t = self.interval_with_ctx(index, now, &ctx);
                 if let Some(timing) = self.locals[index].timing.as_mut() {
                     timing.rescheduled(tt_avg, t);
                 }
@@ -3976,7 +4224,7 @@ impl RtcpSessionInterceptor {
                 continue;
             };
             for _ in 0..64 {
-                let t = self.interval(index, now);
+                let t = self.interval_with_ctx(index, now, &ctx);
                 if after(timing.tp, t) <= timing.tn {
                     break;
                 }
@@ -3992,7 +4240,7 @@ impl RtcpSessionInterceptor {
                 timing.initial = false;
                 timing.t_rr_last = Some(tt_avg);
             }
-            let t = self.interval(index, now);
+            let t = self.interval_with_ctx(index, now, &ctx);
             if let Some(timing) = self.locals[index].timing.as_mut() {
                 timing.rescheduled(tt_avg, t);
             }
@@ -4058,6 +4306,7 @@ impl RtcpSessionInterceptor {
                     self.rejoin();
                 }
                 self.start_given = true;
+                self.needs_sync = true;
             }
             RtcpSessionControl::Cname(cname) => {
                 self.cname = cname.clone();
@@ -4143,8 +4392,10 @@ impl RtcpSessionInterceptor {
                 }
                 self.start_given = false;
                 // RFC 3550 6.6: every SSRC of an endpoint that leaves says BYE.
+                self.needs_sync = true;
                 self.sync(now);
                 self.left = true;
+                self.needs_sync = true;
                 self.departing.append(&mut self.locals);
                 self.pending.clear();
                 self.repeats.clear();
@@ -4200,8 +4451,13 @@ impl RtcpSessionInterceptor {
             self.wire_slab = bytes::BytesMut::with_capacity(16_384.max(needed));
         }
 
+        let sender_ssrc = self.locals[first].ssrc.to_be_bytes();
         if reduced {
+            let fb_start = self.wire_slab.len();
             self.wire_slab.extend_from_slice(ccfb_wire);
+            if ccfb_wire.len() >= 8 {
+                self.wire_slab[fb_start + 4..fb_start + 8].copy_from_slice(&sender_ssrc);
+            }
         } else {
             let we_sent = self.we_sent(first, now);
             let local = &mut self.locals[first];
@@ -4249,7 +4505,11 @@ impl RtcpSessionInterceptor {
             self.wire_slab[sdes_start + 2] = (sdes_words >> 8) as u8;
             self.wire_slab[sdes_start + 3] = (sdes_words & 0xFF) as u8;
 
+            let fb_start = self.wire_slab.len();
             self.wire_slab.extend_from_slice(ccfb_wire);
+            if ccfb_wire.len() >= 8 {
+                self.wire_slab[fb_start + 4..fb_start + 8].copy_from_slice(&sender_ssrc);
+            }
             self.compound_sent = true;
             self.early_at = None;
         }
@@ -4300,6 +4560,7 @@ impl RtcpSessionInterceptor {
                 LOWER_LAYER_OVERHEAD + wire_len.saturating_sub(padding) + self.srtp_overhead,
             );
             if !was_rtp_sent || !has_timing {
+                self.needs_sync = true;
                 self.sync(now);
             }
         }
@@ -4315,7 +4576,9 @@ impl RtcpSessionInterceptor {
         wire_len: usize,
         ecn: Option<shared::EcnCodepoint>,
     ) -> bool {
-        self.sync(now);
+        if !self.started {
+            self.sync(now);
+        }
         let header = &packet.header;
         let ssrc = header.ssrc;
         if self.local_index(ssrc).is_some() {
@@ -4357,6 +4620,16 @@ impl RtcpSessionInterceptor {
         self.write_queue.pop_front()
     }
 
+    pub(crate) fn earliest_write_time(&self) -> Option<Instant> {
+        self.write_queue
+            .iter()
+            .map(|item| match item {
+                QueuedWrite::Packet(pkt) => pkt.now,
+                QueuedWrite::RawRtcp { now, .. } => *now,
+            })
+            .min()
+    }
+
     /// Direct zero-allocation inbound RTCP fast path for validated compound packets containing
     /// only `SR | RR | SDES | XR(RRTR/DLRR)`.
     pub(crate) fn on_read_raw_rtcp_direct(
@@ -4368,21 +4641,10 @@ impl RtcpSessionInterceptor {
         let mut latest_rtt: Option<Duration> = None;
 
         if !wire.is_empty() {
-            // Count distinct reporting SSRCs across SR/RR subpackets.
+            // Single pass over subpackets: count distinct reporting SSRCs across SR/RR while
+            // processing SDES, SR, RR, XR, and RTPFB.
             let mut rep_stack = [0u32; 8];
             let mut rep_len = 0usize;
-            crate::rtcp_wire::for_each_subpacket(wire, |sub| {
-                if matches!(sub.pt, 200 | 201)
-                    && let Some(ssrc) = crate::rtcp_wire::parse_ssrc(sub.body)
-                    && !rep_stack[..rep_len].contains(&ssrc)
-                    && rep_len < rep_stack.len()
-                {
-                    rep_stack[rep_len] = ssrc;
-                    rep_len += 1;
-                }
-            });
-            let reporters = rep_len.max(1) as f64;
-            let size = (LOWER_LAYER_OVERHEAD + wire.len() + self.srtcp_overhead) as f64 / reporters;
 
             crate::rtcp_wire::for_each_subpacket(wire, |sub| match sub.pt {
                 202 => {
@@ -4419,6 +4681,10 @@ impl RtcpSessionInterceptor {
                     let Some(sr) = crate::rtcp_wire::parse_sr_header(sub.body) else {
                         return;
                     };
+                    if !rep_stack[..rep_len].contains(&sr.ssrc) && rep_len < rep_stack.len() {
+                        rep_stack[rep_len] = sr.ssrc;
+                        rep_len += 1;
+                    }
                     if self.local_index(sr.ssrc).is_some() {
                         self.collision(now, sr.ssrc);
                         return;
@@ -4453,7 +4719,7 @@ impl RtcpSessionInterceptor {
                         };
                         let elapsed = now.saturating_duration_since(sent).as_secs_f64();
                         let rtt = (elapsed - f64::from(rb.delay) / 65536.0).max(0.0);
-                        latest_rtt = Some(Duration::from_secs_f64(rtt));
+                        latest_rtt = Some(duration_from_nonneg_secs(rtt));
                     });
                 }
                 201 => {
@@ -4461,6 +4727,10 @@ impl RtcpSessionInterceptor {
                     let Some(ssrc) = crate::rtcp_wire::parse_ssrc(sub.body) else {
                         return;
                     };
+                    if !rep_stack[..rep_len].contains(&ssrc) && rep_len < rep_stack.len() {
+                        rep_stack[rep_len] = ssrc;
+                        rep_len += 1;
+                    }
                     if self.local_index(ssrc).is_some() {
                         self.collision(now, ssrc);
                         return;
@@ -4482,7 +4752,7 @@ impl RtcpSessionInterceptor {
                         };
                         let elapsed = now.saturating_duration_since(sent).as_secs_f64();
                         let rtt = (elapsed - f64::from(rb.delay) / 65536.0).max(0.0);
-                        latest_rtt = Some(Duration::from_secs_f64(rtt));
+                        latest_rtt = Some(duration_from_nonneg_secs(rtt));
                     });
                 }
                 207 => {
@@ -4533,15 +4803,16 @@ impl RtcpSessionInterceptor {
             });
 
             if self.bye.is_none() {
+                let reporters = rep_len.max(1) as f64;
+                let size =
+                    (LOWER_LAYER_OVERHEAD + wire.len() + self.srtcp_overhead) as f64 / reporters;
                 self.avg_rtcp_size = update_avg_rtcp_size(self.avg_rtcp_size, size);
             }
         }
 
         let (reporting_interval, bandwidth_share) = if self.started && !wire.is_empty() {
-            (
-                Some(self.reporting_interval(now)),
-                Some(self.bandwidth_share(now)),
-            )
+            let (interval, share) = self.reporting_interval_and_share(now);
+            (Some(interval), Some(share))
         } else {
             (None, None)
         };
@@ -4643,6 +4914,8 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
             Packet::Rtp(ref packet) => {
                 if let Some(index) = self.local_index(packet.header.ssrc) {
                     let local = &mut self.locals[index];
+                    let was_rtp_sent = local.rtp_sent;
+                    let has_timing = local.timing.is_some();
                     local.stream.process_rtp(now, packet);
                     local.last_rtp = Some(now);
                     local.rtp_sent = true;
@@ -4654,7 +4927,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
                             + self.srtp_overhead,
                     );
                     // A repair SSRC joins with its first packet.
-                    self.sync(now);
+                    if !was_rtp_sent || !has_timing {
+                        self.needs_sync = true;
+                        self.sync(now);
+                    }
                 }
                 crate::enqueue(&mut self.write_queue, QueuedWrite::Packet(msg));
             }
@@ -4792,6 +5068,7 @@ impl Interceptor for RtcpSessionInterceptor {
             self.locals.push(local);
         }
         self.sync_reporter();
+        self.needs_sync = true;
     }
 
     /// The stream stopped: its SSRCs say BYE the next time the chain is driven, unless they
@@ -4807,6 +5084,7 @@ impl Interceptor for RtcpSessionInterceptor {
                 self.departing.push(local);
             }
         }
+        self.needs_sync = true;
     }
 
     /// A stream moving to another RTP session is not leaving: its SSRCs go from this
@@ -4823,6 +5101,7 @@ impl Interceptor for RtcpSessionInterceptor {
                 self.locals.remove(index);
             }
         }
+        self.needs_sync = true;
     }
 
     fn bind_remote_stream(&mut self, info: &StreamInfo) {

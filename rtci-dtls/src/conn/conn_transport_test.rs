@@ -817,7 +817,11 @@ fn a_new_protected_handshake_message_after_the_handshake_is_an_unexpected_messag
     } = completed_pair(builder(), builder());
     let finished_sequence = (client.state.handshake_send_sequence - 1) as u16;
     assert_eq!(
-        server.fragment_buffer.next_message_sequence(),
+        server
+            .v12()
+            .unwrap()
+            .fragment_buffer
+            .next_message_sequence(),
         finished_sequence + 1,
         "the server has taken the client's Finished"
     );

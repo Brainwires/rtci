@@ -452,7 +452,7 @@ fn a_flood_of_early_ssrcs_binds_one_stream_per_offered_section() {
     assert_eq!(rig.recorder.bound()[0].ssrc, 5000);
     assert_eq!(rig.receiver().get_coding_parameters().len(), 1);
     assert_eq!(rig.receiver().track().codings().len(), 1);
-    assert_eq!(rig.ctx.placed_ssrcs.len(), 1);
+    assert_eq!(rig.ctx.cold.as_ref().map_or(0, |c| c.placed_ssrcs.len()), 1);
     assert!(rig.ctx.ssrc_owners.len() <= 1);
     assert_eq!(rig.stats.inbound_rtp_streams.len(), 1);
 }

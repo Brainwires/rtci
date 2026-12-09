@@ -299,7 +299,7 @@ impl RembGeneratorInterceptor {
             return;
         };
         let abs_send_time = stream.abs_send_time_id.and_then(|id| {
-            let mut data = packet.header.get_extension(id)?;
+            let mut data = packet.header.get_extension_ref(id)?;
             rtp::extension::abs_send_time_extension::AbsSendTimeExtension::unmarshal(&mut data).ok()
         });
         let (key, raw, clock) = match abs_send_time {
@@ -339,7 +339,7 @@ impl RembGeneratorInterceptor {
             return;
         }
         let abs_send_time = stream.abs_send_time_id.and_then(|id| {
-            let mut data = packet.header.get_extension(id)?;
+            let mut data = packet.header.get_extension_ref(id)?;
             rtp::extension::abs_send_time_extension::AbsSendTimeExtension::unmarshal(&mut data).ok()
         });
         let (key, raw, clock) = match abs_send_time {
@@ -515,15 +515,14 @@ impl Interceptor for RembGeneratorInterceptor {
 pub struct AbsSendTimeInterceptor {
     /// The extension id, by SSRC (media, RTX and FEC of each stream).
     ids: BTreeMap<u32, u8>,
+    /// Single-entry cache for the most recently stamped SSRC on the outbound RTP hot path.
+    last_id: Option<(u32, u8)>,
     epoch: Option<Instant>,
     /// The stamp each recent packet left with: a packet that passes again (a retransmission
     /// sent as it was, no RTX negotiated) keeps it. See [`crate::first_transmission`].
     first: crate::first_transmission::FirstTransmissions<[u8; 3]>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
-    /// Reusable slab backing the 3-byte abs-send-time extension slices (~1 allocation per
-    /// 1365 packets instead of 1 per packet).
-    ext_slab: bytes::BytesMut,
 }
 
 impl AbsSendTimeInterceptor {
@@ -539,20 +538,27 @@ impl AbsSendTimeInterceptor {
         packet: &mut rtp::Packet,
         wire_len: &mut usize,
     ) {
-        if let Some(id) = self.ids.get(&packet.header.ssrc).copied() {
-            let (ssrc, sequence_number) = (packet.header.ssrc, packet.header.sequence_number);
-            let stamp = self.stamp(now);
-            self.first.remember(ssrc, sequence_number, stamp);
-            if self.ext_slab.capacity() < stamp.len() && !self.ext_slab.try_reclaim(stamp.len()) {
-                self.ext_slab = bytes::BytesMut::with_capacity(4096);
-            }
-            self.ext_slab.extend_from_slice(&stamp);
-            let ext_bytes = self.ext_slab.split().freeze();
-            let before_hdr = packet.header.marshal_size();
-            let _ = packet.header.set_extension_upgrading(id, ext_bytes);
-            let after_hdr = packet.header.marshal_size();
-            *wire_len = (*wire_len + after_hdr).saturating_sub(before_hdr);
+        if self.ids.is_empty() {
+            return;
         }
+        let ssrc = packet.header.ssrc;
+        let id = if let Some((cached_ssrc, cached_id)) = self.last_id
+            && cached_ssrc == ssrc
+        {
+            cached_id
+        } else if let Some(&found) = self.ids.get(&ssrc) {
+            self.last_id = Some((ssrc, found));
+            found
+        } else {
+            return;
+        };
+        let sequence_number = packet.header.sequence_number;
+        let stamp = self.stamp(now);
+        self.first.remember(ssrc, sequence_number, stamp);
+        let before_hdr = packet.header.marshal_size();
+        let _ = packet.header.set_extension_upgrading_slice(id, &stamp);
+        let after_hdr = packet.header.marshal_size();
+        *wire_len = (*wire_len + after_hdr).saturating_sub(before_hdr);
     }
 
     /// The extension's value at `now`: seconds since the first packet stamped, 6.18
@@ -605,12 +611,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for AbsSendTimeInterceptor {
                     stamp
                 }
             };
-            if self.ext_slab.capacity() < stamp.len() && !self.ext_slab.try_reclaim(stamp.len()) {
-                self.ext_slab = bytes::BytesMut::with_capacity(4096);
-            }
-            self.ext_slab.extend_from_slice(&stamp);
-            let ext_bytes = self.ext_slab.split().freeze();
-            let _ = packet.header.set_extension_upgrading(id, ext_bytes);
+            let _ = packet.header.set_extension_upgrading_slice(id, &stamp);
         }
         crate::enqueue(&mut self.write_queue, msg);
         Ok(())
@@ -648,6 +649,7 @@ impl Interceptor for AbsSendTimeInterceptor {
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
 
     fn bind_local_stream(&mut self, info: &StreamInfo) {
+        self.last_id = None;
         if let Some(id) = abs_send_time_id(info) {
             for ssrc in flow_ssrcs(info) {
                 self.ids.insert(ssrc, id);
@@ -656,6 +658,7 @@ impl Interceptor for AbsSendTimeInterceptor {
     }
 
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
+        self.last_id = None;
         for ssrc in flow_ssrcs(info) {
             self.ids.remove(&ssrc);
             self.first.forget(ssrc);

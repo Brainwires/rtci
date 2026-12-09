@@ -113,7 +113,7 @@ fn a_ticket_from_one_handshake_resumes_the_next_without_certificates() -> Result
     assert_eq!(resumed(&first), (false, false));
     assert_eq!(store.len(NAME), 2, "two tickets sent, and kept");
     assert!(first.client_conn().peer_signature_scheme.is_some());
-    let server_chain = first.client_conn().peer_certificates.clone();
+    let server_chain = first.client_conn().peer_certificates().to_vec();
     assert!(!server_chain.is_empty());
     let first_keys = exported(&first);
 
@@ -126,7 +126,10 @@ fn a_ticket_from_one_handshake_resumes_the_next_without_certificates() -> Result
         "no CertificateVerify was sent"
     );
     assert!(second.server_conn().resumed);
-    assert_eq!(second.client_conn().peer_certificates, server_chain);
+    assert_eq!(
+        second.client_conn().peer_certificates(),
+        server_chain.as_slice()
+    );
     assert_eq!(
         second
             .client
@@ -144,7 +147,7 @@ fn a_ticket_from_one_handshake_resumes_the_next_without_certificates() -> Result
     assert_eq!(second.server_sends(b"back"), vec![b"back".to_vec()]);
     assert_eq!(store.len(NAME), 3, "one ticket used, two new ones");
     // RFC 8446 section 4.6.1: the server name reported is the resumption ClientHello's.
-    assert_eq!(second.server_conn().server_name, NAME);
+    assert_eq!(second.server_conn().server_name(), NAME);
     Ok(())
 }
 
@@ -233,6 +236,8 @@ fn a_ticket_of_another_server_gets_a_full_handshake() -> Result<()> {
     assert!(
         other
             .client_conn()
+            .hs()
+            .unwrap()
             .offered_extensions
             .contains(&EXT_PRE_SHARED_KEY),
         "the ticket was offered"
@@ -279,6 +284,8 @@ fn a_ticket_past_its_lifetime_is_not_used() -> Result<()> {
     assert_eq!(resumed(&pair), (false, false));
     assert!(
         pair.client_conn()
+            .hs()
+            .unwrap()
             .offered_extensions
             .contains(&EXT_PRE_SHARED_KEY)
     );
@@ -293,6 +300,8 @@ fn a_ticket_past_its_lifetime_is_not_used() -> Result<()> {
     assert!(
         !pair
             .client_conn()
+            .hs()
+            .unwrap()
             .offered_extensions
             .contains(&EXT_PRE_SHARED_KEY),
         "nothing offered"
@@ -534,7 +543,7 @@ fn an_external_psk_authenticates_without_certificates() -> Result<()> {
     .complete();
     assert_eq!(resumed(&pair), (true, true));
     assert!(pair.client_conn().peer_signature_scheme.is_none());
-    assert!(pair.client_conn().peer_certificates.is_empty());
+    assert!(pair.client_conn().peer_certificates().is_empty());
     assert_eq!(pair.client_sends(b"external"), vec![b"external".to_vec()]);
     let keys = exported(&pair);
     assert_eq!(keys.0, keys.1);
@@ -614,6 +623,8 @@ fn an_external_psk_is_used_only_with_a_suite_of_its_hash() -> Result<()> {
     assert!(
         !pair
             .client_conn()
+            .hs()
+            .unwrap()
             .offered_extensions
             .contains(&EXT_PRE_SHARED_KEY)
     );
@@ -730,6 +741,8 @@ fn a_psk_of_another_hash_is_dropped_after_a_hello_retry_request() -> Result<()> 
     assert!(
         !pair
             .client_conn()
+            .hs()
+            .unwrap()
             .offered_extensions
             .contains(&EXT_PRE_SHARED_KEY),
         "the second ClientHello offers no PSK"
@@ -761,13 +774,21 @@ fn a_ticket_carries_the_client_certificate_and_the_server_asks_for_none() -> Res
             .build(false, None)?,
     );
     let mut first = Pair::with(client.clone(), server.clone())?.complete();
-    let client_chain = first.server_conn().peer_certificates.clone();
+    let client_chain = first.server_conn().peer_certificates().to_vec();
     assert!(!client_chain.is_empty());
     let mut second = Pair::with(client, server)?.complete();
     assert_eq!(resumed(&second), (true, true));
     assert!(!second.server_conn().client_certificate_expected);
-    assert!(second.client_conn().certificate_requested.is_none());
-    assert_eq!(second.server_conn().peer_certificates, client_chain);
+    assert!(
+        second
+            .client_conn()
+            .hs()
+            .is_none_or(|hs| hs.certificate_requested.is_none())
+    );
+    assert_eq!(
+        second.server_conn().peer_certificates(),
+        client_chain.as_slice()
+    );
     Ok(())
 }
 
@@ -791,6 +812,8 @@ fn a_ticket_is_offered_only_to_the_server_name_it_came_from() -> Result<()> {
     assert!(
         !pair
             .client_conn()
+            .hs()
+            .unwrap()
             .offered_extensions
             .contains(&EXT_PRE_SHARED_KEY)
     );
@@ -935,6 +958,8 @@ fn without_a_session_store_no_ticket_is_asked_for_or_sent() -> Result<()> {
     assert!(
         !pair
             .client_conn()
+            .hs()
+            .unwrap()
             .offered_extensions
             .contains(&EXT_PSK_KEY_EXCHANGE_MODES)
     );
@@ -1023,7 +1048,7 @@ fn the_server_runs_its_peer_certificate_check_again_on_a_resumed_client() -> Res
             .build(false, None)?,
     );
     let mut first = Pair::with(client.clone(), server.clone())?.complete();
-    let client_chain = first.server_conn().peer_certificates.clone();
+    let client_chain = first.server_conn().peer_certificates().to_vec();
     assert_eq!(
         calls.load(Ordering::SeqCst),
         1,
@@ -1311,7 +1336,7 @@ fn the_server_name_reported_on_resumption_is_the_resumption_client_hellos() -> R
     let store = store();
     let server = ticket_server(1)?;
     let mut first = Pair::with(resuming_client(&store)?, server.clone())?.complete();
-    assert_eq!(first.server_conn().server_name, NAME);
+    assert_eq!(first.server_conn().server_name(), NAME);
     let ticket = store.take(NAME).expect("a ticket");
     store.put(OTHER, ticket);
     let other_name = Arc::new(
@@ -1324,11 +1349,13 @@ fn the_server_name_reported_on_resumption_is_the_resumption_client_hellos() -> R
     assert!(
         second
             .client_conn()
+            .hs()
+            .unwrap()
             .offered_extensions
             .contains(&EXT_PRE_SHARED_KEY),
         "the ticket of {NAME} is offered under {OTHER}"
     );
-    assert_eq!(second.server_conn().server_name, OTHER);
+    assert_eq!(second.server_conn().server_name(), OTHER);
     Ok(())
 }
 
@@ -1355,7 +1382,7 @@ fn a_server_writes_no_ticket_lifetime_over_seven_days() -> Result<()> {
     assert!(pair.server_complete);
     let lifetimes: Vec<u32> = pair
         .server_conn()
-        .post_handshake
+        .post_handshake_flights()
         .iter()
         .filter(|flight| flight.kind == super::conn::FlightKind::NewSessionTicket)
         .flat_map(|flight| flight.messages.iter())
@@ -1405,6 +1432,8 @@ fn a_client_keeps_no_ticket_beyond_seven_days() -> Result<()> {
         assert_eq!(
             later
                 .client_conn()
+                .hs()
+                .unwrap()
                 .offered_extensions
                 .contains(&EXT_PRE_SHARED_KEY),
             offered,

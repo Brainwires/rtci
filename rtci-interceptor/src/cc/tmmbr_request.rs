@@ -123,20 +123,59 @@ pub(crate) struct TmmbrRequester {
     /// Whether every entry [`poll_request`](Self::poll_request) last returned repeats an
     /// unacknowledged one (section 4.2.1.3: regular RTCP timing for those).
     repeats_only: bool,
+    /// Number of remotes that negotiated `ccm tmmbr` (0 in the common case -> O(1) skips).
+    negotiated_count: usize,
+    /// Whether any negotiated remote has an owed or unacknowledged TMMBR request.
+    has_active_request: bool,
 }
 
 impl TmmbrRequester {
+    #[inline]
+    pub(crate) fn has_negotiated(&self) -> bool {
+        self.negotiated_count > 0
+    }
+
+    #[inline]
+    pub(crate) fn has_active_request(&self) -> bool {
+        self.has_active_request
+    }
+
+    fn refresh_active(&mut self) {
+        self.has_active_request = self.negotiated_count > 0
+            && self
+                .remotes
+                .values()
+                .any(|r| r.negotiated && (r.owed || r.unacknowledged.is_some()));
+    }
+
     pub(crate) fn bind(&mut self, media_ssrc: u32, negotiated: bool) {
-        self.remotes.entry(media_ssrc).or_default().negotiated = negotiated;
+        let entry = self.remotes.entry(media_ssrc).or_default();
+        if entry.negotiated != negotiated {
+            if negotiated {
+                self.negotiated_count += 1;
+            } else {
+                self.negotiated_count = self.negotiated_count.saturating_sub(1);
+            }
+            entry.negotiated = negotiated;
+            self.refresh_active();
+        }
     }
 
     pub(crate) fn unbind(&mut self, media_ssrc: u32) {
-        self.remotes.remove(&media_ssrc);
+        if let Some(removed) = self.remotes.remove(&media_ssrc)
+            && removed.negotiated
+        {
+            self.negotiated_count = self.negotiated_count.saturating_sub(1);
+            self.refresh_active();
+        }
     }
 
     /// An RTP packet of `media_ssrc` arrived: `rtp_overhead` bytes of RTP header and padding.
     pub(crate) fn on_rtp(&mut self, media_ssrc: u32, rtp_overhead: usize, ipv6: bool) {
         self.ipv6 = ipv6;
+        if self.negotiated_count == 0 {
+            return;
+        }
         if let Some(remote) = self.remotes.get_mut(&media_ssrc) {
             let packet = (rtp_overhead + if ipv6 { IPV6_UDP } else { IPV4_UDP }) as f64;
             remote.avg_overhead = Some(match remote.avg_overhead {
@@ -181,6 +220,7 @@ impl TmmbrRequester {
         remote.tmmbn = Some(entries);
         remote.unacknowledged = None;
         self.evaluate(media_sender, own_ssrc);
+        self.refresh_active();
     }
 
     /// The tuple this receiver asks of `media_ssrc` now, if it asks anything: the wanted limit
@@ -227,11 +267,17 @@ impl TmmbrRequester {
             },
         };
         remote.owed |= owed;
+        if remote.owed {
+            self.has_active_request = true;
+        }
     }
 
     /// The TMMBR entries to send at `now`, owed ones and repetitions of unacknowledged ones,
     /// each with the overhead as it is now.
     pub(crate) fn poll_request(&mut self, now: Instant, own_ssrc: u32) -> Vec<TmmbEntry> {
+        if !self.has_active_request {
+            return Vec::new();
+        }
         let any_due = self.remotes.values().any(|remote| {
             remote.negotiated
                 && (remote.owed
@@ -282,6 +328,9 @@ impl TmmbrRequester {
 
     /// When the next repetition is due.
     pub(crate) fn poll_timeout(&self) -> Option<Instant> {
+        if !self.has_active_request {
+            return None;
+        }
         self.remotes
             .values()
             .filter(|remote| remote.negotiated)

@@ -276,7 +276,7 @@ fn records_of_the_replaced_association_are_read_while_the_new_handshake_runs() -
         [b"on the old association".to_vec(), b"both alive".to_vec()],
         "while both are alive"
     );
-    assert!(side.ctx.dtls_transport.previous_association.is_open());
+    assert!(side.ctx.dtls_transport.previous_association().is_open());
     assert!(
         side.sent_on_previous.is_empty(),
         "nothing is sent on the replaced association while it is kept"
@@ -301,7 +301,7 @@ fn once_the_new_handshake_completes_the_replaced_association_is_closed() -> Resu
     let now = Instant::now();
     let (mut side, mut old) = connected(now)?;
     side.new_association("01", Some(now + PREVIOUS_ASSOCIATION_MAX));
-    assert!(side.ctx.dtls_transport.previous_association.is_open());
+    assert!(side.ctx.dtls_transport.previous_association().is_open());
 
     let mut new = peer_client(now)?;
     assert!(side.handshake(now, &mut new), "the new association");
@@ -311,7 +311,7 @@ fn once_the_new_handshake_completes_the_replaced_association_is_closed() -> Resu
     );
     assert!(
         matches!(
-            side.ctx.dtls_transport.previous_association,
+            side.ctx.dtls_transport.previous_association(),
             PreviousAssociation::Closed
         ),
         "the replaced association is closed and its endpoint dropped"
@@ -370,7 +370,7 @@ fn once_the_new_handshake_completes_the_replaced_association_is_closed() -> Resu
 impl Side {
     /// The replaced association's part of the handler's timer, if one is kept.
     fn poll_timeout_of_previous(&self) -> Option<Instant> {
-        self.ctx.dtls_transport.previous_association.until()
+        self.ctx.dtls_transport.previous_association().until()
     }
 }
 
@@ -413,7 +413,7 @@ fn the_replaced_association_is_kept_no_longer_than_its_bound() -> Result<()> {
     side.take(bound, None);
     assert!(
         matches!(
-            side.ctx.dtls_transport.previous_association,
+            side.ctx.dtls_transport.previous_association(),
             PreviousAssociation::Closed
         ),
         "closed at its bound, its endpoint dropped"
@@ -565,7 +565,7 @@ fn on_a_shared_udp_five_tuple_each_association_reads_its_own_records() -> Result
         "the new association's handshake completes on the shared 5-tuple"
     );
     assert!(matches!(
-        side.ctx.dtls_transport.previous_association,
+        side.ctx.dtls_transport.previous_association(),
         PreviousAssociation::Closed
     ));
     old.write(now, handler_addr(), b"old, too late")?;
@@ -621,7 +621,7 @@ fn on_a_tcp_connection_the_records_before_the_new_handshake_are_the_old_associat
         });
     }
     side.take(now, Some(&mut new));
-    assert!(side.ctx.dtls_transport.previous_association.is_open());
+    assert!(side.ctx.dtls_transport.previous_association().is_open());
 
     // Out of order: a record of the replaced association after the new one began on the
     // connection is not the replaced association's any more.

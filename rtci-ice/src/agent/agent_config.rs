@@ -265,13 +265,11 @@ pub const MAX_UNAUTHENTICATED_RESPONSE_BURST: u32 = 5;
 /// How often the agent may send one more error response to an unauthenticated request.
 pub const UNAUTHENTICATED_RESPONSE_INTERVAL: Duration = Duration::from_millis(200);
 
-pub(crate) fn default_candidate_types() -> Vec<CandidateType> {
-    vec![
-        CandidateType::Host,
-        CandidateType::ServerReflexive,
-        CandidateType::Relay,
-    ]
-}
+pub(crate) const DEFAULT_CANDIDATE_TYPES: &[CandidateType] = &[
+    CandidateType::Host,
+    CandidateType::ServerReflexive,
+    CandidateType::Relay,
+];
 
 /// Collects the arguments to `ice::Agent` construction into a single structure, for
 /// future-proofness of the interface.

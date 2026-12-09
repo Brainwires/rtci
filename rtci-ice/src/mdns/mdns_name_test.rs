@@ -53,7 +53,7 @@ fn test_agent_resolves_only_uuid_names() {
         assert!(!agent.add_remote_candidate(c).unwrap());
     }
     assert!(
-        agent.mdns_queries.is_empty(),
+        !agent.has_pending_mdns_queries(),
         "no query for a non-UUID name"
     );
 
@@ -62,6 +62,10 @@ fn test_agent_resolves_only_uuid_names() {
     )
     .unwrap();
     assert!(!agent.add_remote_candidate(c).unwrap());
-    assert_eq!(agent.mdns_queries.len(), 1, "a UUID name is queried");
+    assert_eq!(
+        agent.pending_mdns_candidates().count(),
+        1,
+        "a UUID name is queried"
+    );
     agent.close().unwrap();
 }

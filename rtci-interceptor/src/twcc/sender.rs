@@ -173,9 +173,6 @@ pub struct TwccSenderInterceptor {
     /// remembered, oldest first, in `retransmission_order`.
     retransmissions: BTreeMap<u16, ReportedRetransmission>,
     retransmission_order: VecDeque<(u16, Instant)>,
-    /// Reusable slab backing the 2-byte transport-wide sequence number extension slices
-    /// (~1 allocation per 2048 packets instead of 1 per packet).
-    ext_slab: bytes::BytesMut,
 }
 
 impl TwccSenderInterceptor {
@@ -217,36 +214,39 @@ impl TwccSenderInterceptor {
     }
 
     /// Direct fast path for a steady-state outbound RTP packet (not a retransmission).
+    ///
+    /// Returns the transport-wide sequence number stamped onto the packet, if this stream is
+    /// numbered, so downstream `CongestionControlInterceptor` does not have to re-scan the RTP
+    /// header extensions.
     pub(crate) fn on_write_rtp_direct(
         &mut self,
         now: Instant,
         rtp_packet: &mut rtp::Packet,
         wire_len: &mut usize,
-    ) {
-        self.forget_old_retransmissions(now);
-        if let Some(stream) = self.streams.get_mut(&rtp_packet.header.ssrc) {
-            let seq = match stream.get(rtp_packet.header.sequence_number) {
-                Some(seq) => seq,
-                None => {
-                    let seq = self.next_sequence_number;
-                    self.next_sequence_number = self.next_sequence_number.wrapping_add(1);
-                    stream.remember(rtp_packet.header.sequence_number, seq);
-                    self.retransmissions.remove(&seq);
-                    seq
-                }
-            };
-            if self.ext_slab.capacity() < 2 && !self.ext_slab.try_reclaim(2) {
-                self.ext_slab = bytes::BytesMut::with_capacity(4096);
-            }
-            self.ext_slab.extend_from_slice(&seq.to_be_bytes());
-            let ext_bytes = self.ext_slab.split().freeze();
-            let before_hdr = rtp_packet.header.marshal_size();
-            let _ = rtp_packet
-                .header
-                .set_extension_upgrading(stream.hdr_ext_id, ext_bytes);
-            let after_hdr = rtp_packet.header.marshal_size();
-            *wire_len = (*wire_len + after_hdr).saturating_sub(before_hdr);
+    ) -> Option<u16> {
+        if !self.retransmission_order.is_empty() {
+            self.forget_old_retransmissions(now);
         }
+        let stream = self.streams.get_mut(&rtp_packet.header.ssrc)?;
+        let seq = match stream.get(rtp_packet.header.sequence_number) {
+            Some(seq) => seq,
+            None => {
+                let seq = self.next_sequence_number;
+                self.next_sequence_number = self.next_sequence_number.wrapping_add(1);
+                stream.remember(rtp_packet.header.sequence_number, seq);
+                if !self.retransmissions.is_empty() {
+                    self.retransmissions.remove(&seq);
+                }
+                seq
+            }
+        };
+        let before_hdr = rtp_packet.header.marshal_size();
+        let _ = rtp_packet
+            .header
+            .set_extension_upgrading_slice(stream.hdr_ext_id, &seq.to_be_bytes());
+        let after_hdr = rtp_packet.header.marshal_size();
+        *wire_len = (*wire_len + after_hdr).saturating_sub(before_hdr);
+        Some(seq)
     }
 
     /// How many retransmissions are remembered for the feedback.
@@ -373,17 +373,12 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
                 }
             }
 
-            if self.ext_slab.capacity() < 2 && !self.ext_slab.try_reclaim(2) {
-                self.ext_slab = bytes::BytesMut::with_capacity(4096);
-            }
-            self.ext_slab.extend_from_slice(&seq.to_be_bytes());
-            let ext_bytes = self.ext_slab.split().freeze();
             // The number goes on every packet of the stream, so when its negotiated ID
             // needs the two-byte form (an ID above 14, RFC 8285 section 4.2) every packet
             // is converted and the stream stays in one form (section 4.1.2).
             let _ = rtp_packet
                 .header
-                .set_extension_upgrading(stream.hdr_ext_id, ext_bytes);
+                .set_extension_upgrading_slice(stream.hdr_ext_id, &seq.to_be_bytes());
         }
         // Over the count, or the numbering now half a cycle on: the oldest go.
         self.forget_old_retransmissions(now);

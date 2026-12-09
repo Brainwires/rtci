@@ -2195,11 +2195,15 @@ fn test_pending_reset_requests_are_bounded_and_not_replayed() -> Result<()> {
         assert_eq!(reply.len(), 1, "one response per request");
     }
     assert!(
-        a.reconfig_requests.len() <= MAX_PENDING_RECONFIG_REQUESTS,
+        a.reconfig.as_ref().map_or(0, |r| r.reconfig_requests.len())
+            <= MAX_PENDING_RECONFIG_REQUESTS,
         "{} reset requests held",
-        a.reconfig_requests.len()
+        a.reconfig.as_ref().map_or(0, |r| r.reconfig_requests.len())
     );
-    assert!(a.reconfigs.is_empty(), "nothing was performed yet");
+    assert!(
+        a.reconfig.as_ref().is_none_or(|r| r.reconfigs.is_empty()),
+        "nothing was performed yet"
+    );
 
     let d = ChunkPayloadData {
         tsn: a.peer_last_tsn.wrapping_add(1),
@@ -2240,7 +2244,7 @@ fn test_retransmitted_reset_request_is_performed_once() -> Result<()> {
             .count()
     };
     assert_eq!(lost(&a), 1, "a repeated id is reported once");
-    assert_eq!(a.reconfigs.len(), 1);
+    assert_eq!(a.reconfig.as_ref().map_or(0, |r| r.reconfigs.len()), 1);
 
     for _ in 0..100 {
         let reply = a.handle_reconfig(&req)?;
@@ -2251,8 +2255,12 @@ fn test_retransmitted_reset_request_is_performed_once() -> Result<()> {
         );
     }
     assert_eq!(lost(&a), 1);
-    assert_eq!(a.reconfigs.len(), 1);
-    assert!(a.reconfig_requests.is_empty());
+    assert_eq!(a.reconfig.as_ref().map_or(0, |r| r.reconfigs.len()), 1);
+    assert!(
+        a.reconfig
+            .as_ref()
+            .is_none_or(|r| r.reconfig_requests.is_empty())
+    );
     Ok(())
 }
 
@@ -2266,12 +2274,21 @@ fn test_reset_echoes_awaiting_the_peer_are_bounded() -> Result<()> {
         a.handle_reconfig(&reset_request_chunk(rsn, a.peer_last_tsn, vec![4]))?;
     }
     assert!(
-        a.reconfigs.len() <= MAX_OUTSTANDING_RECONFIGS,
+        a.reconfig.as_ref().map_or(0, |r| r.reconfigs.len()) <= MAX_OUTSTANDING_RECONFIGS,
         "{} unanswered resets of this side's own",
-        a.reconfigs.len()
+        a.reconfig.as_ref().map_or(0, |r| r.reconfigs.len())
     );
-    assert!(a.reconfig_requests.is_empty());
-    assert!(a.completed_reconfig_requests.len() <= MAX_COMPLETED_RECONFIG_REQUESTS);
+    assert!(
+        a.reconfig
+            .as_ref()
+            .is_none_or(|r| r.reconfig_requests.is_empty())
+    );
+    assert!(
+        a.reconfig
+            .as_ref()
+            .map_or(0, |r| r.completed_reconfig_requests.len())
+            <= MAX_COMPLETED_RECONFIG_REQUESTS
+    );
     Ok(())
 }
 

@@ -812,8 +812,13 @@ impl Default for ServerConfig {
 impl ServerConfig {
     /// Create a default configuration with a particular handshake token key
     pub fn new(transport: TransportConfig) -> Self {
+        Self::from_arc(Arc::new(transport))
+    }
+
+    /// Create a server configuration sharing an existing [`Arc<TransportConfig>`].
+    pub fn from_arc(transport: Arc<TransportConfig>) -> Self {
         ServerConfig {
-            transport: Arc::new(transport),
+            transport,
             concurrent_associations: 100_000,
             cookie_provider: None,
         }
@@ -876,9 +881,12 @@ impl Default for ClientConfig {
 impl ClientConfig {
     /// Create a default configuration with a particular cryptographic configuration
     pub fn new(transport: TransportConfig) -> Self {
-        ClientConfig {
-            transport: Arc::new(transport),
-        }
+        Self::from_arc(Arc::new(transport))
+    }
+
+    /// Create a client configuration sharing an existing [`Arc<TransportConfig>`].
+    pub fn from_arc(transport: Arc<TransportConfig>) -> Self {
+        ClientConfig { transport }
     }
 }
 

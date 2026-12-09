@@ -86,7 +86,12 @@ fn many_overlapping_or_empty_gap_ack_blocks_cost_what_one_block_costs() -> Resul
     a.handle_sack(&sack(first, vec![reversed; BLOCKS]), now)?;
     let reversed_work = a.gap_block_work - before;
     assert_eq!(0, gap_acknowledged(&a, first), "every TSN reneged on");
-    assert_eq!(IN_FLIGHT as usize, a.reneged_in_last_sack.len());
+    assert_eq!(
+        IN_FLIGHT as usize,
+        a.recovery
+            .as_ref()
+            .map_or(0, |r| r.reneged_in_last_sack.len())
+    );
 
     // Both counts in the log, against the bound and against blocks x TSNs (the walk of every
     // block, and the renege check against every block).

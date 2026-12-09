@@ -106,7 +106,10 @@ impl Flight for Flight6 {
             reset_local_sequence_number: false,
         });
 
-        if state.local_verify_data.is_empty() {
+        if state
+            .v12_hs()
+            .is_none_or(|hs| hs.local_verify_data.is_empty())
+        {
             let mut plain_text = cache.pull_and_merge(&[
                 HandshakeCachePullRule {
                     typ: HandshakeType::ClientHello,
@@ -172,7 +175,7 @@ impl Flight for Flight6 {
             plain_text.extend_from_slice(&ticket_raw);
 
             if let Some(cipher_suite) = &state.cipher_suite {
-                state.local_verify_data = match prf_verify_data_server(
+                let verify_data = match prf_verify_data_server(
                     cfg.provider().crypto(),
                     state.master_secret.as_ref(),
                     &plain_text,
@@ -189,6 +192,7 @@ impl Flight for Flight6 {
                         ));
                     }
                 };
+                state.v12_hs_mut().local_verify_data = verify_data;
             }
         }
 
@@ -198,7 +202,9 @@ impl Flight for Flight6 {
                 1,
                 Content::Handshake(Handshake::new(HandshakeMessage::Finished(
                     HandshakeMessageFinished {
-                        verify_data: state.local_verify_data.clone(),
+                        verify_data: state
+                            .v12_hs()
+                            .map_or_else(Vec::new, |hs| hs.local_verify_data.clone()),
                     },
                 ))),
             ),

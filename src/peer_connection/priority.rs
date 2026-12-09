@@ -500,16 +500,14 @@ impl crate::peer_connection::RTCPeerConnection {
     pub(crate) fn couple_data_channels(&mut self, now: std::time::Instant) {
         if self.data_channels.is_empty() && !self.data_channel_coupling.bounded {
             self.data_channel_coupling.samples.clear();
-            if !self
+            if let Some(cold) = self
                 .pipeline_context
                 .interceptor_handler_context
-                .data_channel_flows
-                .is_empty()
+                .cold
+                .as_mut()
+                && !cold.data_channel_flows.is_empty()
             {
-                self.pipeline_context
-                    .interceptor_handler_context
-                    .data_channel_flows
-                    .clear();
+                cold.data_channel_flows.clear();
             }
             return;
         }
@@ -520,7 +518,11 @@ impl crate::peer_connection::RTCPeerConnection {
             .map(|association| association.bytes_sent())
             .sum();
         let rate = self.data_channel_coupling.rate(now, sent);
-        let context = &self.pipeline_context.interceptor_handler_context;
+        let cold = self
+            .pipeline_context
+            .interceptor_handler_context
+            .cold
+            .as_ref();
         let weight = self
             .data_channels
             .values()
@@ -530,22 +532,22 @@ impl crate::peer_connection::RTCPeerConnection {
         let coupled = match (
             self.setting_engine.data_channel_congestion_coupling,
             weight,
-            context.transport_targets.len(),
+            cold.map_or(0, |c| c.transport_targets.len()),
             self.pipeline_context.transports.len() <= 1,
         ) {
-            (true, Some(weight), 1, true) => context
-                .transport_targets
-                .iter()
-                .next()
+            (true, Some(weight), 1, true) => cold
+                .and_then(|c| c.transport_targets.iter().next())
                 .map(|(key, total)| (*key, *total, weight)),
             _ => None,
         };
         let share = coupled.and_then(|(key, total, weight)| {
             let stats = &self.pipeline_context.stats;
+            let empty_ceased = std::collections::BTreeSet::new();
+            let ceased = cold.map_or(&empty_ceased, |c| &c.ceased_flows);
             let (mut flows, _) = media_flows_on(
                 &self.rtp_transceivers,
                 |mid| stats.section_transport_key(mid) == key,
-                &context.ceased_flows,
+                ceased,
             );
             if flows.is_empty() {
                 return None;
@@ -555,9 +557,12 @@ impl crate::peer_connection::RTCPeerConnection {
             Some((key, weight, whole))
         });
         let context = &mut self.pipeline_context.interceptor_handler_context;
-        context.data_channel_flows.clear();
+        if let Some(cold) = context.cold.as_mut() {
+            cold.data_channel_flows.clear();
+        }
         if let Some((key, weight, _)) = share {
             context
+                .cold_mut()
                 .data_channel_flows
                 .insert(key, (weight, rate * DATA_CHANNEL_DEMAND_HEADROOM));
         }
@@ -590,23 +595,23 @@ impl crate::peer_connection::RTCPeerConnection {
     /// (`allocate_target_bitrate`), after a change of their parameters. Nothing before the
     /// first target.
     pub(crate) fn reallocate_target_bitrate(&mut self) {
-        let targets = self
+        let Some(cold) = self
             .pipeline_context
             .interceptor_handler_context
-            .transport_targets
-            .clone();
-        let ceased = self
-            .pipeline_context
-            .interceptor_handler_context
-            .ceased_flows
-            .clone();
+            .cold
+            .as_ref()
+        else {
+            return;
+        };
+        let targets = cold.transport_targets.clone();
+        let ceased = cold.ceased_flows.clone();
         for (key, total) in targets {
             let data = self
                 .pipeline_context
                 .interceptor_handler_context
-                .data_channel_flows
-                .get(&key)
-                .copied();
+                .cold
+                .as_ref()
+                .and_then(|c| c.data_channel_flows.get(&key).copied());
             let stats = &self.pipeline_context.stats;
             let shares = allocate_target_bitrate_on(
                 &mut self.rtp_transceivers,
@@ -922,8 +927,12 @@ impl crate::peer_connection::RTCPeerConnection {
                 continue;
             }
             let reports = stats
-                .reception_report_packets
-                .get(&stats.section_transport_key(&mid))
+                .media_cold
+                .as_ref()
+                .and_then(|m| {
+                    m.reception_report_packets
+                        .get(&stats.section_transport_key(&mid))
+                })
                 .copied()
                 .unwrap_or(0);
             let fb = self.dscp_fallback.get_or_insert_with(Default::default);
@@ -1176,6 +1185,7 @@ mod tests {
 
         pc.pipeline_context
             .interceptor_handler_context
+            .cold_mut()
             .transport_targets
             .insert(0, 1_000_000.0);
         pc.reallocate_target_bitrate();
@@ -1247,6 +1257,7 @@ mod tests {
         let shares = |pc: &mut crate::peer_connection::RTCPeerConnection, target: f64| {
             pc.pipeline_context
                 .interceptor_handler_context
+                .cold_mut()
                 .transport_targets
                 .insert(0, target);
             pc.reallocate_target_bitrate();
@@ -1323,10 +1334,10 @@ mod tests {
         );
         let share = |pc: &mut crate::peer_connection::RTCPeerConnection,
                      data: Option<(f64, f64)>| {
-            let context = &mut pc.pipeline_context.interceptor_handler_context;
-            context.transport_targets.insert(0, 900_000.0);
-            context.data_channel_flows.clear();
-            context.data_channel_flows.extend(data.map(|d| (0, d)));
+            let cold = pc.pipeline_context.interceptor_handler_context.cold_mut();
+            cold.transport_targets.insert(0, 900_000.0);
+            cold.data_channel_flows.clear();
+            cold.data_channel_flows.extend(data.map(|d| (0, d)));
             pc.reallocate_target_bitrate();
             pc.rtp_sender(video).unwrap().target_bitrates()[0].1
         };

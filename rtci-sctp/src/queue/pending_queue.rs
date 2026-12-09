@@ -330,6 +330,71 @@ enum PendingEntry {
 /// What a stream with a message at its head is scheduled by: the lowest key goes next.
 type Key = (u128, u64);
 
+/// Sorted set of `(Key, stream)` scheduler heads with inline storage for the common
+/// single-stream case, avoiding `BTreeSet` heap allocations on 1-stream traffic.
+#[derive(Debug, Default)]
+enum HeadSet {
+    #[default]
+    Empty,
+    One(u128, u64, u16),
+    #[allow(clippy::box_collection)]
+    Many(Box<BTreeSet<(Key, u16)>>),
+}
+
+impl HeadSet {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(..) => false,
+            Self::Many(set) => set.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn first(&self) -> Option<(Key, u16)> {
+        match self {
+            Self::Empty => None,
+            &Self::One(a, b, s) => Some(((a, b), s)),
+            Self::Many(set) => set.first().copied(),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, item: (Key, u16)) {
+        match self {
+            Self::Empty => *self = Self::One(item.0.0, item.0.1, item.1),
+            &mut Self::One(a, b, s) => {
+                let existing = ((a, b), s);
+                if existing != item {
+                    let mut set = Box::new(BTreeSet::new());
+                    set.insert(existing);
+                    set.insert(item);
+                    *self = Self::Many(set);
+                }
+            }
+            Self::Many(set) => {
+                set.insert(item);
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, item: &(Key, u16)) {
+        match self {
+            Self::Empty => {}
+            &mut Self::One(a, b, s) => {
+                if ((a, b), s) == *item {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(set) => {
+                set.remove(item);
+            }
+        }
+    }
+}
+
 /// One outgoing stream's queue: its messages and resets in the order they were written,
 /// each with its arrival number.
 #[derive(Debug, Default)]
@@ -346,6 +411,86 @@ struct StreamQueue {
     turn: Option<u64>,
     /// The arrival number of the entry pushed last.
     last_pushed: u64,
+    /// Unnumbered messages for this stream's first (normally only) queued generation; extra
+    /// generations spill into `PendingQueueCold::unnumbered`.
+    unnumbered_inline: Option<(u64, Waiting)>,
+}
+
+/// Cold scheduling, stream-reset, interleaving, and lazy-numbering maps for [`PendingQueue`].
+/// Allocated lazily only when an entry is actually inserted so steady-state reliable ordered
+/// DataChannels pay 8 bytes inline and 0 heap bytes.
+#[derive(Debug, Default)]
+struct PendingQueueCold {
+    /// The priority (or weight) of each stream that was given one.
+    priorities: FxHashMap<u16, u16>,
+    /// The streams with a reset at their head, by arrival.
+    resets: BTreeSet<(u64, u16)>,
+    /// The streams whose head message is part sent (used with interleaving; without
+    /// interleaving `PendingQueue::locked` tracks the single part-sent stream).
+    part_sent: FxHashSet<u16>,
+    /// Overflow unnumbered messages by `(stream, generation)` when a stream has multiple
+    /// incarnations queued at once.
+    unnumbered: FxHashMap<(u16, u64), Waiting>,
+    /// The incarnations of streams that are gone (unregistered) with messages still queued
+    /// unnumbered: those messages are numbered as they reach the head of their stream's queue,
+    /// from the counters the stream had (`retire`), as if they had all been numbered when it
+    /// went (perf-1: they were, and an SSN/TSN reset numbered every one of them again).
+    retired: BTreeMap<(u16, u64), Retired>,
+    /// Overflow streams whose head is a message with its numbers (beyond
+    /// `PendingQueue::numbered_head_inline`).
+    numbered_heads: BTreeSet<u16>,
+    /// The peer's Incoming SSN Reset Requests for every stream waiting here, by the first of
+    /// the arrival numbers their resets took.
+    groups: BTreeMap<u64, ResetGroup>,
+    /// The groups with resets ready to leave.
+    groups_ready: BTreeSet<u64>,
+    /// While a group waits: each stream identifier given up since, with `alive_clock` then
+    /// and when it had been taken, in order.
+    closed_since: FxHashMap<u16, Vec<(u64, u64)>>,
+}
+
+impl PendingQueueCold {
+    fn is_empty(&self) -> bool {
+        self.priorities.is_empty()
+            && self.resets.is_empty()
+            && self.part_sent.is_empty()
+            && self.unnumbered.is_empty()
+            && self.retired.is_empty()
+            && self.numbered_heads.is_empty()
+            && self.groups.is_empty()
+            && self.groups_ready.is_empty()
+            && self.closed_since.is_empty()
+    }
+
+    fn shrink_idle(&mut self) {
+        if self.resets.is_empty() {
+            self.resets = BTreeSet::new();
+        }
+        if self.part_sent.is_empty() && self.part_sent.capacity() > 0 {
+            self.part_sent = FxHashSet::default();
+        }
+        if self.unnumbered.is_empty() && self.unnumbered.capacity() > 0 {
+            self.unnumbered = FxHashMap::default();
+        }
+        if self.retired.is_empty() {
+            self.retired = BTreeMap::new();
+        }
+        if self.numbered_heads.is_empty() {
+            self.numbered_heads = BTreeSet::new();
+        }
+        if self.groups.is_empty() {
+            self.groups = BTreeMap::new();
+        }
+        if self.groups_ready.is_empty() {
+            self.groups_ready = BTreeSet::new();
+        }
+        if self.closed_since.is_empty() && self.closed_since.capacity() > 0 {
+            self.closed_since = FxHashMap::default();
+        }
+        if self.priorities.is_empty() && self.priorities.capacity() > 0 {
+            self.priorities = FxHashMap::default();
+        }
+    }
 }
 
 /// The messages waiting to be sent, one queue per stream, and the stream scheduler (RFC 8260
@@ -360,16 +505,16 @@ pub(crate) struct PendingQueue {
     scheduler: StreamScheduler,
     interleaving: bool,
     streams: FxHashMap<u16, StreamQueue>,
-    /// The priority (or weight) of each stream that was given one.
-    priorities: FxHashMap<u16, u16>,
     /// The streams with a message at their head, by key.
-    heads: BTreeSet<(Key, u16)>,
-    /// The streams with a reset at their head, by arrival.
-    resets: BTreeSet<(u64, u16)>,
+    heads: HeadSet,
+    /// Recycled `StreamQueue::entries` buffer so 1-message-at-a-time traffic does not
+    /// allocate and free a `VecDeque` on every push/pop cycle. Released in `shrink_idle`.
+    spare_entries: VecDeque<(u64, PendingEntry)>,
     /// Without interleaving: the stream whose message is part sent.
     locked: Option<u16>,
-    /// The streams whose head message is part sent.
-    part_sent: FxHashSet<u16>,
+    /// Inline slot for the single stream whose head message is numbered (overflows to
+    /// `PendingQueueCold::numbered_heads` if more than one stream has a numbered head).
+    numbered_head_inline: Option<u16>,
     /// Only messages that are part sent may go on (see `set_only_part_sent`).
     only_part_sent: bool,
     next_arrival: u64,
@@ -383,31 +528,16 @@ pub(crate) struct PendingQueue {
     packet_stream: Option<u16>,
     queue_len: usize,
     n_bytes: usize,
-    /// The messages queued without numbers yet, by (stream, generation), ordered and
-    /// unordered. A pair with none is not kept.
-    unnumbered: FxHashMap<(u16, u64), Waiting>,
-    /// The incarnations of streams that are gone (unregistered) with messages still queued
-    /// unnumbered: those messages are numbered as they reach the head of their stream's queue,
-    /// from the counters the stream had (`retire`), as if they had all been numbered when it
-    /// went (perf-1: they were, and an SSN/TSN reset numbered every one of them again).
-    retired: BTreeMap<(u16, u64), Retired>,
-    /// The streams whose head is a message with its numbers.
-    numbered_heads: BTreeSet<u16>,
-    /// The peer's Incoming SSN Reset Requests for every stream waiting here, by the first of
-    /// the arrival numbers their resets took.
-    groups: BTreeMap<u64, ResetGroup>,
-    /// The groups with resets ready to leave.
-    groups_ready: BTreeSet<u64>,
     /// The streams the association holds (`stream_opened`), each with `alive_clock` when it
     /// came to hold the identifier.
     alive: FxHashMap<u16, u64>,
-    /// While a group waits: each stream identifier given up since, with `alive_clock` then
-    /// and when it had been taken, in order.
-    closed_since: FxHashMap<u16, Vec<(u64, u64)>>,
     /// Counts the changes of `alive` and the groups' arrivals: orders them.
     alive_clock: u64,
     /// The streams of `alive` with something queued.
     alive_queued: usize,
+    /// Lazily allocated cold maps for priorities, stream resets, interleaving part-sent
+    /// tracking, and retired/multi-generation lazy numbering.
+    cold: Option<Box<PendingQueueCold>>,
     /// Messages numbered or looked at for numbers on this thread's queues (tests bound it).
     #[cfg(test)]
     pub(crate) numbering_walked: usize,
@@ -495,9 +625,79 @@ struct Retired {
 }
 
 impl PendingQueue {
+    fn cold_mut(&mut self) -> &mut PendingQueueCold {
+        self.cold.get_or_insert_with(Box::default)
+    }
+
+    fn has_groups(&self) -> bool {
+        self.cold.as_ref().is_some_and(|c| !c.groups.is_empty())
+    }
+
+    fn insert_numbered_head(&mut self, stream: u16) {
+        if self.numbered_head_inline == Some(stream) {
+            return;
+        }
+        if self.numbered_head_inline.is_none()
+            && self
+                .cold
+                .as_ref()
+                .is_none_or(|c| !c.numbered_heads.contains(&stream))
+        {
+            self.numbered_head_inline = Some(stream);
+            return;
+        }
+        self.cold_mut().numbered_heads.insert(stream);
+    }
+
+    fn remove_numbered_head(&mut self, stream: u16) {
+        if self.numbered_head_inline == Some(stream) {
+            self.numbered_head_inline = None;
+        } else if let Some(cold) = self.cold.as_mut() {
+            cold.numbered_heads.remove(&stream);
+        }
+    }
+
+    fn has_numbered_head(&self, stream: u16) -> bool {
+        self.numbered_head_inline == Some(stream)
+            || self
+                .cold
+                .as_ref()
+                .is_some_and(|c| c.numbered_heads.contains(&stream))
+    }
+
+    fn note_unnumbered(&mut self, stream: u16, generation: u64, unordered: bool) {
+        if let Some(q) = self.streams.get_mut(&stream)
+            && let Some((inline_gen, waiting)) = q.unnumbered_inline.as_mut()
+            && *inline_gen == generation
+        {
+            waiting.count(unordered, true);
+            return;
+        }
+        if let Some(cold) = self.cold.as_mut()
+            && let Some(waiting) = cold.unnumbered.get_mut(&(stream, generation))
+        {
+            waiting.count(unordered, true);
+            return;
+        }
+        if let Some(q) = self.streams.get_mut(&stream)
+            && q.unnumbered_inline.is_none()
+        {
+            let mut waiting = Waiting::default();
+            waiting.count(unordered, true);
+            q.unnumbered_inline = Some((generation, waiting));
+            return;
+        }
+        self.cold_mut()
+            .unnumbered
+            .entry((stream, generation))
+            .or_default()
+            .count(unordered, true);
+    }
+
     /// Releases idle capacity in empty scheduling maps/trees/deques on quiescent associations.
     pub(crate) fn shrink_idle(&mut self) {
-        if self.queue_len == 0 && self.resets.is_empty() {
+        let resets_empty = self.cold.as_ref().is_none_or(|c| c.resets.is_empty());
+        if self.queue_len == 0 && resets_empty {
             if !self.streams.is_empty() {
                 self.streams.retain(|_, sq| !sq.entries.is_empty());
             }
@@ -505,34 +705,17 @@ impl PendingQueue {
                 self.streams = FxHashMap::default();
             }
             if self.heads.is_empty() {
-                self.heads = BTreeSet::new();
+                self.heads = HeadSet::Empty;
             }
-            if self.resets.is_empty() {
-                self.resets = BTreeSet::new();
+            if self.spare_entries.capacity() > 0 {
+                self.spare_entries = VecDeque::new();
             }
-            if self.part_sent.is_empty() && self.part_sent.capacity() > 0 {
-                self.part_sent = FxHashSet::default();
-            }
-            if self.unnumbered.is_empty() && self.unnumbered.capacity() > 0 {
-                self.unnumbered = FxHashMap::default();
-            }
-            if self.retired.is_empty() {
-                self.retired = BTreeMap::new();
-            }
-            if self.numbered_heads.is_empty() {
-                self.numbered_heads = BTreeSet::new();
-            }
-            if self.groups.is_empty() {
-                self.groups = BTreeMap::new();
-            }
-            if self.groups_ready.is_empty() {
-                self.groups_ready = BTreeSet::new();
-            }
-            if self.closed_since.is_empty() && self.closed_since.capacity() > 0 {
-                self.closed_since = FxHashMap::default();
-            }
-            if self.priorities.is_empty() && self.priorities.capacity() > 0 {
-                self.priorities = FxHashMap::default();
+            if let Some(cold) = self.cold.as_mut() {
+                if cold.is_empty() {
+                    self.cold = None;
+                } else {
+                    cold.shrink_idle();
+                }
             }
         }
     }
@@ -568,13 +751,20 @@ impl PendingQueue {
     /// times the weight gets n times the capacity) and its rank under the priority scheduler
     /// (the higher value goes first). Zero counts as one.
     pub(crate) fn set_weight(&mut self, stream: u16, weight: u16) {
-        self.priorities.insert(stream, weight.max(1));
+        let w = weight.max(1);
+        if w == DEFAULT_STREAM_WEIGHT {
+            if let Some(cold) = self.cold.as_mut() {
+                cold.priorities.remove(&stream);
+            }
+        } else {
+            self.cold_mut().priorities.insert(stream, w);
+        }
         if self.scheduler == StreamScheduler::Priority
             && let Some(q) = self.streams.get_mut(&stream)
             && let Some(key) = q.key
         {
             self.heads.remove(&(key, stream));
-            let key = (u128::from(u16::MAX - weight.max(1)), key.1);
+            let key = (u128::from(u16::MAX - w), key.1);
             q.key = Some(key);
             self.heads.insert((key, stream));
         }
@@ -582,16 +772,19 @@ impl PendingQueue {
 
     /// A new stream took this identifier: it starts with the default priority.
     pub(crate) fn forget_weight(&mut self, stream: u16) {
-        if self.priorities.remove(&stream).is_some() {
+        if self
+            .cold
+            .as_mut()
+            .is_some_and(|c| c.priorities.remove(&stream).is_some())
+        {
             self.set_weight(stream, DEFAULT_STREAM_WEIGHT);
-            self.priorities.remove(&stream);
         }
     }
 
     fn weight(&self, stream: u16) -> u16 {
-        self.priorities
-            .get(&stream)
-            .copied()
+        self.cold
+            .as_ref()
+            .and_then(|c| c.priorities.get(&stream).copied())
             .unwrap_or(DEFAULT_STREAM_WEIGHT)
     }
 
@@ -614,7 +807,10 @@ impl PendingQueue {
             self.heads.remove(&(key, stream));
         }
         if let Some((arrival, PendingEntry::Reset(_))) = q.entries.front() {
-            self.resets.remove(&(*arrival, stream));
+            let arrival = *arrival;
+            if let Some(cold) = self.cold.as_mut() {
+                cold.resets.remove(&(arrival, stream));
+            }
         }
     }
 
@@ -628,11 +824,17 @@ impl PendingQueue {
         let (arrival, unit) = match q.entries.front() {
             None => {
                 let last_pushed = q.last_pushed;
-                self.streams.remove(&stream);
+                if let Some(sq) = self.streams.remove(&stream)
+                    && self.spare_entries.capacity() == 0
+                    && sq.entries.capacity() > 0
+                    && sq.entries.capacity() <= 16
+                {
+                    self.spare_entries = sq.entries;
+                }
                 if self.alive.contains_key(&stream) {
                     self.alive_queued -= 1;
                 }
-                if !self.groups.is_empty() {
+                if self.has_groups() {
                     self.group_resets_ready(stream, last_pushed);
                 }
                 if self.packet_stream == Some(stream) {
@@ -642,7 +844,8 @@ impl PendingQueue {
                 return;
             }
             Some((arrival, PendingEntry::Reset(_))) => {
-                self.resets.insert((*arrival, stream));
+                let arrival = *arrival;
+                self.cold_mut().resets.insert((arrival, stream));
                 return;
             }
             Some((arrival, PendingEntry::Message(message))) => (*arrival, self.unit_bytes(message)),
@@ -699,11 +902,12 @@ impl PendingQueue {
             .get_mut(&stream)
             .and_then(|q| q.entries.front_mut())
         else {
-            self.numbered_heads.remove(&stream);
+            self.remove_numbered_head(stream);
             return;
         };
         if let Some((generation, unordered)) = message.pending_numbers()
-            && let Some(retired) = self.retired.get_mut(&(stream, generation))
+            && let Some(cold) = self.cold.as_mut()
+            && let Some(retired) = cold.retired.get_mut(&(stream, generation))
         {
             #[cfg(test)]
             {
@@ -711,34 +915,51 @@ impl PendingQueue {
             }
             number_from_retired(retired, message, unordered);
             if retired.left.is_empty() {
-                self.retired.remove(&(stream, generation));
+                cold.retired.remove(&(stream, generation));
             }
         }
-        if message.numbers_pending() {
-            self.numbered_heads.remove(&stream);
+        let is_pending = message.numbers_pending();
+        if is_pending {
+            self.remove_numbered_head(stream);
         } else {
-            self.numbered_heads.insert(stream);
+            self.insert_numbered_head(stream);
         }
     }
 
     /// A message waiting for its numbers left the queue without them.
     fn forget_unnumbered(&mut self, stream: u16, generation: u64, unordered: bool) {
         let key = (stream, generation);
-        if let Some(retired) = self.retired.get_mut(&key) {
+        if let Some(cold) = self.cold.as_mut()
+            && let Some(retired) = cold.retired.get_mut(&key)
+        {
             retired.left.count(unordered, false);
             if retired.left.is_empty() {
-                self.retired.remove(&key);
+                cold.retired.remove(&key);
             }
-        } else if let Some(waiting) = self.unnumbered.get_mut(&key) {
+            return;
+        }
+        if let Some(q) = self.streams.get_mut(&stream)
+            && let Some((inline_gen, waiting)) = q.unnumbered_inline.as_mut()
+            && *inline_gen == generation
+        {
             waiting.count(unordered, false);
             if waiting.is_empty() {
-                self.unnumbered.remove(&key);
+                q.unnumbered_inline = None;
+            }
+            return;
+        }
+        if let Some(cold) = self.cold.as_mut()
+            && let Some(waiting) = cold.unnumbered.get_mut(&key)
+        {
+            waiting.count(unordered, false);
+            if waiting.is_empty() {
+                cold.unnumbered.remove(&key);
             }
         }
     }
 
     fn push(&mut self, stream: u16, entry: PendingEntry) {
-        if !self.groups.is_empty() {
+        if self.has_groups() {
             self.materialise_group_resets(stream);
         }
         let arrival = self.next_arrival;
@@ -747,8 +968,15 @@ impl PendingQueue {
     }
 
     fn push_at(&mut self, stream: u16, arrival: u64, entry: PendingEntry) {
-        let created = !self.streams.contains_key(&stream);
-        let q = self.streams.entry(stream).or_default();
+        let mut created = false;
+        let spare = &mut self.spare_entries;
+        let q = self.streams.entry(stream).or_insert_with(|| {
+            created = true;
+            StreamQueue {
+                entries: std::mem::take(spare),
+                ..StreamQueue::default()
+            }
+        });
         let was_empty = q.entries.is_empty();
         q.entries.push_back((arrival, entry));
         q.last_pushed = arrival;
@@ -782,8 +1010,10 @@ impl PendingQueue {
         if self.streams.contains_key(&stream) {
             self.alive_queued -= 1;
         }
-        if !self.groups.is_empty() {
-            self.closed_since
+        if let Some(cold) = self.cold.as_mut()
+            && !cold.groups.is_empty()
+        {
+            cold.closed_since
                 .entry(stream)
                 .or_default()
                 .push((self.alive_clock, opened));
@@ -797,10 +1027,13 @@ impl PendingQueue {
             return true;
         }
         // Held then and given up since: the first time it was given up after `at`.
-        self.closed_since.get(&stream).is_some_and(|closed| {
-            let first = closed.partition_point(|(when, _)| *when < at);
-            closed.get(first).is_some_and(|(_, opened)| *opened < at)
-        })
+        self.cold
+            .as_ref()
+            .and_then(|c| c.closed_since.get(&stream))
+            .is_some_and(|closed| {
+                let first = closed.partition_point(|(when, _)| *when < at);
+                closed.get(first).is_some_and(|(_, opened)| *opened < at)
+            })
     }
 
     /// Queues the resets of the peer's Incoming SSN Reset Request `rsn` for every stream: one
@@ -827,14 +1060,16 @@ impl PendingQueue {
         self.alive_clock += 1;
         let waiting = self.alive_queued;
         let ready = count - waiting;
+        let at = self.alive_clock;
+        let cold = self.cold_mut();
         if ready > 0 {
-            self.groups_ready.insert(block);
+            cold.groups_ready.insert(block);
         }
-        self.groups.insert(
+        cold.groups.insert(
             block,
             ResetGroup {
                 rsn,
-                at: self.alive_clock,
+                at,
                 ready,
                 waiting,
                 first_left: false,
@@ -868,27 +1103,35 @@ impl PendingQueue {
     fn materialise_group_resets(&mut self, stream: u16) {
         let ready_kind = !self.streams.contains_key(&stream);
         let blocks: Vec<u64> = self
-            .groups
-            .iter()
+            .cold
+            .as_ref()
+            .into_iter()
+            .flat_map(|c| c.groups.iter())
             .filter(|(block, group)| self.group_holds(**block, group, stream))
             .map(|(block, _)| *block)
             .collect();
         for block in blocks {
-            let Some(group) = self.groups.get_mut(&block) else {
-                continue;
-            };
-            let rsn = group.rsn;
-            if ready_kind {
-                group.ready -= 1;
-                group.drained.remove(&stream);
-                if group.ready == 0 {
-                    self.groups_ready.remove(&block);
+            let (rsn, done) = {
+                let Some(cold) = self.cold.as_mut() else {
+                    break;
+                };
+                let Some(group) = cold.groups.get_mut(&block) else {
+                    continue;
+                };
+                let rsn = group.rsn;
+                if ready_kind {
+                    group.ready -= 1;
+                    group.drained.remove(&stream);
+                    if group.ready == 0 {
+                        cold.groups_ready.remove(&block);
+                    }
+                } else {
+                    group.waiting -= 1;
                 }
-            } else {
-                group.waiting -= 1;
-            }
-            group.materialised.insert(stream);
-            if group.ready == 0 && group.waiting == 0 {
+                group.materialised.insert(stream);
+                (rsn, group.ready == 0 && group.waiting == 0)
+            };
+            if done {
                 self.remove_group(block);
             }
             self.push_at(
@@ -908,8 +1151,10 @@ impl PendingQueue {
     /// groups held behind its data are ready.
     fn group_resets_ready(&mut self, stream: u16, last_pushed: u64) {
         let blocks: Vec<u64> = self
-            .groups
-            .iter()
+            .cold
+            .as_ref()
+            .into_iter()
+            .flat_map(|c| c.groups.iter())
             .filter(|(block, group)| {
                 last_pushed < **block
                     && !group.materialised.contains(&stream)
@@ -917,34 +1162,42 @@ impl PendingQueue {
             })
             .map(|(block, _)| *block)
             .collect();
-        for block in blocks {
-            if let Some(group) = self.groups.get_mut(&block) {
-                group.waiting -= 1;
-                group.ready += 1;
-                group.drained.insert(stream);
-                self.groups_ready.insert(block);
+        if let Some(cold) = self.cold.as_mut() {
+            for block in blocks {
+                if let Some(group) = cold.groups.get_mut(&block) {
+                    group.waiting -= 1;
+                    group.ready += 1;
+                    group.drained.insert(stream);
+                    cold.groups_ready.insert(block);
+                }
             }
         }
     }
 
     fn remove_group(&mut self, block: u64) {
-        self.groups.remove(&block);
-        self.groups_ready.remove(&block);
-        if self.groups.is_empty() {
-            self.closed_since = FxHashMap::default();
+        if let Some(cold) = self.cold.as_mut() {
+            cold.groups.remove(&block);
+            cold.groups_ready.remove(&block);
+            if cold.groups.is_empty() {
+                cold.closed_since = FxHashMap::default();
+            }
         }
     }
 
     /// The ready resets of group `block` leave together.
     fn pop_group(&mut self, block: u64) -> Option<ResetMarker> {
-        let group = self.groups.get_mut(&block)?;
-        let count = group.ready;
-        self.queue_len = self.queue_len.checked_sub(count)?;
-        group.ready = 0;
-        group.first_left = true;
-        group.drained = FxHashSet::default();
-        let (rsn, done) = (group.rsn, group.waiting == 0);
-        self.groups_ready.remove(&block);
+        let (count, rsn, done) = {
+            let cold = self.cold.as_mut()?;
+            let group = cold.groups.get_mut(&block)?;
+            let count = group.ready;
+            self.queue_len = self.queue_len.checked_sub(count)?;
+            group.ready = 0;
+            group.first_left = true;
+            group.drained = FxHashSet::default();
+            let (rsn, done) = (group.rsn, group.waiting == 0);
+            cold.groups_ready.remove(&block);
+            (count, rsn, done)
+        };
         if done {
             self.remove_group(block);
         }
@@ -974,13 +1227,11 @@ impl PendingQueue {
         self.queue_len += message.len();
         let snapshot = message.snapshot();
         let stream = snapshot.stream_identifier;
-        if let Some((generation, unordered)) = message.pending_numbers() {
-            self.unnumbered
-                .entry((stream, generation))
-                .or_default()
-                .count(unordered, true);
-        }
+        let pending = message.pending_numbers();
         self.push(stream, PendingEntry::Message(message));
+        if let Some((generation, unordered)) = pending {
+            self.note_unnumbered(stream, generation, unordered);
+        }
     }
 
     pub(crate) fn push_reset(&mut self, reset: ResetMarker) {
@@ -994,14 +1245,17 @@ impl PendingQueue {
             return Some(stream);
         }
         if self.only_part_sent {
-            return self.part_sent.iter().copied().min();
+            return self
+                .cold
+                .as_ref()
+                .and_then(|c| c.part_sent.iter().copied().min());
         }
         if let Some(stream) = self.packet_stream
             && self.streams.get(&stream).is_some_and(|q| q.key.is_some())
         {
             return Some(stream);
         }
-        self.heads.first().map(|(_, stream)| *stream)
+        self.heads.first().map(|(_, stream)| stream)
     }
 
     fn head_message(&self, stream: u16) -> Option<&QueuedMessage> {
@@ -1021,9 +1275,10 @@ impl PendingQueue {
         if self.locked.is_some() {
             return None;
         }
+        let cold = self.cold.as_ref()?;
         // By arrival, the resets of a group in the place of their markers.
-        let marker = self.resets.first().copied();
-        if let Some(&block) = self.groups_ready.first()
+        let marker = cold.resets.first().copied();
+        if let Some(&block) = cold.groups_ready.first()
             && marker.is_none_or(|(arrival, _)| block < arrival)
         {
             return self.pop_group(block);
@@ -1050,7 +1305,7 @@ impl PendingQueue {
         self.locked
             .into_iter()
             .chain(self.next_stream())
-            .chain(self.part_sent.iter().copied())
+            .chain(self.cold.iter().flat_map(|c| c.part_sent.iter().copied()))
             .find(is_head)
     }
 
@@ -1107,9 +1362,10 @@ impl PendingQueue {
                         .peek()
                         .is_some_and(|c| c.beginning_fragment && c.numbers_pending)
                     // Numbered as if numbered when its stream went (`retired`).
-                    && !self
-                        .retired
-                        .contains_key(&(snapshot.stream_identifier, snapshot.stream_generation))
+                    && self.cold.as_ref().is_none_or(|c| {
+                        !c.retired
+                            .contains_key(&(snapshot.stream_identifier, snapshot.stream_generation))
+                    })
                 {
                     found.push((id, priority, message.bytes(), *arrival));
                 }
@@ -1172,7 +1428,9 @@ impl PendingQueue {
         if self.locked == Some(stream) {
             self.locked = None;
         }
-        self.part_sent.remove(&stream);
+        if let Some(cold) = self.cold.as_mut() {
+            cold.part_sent.remove(&stream);
+        }
         if let Some(q) = self.streams.get_mut(&stream) {
             q.part_sent = false;
         }
@@ -1232,11 +1490,10 @@ impl PendingQueue {
 
         if c.ending_fragment {
             self.finish_message(stream);
+        } else if !self.interleaving {
+            self.locked = Some(stream);
         } else {
-            self.part_sent.insert(stream);
-            if !self.interleaving {
-                self.locked = Some(stream);
-            }
+            self.cold_mut().part_sent.insert(stream);
         }
 
         if self.scheduler == StreamScheduler::RoundRobinPerPacket {
@@ -1271,15 +1528,16 @@ impl PendingQueue {
         self.streams
             .get(&stream)
             .is_some_and(|q| !q.entries.is_empty())
-            || self
-                .groups
-                .iter()
-                .any(|(block, group)| self.group_holds(*block, group, stream))
+            || self.cold.as_ref().is_some_and(|c| {
+                c.groups
+                    .iter()
+                    .any(|(block, group)| self.group_holds(*block, group, stream))
+            })
     }
 
     /// Whether a message is part sent: its remaining fragments go before a pause in sending.
     pub(crate) fn is_mid_message(&self) -> bool {
-        !self.part_sent.is_empty()
+        self.locked.is_some() || self.cold.as_ref().is_some_and(|c| !c.part_sent.is_empty())
     }
 
     /// While set, only the messages that are part sent go on; nothing new is started.
@@ -1297,11 +1555,10 @@ impl PendingQueue {
         generation: u64,
         number: impl FnOnce(bool) -> (u16, u32),
     ) -> usize {
-        let Some((_, PendingEntry::Message(message))) = self
-            .streams
-            .get_mut(&stream)
-            .and_then(|q| q.entries.front_mut())
-        else {
+        let Some(q) = self.streams.get_mut(&stream) else {
+            return 0;
+        };
+        let Some((_, PendingEntry::Message(message))) = q.entries.front_mut() else {
             return 0;
         };
         #[cfg(test)]
@@ -1316,13 +1573,27 @@ impl PendingQueue {
         }
         let (ssn, mid) = number(unordered);
         message.set_numbers(Some(ssn), mid);
-        self.numbered_heads.insert(stream);
-        if let Some(waiting) = self.unnumbered.get_mut(&(stream, generation)) {
+        let handled_inline = if let Some((inline_gen, waiting)) = q.unnumbered_inline.as_mut()
+            && *inline_gen == generation
+        {
             waiting.count(unordered, false);
             if waiting.is_empty() {
-                self.unnumbered.remove(&(stream, generation));
+                q.unnumbered_inline = None;
+            }
+            true
+        } else {
+            false
+        };
+        if !handled_inline
+            && let Some(cold) = self.cold.as_mut()
+            && let Some(waiting) = cold.unnumbered.get_mut(&(stream, generation))
+        {
+            waiting.count(unordered, false);
+            if waiting.is_empty() {
+                cold.unnumbered.remove(&(stream, generation));
             }
         }
+        self.insert_numbered_head(stream);
         1
     }
 
@@ -1332,10 +1603,21 @@ impl PendingQueue {
     /// reaches the head of the stream's queue (perf-1: every one was numbered here, and
     /// numbered again by each SSN/TSN reset).
     pub(crate) fn retire(&mut self, stream: u16, generation: u64, counters: NumberCounters) {
-        let Some(left) = self.unnumbered.remove(&(stream, generation)) else {
+        let left = if let Some(q) = self.streams.get_mut(&stream)
+            && let Some((inline_gen, waiting)) = q.unnumbered_inline
+            && inline_gen == generation
+        {
+            q.unnumbered_inline = None;
+            Some(waiting)
+        } else {
+            self.cold
+                .as_mut()
+                .and_then(|c| c.unnumbered.remove(&(stream, generation)))
+        };
+        let Some(left) = left else {
             return;
         };
-        self.retired.insert(
+        self.cold_mut().retired.insert(
             (stream, generation),
             Retired {
                 next: counters,
@@ -1357,8 +1639,17 @@ impl PendingQueue {
     /// head: each stream with either is visited once, and nothing else (perf-1: every queued
     /// message was walked, and every numbered one numbered again).
     pub(crate) fn renumber(&mut self) -> Vec<(u16, NumberCounters)> {
-        let mut streams: BTreeSet<u16> = self.numbered_heads.clone();
-        streams.extend(self.retired.keys().map(|(stream, _)| *stream));
+        let mut streams: BTreeSet<u16> = self
+            .cold
+            .as_ref()
+            .map(|c| c.numbered_heads.clone())
+            .unwrap_or_default();
+        if let Some(stream) = self.numbered_head_inline {
+            streams.insert(stream);
+        }
+        if let Some(cold) = self.cold.as_ref() {
+            streams.extend(cold.retired.keys().map(|(stream, _)| *stream));
+        }
         let mut next_counters = Vec::with_capacity(streams.len());
         for stream in streams {
             #[cfg(test)]
@@ -1366,7 +1657,7 @@ impl PendingQueue {
                 self.numbering_walked += 1;
             }
             let mut next = NumberCounters::default();
-            if self.numbered_heads.contains(&stream)
+            if self.has_numbered_head(stream)
                 && let Some((_, PendingEntry::Message(message))) = self
                     .streams
                     .get_mut(&stream)
@@ -1376,13 +1667,15 @@ impl PendingQueue {
                 let (ssn, mid) = next.take(unordered);
                 message.set_numbers((!unordered).then_some(ssn), mid);
             }
-            for (_, retired) in self.retired.range_mut((stream, 0)..=(stream, u64::MAX)) {
-                #[cfg(test)]
-                {
-                    self.numbering_walked += 1;
+            if let Some(cold) = self.cold.as_mut() {
+                for (_, retired) in cold.retired.range_mut((stream, 0)..=(stream, u64::MAX)) {
+                    #[cfg(test)]
+                    {
+                        self.numbering_walked += 1;
+                    }
+                    retired.next = next;
+                    next.skip(retired.left);
                 }
-                retired.next = next;
-                next.skip(retired.left);
             }
             next_counters.push((stream, next));
         }
@@ -1404,7 +1697,8 @@ impl PendingQueue {
                 if let PendingEntry::Message(mut message) = entry {
                     // What a stream gone left has the numbers it would have had.
                     if let Some((generation, unordered)) = message.pending_numbers()
-                        && let Some(retired) = self.retired.get_mut(&(*stream, generation))
+                        && let Some(cold) = self.cold.as_mut()
+                        && let Some(retired) = cold.retired.get_mut(&(*stream, generation))
                     {
                         number_from_retired(retired, &mut message, unordered);
                     }
@@ -1413,14 +1707,25 @@ impl PendingQueue {
             }
         }
         messages.sort_by_key(|(arrival, _)| *arrival);
+        let priorities = self
+            .cold
+            .as_mut()
+            .map(|c| std::mem::take(&mut c.priorities))
+            .unwrap_or_default();
+        let cold = (!priorities.is_empty()).then(|| {
+            Box::new(PendingQueueCold {
+                priorities,
+                ..PendingQueueCold::default()
+            })
+        });
         *self = PendingQueue {
             scheduler: self.scheduler,
             interleaving: self.interleaving,
-            priorities: std::mem::take(&mut self.priorities),
             packet_budget: self.packet_budget,
             next_arrival: self.next_arrival,
             alive: std::mem::take(&mut self.alive),
             alive_clock: self.alive_clock,
+            cold,
             ..PendingQueue::default()
         };
         messages.into_iter().map(|(_, m)| m).collect()
@@ -2207,7 +2512,10 @@ mod tests {
                 assert!(reset_seen, "{scheduler:?}");
                 assert_eq!((bytes, len), (popped_bytes, popped), "{scheduler:?}");
                 assert!(queue.is_empty() && queue.streams.is_empty());
-                assert!(queue.heads.is_empty() && queue.resets.is_empty());
+                assert!(
+                    queue.heads.is_empty()
+                        && queue.cold.as_ref().is_none_or(|c| c.resets.is_empty())
+                );
                 assert!(!queue.is_mid_message());
             }
         }

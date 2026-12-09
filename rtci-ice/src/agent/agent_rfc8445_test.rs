@@ -612,7 +612,7 @@ fn test_early_request_with_a_wrong_password_is_answered_401() {
     assert_eq!(out[0].0.typ, BINDING_ERROR);
     assert_eq!(out[0].0.transaction_id, m.transaction_id);
     assert_eq!(error_code(&out[0].0), 401);
-    assert!(a.early_requests.is_empty());
+    assert!(!a.has_early_requests());
 }
 
 /// Section 7.3: once the peer's credentials arrive, the early request is processed as in

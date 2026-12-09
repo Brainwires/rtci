@@ -810,7 +810,7 @@ fn a_session_is_kept_only_once_its_handshake_completes() {
     let (store, cache) = (store(), cache());
     let server = server_config(Some(&cache), false, &certificate, builder());
     let mut client_conn = DTLSConn::new(client_config(&store, builder()), true, None);
-    client_conn.state.local_verify_data = vec![0; 12];
+    client_conn.state.v12_hs_mut().local_verify_data = vec![0; 12];
     let exchange = Exchange::run(client_conn, DTLSConn::new(server, false, None));
     assert!(!exchange.server.is_handshake_completed());
     assert_eq!(alert_of(&exchange.server), Some(ALERT_DECRYPT_ERROR));
@@ -821,7 +821,7 @@ fn a_session_is_kept_only_once_its_handshake_completes() {
     // it sends a ticket.
     let server = server_config(None, true, &certificate, builder());
     let mut client_conn = DTLSConn::new(client_config(&store, builder()), true, None);
-    client_conn.state.local_verify_data = vec![0; 12];
+    client_conn.state.v12_hs_mut().local_verify_data = vec![0; 12];
     let exchange = Exchange::run(client_conn, DTLSConn::new(server, false, None));
     assert_eq!(alert_of(&exchange.server), Some(ALERT_DECRYPT_ERROR));
     assert!(!types(&exchange.from_server).contains(&NEW_SESSION_TICKET));
@@ -844,7 +844,7 @@ fn a_wrong_finished_in_an_abbreviated_handshake_is_refused() {
 
     // The server's Finished (generate reuses a verify_data that is already there).
     let mut server_conn = DTLSConn::new(server.clone(), false, None);
-    server_conn.state.local_verify_data = vec![0; 12];
+    server_conn.state.v12_hs_mut().local_verify_data = vec![0; 12];
     let exchange = Exchange::run(DTLSConn::new(client.clone(), true, None), server_conn);
     assert!(exchange.client.connection_state().resumed, "it was resumed");
     assert!(!exchange.client.is_handshake_completed());
@@ -857,7 +857,7 @@ fn a_wrong_finished_in_an_abbreviated_handshake_is_refused() {
         "the session is kept anew"
     );
     let mut client_conn = DTLSConn::new(client.clone(), true, None);
-    client_conn.state.local_verify_data = vec![0; 12];
+    client_conn.state.v12_hs_mut().local_verify_data = vec![0; 12];
     let exchange = Exchange::run(client_conn, DTLSConn::new(server.clone(), false, None));
     assert!(exchange.server.connection_state().resumed);
     assert!(!exchange.server.is_handshake_completed());
@@ -1041,7 +1041,7 @@ fn a_ticket_or_its_extension_the_client_did_not_ask_for_is_refused() {
         Err((alert, err)) => panic!("not refused: {alert:?} {err:?}"),
         Ok(next) => panic!("accepted, next {next}"),
     }
-    assert!(state.received_ticket.is_none());
+    assert!(state.v12_hs().is_none_or(|hs| hs.received_ticket.is_none()));
     // An announced ticket that is empty (the server issues none after all) is no error, and
     // nothing is kept.
     state.new_session_ticket = true;
@@ -1054,7 +1054,7 @@ fn a_ticket_or_its_extension_the_client_did_not_ask_for_is_refused() {
         }),
     );
     crate::flight::flight3::take_new_session_ticket(&mut state, &announced).unwrap();
-    assert!(state.received_ticket.is_none());
+    assert!(state.v12_hs().is_none_or(|hs| hs.received_ticket.is_none()));
     let server = server_config(Some(&cache()), true, &certificate, builder());
 
     let plain = Arc::new(
@@ -1246,7 +1246,7 @@ fn the_client_applies_the_extended_master_secret_rules_to_a_resumption() {
     let mut state = State::new(provider(), true);
     let mut legacy = session;
     legacy.extended_master_secret = false;
-    state.dtls12_offer = Some(legacy.clone());
+    state.dtls12_offer = Some(Box::new(legacy.clone()));
     state.cipher_suite = Some(cipher_suite_for_id(legacy.cipher_suite).unwrap());
     state.extended_master_secret = true;
     match client_resume(&mut state, &cfg) {

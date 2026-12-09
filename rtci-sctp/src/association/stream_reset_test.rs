@@ -30,9 +30,9 @@ fn reset_after_two_messages(a: &mut Association, now: Instant) -> Result<u32> {
     );
     assert_eq!(2, a.streams[&3].sequence_number);
     let rsn = *a
-        .reconfigs
-        .keys()
-        .next()
+        .reconfig
+        .as_ref()
+        .and_then(|r| r.reconfigs.keys().next())
         .expect("a RE-CONFIG request was sent");
     Ok(rsn)
 }
@@ -47,7 +47,7 @@ fn a_performed_reset_restarts_the_outgoing_ssn() -> Result<()> {
     let rsn = reset_after_two_messages(&mut a, now)?;
 
     a.handle_reconfig(&response(rsn, ReconfigResult::SuccessPerformed))?;
-    assert!(a.reconfigs.is_empty());
+    assert!(a.reconfig.as_ref().is_none_or(|r| r.reconfigs.is_empty()));
     assert_eq!(0, a.streams[&3].sequence_number);
 
     // The next message on the stream carries SSN 0.
@@ -72,7 +72,7 @@ fn a_denied_reset_keeps_the_outgoing_ssn() -> Result<()> {
     let rsn = reset_after_two_messages(&mut a, now)?;
 
     a.handle_reconfig(&response(rsn, ReconfigResult::Denied))?;
-    assert!(a.reconfigs.is_empty());
+    assert!(a.reconfig.as_ref().is_none_or(|r| r.reconfigs.is_empty()));
     assert_eq!(2, a.streams[&3].sequence_number);
     Ok(())
 }
@@ -86,12 +86,17 @@ fn an_in_progress_reset_waits_for_its_final_response() -> Result<()> {
     let rsn = reset_after_two_messages(&mut a, now)?;
 
     a.handle_reconfig(&response(rsn, ReconfigResult::InProgress))?;
-    assert!(a.reconfigs.contains_key(&rsn), "still outstanding");
+    assert!(
+        a.reconfig
+            .as_ref()
+            .is_some_and(|r| r.reconfigs.contains_key(&rsn)),
+        "still outstanding"
+    );
     assert!(a.timers.get(Timer::Reconfig).is_some(), "still timed");
     assert_eq!(2, a.streams[&3].sequence_number);
 
     a.handle_reconfig(&response(rsn, ReconfigResult::SuccessPerformed))?;
-    assert!(a.reconfigs.is_empty());
+    assert!(a.reconfig.as_ref().is_none_or(|r| r.reconfigs.is_empty()));
     assert!(a.timers.get(Timer::Reconfig).is_none());
     assert_eq!(0, a.streams[&3].sequence_number);
     Ok(())
@@ -130,7 +135,10 @@ fn a_response_for_no_outstanding_request_changes_nothing() -> Result<()> {
         ] {
             a.handle_reconfig(&response(unknown, result))?;
             assert_eq!(
-                a.reconfigs.keys().copied().collect::<Vec<_>>(),
+                a.reconfig
+                    .as_ref()
+                    .map(|r| r.reconfigs.keys().copied().collect::<Vec<_>>())
+                    .unwrap_or_default(),
                 vec![rsn],
                 "response {unknown} ({result:?}): the request stays outstanding"
             );
@@ -139,7 +147,9 @@ fn a_response_for_no_outstanding_request_changes_nothing() -> Result<()> {
                 "response {unknown} ({result:?}): the timer runs on"
             );
             assert!(
-                a.reconfig_in_flight.is_some(),
+                a.reconfig
+                    .as_ref()
+                    .is_some_and(|r| r.reconfig_in_flight.is_some()),
                 "response {unknown} ({result:?}): the request is still in flight"
             );
             assert!(
@@ -157,7 +167,7 @@ fn a_response_for_no_outstanding_request_changes_nothing() -> Result<()> {
     }
 
     a.handle_reconfig(&response(rsn, ReconfigResult::SuccessPerformed))?;
-    assert!(a.reconfigs.is_empty());
+    assert!(a.reconfig.as_ref().is_none_or(|r| r.reconfigs.is_empty()));
     assert!(a.timers.get(Timer::Reconfig).is_none());
     assert_eq!(0, a.streams[&3].sequence_number);
     Ok(())

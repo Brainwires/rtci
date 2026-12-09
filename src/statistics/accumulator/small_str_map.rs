@@ -149,3 +149,92 @@ impl<'a, V> IntoIterator for &'a SmallStrMap<V> {
         self.entries.iter().map(|(k, v)| (k, v))
     }
 }
+
+/// Compact sorted-`Vec` map keyed by `usize` for small stats collections (data channels).
+///
+/// Reserves exact capacity 1 on first insertion so a single-channel peer connection allocates
+/// one entry instead of a 4-slot hashbrown table (~272 B saved per peer).
+#[derive(Debug, Clone)]
+pub(crate) struct SmallUsizeMap<V> {
+    entries: Vec<(usize, V)>,
+}
+
+impl<V> Default for SmallUsizeMap<V> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<V> SmallUsizeMap<V> {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, key: &usize) -> Option<&V> {
+        self.entries
+            .binary_search_by_key(key, |(k, _)| *k)
+            .ok()
+            .map(|idx| &self.entries[idx].1)
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, key: &usize) -> Option<&mut V> {
+        self.entries
+            .binary_search_by_key(key, |(k, _)| *k)
+            .ok()
+            .map(|idx| &mut self.entries[idx].1)
+    }
+
+    #[inline]
+    pub(crate) fn contains_key(&self, key: &usize) -> bool {
+        self.entries.binary_search_by_key(key, |(k, _)| *k).is_ok()
+    }
+
+    pub(crate) fn get_or_insert_with(&mut self, key: usize, f: impl FnOnce() -> V) -> &mut V {
+        match self.entries.binary_search_by_key(&key, |(k, _)| *k) {
+            Ok(idx) => &mut self.entries[idx].1,
+            Err(idx) => {
+                if self.entries.len() == self.entries.capacity() && self.entries.len() < 4 {
+                    self.entries.reserve_exact(1);
+                }
+                self.entries.insert(idx, (key, f()));
+                &mut self.entries[idx].1
+            }
+        }
+    }
+
+    pub(crate) fn remove(&mut self, key: &usize) -> Option<V> {
+        self.entries
+            .binary_search_by_key(key, |(k, _)| *k)
+            .ok()
+            .map(|idx| self.entries.remove(idx).1)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
+        self.entries.iter().map(|(_, v)| v)
+    }
+}
+
+impl<V> Index<&usize> for SmallUsizeMap<V> {
+    type Output = V;
+
+    fn index(&self, key: &usize) -> &Self::Output {
+        self.get(key).expect("no entry found for key")
+    }
+}
+
+impl<'a, V> IntoIterator for &'a SmallUsizeMap<V> {
+    type Item = (&'a usize, &'a V);
+    type IntoIter =
+        std::iter::Map<std::slice::Iter<'a, (usize, V)>, fn(&'a (usize, V)) -> (&'a usize, &'a V)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter().map(|(k, v)| (k, v))
+    }
+}

@@ -321,7 +321,11 @@ fn test_the_settings_change_nothing_outside_query_and_gather() {
             gather_public_and_private(&mut a);
             a.add_local_candidate(host(PUBLIC_V6, 5002)).unwrap();
             assert!(exposed(&a, PUBLIC_V4) && exposed(&a, "192.168.1.3"));
-            assert!(a.mdns_known_public.is_empty(), "{mode:?}: nothing recorded");
+            assert!(
+                a.mdns_state()
+                    .is_none_or(|m| m.mdns_known_public.is_empty()),
+                "{mode:?}: nothing recorded"
+            );
             lines.push(
                 a.get_local_candidates()
                     .iter()

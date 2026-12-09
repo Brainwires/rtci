@@ -149,6 +149,35 @@ pub(crate) struct PipelineScratch {
 pub(crate) const FRAGMENTABLE_KEPT: usize = 1024;
 
 impl PipelineContext {
+    /// Restores any deduplicated certificate stats DER slices from transport 0's live chains.
+    pub(crate) fn hydrate_certificate_ders(&mut self) {
+        let Some(bundle) = self.transports.iter().next() else {
+            return;
+        };
+        let dtls_transport = &bundle.dtls_handler_context.dtls_transport;
+        let local_chain = dtls_transport
+            .certificates
+            .first()
+            .map(|c| c.dtls_certificate.certificate.as_slice())
+            .unwrap_or(&[]);
+        let remote_chain = dtls_transport.remote_certificates.as_slice();
+        for cert in self.stats.certificates.values_mut() {
+            if cert.der.is_none()
+                && let Some((is_remote, idx)) = cert.der_source
+            {
+                let raw = if is_remote {
+                    remote_chain.get(idx as usize).map(Vec::as_slice)
+                } else {
+                    local_chain.get(idx as usize).map(AsRef::as_ref)
+                };
+                if let Some(bytes) = raw {
+                    cert.der = Some(std::sync::Arc::from(bytes));
+                    cert.der_source = None;
+                }
+            }
+        }
+    }
+
     pub(crate) fn observe(&mut self, now: Instant) {
         self.now = self.now.max(now);
     }
@@ -199,24 +228,44 @@ impl PipelineContext {
                 .dtls_endpoint
                 .as_mut()
             {
-                ep.shrink_idle_single_connection();
+                ep.shrink_idle_peer_connection();
             }
 
-            shrink_deque(&mut bundle.srtp_handler_context.read_outs);
-            shrink_deque(&mut bundle.srtp_handler_context.write_outs);
-            shrink_deque(&mut bundle.srtp_handler_context.event_outs);
-            if bundle.srtp_handler_context.send_slab.is_empty()
-                && bundle.srtp_handler_context.send_slab.capacity() > 0
-            {
-                bundle.srtp_handler_context.send_slab = bytes::BytesMut::new();
+            bundle.srtp_handler_context.shrink_idle();
+        }
+
+        // On single-transport connections, deduplicate certificate stats DER buffers against the
+        // live local/remote chains already held by `DtlsTransport`, re-hydrating on `get_stats()`.
+        if self.transports.len() == 1 {
+            let dtls_transport = &self.transports.active().dtls_handler_context.dtls_transport;
+            let local_chain = dtls_transport
+                .certificates
+                .first()
+                .map(|c| c.dtls_certificate.certificate.as_slice())
+                .unwrap_or(&[]);
+            let remote_chain = dtls_transport.remote_certificates.as_slice();
+            for cert in self.stats.certificates.values_mut() {
+                let Some(der) = cert.der.as_deref() else {
+                    continue;
+                };
+                if let Some(idx) = local_chain.iter().position(|c| c.as_ref() == der)
+                    && let Ok(idx) = u16::try_from(idx)
+                {
+                    cert.der = None;
+                    cert.der_source = Some((false, idx));
+                } else if let Some(idx) = remote_chain.iter().position(|c| c.as_slice() == der)
+                    && let Ok(idx) = u16::try_from(idx)
+                {
+                    cert.der = None;
+                    cert.der_source = Some((true, idx));
+                }
             }
         }
 
         shrink_deque(&mut self.sctp_handler_context.read_outs);
         shrink_deque(&mut self.sctp_handler_context.write_outs);
         shrink_deque(&mut self.sctp_handler_context.event_outs);
-        shrink_vec(&mut self.sctp_handler_context.buffer_releases);
-        shrink_vec(&mut self.sctp_handler_context.messages_scratch);
+        self.sctp_handler_context.shrink_idle();
         for assoc in self
             .sctp_handler_context
             .sctp_transport
@@ -680,11 +729,12 @@ impl RTCPeerConnection {
                 .interceptor_handler_context
                 .is_dtls_handshake_complete
                 && !self.interceptor.write_quiescent())
-            || !self
+            || self
                 .pipeline_context
                 .interceptor_handler_context
-                .rtcp_leaving
-                .is_empty();
+                .cold
+                .as_ref()
+                .is_some_and(|c| !c.rtcp_leaving.is_empty());
 
         if media_above_srtp_due {
             // EndpointHandler::handle_write is a pure pass-through into `write_outs`: drain
@@ -721,17 +771,19 @@ impl RTCPeerConnection {
                 let has_fec = self
                     .pipeline_context
                     .interceptor_handler_context
-                    .fec_session_map
-                    .is_some()
-                    && self
-                        .pipeline_context
-                        .interceptor_handler_context
-                        .fec_session_transports
-                        .contains_key(&id.0);
-                let rtcp_allowed = {
-                    let ctx = &self.pipeline_context.interceptor_handler_context;
-                    ctx.rtcp_joined.contains(&id.0) || ctx.rtcp_leaving.contains(&id.0)
-                };
+                    .cold
+                    .as_ref()
+                    .is_some_and(|c| {
+                        c.fec_session_map.is_some() && c.fec_session_transports.contains_key(&id.0)
+                    });
+                let rtcp_allowed = self
+                    .pipeline_context
+                    .interceptor_handler_context
+                    .cold
+                    .as_ref()
+                    .is_some_and(|c| {
+                        c.rtcp_joined.contains(&id.0) || c.rtcp_leaving.contains(&id.0)
+                    });
                 if !has_fec && rtcp_allowed {
                     // Common bundled steady state: normalize any SessionRtcp in-place and hand
                     // `intermediate_wouts` directly to SRTP without copying to `per_transport`.
@@ -767,7 +819,9 @@ impl RTCPeerConnection {
                             && let Some(map) = self
                                 .pipeline_context
                                 .interceptor_handler_context
-                                .fec_session_map
+                                .cold
+                                .as_ref()
+                                .and_then(|c| c.fec_session_map)
                         {
                             match &mut msg.message {
                                 RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtp(
@@ -831,51 +885,53 @@ impl RTCPeerConnection {
                         RTCMessageInternal::Rtp(
                             RTPMessage::Packet(Packet::Rtcp(_)) | RTPMessage::RawRtcp(_)
                         )
-                    ) && !{
-                        let ctx = &self.pipeline_context.interceptor_handler_context;
-                        ctx.rtcp_joined.contains(&id.0) || ctx.rtcp_leaving.contains(&id.0)
-                    } {
+                    ) && !self
+                        .pipeline_context
+                        .interceptor_handler_context
+                        .cold
+                        .as_ref()
+                        .is_some_and(|c| {
+                            c.rtcp_joined.contains(&id.0) || c.rtcp_leaving.contains(&id.0)
+                        })
+                    {
                         debug!("RTCP for a transport without an RTP session dropped");
                         continue;
                     }
                     // A FEC session's transport (RFC 5109 section 14.1): the chain's SSRCs become the
                     // wire's, where the FEC stream has the SSRC of the media stream it protects
                     // (section 7.2), in RTP and in the session's RTCP.
+                    if let Some(cold) = self
+                        .pipeline_context
+                        .interceptor_handler_context
+                        .cold
+                        .as_ref()
+                        && let Some(map) = cold.fec_session_map
+                        && cold.fec_session_transports.contains_key(&id.0)
                     {
-                        let ctx = &self.pipeline_context.interceptor_handler_context;
-                        if let Some(map) = ctx.fec_session_map
-                            && ctx.fec_session_transports.contains_key(&id.0)
-                        {
-                            match &mut msg.message {
-                                RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtp(
-                                    packet,
-                                ))) => {
-                                    map.map_rtp(packet);
+                        match &mut msg.message {
+                            RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtp(packet))) => {
+                                map.map_rtp(packet);
+                            }
+                            RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtcp(packets))) => {
+                                let mapped = map.map_rtcp(packets);
+                                if mapped.is_empty() {
+                                    continue;
                                 }
-                                RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtcp(
-                                    packets,
-                                ))) => {
-                                    let mapped = map.map_rtcp(packets);
+                                *packets = mapped;
+                            }
+                            RTCMessageInternal::Rtp(RTPMessage::RawRtcp(raw)) => {
+                                if let Ok(packets) = rtcp::packet::unmarshal_lenient(&mut &raw[..])
+                                {
+                                    let mapped = map.map_rtcp(&packets);
                                     if mapped.is_empty() {
                                         continue;
                                     }
-                                    *packets = mapped;
+                                    msg.message = RTCMessageInternal::Rtp(RTPMessage::Packet(
+                                        Packet::Rtcp(mapped),
+                                    ));
                                 }
-                                RTCMessageInternal::Rtp(RTPMessage::RawRtcp(raw)) => {
-                                    if let Ok(packets) =
-                                        rtcp::packet::unmarshal_lenient(&mut &raw[..])
-                                    {
-                                        let mapped = map.map_rtcp(&packets);
-                                        if mapped.is_empty() {
-                                            continue;
-                                        }
-                                        msg.message = RTCMessageInternal::Rtp(RTPMessage::Packet(
-                                            Packet::Rtcp(mapped),
-                                        ));
-                                    }
-                                }
-                                _ => {}
                             }
+                            _ => {}
                         }
                     }
                     let index = ids_ref.iter().position(|t| *t == id).unwrap_or(0);
@@ -884,10 +940,14 @@ impl RTCPeerConnection {
                 self.pipeline_context.scratch.wouts = intermediate_wouts;
             }
             // What a session that left had to say (its BYE) has been handed on.
-            self.pipeline_context
+            if let Some(cold) = self
+                .pipeline_context
                 .interceptor_handler_context
-                .rtcp_leaving
-                .clear();
+                .cold
+                .as_mut()
+            {
+                cold.rtcp_leaving.clear();
+            }
         }
 
         let transport_count = if single_transport {
@@ -912,15 +972,113 @@ impl RTCPeerConnection {
                 self.pipeline_context.activate_transport(id);
             }
 
-            let srtp_due = force
-                || !wouts.is_empty()
-                || !self
+            let srtp_write_outs_empty = self
+                .pipeline_context
+                .transports
+                .active()
+                .srtp_handler_context
+                .write_outs_is_empty();
+            let dc_due = if id == data {
+                force
+                    || !self
+                        .pipeline_context
+                        .datachannel_handler_context
+                        .pending_writes
+                        .is_empty()
+                    || !self
+                        .pipeline_context
+                        .datachannel_handler_context
+                        .write_outs
+                        .is_empty()
+                    || (!self.data_channels.is_empty()
+                        && self.data_channels.values().any(|channel| {
+                            channel
+                                .data_channel
+                                .as_ref()
+                                .is_some_and(|channel| channel.has_pending_write())
+                        }))
+            } else {
+                false
+            };
+            let sctp_due = if id == data {
+                dc_due
+                    || self
+                        .pipeline_context
+                        .sctp_handler_context
+                        .write_due(self.data_selected_pair_changes())
+            } else {
+                false
+            };
+            let dtls_due = sctp_due
+                || self
                     .pipeline_context
                     .transports
                     .active()
-                    .srtp_handler_context
-                    .write_outs
-                    .is_empty();
+                    .dtls_handler_context
+                    .write_due();
+            let ice_has_queued = {
+                let ice = &self
+                    .pipeline_context
+                    .transports
+                    .active()
+                    .ice_handler_context;
+                !ice.write_outs.is_empty() || ice.ice_transport.agent.may_have_write()
+            };
+            let demuxer_has_queued = !self
+                .pipeline_context
+                .demuxer_handler_context
+                .write_outs
+                .is_empty();
+
+            if single_transport
+                && !force
+                && !wouts.is_empty()
+                && srtp_write_outs_empty
+                && !dtls_due
+                && !ice_has_queued
+                && !demuxer_has_queued
+                && self.pipeline_context.observability.capture.is_none()
+            {
+                // Fused SRTP -> ICE -> Demuxer -> pipeline write_outs fast path for steady-state
+                // bundled RTP/RTCP writes: zero intermediate VecDeque push/pops.
+                while let Some(msg) = wouts.pop_front() {
+                    let protected = match self.get_srtp_handler().protect_write_direct(msg) {
+                        Ok(Some(m)) => m,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            warn!("SrtpHandler.handle_write got error: {err}");
+                            continue;
+                        }
+                    };
+                    let stamped = match self.get_ice_handler().write_direct(protected) {
+                        Ok(Some(m)) => m,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            warn!("IceHandler.handle_write got error: {err}");
+                            continue;
+                        }
+                    };
+                    if let Some(raw) = self.get_demuxer_handler().unwrap_write_direct(stamped) {
+                        let out = if raw.transport.transport_protocol
+                            == shared::TransportProtocol::TCP
+                            && self.streams.inner.is_some()
+                        {
+                            self.take_tcp_write(id, raw)
+                        } else {
+                            Some(raw)
+                        };
+                        if let Some(out) = out {
+                            self.pipeline_context.write_outs.push_back(out);
+                        }
+                    }
+                }
+                if single_transport {
+                    single_wouts = wouts;
+                }
+                continue;
+            }
+
+            let srtp_due = force || !wouts.is_empty() || !srtp_write_outs_empty;
             if srtp_due {
                 // Plaintext capture (off by default): RTP and RTCP before SRTP encrypts them.
                 self.capture_outbound(id, CapturePoint::Srtp, &wouts);
@@ -936,36 +1094,6 @@ impl RTCPeerConnection {
             }
 
             if id == data {
-                let dc_due = force
-                    || !self
-                        .pipeline_context
-                        .datachannel_handler_context
-                        .pending_writes
-                        .is_empty()
-                    || !self
-                        .pipeline_context
-                        .datachannel_handler_context
-                        .write_outs
-                        .is_empty()
-                    || self.data_channels.values().any(|channel| {
-                        channel
-                            .data_channel
-                            .as_ref()
-                            .is_some_and(|channel| channel.has_pending_write())
-                    });
-                let sctp_due = dc_due
-                    || self
-                        .pipeline_context
-                        .sctp_handler_context
-                        .write_due(self.data_selected_pair_changes());
-                let dtls_due = sctp_due
-                    || self
-                        .pipeline_context
-                        .transports
-                        .active()
-                        .dtls_handler_context
-                        .write_due();
-
                 if dtls_due {
                     let mut dc_wouts = std::mem::take(
                         &mut self
@@ -1126,7 +1254,38 @@ impl RTCPeerConnection {
                                 .transports
                                 .learn_path(id, &raw.transport);
                         }
-                        if let Some(out) = self.take_tcp_write(id, raw) {
+                        let out = if raw.transport.transport_protocol
+                            == shared::TransportProtocol::TCP
+                            && self.streams.inner.is_some()
+                        {
+                            self.take_tcp_write(id, raw)
+                        } else {
+                            Some(raw)
+                        };
+                        if let Some(out) = out {
+                            self.pipeline_context.write_outs.push_back(out);
+                        }
+                    }
+                }
+            } else if !force && wouts.is_empty() && ice_has_queued && !demuxer_has_queued {
+                // Direct ICE-only write tail (e.g. STUN consent checks/responses): bypass
+                // `wouts` and `demuxer.write_outs` allocations completely.
+                while let Some(msg) = self.get_ice_handler().poll_write() {
+                    if let Some(raw) = self.get_demuxer_handler().unwrap_write_direct(msg) {
+                        if !single_transport {
+                            self.pipeline_context
+                                .transports
+                                .learn_path(id, &raw.transport);
+                        }
+                        let out = if raw.transport.transport_protocol
+                            == shared::TransportProtocol::TCP
+                            && self.streams.inner.is_some()
+                        {
+                            self.take_tcp_write(id, raw)
+                        } else {
+                            Some(raw)
+                        };
+                        if let Some(out) = out {
                             self.pipeline_context.write_outs.push_back(out);
                         }
                     }
@@ -1277,8 +1436,14 @@ impl RTCPeerConnection {
     /// RTP session and sends no RTCP at all.
     pub(crate) fn sync_rtcp_sessions(&mut self, now: Instant) {
         let ids = self.pipeline_context.transports.ids();
-        let ctx = &mut self.pipeline_context.interceptor_handler_context;
-        ctx.srtp_keyed.retain(|id| ids.iter().any(|t| t.0 == *id));
+        if let Some(cold) = self
+            .pipeline_context
+            .interceptor_handler_context
+            .cold
+            .as_mut()
+        {
+            cold.srtp_keyed.retain(|id| ids.iter().any(|t| t.0 == *id));
+        }
         let mut wanted = std::collections::BTreeMap::new();
         for id in &ids {
             let Some(bundle) = self.pipeline_context.transports.transport(*id) else {
@@ -1287,9 +1452,13 @@ impl RTCPeerConnection {
             let has_keys = bundle.srtp_handler_context.has_srtp_keys();
             let ctx = &mut self.pipeline_context.interceptor_handler_context;
             if has_keys {
-                ctx.srtp_keyed.insert(id.0);
+                ctx.cold_mut().srtp_keyed.insert(id.0);
             }
-            if !ctx.srtp_keyed.contains(&id.0) {
+            if !ctx
+                .cold
+                .as_ref()
+                .is_some_and(|c| c.srtp_keyed.contains(&id.0))
+            {
                 continue;
             }
             let carries_rtp = self.rtp_transceivers.iter().any(|transceiver| {
@@ -1318,12 +1487,13 @@ impl RTCPeerConnection {
                 );
             }
         }
-        let joined = std::mem::take(
-            &mut self
-                .pipeline_context
-                .interceptor_handler_context
-                .rtcp_joined,
-        );
+        let joined = self
+            .pipeline_context
+            .interceptor_handler_context
+            .cold
+            .as_mut()
+            .map(|c| std::mem::take(&mut c.rtcp_joined))
+            .unwrap_or_default();
         let leaving: Vec<usize> = joined
             .iter()
             .copied()
@@ -1342,7 +1512,7 @@ impl RTCPeerConnection {
             }
             match handler.leave_rtcp_session(now, session) {
                 Ok(()) => {
-                    handler.ctx_mut().rtcp_leaving.insert(session);
+                    handler.ctx_mut().cold_mut().rtcp_leaving.insert(session);
                 }
                 Err(err) => {
                     warn!("the RTCP session of transport {session} could not leave: {err}")
@@ -1355,9 +1525,18 @@ impl RTCPeerConnection {
                 warn!("the RTCP session of transport {session} could not join: {err}");
             }
         }
-        self.pipeline_context
-            .interceptor_handler_context
-            .rtcp_joined = wanted.into_keys().collect();
+        if !wanted.is_empty()
+            || self
+                .pipeline_context
+                .interceptor_handler_context
+                .cold
+                .is_some()
+        {
+            self.pipeline_context
+                .interceptor_handler_context
+                .cold_mut()
+                .rtcp_joined = wanted.into_keys().collect();
+        }
     }
 
     /// The data transport's selected pair count, which the SCTP handler compares with the one
@@ -1387,24 +1566,39 @@ impl RTCPeerConnection {
         if !pc.endpoint_handler_context.write_outs.is_empty()
             || !interceptor.write_outs.is_empty()
             || (interceptor.is_dtls_handshake_complete && !self.interceptor.write_quiescent())
-            || !interceptor.rtcp_leaving.is_empty()
+            || interceptor
+                .cold
+                .as_ref()
+                .is_some_and(|c| !c.rtcp_leaving.is_empty())
             || !pc.demuxer_handler_context.write_outs.is_empty()
             || pc
                 .sctp_handler_context
                 .write_due(self.data_selected_pair_changes())
             || !pc.datachannel_handler_context.pending_writes.is_empty()
             || !pc.datachannel_handler_context.write_outs.is_empty()
-            || self.data_channels.values().any(|channel| {
-                channel
-                    .data_channel
-                    .as_ref()
-                    .is_some_and(|channel| channel.has_pending_write())
-            })
+            || (!self.data_channels.is_empty()
+                && self.data_channels.values().any(|channel| {
+                    channel
+                        .data_channel
+                        .as_ref()
+                        .is_some_and(|channel| channel.has_pending_write())
+                }))
         {
             return true;
         }
+        if pc.transports.len() == 1 {
+            let bundle = pc.transports.default();
+            return bundle.srtp_handler_context.has_write_outs()
+                || bundle.dtls_handler_context.write_due()
+                || !bundle.ice_handler_context.write_outs.is_empty()
+                || bundle
+                    .ice_handler_context
+                    .ice_transport
+                    .agent
+                    .may_have_write();
+        }
         pc.transports.iter().any(|bundle| {
-            !bundle.srtp_handler_context.write_outs.is_empty()
+            bundle.srtp_handler_context.has_write_outs()
                 || bundle.dtls_handler_context.write_due()
                 || !bundle.ice_handler_context.write_outs.is_empty()
                 || bundle
@@ -1436,10 +1630,16 @@ impl RTCPeerConnection {
         {
             return true;
         }
+        if pc.transports.len() == 1 {
+            let bundle = pc.transports.default();
+            return !bundle.ice_handler_context.read_outs.is_empty()
+                || !bundle.dtls_handler_context.read_outs.is_empty()
+                || bundle.srtp_handler_context.has_read_outs();
+        }
         pc.transports.iter().any(|bundle| {
             !bundle.ice_handler_context.read_outs.is_empty()
                 || !bundle.dtls_handler_context.read_outs.is_empty()
-                || !bundle.srtp_handler_context.read_outs.is_empty()
+                || bundle.srtp_handler_context.has_read_outs()
         })
     }
 
@@ -1461,6 +1661,13 @@ impl RTCPeerConnection {
             || !pc.endpoint_handler_context.event_outs.is_empty()
         {
             return true;
+        }
+        if pc.transports.len() == 1 {
+            let bundle = pc.transports.default();
+            return !bundle.ice_handler_context.event_outs.is_empty()
+                || bundle.ice_handler_context.ice_transport.agent.has_event()
+                || !bundle.dtls_handler_context.event_outs.is_empty()
+                || bundle.srtp_handler_context.event_due();
         }
         pc.transports.iter().any(|bundle| {
             !bundle.ice_handler_context.event_outs.is_empty()
@@ -1552,6 +1759,12 @@ impl RTCPeerConnection {
                     intermediate_routs.push_back(extra);
                 }
             }
+            // STUN packets are consumed by ICE and produce no downstream message; return early
+            // when no downstream handler has queued reads.
+            if direct_msg.is_none() && intermediate_routs.is_empty() && !self.read_pass_due() {
+                self.pipeline_context.scratch.routs = intermediate_routs;
+                return;
+            }
         } else {
             if let Some(msg) = msg {
                 intermediate_routs.push_back(msg);
@@ -1628,8 +1841,7 @@ impl RTCPeerConnection {
                 .transports
                 .active()
                 .srtp_handler_context
-                .read_outs
-                .is_empty()
+                .read_outs_is_empty()
             && self
                 .pipeline_context
                 .interceptor_handler_context
@@ -1654,8 +1866,7 @@ impl RTCPeerConnection {
                 .transports
                 .active()
                 .srtp_handler_context
-                .read_outs
-                .is_empty();
+                .read_outs_is_empty();
             if has_srtp_out
                 || (self
                     .pipeline_context
@@ -1664,13 +1875,26 @@ impl RTCPeerConnection {
                     && !self.interceptor.read_quiescent())
             {
                 if self.pipeline_context.transports.len() > 1 {
-                    self.pipeline_context
-                        .interceptor_handler_context
-                        .arrival_mids = self.active_transport_mids();
-                } else {
-                    self.pipeline_context
-                        .interceptor_handler_context
-                        .arrival_mids = None;
+                    let mids = self.active_transport_mids();
+                    if mids.is_some()
+                        || self
+                            .pipeline_context
+                            .interceptor_handler_context
+                            .cold
+                            .is_some()
+                    {
+                        self.pipeline_context
+                            .interceptor_handler_context
+                            .cold_mut()
+                            .arrival_mids = mids;
+                    }
+                } else if let Some(cold) = self
+                    .pipeline_context
+                    .interceptor_handler_context
+                    .cold
+                    .as_mut()
+                {
+                    cold.arrival_mids = None;
                 }
                 while let Some(msg) = self.get_srtp_handler().poll_read() {
                     let mut interceptor = self.get_interceptor_handler();
@@ -1733,8 +1957,7 @@ impl RTCPeerConnection {
                 .transports
                 .active()
                 .srtp_handler_context
-                .read_outs
-                .is_empty()
+                .read_outs_is_empty()
             && self
                 .pipeline_context
                 .interceptor_handler_context
@@ -1998,8 +2221,7 @@ impl RTCPeerConnection {
                 .transports
                 .active()
                 .srtp_handler_context
-                .read_outs
-                .is_empty();
+                .read_outs_is_empty();
         if srtp_due {
             let mut handler = self.get_srtp_handler();
             while let Some(msg) = intermediate_routs.pop_front() {
@@ -2032,9 +2254,19 @@ impl RTCPeerConnection {
         if interceptor_due {
             // RFC 9143 section 9.2: an unknown SSRC is looked up in the tables of the transport
             // (the BUNDLE group, or the section) it arrived on.
-            self.pipeline_context
-                .interceptor_handler_context
-                .arrival_mids = self.active_transport_mids();
+            let mids = self.active_transport_mids();
+            if mids.is_some()
+                || self
+                    .pipeline_context
+                    .interceptor_handler_context
+                    .cold
+                    .is_some()
+            {
+                self.pipeline_context
+                    .interceptor_handler_context
+                    .cold_mut()
+                    .arrival_mids = mids;
+            }
             let mut handler = self.get_interceptor_handler();
             while let Some(msg) = intermediate_routs.pop_front() {
                 if let Err(err) = handler.handle_read(msg) {
@@ -2157,7 +2389,7 @@ impl RTCPeerConnection {
             .transports
             .active()
             .srtp_handler_context
-            .keys_since
+            .keys_since()
             .is_some_and(|installed| raised < installed)
         {
             log::debug!("a key lifetime warning about keys replaced since: nothing to renew");
@@ -2186,7 +2418,7 @@ impl RTCPeerConnection {
             _ if due => SrtpRekeying::Wanted,
             (SrtpRekeying::Deferred, _) => SrtpRekeying::Deferred,
             (_, Some(wait)) if !wait.is_zero() => {
-                dtls.srtp_rekeying_deferred_until = Some(now + wait);
+                dtls.set_srtp_rekeying_deferred_until(Some(now + wait));
                 SrtpRekeying::Deferred
             }
             _ => SrtpRekeying::Wanted,
@@ -2197,17 +2429,29 @@ impl RTCPeerConnection {
     /// A DTLS server that waited for the client's re-keying offer
     /// ([`SrtpRekeying::Deferred`]) and did not get it in time asks itself.
     pub(crate) fn end_srtp_rekeying_waits(&mut self, now: Instant) {
+        if self.pipeline_context.transports.len() == 1
+            && self
+                .pipeline_context
+                .transports
+                .default()
+                .dtls_handler_context
+                .dtls_transport
+                .srtp_rekeying
+                != SrtpRekeying::Deferred
+        {
+            return;
+        }
         let mut ended = false;
         for id in self.pipeline_context.transports.ids() {
             ended |= self.with_transport(id, |pc| {
                 let dtls = pc.dtls_transport_mut();
                 if dtls.srtp_rekeying == SrtpRekeying::Deferred
                     && dtls
-                        .srtp_rekeying_deferred_until
+                        .srtp_rekeying_deferred_until()
                         .is_some_and(|until| until <= now)
                 {
                     dtls.srtp_rekeying = SrtpRekeying::Wanted;
-                    dtls.srtp_rekeying_deferred_until = None;
+                    dtls.set_srtp_rekeying_deferred_until(None);
                     true
                 } else {
                     false
@@ -2221,6 +2465,17 @@ impl RTCPeerConnection {
 
     /// The earliest instant a server's wait for the client's re-keying offer ends.
     fn srtp_rekeying_wait_timeout(&self) -> Option<Instant> {
+        if self.pipeline_context.transports.len() == 1 {
+            let dtls = &self
+                .pipeline_context
+                .transports
+                .default()
+                .dtls_handler_context
+                .dtls_transport;
+            return (dtls.srtp_rekeying == SrtpRekeying::Deferred)
+                .then(|| dtls.srtp_rekeying_deferred_until())
+                .flatten();
+        }
         self.pipeline_context
             .transports
             .ids()
@@ -2228,7 +2483,7 @@ impl RTCPeerConnection {
             .filter_map(|id| {
                 let dtls = self.dtls_transport_of(id);
                 (dtls.srtp_rekeying == SrtpRekeying::Deferred)
-                    .then_some(dtls.srtp_rekeying_deferred_until)
+                    .then(|| dtls.srtp_rekeying_deferred_until())
                     .flatten()
             })
             .min()
@@ -2282,7 +2537,7 @@ impl RTCPeerConnection {
                 .any(|id| {
                     let dtls = self.dtls_transport_of(id);
                     dtls.renewal_requested
-                        || dtls.staged_local_tls_id.is_some()
+                        || dtls.staged_local_tls_id().is_some()
                         || (dtls.is_started() && dtls.state() == RTCDtlsTransportState::Connecting)
                 })
     }
@@ -2325,11 +2580,12 @@ impl RTCPeerConnection {
         // A handshake that completed may have keyed a transport that carries RTP sections.
         if raised
             && (!self.rtp_transceivers.is_empty()
-                || !self
+                || self
                     .pipeline_context
                     .interceptor_handler_context
-                    .rtcp_joined
-                    .is_empty())
+                    .cold
+                    .as_ref()
+                    .is_some_and(|c| !c.rtcp_joined.is_empty()))
         {
             self.sync_rtcp_sessions(self.pipeline_context.now);
         }
@@ -2455,10 +2711,12 @@ impl RTCPeerConnection {
                     // The re-keying margin of the new keys is measured on the handshake that
                     // gave them (`SrtpHandlerContext::rekeying_margin_reached`).
                     for transport in self.pipeline_context.transports.iter_mut() {
-                        transport.srtp_handler_context.rekeying_time = transport
-                            .dtls_handler_context
-                            .dtls_transport
-                            .rekeying_handshake_time;
+                        transport.srtp_handler_context.set_rekeying_time(
+                            transport
+                                .dtls_handler_context
+                                .dtls_transport
+                                .rekeying_handshake_time,
+                        );
                     }
                     self.announce_transport_states();
                     self.update_connection_state(false);
@@ -2743,6 +3001,9 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
             // A datagram for one of the engine's own TCP candidates goes on its connection
             // (`poll_stream_transmit`), not to the application.
             while let Some(msg) = self.pipeline_context.write_outs.pop_front() {
+                if self.streams.inner.is_none() {
+                    return Some(msg);
+                }
                 if let Some(msg) = self.route_stream_write(msg) {
                     return Some(msg);
                 }
@@ -2771,6 +3032,34 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
 
     fn poll_event(&mut self) -> Option<Self::Eout> {
         crate::observability::enter_connection_span!(self);
+        // Steady-state single-transport fast path: when no events are queued, no handler has
+        // pending events, and no transport/SCTP/selected-pair state changed since last announced,
+        // return `None` in a handful of register compares without sweeping the pipeline.
+        if self.pipeline_context.event_outs.is_empty()
+            && self.pipeline_context.transports.len() == 1
+            && !self.data_channels.may_have_connecting
+            && self
+                .pipeline_context
+                .interceptor_handler_context
+                .cold
+                .as_ref()
+                .is_none_or(|c| c.retired_reporting_ssrcs.is_empty())
+            && !self.event_pass_due()
+        {
+            let bundle = self.pipeline_context.transports.default();
+            let ice = &bundle.ice_handler_context;
+            let states_unchanged = self.is_closed()
+                || (bundle.dtls_handler_context.dtls_transport.state() == bundle.announced.dtls
+                    && self.sctp().map(|s| s.state()) == self.announced.sctp
+                    && ice.ice_transport.agent.selected_pair_version()
+                        == bundle.announced.selected_pair_version);
+            if states_unchanged
+                && ice.selected_pair_changes == self.seen_selected_pair_changes
+                && ice.selected_pair_changes == ice.selected_pair_changes_told_chain
+            {
+                return None;
+            }
+        }
         // A description or a timeout may have moved a transport's state (DTLS to "connecting"
         // when its handshake starts, say): announce it behind what is queued.
         self.announce_transport_states();
@@ -2807,11 +3096,12 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         }
         self.announce_lite_candidate_update();
         // RFC 8108 6.2: a waiting sender leaves a reporting SSRC that said BYE.
-        if !self
+        if self
             .pipeline_context
             .interceptor_handler_context
-            .retired_reporting_ssrcs
-            .is_empty()
+            .cold
+            .as_ref()
+            .is_some_and(|c| !c.retired_reporting_ssrcs.is_empty())
         {
             self.redraw_retired_reporting_ssrcs();
         }
@@ -2850,45 +3140,48 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
             return Ok(());
         }
         // RFC 8837 section 5: the association's congestion control starts over when its
-        // codepoint changed (a channel of another priority came or went).
-        self.restart_sctp_congestion_control_on_dscp_change(now);
+        // codepoint changed (a channel of another priority came or went). Run as soon as any
+        // data channel exists so `last_data_dscp` is seeded before the first transfer.
+        if !self.data_channels.is_empty() || self.last_data_dscp.is_some() {
+            self.restart_sctp_congestion_control_on_dscp_change(now);
+        }
         // RFC 8835 section 4.2: a marked media flow the network blocks goes back to DSCP 0.
-        self.detect_blocked_dscp(now);
+        if !self.rtp_transceivers.is_empty() {
+            self.detect_blocked_dscp(now);
+        }
         // RFC 8836 section 2, requirement 6a: the data channels share the media's estimate.
         if !self.data_channels.is_empty() && !self.rtp_transceivers.is_empty() {
             self.couple_data_channels(now);
         }
-        // Per-transport ICE & DTLS timers (ICE guards mDNS/restart internally; DTLS is gated
-        // when no session group is attached and no timeout is due).
+        // Per-transport ICE & DTLS timers (ICE updates its clock directly without wrapper
+        // construction; DTLS is gated when no session group is attached and no timeout is due).
         if self.pipeline_context.transports.len() == 1 {
-            self.get_ice_handler().handle_timeout(now)?;
-            let has_group = self
+            self.pipeline_context
+                .transports
+                .active_mut()
+                .ice_handler_context
+                .ice_transport
+                .agent
+                .handle_timeout(now)?;
+            let dtls_ctx = &self
                 .pipeline_context
                 .transports
                 .active()
-                .dtls_handler_context
-                .dtls_transport
-                .session_group()
-                .is_some();
-            let mut handler = self.get_dtls_handler();
-            if has_group || handler.poll_timeout().is_some_and(|at| at <= now) {
-                handler.handle_timeout(now)?;
+                .dtls_handler_context;
+            let dtls_due = dtls_ctx.dtls_transport.session_group().is_some()
+                || dtls_ctx.poll_timeout_direct().is_some_and(|at| at <= now);
+            if dtls_due {
+                self.get_dtls_handler().handle_timeout(now)?;
             }
         } else {
             for id in self.pipeline_context.transports.ids() {
                 self.with_transport(id, |pc| -> Result<(), Error> {
                     pc.get_ice_handler().handle_timeout(now)?;
-                    let has_group = pc
-                        .pipeline_context
-                        .transports
-                        .active()
-                        .dtls_handler_context
-                        .dtls_transport
-                        .session_group()
-                        .is_some();
-                    let mut handler = pc.get_dtls_handler();
-                    if has_group || handler.poll_timeout().is_some_and(|at| at <= now) {
-                        handler.handle_timeout(now)?;
+                    let dtls_ctx = &pc.pipeline_context.transports.active().dtls_handler_context;
+                    let dtls_due = dtls_ctx.dtls_transport.session_group().is_some()
+                        || dtls_ctx.poll_timeout_direct().is_some_and(|at| at <= now);
+                    if dtls_due {
+                        pc.get_dtls_handler().handle_timeout(now)?;
                     }
                     Ok(())
                 })?;
@@ -2902,9 +3195,21 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
             .is_empty()
         {
             let bounded = self.data_channel_coupling.bounded;
-            let mut handler = self.get_sctp_handler();
-            if bounded || handler.poll_timeout().is_some_and(|at| at <= now) {
-                handler.handle_timeout(now)?;
+            let sctp_due = bounded || {
+                match self
+                    .pipeline_context
+                    .sctp_handler_context
+                    .poll_timeout_fast()
+                {
+                    Some(eto) => eto.is_some_and(|at| at <= now),
+                    None => self
+                        .get_sctp_handler()
+                        .poll_timeout()
+                        .is_some_and(|at| at <= now),
+                }
+            };
+            if sctp_due {
+                self.get_sctp_handler().handle_timeout(now)?;
             }
             self.apply_sctp_buffer_releases();
         }
@@ -2924,9 +3229,11 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         }
         // The engine's TURN-over-stream clients and connection races, and its Binding
         // requests to STUN servers.
-        self.nat64_handle_timeout(now);
-        self.turn_handle_timeout(now);
-        self.srflx_handle_timeout(now);
+        if self.streams.inner.is_some() {
+            self.nat64_handle_timeout(now);
+            self.turn_handle_timeout(now);
+            self.srflx_handle_timeout(now);
+        }
         self.end_srtp_rekeying_waits(now);
         if self.connection_state() == RTCPeerConnectionState::Connected
             && self.pipeline_context.last_app_activity.is_none_or(|at| {
@@ -2953,7 +3260,13 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
             .ice_transport
             .agent
             .poll_timeout();
-        if let Some(next) = self.get_dtls_handler().poll_timeout() {
+        if let Some(next) = self
+            .pipeline_context
+            .transports
+            .active()
+            .dtls_handler_context
+            .poll_timeout_direct()
+        {
             eto = Some(eto.map_or(next, |curr| curr.min(next)));
         }
         if !self
@@ -2962,9 +3275,18 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
             .sctp_transport
             .sctp_associations
             .is_empty()
-            && let Some(next) = self.get_sctp_handler().poll_timeout()
         {
-            eto = Some(eto.map_or(next, |curr| curr.min(next)));
+            let sctp_next = match self
+                .pipeline_context
+                .sctp_handler_context
+                .poll_timeout_fast()
+            {
+                Some(eto) => eto,
+                None => self.get_sctp_handler().poll_timeout(),
+            };
+            if let Some(next) = sctp_next {
+                eto = Some(eto.map_or(next, |curr| curr.min(next)));
+            }
         }
         if self.data_channels.may_have_connecting
             && let Some(next) = self.get_datachannel_handler().poll_timeout()
@@ -3000,24 +3322,30 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
                 }
             }
         }
-        if let Some(dtmf) = self.dtmf_timeout() {
+        if !self.rtp_transceivers.is_empty()
+            && let Some(dtmf) = self.dtmf_timeout()
+        {
             eto = Some(eto.map_or(dtmf, |curr| curr.min(dtmf)));
         }
         // Data channel DATA held to its share of the estimate (RFC 8836 2, 6a).
-        if let Some(data) = self.data_channel_coupling_timeout() {
+        if self.data_channel_coupling.bounded
+            && let Some(data) = self.data_channel_coupling_timeout()
+        {
             eto = Some(eto.map_or(data, |curr| curr.min(data)));
         }
-        if let Some(turn) = self.turn_poll_timeout() {
-            eto = Some(eto.map_or(turn, |curr| curr.min(turn)));
-        }
-        if let Some(srflx) = self.srflx_poll_timeout() {
-            eto = Some(eto.map_or(srflx, |curr| curr.min(srflx)));
-        }
-        if let Some(nat64) = self.nat64_poll_timeout() {
-            eto = Some(eto.map_or(nat64, |curr| curr.min(nat64)));
-        }
-        if let Some(grace) = self.conclusion_timeout() {
-            eto = Some(eto.map_or(grace, |curr| curr.min(grace)));
+        if self.streams.inner.is_some() {
+            if let Some(turn) = self.turn_poll_timeout() {
+                eto = Some(eto.map_or(turn, |curr| curr.min(turn)));
+            }
+            if let Some(srflx) = self.srflx_poll_timeout() {
+                eto = Some(eto.map_or(srflx, |curr| curr.min(srflx)));
+            }
+            if let Some(nat64) = self.nat64_poll_timeout() {
+                eto = Some(eto.map_or(nat64, |curr| curr.min(nat64)));
+            }
+            if let Some(grace) = self.conclusion_timeout() {
+                eto = Some(eto.map_or(grace, |curr| curr.min(grace)));
+            }
         }
         if let Some(wait) = self.srtp_rekeying_wait_timeout() {
             eto = Some(eto.map_or(wait, |curr| curr.min(wait)));
@@ -3102,7 +3430,7 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         // The connection's DTLS session (RFC 5764 section 3), if it has one: the tickets its
         // client side holds and the keys its server side seals tickets under are wiped now,
         // not when the connection is dropped.
-        if let Some(group) = self.dtls_transport().resumption.as_ref() {
+        if let Some(group) = self.dtls_transport().resumption() {
             group.close();
         }
 

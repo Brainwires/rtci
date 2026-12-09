@@ -19,7 +19,15 @@ fn a_changing_rtx_ssrc_leaves_one_reverse_entry() {
     for rtx in 1_000..2_000 {
         stats.update_inbound_rtx_ssrc(1, rtx);
     }
-    assert_eq!(stats.inbound_rtx_ssrc_to_primary.len(), 1);
+    assert_eq!(
+        stats
+            .media_cold
+            .as_ref()
+            .unwrap()
+            .inbound_rtx_ssrc_to_primary
+            .len(),
+        1
+    );
     let now = Instant::now();
     assert!(stats.on_rtp_received(1_999, 22, 0, now));
     assert!(!stats.on_rtp_received(2, 22, 0, now));
@@ -37,8 +45,18 @@ fn removing_a_stream_removes_its_reverse_entries() {
 
     stats.remove_inbound_rtp_stream(1);
     assert!(!stats.inbound_rtp_streams.contains_key(&1));
-    assert!(!stats.inbound_rtx_ssrc_to_primary.contains_key(&2));
-    assert!(!stats.fec_ssrc_to_primary.contains_key(&3));
+    assert!(
+        !stats
+            .media_cold
+            .as_ref()
+            .is_some_and(|m| m.inbound_rtx_ssrc_to_primary.contains_key(&2))
+    );
+    assert!(
+        !stats
+            .media_cold
+            .as_ref()
+            .is_some_and(|m| m.fec_ssrc_to_primary.contains_key(&3))
+    );
     assert!(
         stats.on_rtp_received(5, 22, 0, Instant::now()),
         "another stream's entry stays"
@@ -46,7 +64,12 @@ fn removing_a_stream_removes_its_reverse_entries() {
 
     stats.remove_outbound_rtp_stream(6);
     assert!(stats.outbound_rtp_streams.is_empty());
-    assert!(stats.outbound_rtx_ssrc_to_primary.is_empty());
+    assert!(
+        stats
+            .media_cold
+            .as_ref()
+            .is_none_or(|m| m.outbound_rtx_ssrc_to_primary.is_empty())
+    );
 }
 
 /// Streams whose SSRC is no longer bound are retired: 10,000 SSRCs that came and went leave
@@ -80,10 +103,26 @@ fn unbound_streams_are_retired() {
         stats.inbound_rtp_streams[&7].retransmitted_packets_received,
         1
     );
-    assert_eq!(stats.inbound_rtx_ssrc_to_primary.len(), 1);
-    assert_eq!(stats.fec_ssrc_to_primary.len(), 1);
+    assert_eq!(
+        stats
+            .media_cold
+            .as_ref()
+            .unwrap()
+            .inbound_rtx_ssrc_to_primary
+            .len(),
+        1
+    );
+    assert_eq!(
+        stats.media_cold.as_ref().unwrap().fec_ssrc_to_primary.len(),
+        1
+    );
     assert!(stats.outbound_rtp_streams.is_empty());
-    assert!(stats.outbound_rtx_ssrc_to_primary.is_empty());
+    assert!(
+        stats
+            .media_cold
+            .as_ref()
+            .is_none_or(|m| m.outbound_rtx_ssrc_to_primary.is_empty())
+    );
 }
 
 /// The remote's SSRCs and ours are chosen independently: an inbound RTX SSRC equal to an

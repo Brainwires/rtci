@@ -405,7 +405,10 @@ impl RecordKeys {
 
         out.extend_from_slice(content);
         out.extend_from_slice(&[content_type]);
-        out.resize(start + header_len + inner_len, 0);
+        let target_len = start + header_len + inner_len;
+        if out.len() < target_len {
+            out.resize(target_len, 0);
+        }
 
         let nonce = self.nonce(number.sequence);
         // The additional data is the header as written so far, before the sequence number is

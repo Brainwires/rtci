@@ -119,12 +119,11 @@ impl TcpGather {
     }
 }
 
-/// The peer connection's stream state.
-pub(crate) struct EngineStreams {
-    pub(crate) settings: StreamSettings,
+/// The lazily-allocated stream state of a peer connection (ICE-TCP, TURN, STUN srflx, NAT64,
+/// Happy Eyeballs history, lost-address tracking). Stays `None` on host-UDP peer connections
+/// with no STUN/TURN servers and no ICE-TCP gathering.
+pub(crate) struct EngineStreamsInner {
     pub(crate) table: StreamTable,
-    /// The application has used the stream interface: it drives streams.
-    pub(crate) driver_seen: bool,
     gathers: Vec<TcpGather>,
     /// Addresses of the active candidates the engine added (port 9).
     active: BTreeSet<IpAddr>,
@@ -174,6 +173,25 @@ pub(crate) struct EngineStreams {
     concluded: Vec<(TransportId, (SocketAddr, SocketAddr), Instant)>,
 }
 
+/// The peer connection's stream state.
+pub(crate) struct EngineStreams {
+    pub(crate) settings: StreamSettings,
+    /// The application has used the stream interface: it drives streams.
+    pub(crate) driver_seen: bool,
+    pub(crate) inner: Option<Box<EngineStreamsInner>>,
+}
+
+/// Whether `url` is a STUN or TURN server URL handled by `EngineSrflx` or `EngineTurn`.
+pub(crate) fn is_stun_or_turn_url(url: &ice::url::Url) -> bool {
+    matches!(
+        url.scheme,
+        ice::url::SchemeType::Stun
+            | ice::url::SchemeType::Stuns
+            | ice::url::SchemeType::Turn
+            | ice::url::SchemeType::Turns
+    )
+}
+
 /// Where the NAT64 prefix discovery (RFC 7050) stands.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) enum Nat64State {
@@ -198,7 +216,7 @@ pub(crate) enum Nat64State {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Nat64 {
     pub(crate) state: Nat64State,
-    host_ips: BTreeSet<IpAddr>,
+    pub(crate) host_ips: BTreeSet<IpAddr>,
 }
 
 impl Nat64 {
@@ -246,18 +264,35 @@ impl Nat64 {
 /// closes the TCP connections that are not the selected pair's, for the same race.
 pub(crate) const CONCLUSION_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
-impl EngineStreams {
+impl EngineStreamsInner {
     pub(crate) fn new(
         settings: StreamSettings,
-        turn: super::turn_streams::EngineTurn,
-        srflx: super::srflx::EngineSrflx,
+        urls: &[ice::url::Url],
+        turn_tls: super::turn_tls::TurnTlsConfig,
+        prefer_post_quantum_1024: bool,
+        require_post_quantum: bool,
     ) -> Self {
+        let srflx = super::srflx::EngineSrflx::new(
+            urls,
+            settings.reflexive,
+            turn_tls
+                .client_config_with(prefer_post_quantum_1024, require_post_quantum)
+                .ok()
+                .flatten(),
+        );
+        let mut turn = super::turn_streams::EngineTurn::new(
+            urls,
+            settings.turn,
+            turn_tls,
+            prefer_post_quantum_1024,
+            require_post_quantum,
+        );
+        turn.tcp_relay = settings.turn_tcp_relay;
+        turn.relay_gathering = settings.relay;
         Self {
             turn,
             srflx,
-            settings,
             table: StreamTable::new(settings.limits),
-            driver_seen: false,
             gathers: Vec::new(),
             active: BTreeSet::new(),
             bound: BTreeSet::new(),
@@ -285,8 +320,7 @@ impl EngineStreams {
     /// Whether the end of gathering of `transport` waits: for listeners and TURN links a
     /// driver serves, for TURN-over-DTLS links and for the server-reflexive probes (over UDP
     /// whatever the driver, a name only with one).
-    fn end_of_gathering_waits(&self, transport: TransportId) -> bool {
-        let driver = self.driver_seen;
+    fn end_of_gathering_waits(&self, transport: TransportId, driver: bool) -> bool {
         (driver && self.pending_listeners(transport))
             || self.turn.pending(transport, driver)
             || self.srflx.pending(transport, driver)
@@ -294,7 +328,7 @@ impl EngineStreams {
     }
 
     /// The engine's bound passive and simultaneous-open ICE-TCP listeners of `transport`.
-    pub(crate) fn bound_tcp_listeners(&self, transport: TransportId) -> Vec<(SocketAddr, TcpType)> {
+    fn bound_tcp_listeners(&self, transport: TransportId) -> Vec<(SocketAddr, TcpType)> {
         self.gathers
             .iter()
             .filter(|g| g.transport == transport)
@@ -422,6 +456,62 @@ impl EngineStreams {
     }
 }
 
+impl EngineStreams {
+    pub(crate) fn new(
+        settings: StreamSettings,
+        urls: &[ice::url::Url],
+        turn_tls: &super::turn_tls::TurnTlsConfig,
+        prefer_post_quantum_1024: bool,
+        require_post_quantum: bool,
+    ) -> Self {
+        let inner = if urls.iter().any(is_stun_or_turn_url) {
+            Some(Box::new(EngineStreamsInner::new(
+                settings,
+                urls,
+                turn_tls.clone(),
+                prefer_post_quantum_1024,
+                require_post_quantum,
+            )))
+        } else {
+            None
+        };
+        Self {
+            settings,
+            driver_seen: false,
+            inner,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn inner(&self) -> Option<&EngineStreamsInner> {
+        self.inner.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn inner_mut(&mut self) -> Option<&mut EngineStreamsInner> {
+        self.inner.as_deref_mut()
+    }
+
+    /// Whether `local` is the base of a TCP candidate the engine gathered.
+    fn manages(&self, local: SocketAddr) -> bool {
+        self.inner().is_some_and(|s| s.manages(local))
+    }
+
+    /// Whether the end of gathering of `transport` waits: for listeners and TURN links a
+    /// driver serves, for TURN-over-DTLS links and for the server-reflexive probes (over UDP
+    /// whatever the driver, a name only with one).
+    fn end_of_gathering_waits(&self, transport: TransportId) -> bool {
+        self.inner()
+            .is_some_and(|s| s.end_of_gathering_waits(transport, self.driver_seen))
+    }
+
+    /// The engine's bound passive and simultaneous-open ICE-TCP listeners of `transport`.
+    pub(crate) fn bound_tcp_listeners(&self, transport: TransportId) -> Vec<(SocketAddr, TcpType)> {
+        self.inner()
+            .map_or_else(Vec::new, |s| s.bound_tcp_listeners(transport))
+    }
+}
+
 /// RFC 7983's first-byte ranges for what may travel on an ICE-TCP connection: STUN, DTLS,
 /// RTP / RTCP. Anything else means the RFC 4571 framing is lost (RFC 4571 section 2).
 fn demultiplexable(first: u8) -> bool {
@@ -462,10 +552,62 @@ pub(crate) fn tcp_context(local: SocketAddr, peer: SocketAddr) -> TransportConte
 }
 
 impl RTCPeerConnection {
+    /// Ensures `self.streams.inner` is initialized, seeding it with any local host
+    /// candidates already registered on the ICE agents (for Happy Eyeballs history,
+    /// NAT64 host IP tracking, and TURN UDP bases).
+    pub(crate) fn streams_inner_mut(&mut self) -> &mut EngineStreamsInner {
+        if self.streams.inner.is_none() {
+            let mut inner = Box::new(EngineStreamsInner::new(
+                self.streams.settings,
+                &[],
+                self.setting_engine.turn_tls.clone(),
+                self.setting_engine.prefer_post_quantum_1024,
+                self.setting_engine.require_post_quantum_key_exchange,
+            ));
+            for transport_id in self.pipeline_context.transports.ids() {
+                for candidate in self
+                    .ice_transport_of(transport_id)
+                    .agent
+                    .get_local_candidates()
+                {
+                    if candidate.candidate_type() == CandidateType::Host {
+                        let addr = candidate.addr();
+                        if !addr.ip().is_unspecified() {
+                            inner.history.interface(addr.ip());
+                            inner.nat64.host_ips.insert(addr.ip());
+                            if !candidate.network_type().is_tcp() {
+                                inner.turn.note_udp_base(transport_id, addr);
+                            }
+                        }
+                    }
+                }
+            }
+            self.streams.inner = Some(inner);
+        }
+        self.streams
+            .inner
+            .as_deref_mut()
+            .expect("initialized above")
+    }
+
+    /// Updates the STUN and TURN server lists for future ICE generations (`set_configuration`),
+    /// avoiding allocating `EngineStreamsInner` when no STUN/TURN servers are configured.
+    pub(crate) fn set_stream_servers(&mut self, urls: &[ice::url::Url]) {
+        if self.streams.inner.is_none() && !urls.iter().any(is_stun_or_turn_url) {
+            return;
+        }
+        let inner = self.streams_inner_mut();
+        inner.srflx.set_servers(urls);
+        inner.turn.set_servers(urls);
+    }
+
     /// Whether ICE of `transport` has had a pair selected for [`CONCLUSION_GRACE`]: the same
     /// pair, since a new selected pair starts the wait over. Before that, nothing that is not
     /// the selected pair's is closed.
     pub(crate) fn ice_settled(&mut self, transport: TransportId) -> bool {
+        if self.streams.inner.is_none() {
+            return false;
+        }
         let now = self.pipeline_context.now;
         // ICE concluded: RFC 8445's selection (nominated), not the pair data goes on before it.
         let pair = self
@@ -473,7 +615,10 @@ impl RTCPeerConnection {
             .agent
             .get_nominated_candidate_pair()
             .map(|(local, remote)| (local.addr(), remote.addr()));
-        let concluded = &mut self.streams.concluded;
+        let Some(inner) = self.streams.inner_mut() else {
+            return false;
+        };
+        let concluded = &mut inner.concluded;
         let Some(pair) = pair else {
             concluded.retain(|(t, _, _)| *t != transport);
             return false;
@@ -493,8 +638,9 @@ impl RTCPeerConnection {
 
     /// When the next [`CONCLUSION_GRACE`] ends, for `poll_timeout`.
     pub(crate) fn conclusion_timeout(&self) -> Option<Instant> {
+        let inner = self.streams.inner()?;
         let now = self.pipeline_context.now;
-        self.streams
+        inner
             .concluded
             .iter()
             .map(|(_, _, at)| *at + CONCLUSION_GRACE)
@@ -508,10 +654,11 @@ impl RTCPeerConnection {
     /// of `streams` for who owns what.
     pub fn poll_stream_command(&mut self) -> Option<StreamCommand> {
         self.streams.driver_seen = true;
+        self.streams.inner.as_ref()?;
         self.release_removed_transports();
         self.start_turn_links();
         // Permissions for remote candidates learned since (relayed TCP candidates).
-        if self.streams.turn.has_tcp_relay() {
+        if self.streams.inner().is_some_and(|s| s.turn.has_tcp_relay()) {
             let now = self.pipeline_context.now;
             self.turn_tcp_permissions(now);
             self.pump_turn(now);
@@ -522,7 +669,7 @@ impl RTCPeerConnection {
         self.close_unused_tcp_connections();
         self.close_settled_srflx_connections();
         self.close_settled_turn_links();
-        self.streams.table.poll_command()
+        self.streams.inner_mut()?.table.poll_command()
     }
 
     /// The next bytes to write on one of the engine's connections, after every earlier
@@ -530,12 +677,17 @@ impl RTCPeerConnection {
     /// [`StreamEvent::Written`]: it is the back-pressure signal.
     pub fn poll_stream_transmit(&mut self) -> Option<StreamTransmit> {
         self.streams.driver_seen = true;
+        self.streams.inner.as_ref()?;
         self.route_stream_writes();
         let dscp = self.stream_dscp();
-        self.streams.table.poll_transmit().map(|mut transmit| {
-            transmit.dscp = dscp;
-            transmit
-        })
+        self.streams
+            .inner_mut()?
+            .table
+            .poll_transmit()
+            .map(|mut transmit| {
+                transmit.dscp = dscp;
+                transmit
+            })
     }
 
     /// What the driver did: a listener bound or failed, a connection established or failed,
@@ -547,7 +699,7 @@ impl RTCPeerConnection {
     pub fn handle_stream_event(&mut self, now: Instant, event: StreamEvent) -> Result<()> {
         self.streams.driver_seen = true;
         self.pipeline_context.observe(now);
-        let result = self.streams.table.handle_event(event);
+        let result = self.streams_inner_mut().table.handle_event(event);
         self.process_stream_notices(now);
         result
     }
@@ -564,7 +716,7 @@ impl RTCPeerConnection {
     ) -> Option<StreamId> {
         self.streams.driver_seen = true;
         self.pipeline_context.observe(now);
-        if self.is_closed() {
+        if self.is_closed() || self.streams.inner.is_none() {
             return None;
         }
         // A connection from a source the embedder's address policy refuses is not taken: the
@@ -573,12 +725,13 @@ impl RTCPeerConnection {
             debug!("refused a connection on {listener} from {remote}: the address policy");
             return None;
         }
-        let id = self.streams.table.accept(listener, local, remote);
+        let inner = self.streams.inner_mut()?;
+        let id = inner.table.accept(listener, local, remote);
         trace!("accepted {id:?} on {listener} from {remote}");
         if let Some(id) = id
-            && let Some(transport) = self.streams.transport_of_listener(listener)
+            && let Some(transport) = inner.transport_of_listener(listener)
         {
-            self.streams.connection_transport.insert(id, transport);
+            inner.connection_transport.insert(id, transport);
         }
         id
     }
@@ -592,8 +745,9 @@ impl RTCPeerConnection {
     pub fn handle_stream_read(&mut self, now: Instant, id: StreamId, data: &[u8]) -> Result<()> {
         self.streams.driver_seen = true;
         self.pipeline_context.observe(now);
-        let info = self.streams.table.info(id).ok_or(Error::ErrUnknownStream)?;
-        let messages = match self.streams.table.read(id, data) {
+        let inner = self.streams.inner_mut().ok_or(Error::ErrUnknownStream)?;
+        let info = inner.table.info(id).ok_or(Error::ErrUnknownStream)?;
+        let messages = match inner.table.read(id, data) {
             Ok(messages) => messages,
             Err(err) => {
                 self.process_stream_notices(now);
@@ -625,11 +779,17 @@ impl RTCPeerConnection {
                 "{id}: data from {}: the address policy refuses the source, reset",
                 info.remote
             );
-            self.streams.table.reset(id);
+            if let Some(inner) = self.streams.inner_mut() {
+                inner.table.reset(id);
+            }
             self.process_stream_notices(now);
             return Ok(());
         }
-        let local = self.streams.agent_local(id, info.local);
+        let local = self
+            .streams
+            .inner()
+            .expect("streams inner initialized")
+            .agent_local(id, info.local);
         for message in messages {
             // A null packet (RFC 4571 section 2) carries nothing.
             let Some(&first) = message.first() else {
@@ -641,20 +801,28 @@ impl RTCPeerConnection {
             // Only what names its transport ties the connection to one: anything else on a
             // port several transports share (DTLS on a connection the peer reopened, RFC 6544
             // section 11.1) could be either's, and waits for a check to name it.
-            let on = match self.streams.connection_transport.get(&id) {
-                Some(on) => *on,
+            let on = match self
+                .streams
+                .inner()
+                .and_then(|s| s.connection_transport.get(&id).copied())
+            {
+                Some(on) => on,
                 None => match self
                     .pipeline_context
                     .transports
                     .route_named(&transport, &message)
                 {
                     Some(on) => {
-                        self.streams.connection_transport.insert(id, on);
+                        if let Some(inner) = self.streams.inner_mut() {
+                            inner.connection_transport.insert(id, on);
+                        }
                         on
                     }
                     None => {
                         debug!("{id}: a frame before a check names its transport: dropped");
-                        self.streams.unroutable += 1;
+                        if let Some(inner) = self.streams.inner_mut() {
+                            inner.unroutable += 1;
+                        }
                         continue;
                     }
                 },
@@ -667,7 +835,9 @@ impl RTCPeerConnection {
                 .map_or(transport, |peer| tcp_context(local, peer));
             if !demultiplexable(first) {
                 debug!("{id}: a frame that is neither STUN, DTLS nor RTP: framing lost, reset");
-                self.streams.table.reset(id);
+                if let Some(inner) = self.streams.inner_mut() {
+                    inner.table.reset(id);
+                }
                 self.with_transport(on, |pc| {
                     pc.ice_transport_mut().agent.handle_transport_error(
                         now,
@@ -677,8 +847,11 @@ impl RTCPeerConnection {
                 });
                 break;
             }
-            let first_answer =
-                self.streams.answered.insert(id) && info.origin == StreamOrigin::Connected;
+            let first_answer = self
+                .streams
+                .inner_mut()
+                .is_some_and(|s| s.answered.insert(id))
+                && info.origin == StreamOrigin::Connected;
             self.read_on_transport(
                 on,
                 TaggedBytesMut {
@@ -697,7 +870,9 @@ impl RTCPeerConnection {
             };
             if first_answer && first > 3 && !lite_lite {
                 debug!("{id}: the first answer is not STUN, the connection is closed");
-                self.streams.table.reset(id);
+                if let Some(inner) = self.streams.inner_mut() {
+                    inner.table.reset(id);
+                }
                 break;
             }
         }
@@ -773,18 +948,20 @@ impl RTCPeerConnection {
         if !accepted || (!types.is_empty() && !types.contains(&network)) {
             return;
         }
-        if let Some(gather) = self
-            .streams
-            .gathers
-            .iter()
-            .find(|g| g.transport == on && g.ip == ip)
-        {
-            let bound: Vec<(SocketAddr, TcpType)> = gather
-                .listeners
+        let existing = self.streams.inner().and_then(|s| {
+            s.gathers
                 .iter()
-                .filter_map(|l| l.bound.map(|a| (a, l.tcp_type)))
-                .collect();
-            let active = gather.active_added;
+                .find(|g| g.transport == on && g.ip == ip)
+                .map(|gather| {
+                    let bound: Vec<(SocketAddr, TcpType)> = gather
+                        .listeners
+                        .iter()
+                        .filter_map(|l| l.bound.map(|a| (a, l.tcp_type)))
+                        .collect();
+                    (bound, gather.active_added)
+                })
+        });
+        if let Some((bound, active)) = existing {
             for (addr, tcp_type) in bound {
                 self.add_engine_tcp_candidate(on, addr, tcp_type);
                 // A new ICE generation asks the STUN servers again (`srflx::EngineSrflx::add`).
@@ -799,28 +976,24 @@ impl RTCPeerConnection {
             }
             return;
         }
+        let simultaneous_open = self.streams.settings.simultaneous_open;
+        let inner = self.streams_inner_mut();
         let any = SocketAddr::new(ip, 0);
         let mut listeners = vec![GatherListener {
-            id: self
-                .streams
-                .table
-                .listen(any, Framing::Rfc4571, ICE_TCP, false),
+            id: inner.table.listen(any, Framing::Rfc4571, ICE_TCP, false),
             tcp_type: TcpType::Passive,
             bound: None,
             failed: false,
         }];
-        if self.streams.settings.simultaneous_open {
+        if simultaneous_open {
             listeners.push(GatherListener {
-                id: self
-                    .streams
-                    .table
-                    .listen(any, Framing::Rfc4571, ICE_TCP, true),
+                id: inner.table.listen(any, Framing::Rfc4571, ICE_TCP, true),
                 tcp_type: TcpType::SimultaneousOpen,
                 bound: None,
                 failed: false,
             });
         }
-        self.streams.gathers.push(TcpGather {
+        inner.gathers.push(TcpGather {
             transport: on,
             ip,
             listeners,
@@ -858,8 +1031,10 @@ impl RTCPeerConnection {
             return;
         }
         let on = self.pipeline_context.transports.active_id();
-        let unserved: Vec<ListenerId> = self
-            .streams
+        let Some(inner) = self.streams.inner_mut() else {
+            return;
+        };
+        let unserved: Vec<ListenerId> = inner
             .gathers
             .iter()
             .filter(|g| g.transport == on)
@@ -875,9 +1050,9 @@ impl RTCPeerConnection {
             unserved.len()
         );
         for listener in unserved {
-            self.streams.table.stop_listening(listener);
+            inner.table.stop_listening(listener);
         }
-        self.streams.gathers.retain(|g| g.transport != on);
+        inner.gathers.retain(|g| g.transport != on);
     }
 
     /// Whether the end of gathering of the active transport waits for the engine's listeners
@@ -887,7 +1062,9 @@ impl RTCPeerConnection {
         let on = self.pipeline_context.transports.active_id();
         let wait = self.streams.end_of_gathering_waits(on);
         if wait {
-            self.streams.end_of_gathering_deferred.insert(on);
+            if let Some(inner) = self.streams.inner_mut() {
+                inner.end_of_gathering_deferred.insert(on);
+            }
             // An Allocate that waited for a base of a new DTLS association while the
             // application could still give one (`five_tuple_kept_for_data`) has its answer:
             // none is coming, and it goes on from the held 5-tuple now, not at the next timer.
@@ -966,12 +1143,13 @@ impl RTCPeerConnection {
                 return;
             }
         };
+        let inner = self.streams_inner_mut();
         match tcp_type {
             TcpType::Active => {
-                self.streams.active.insert(addr.ip());
+                inner.active.insert(addr.ip());
             }
             _ => {
-                self.streams.bound.insert(addr);
+                inner.bound.insert(addr);
             }
         }
         if let Err(err) = self.add_engine_local_candidate(transport, &value, None, None) {
@@ -980,7 +1158,10 @@ impl RTCPeerConnection {
     }
 
     fn process_stream_notices(&mut self, now: Instant) {
-        while let Some(notice) = self.streams.table.poll_notice() {
+        if self.streams.inner.is_none() {
+            return;
+        }
+        while let Some(notice) = self.streams.inner_mut().and_then(|s| s.table.poll_notice()) {
             match notice {
                 StreamNotice::Listening {
                     listener,
@@ -988,11 +1169,11 @@ impl RTCPeerConnection {
                     local,
                 } => {
                     let mut add = vec![];
-                    if let Some(gather) = self
-                        .streams
-                        .gathers
-                        .iter_mut()
-                        .find(|g| g.listeners.iter().any(|l| l.id == listener))
+                    if let Some(inner) = self.streams.inner_mut()
+                        && let Some(gather) = inner
+                            .gathers
+                            .iter_mut()
+                            .find(|g| g.listeners.iter().any(|l| l.id == listener))
                     {
                         if let Some(l) = gather.listeners.iter_mut().find(|l| l.id == listener) {
                             l.bound = Some(local);
@@ -1019,11 +1200,11 @@ impl RTCPeerConnection {
                     ..
                 } => {
                     let mut active = None;
-                    if let Some(gather) = self
-                        .streams
-                        .gathers
-                        .iter_mut()
-                        .find(|g| g.listeners.iter().any(|l| l.id == listener))
+                    if let Some(inner) = self.streams.inner_mut()
+                        && let Some(gather) = inner
+                            .gathers
+                            .iter_mut()
+                            .find(|g| g.listeners.iter().any(|l| l.id == listener))
                     {
                         if let Some(l) = gather.listeners.iter_mut().find(|l| l.id == listener) {
                             l.failed = true;
@@ -1046,8 +1227,13 @@ impl RTCPeerConnection {
                     remote,
                 } => {
                     // RFC 6544 section 7.1: the pair's check has failed.
-                    let local = self.streams.agent_local(id, local);
-                    self.streams.active_connections.remove(&id);
+                    let local = if let Some(inner) = self.streams.inner_mut() {
+                        let local = inner.agent_local(id, local);
+                        inner.active_connections.remove(&id);
+                        local
+                    } else {
+                        local
+                    };
                     debug!("{id} from {local} to {remote} could not be established");
                     self.stream_transport_error(id, tcp_context(local, remote));
                 }
@@ -1058,9 +1244,14 @@ impl RTCPeerConnection {
                     remote,
                     reset,
                 } => {
-                    let local = self.streams.agent_local(id, local);
-                    self.streams.active_connections.remove(&id);
-                    self.streams.answered.remove(&id);
+                    let local = if let Some(inner) = self.streams.inner_mut() {
+                        let local = inner.agent_local(id, local);
+                        inner.active_connections.remove(&id);
+                        inner.answered.remove(&id);
+                        local
+                    } else {
+                        local
+                    };
                     debug!("{id} from {local} to {remote} ended (reset: {reset})");
                     // A check still waiting on it will not be answered there. A valid pair is
                     // left to consent: an active or simultaneous-open side reopens its
@@ -1131,7 +1322,10 @@ impl RTCPeerConnection {
     /// resolver), once. Servers given by name need nothing: DNS64 synthesizes their AAAA
     /// records.
     pub(crate) fn nat64_note_host(&mut self, ip: IpAddr) {
-        self.streams.nat64.host_ips.insert(ip);
+        let Some(inner) = self.streams.inner_mut() else {
+            return;
+        };
+        inner.nat64.host_ips.insert(ip);
         self.nat64_ask_if_due();
     }
 
@@ -1139,8 +1333,11 @@ impl RTCPeerConnection {
     /// IPv4 literal, once the engine may gather (RFC 9429 sections 3.5.4 and 4.1.1: from the
     /// first local description on, `engine_gathering_allowed`).
     pub(crate) fn nat64_ask_if_due(&mut self) {
-        if self.streams.nat64.state != Nat64State::Idle
-            || !self.streams.nat64.ipv6_only()
+        let Some(inner) = self.streams.inner() else {
+            return;
+        };
+        if inner.nat64.state != Nat64State::Idle
+            || !inner.nat64.ipv6_only()
             || !self.engine_gathering_allowed()
         {
             return;
@@ -1154,19 +1351,22 @@ impl RTCPeerConnection {
         if !ipv4_server {
             return;
         }
-        let query = self
-            .streams
+        let until = self.pipeline_context.now + shared::stream::RECORDS_TIMEOUT;
+        let inner = self.streams.inner_mut().expect("streams inner initialized");
+        let query = inner
             .table
             .resolve(shared::stream::nat64::IPV4ONLY_ARPA.to_owned(), 0);
-        let until = self.pipeline_context.now + shared::stream::RECORDS_TIMEOUT;
         debug!("IPv6-only host: asking for the NAT64 prefix (RFC 7050)");
-        self.streams.nat64.state = Nat64State::Asking { query, until };
+        inner.nat64.state = Nat64State::Asking { query, until };
     }
 
     /// The answer to the NAT64 prefix query: the AAAA records (all addresses at once, or the
     /// IPv6 family's; an A answer alone changes nothing). Returns whether `query` was it.
     fn nat64_resolved(&mut self, query: u64, ipv6: Option<bool>, addresses: &[SocketAddr]) -> bool {
-        if !matches!(self.streams.nat64.state, Nat64State::Asking { query: q, .. } if q == query) {
+        let Some(inner) = self.streams.inner_mut() else {
+            return false;
+        };
+        if !matches!(inner.nat64.state, Nat64State::Asking { query: q, .. } if q == query) {
             return false;
         }
         if ipv6 == Some(false) {
@@ -1175,7 +1375,7 @@ impl RTCPeerConnection {
         let ips: Vec<IpAddr> = addresses.iter().map(SocketAddr::ip).collect();
         let prefixes = shared::stream::nat64::discover_prefixes(&ips);
         debug!("NAT64 prefixes: {prefixes:?}");
-        self.streams.nat64.state = if prefixes.is_empty() {
+        inner.nat64.state = if prefixes.is_empty() {
             Nat64State::Absent
         } else {
             Nat64State::Known(prefixes)
@@ -1195,7 +1395,7 @@ impl RTCPeerConnection {
 
     /// When an unanswered prefix query is given up.
     pub(crate) fn nat64_poll_timeout(&self) -> Option<Instant> {
-        match self.streams.nat64.state {
+        match self.streams.inner()?.nat64.state {
             Nat64State::Asking { until, .. } => Some(until),
             _ => None,
         }
@@ -1203,9 +1403,12 @@ impl RTCPeerConnection {
 
     /// An unanswered prefix query is given up at its deadline: no NAT64.
     pub(crate) fn nat64_handle_timeout(&mut self, now: Instant) {
-        if matches!(self.streams.nat64.state, Nat64State::Asking { until, .. } if now >= until) {
+        let Some(inner) = self.streams.inner_mut() else {
+            return;
+        };
+        if matches!(inner.nat64.state, Nat64State::Asking { until, .. } if now >= until) {
             debug!("no answer to the NAT64 prefix query: no NAT64");
-            self.streams.nat64.state = Nat64State::Absent;
+            inner.nat64.state = Nat64State::Absent;
             self.nat64_settled();
         }
     }
@@ -1215,7 +1418,11 @@ impl RTCPeerConnection {
     /// agent does not match the 5-tuple).
     fn stream_transport_error(&mut self, id: StreamId, transport: TransportContext) {
         let now = self.pipeline_context.now;
-        let on = match self.streams.connection_transport.remove(&id) {
+        let on = match self
+            .streams
+            .inner_mut()
+            .and_then(|s| s.connection_transport.remove(&id))
+        {
             Some(on) => vec![on],
             None => self.pipeline_context.transports.ids().to_vec(),
         };
@@ -1233,15 +1440,22 @@ impl RTCPeerConnection {
     /// The ends of gathering held back for the engine's listeners and TURN allocations, each
     /// once those of its transport are settled.
     pub(crate) fn finish_deferred_gathering(&mut self) {
-        let ready: Vec<TransportId> = self
-            .streams
+        let Some(inner) = self.streams.inner() else {
+            return;
+        };
+        if inner.end_of_gathering_deferred.is_empty() {
+            return;
+        }
+        let ready: Vec<TransportId> = inner
             .end_of_gathering_deferred
             .iter()
             .copied()
             .filter(|t| !self.streams.end_of_gathering_waits(*t))
             .collect();
         for t in ready {
-            self.streams.end_of_gathering_deferred.remove(&t);
+            if let Some(inner) = self.streams.inner_mut() {
+                inner.end_of_gathering_deferred.remove(&t);
+            }
             if self.pipeline_context.transports.transport(t).is_none() {
                 continue;
             }
@@ -1261,19 +1475,24 @@ impl RTCPeerConnection {
         base: SocketAddr,
         address_gone: &[TransportId],
     ) -> usize {
+        if self.streams.inner.is_none() {
+            return 0;
+        }
         let relays = self.let_go_of_turn_through(base, address_gone);
         self.end_srflx_of_lost_base(base, address_gone);
-        let mut stopped = Vec::new();
-        self.streams.gathers.retain(|g| {
-            let gone = g.ip == base.ip() && address_gone.contains(&g.transport);
-            if gone {
-                stopped.extend(g.listeners.iter().map(|l| l.id));
+        if let Some(inner) = self.streams.inner_mut() {
+            let mut stopped = Vec::new();
+            inner.gathers.retain(|g| {
+                let gone = g.ip == base.ip() && address_gone.contains(&g.transport);
+                if gone {
+                    stopped.extend(g.listeners.iter().map(|l| l.id));
+                }
+                !gone
+            });
+            for listener in stopped {
+                debug!("{listener}: the host no longer has {}: stopped", base.ip());
+                inner.table.stop_listening(listener);
             }
-            !gone
-        });
-        for listener in stopped {
-            debug!("{listener}: the host no longer has {}: stopped", base.ip());
-            self.streams.table.stop_listening(listener);
         }
         relays
     }
@@ -1282,11 +1501,18 @@ impl RTCPeerConnection {
     /// host lost since the restart was applied, and the relayed candidates of the allocations
     /// let go with them, are withdrawn from the restored session of the active transport.
     pub(crate) fn withdraw_lost_candidates_again(&mut self) {
-        for base in self.streams.lost_bases.clone() {
+        let Some(inner) = self.streams.inner() else {
+            return;
+        };
+        if inner.lost_bases.is_empty() && inner.lost_relays.is_empty() {
+            return;
+        }
+        let bases = inner.lost_bases.clone();
+        let relays = inner.lost_relays.clone();
+        for base in bases {
             self.withdraw_candidates_of_lost_base(base);
         }
         let now = self.pipeline_context.now;
-        let relays = self.streams.lost_relays.clone();
         let agent = &mut self.ice_transport_mut().agent;
         for (addr, protocol) in relays {
             agent.withdraw_local_candidate(now, addr, protocol);
@@ -1296,69 +1522,71 @@ impl RTCPeerConnection {
     /// Stops the listeners of `on`'s ICE-TCP gathering and closes its connections: the
     /// gathering of a rolled-back first local offer is discarded (RFC 9429 section 5.7).
     pub(crate) fn release_transport_streams(&mut self, on: TransportId) {
-        let listeners: Vec<ListenerId> = self
-            .streams
+        let Some(inner) = self.streams.inner_mut() else {
+            return;
+        };
+        let listeners: Vec<ListenerId> = inner
             .gathers
             .iter()
             .filter(|g| g.transport == on)
             .flat_map(|g| g.listeners.iter().map(|l| l.id))
             .collect();
         for listener in listeners {
-            self.streams.table.stop_listening(listener);
+            inner.table.stop_listening(listener);
         }
-        self.streams.gathers.retain(|g| g.transport != on);
-        self.streams.end_of_gathering_deferred.remove(&on);
-        let closed: Vec<StreamId> = self
-            .streams
+        inner.gathers.retain(|g| g.transport != on);
+        inner.end_of_gathering_deferred.remove(&on);
+        let closed: Vec<StreamId> = inner
             .connection_transport
             .iter()
             .filter(|(_, t)| **t == on)
             .map(|(id, _)| *id)
             .collect();
         for id in closed {
-            self.streams.connection_transport.remove(&id);
-            self.streams.table.close(id);
+            inner.connection_transport.remove(&id);
+            inner.table.close(id);
         }
     }
 
     /// Stops the listeners and closes the connections of transports a description removed
     /// (RFC 9143 section 7: a bundled section's own transport is released).
     pub(crate) fn release_removed_transports(&mut self) {
-        let ids = self.pipeline_context.transports.ids();
-        let gone: Vec<ListenerId> = self
-            .streams
-            .gathers
-            .iter()
-            .filter(|g| !ids.contains(&g.transport))
-            .flat_map(|g| g.listeners.iter().map(|l| l.id))
-            .collect();
-        for listener in gone {
-            self.streams.table.stop_listening(listener);
+        if self.streams.inner.is_none() {
+            return;
         }
-        self.streams.gathers.retain(|g| ids.contains(&g.transport));
-        self.streams
-            .end_of_gathering_deferred
-            .retain(|t| ids.contains(t));
-        let closed: Vec<StreamId> = self
-            .streams
-            .connection_transport
-            .iter()
-            .filter(|(_, t)| !ids.contains(t))
-            .map(|(id, _)| *id)
-            .collect();
-        for id in closed {
-            self.streams.connection_transport.remove(&id);
-            self.streams.table.close(id);
+        let ids = self.pipeline_context.transports.ids();
+        if let Some(inner) = self.streams.inner_mut() {
+            let gone: Vec<ListenerId> = inner
+                .gathers
+                .iter()
+                .filter(|g| !ids.contains(&g.transport))
+                .flat_map(|g| g.listeners.iter().map(|l| l.id))
+                .collect();
+            for listener in gone {
+                inner.table.stop_listening(listener);
+            }
+            inner.gathers.retain(|g| ids.contains(&g.transport));
+            inner.end_of_gathering_deferred.retain(|t| ids.contains(t));
+            let closed: Vec<StreamId> = inner
+                .connection_transport
+                .iter()
+                .filter(|(_, t)| !ids.contains(t))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in closed {
+                inner.connection_transport.remove(&id);
+                inner.table.close(id);
+            }
         }
         self.release_removed_turn_links();
     }
 
     /// Moves the queued datagrams for the engine's TCP candidates onto their connections.
     pub(crate) fn route_stream_writes(&mut self) {
-        if self.streams.active.is_empty()
-            && self.streams.bound.is_empty()
-            && !self.streams.turn.has_relays()
-        {
+        let Some(inner) = self.streams.inner() else {
+            return;
+        };
+        if inner.active.is_empty() && inner.bound.is_empty() && !inner.turn.has_relays() {
             return;
         }
         self.flush_writes();
@@ -1385,16 +1613,19 @@ impl RTCPeerConnection {
     /// Takes `msg` when it leaves from an engine TCP candidate (and returns `None`), else
     /// returns it for `poll_write`.
     pub(crate) fn route_stream_write(&mut self, msg: TaggedBytesMut) -> Option<TaggedBytesMut> {
+        let Some(inner) = self.streams.inner() else {
+            return Some(msg);
+        };
         let local = msg.transport.local_addr;
         if msg.transport.transport_protocol == TransportProtocol::UDP
-            && let Some(index) = self.streams.turn.link_of_relay(local)
+            && let Some(index) = inner.turn.link_of_relay(local)
         {
             // From a relayed candidate the engine allocated: through its TURN link.
             self.send_via_turn(index, msg);
             return None;
         }
         if msg.transport.transport_protocol == TransportProtocol::UDP
-            && self.streams.turn.is_dead_relay(local)
+            && inner.turn.is_dead_relay(local)
         {
             // From the relayed candidate of an allocation that was lost: nowhere to go.
             return None;
@@ -1426,27 +1657,23 @@ impl RTCPeerConnection {
             return Some(msg);
         }
         let remote = msg.transport.peer_addr;
-        let named_only = msg.message.first().is_none_or(|first| *first > 3)
-            && self.pipeline_context.transports.ids().len() > 1;
-        let id = match self
+        let multi_transport = self.pipeline_context.transports.ids().len() > 1;
+        let named_only = msg.message.first().is_none_or(|first| *first > 3) && multi_transport;
+        let controlling = self.ice_transport_of(on).agent.role();
+        let existing = self
             .streams
-            .connection_for(
-                local,
-                remote,
-                on,
-                named_only,
-                self.ice_transport_of(on).agent.role(),
-            )
-            .or_else(|| self.lite_pair_connection(on, local, remote))
-        {
+            .inner()
+            .and_then(|s| s.connection_for(local, remote, on, named_only, controlling))
+            .or_else(|| self.lite_pair_connection(on, local, remote));
+        let inner = self.streams.inner_mut().expect("streams inner initialized");
+        let id = match existing {
             Some(id) => Some(id),
-            None if local.port() == ACTIVE_PORT && self.streams.active.contains(&local.ip()) => {
+            None if local.port() == ACTIVE_PORT && inner.active.contains(&local.ip()) => {
                 // RFC 6544 section 7.1: an active candidate opens its connection from that
                 // interface, on an ephemeral port, when its check is sent.
-                self.streams.connect_active(on, local.ip(), remote)
+                inner.connect_active(on, local.ip(), remote)
             }
-            None if self
-                .streams
+            None if inner
                 .gathers
                 .iter()
                 .flat_map(|g| g.listeners.iter())
@@ -1454,13 +1681,12 @@ impl RTCPeerConnection {
             {
                 // A simultaneous-open candidate connects from its own port (RFC 6544
                 // section 7.1), beside its listener.
-                let id = self
-                    .streams
+                let id = inner
                     .table
                     .connect(local, remote, Framing::Rfc4571, ICE_TCP, true, None)
                     .ok();
                 if let Some(id) = id {
-                    self.streams.connection_transport.insert(id, on);
+                    inner.connection_transport.insert(id, on);
                 }
                 id
             }
@@ -1470,15 +1696,14 @@ impl RTCPeerConnection {
         // A check or its answer from this transport's agent names the connection its own.
         if let Some(id) = id
             && !named_only
-            && !self.streams.connection_transport.contains_key(&id)
-            && self.pipeline_context.transports.ids().len() > 1
+            && !inner.connection_transport.contains_key(&id)
+            && multi_transport
         {
-            self.streams.connection_transport.insert(id, on);
+            inner.connection_transport.insert(id, on);
         }
-        let sent =
-            id.is_some_and(|id| matches!(self.streams.table.send(id, &msg.message), Ok(true)));
+        let sent = id.is_some_and(|id| matches!(inner.table.send(id, &msg.message), Ok(true)));
         if !sent {
-            self.streams.unroutable += 1;
+            inner.unroutable += 1;
             trace!("no TCP connection takes a datagram from {local} to {remote}");
         }
         None
@@ -1496,18 +1721,21 @@ impl RTCPeerConnection {
     /// packets it sends meanwhile are lost (seen as one RTP packet lost per SRTP re-keying
     /// when the call ran over ICE-TCP).
     fn close_unused_tcp_connections(&mut self) {
-        if !self.streams.settings.close_unused_connections || self.is_closed() {
+        if !self.streams.settings.close_unused_connections
+            || self.is_closed()
+            || self.streams.inner.is_none()
+        {
             return;
         }
         let ids = self.pipeline_context.transports.ids();
         // Whether there is a connection to close at all. Without one, each transport is
         // still looked at (whether it has settled is recorded as it is seen), and nothing is
         // gathered for the connections (the poll that calls this runs after every input).
-        let any_open = self
-            .streams
-            .table
-            .connections()
-            .any(|c| c.tag == ICE_TCP && c.state != StreamState::Closing);
+        let any_open = self.streams.inner().is_some_and(|s| {
+            s.table
+                .connections()
+                .any(|c| c.tag == ICE_TCP && c.state != StreamState::Closing)
+        });
         let mut completed: Vec<(TransportId, Vec<StreamId>)> = vec![];
         for t in &ids {
             let agent = &self.ice_transport_of(*t).agent;
@@ -1536,7 +1764,10 @@ impl RTCPeerConnection {
                 // Nothing of this transport is closed until the pair has one again.
                 match self
                     .streams
-                    .connection_for(path.local_addr, path.peer_addr, *t, false, agent.role())
+                    .inner()
+                    .and_then(|s| {
+                        s.connection_for(path.local_addr, path.peer_addr, *t, false, agent.role())
+                    })
                     .or_else(|| self.lite_pair_connection(*t, path.local_addr, path.peer_addr))
                 {
                     Some(id) => keep.push(id),
@@ -1546,13 +1777,15 @@ impl RTCPeerConnection {
             if let Some(retired) = agent
                 .retired_media_path()
                 .filter(|retired| retired.transport_protocol == TransportProtocol::TCP)
-                && let Some(id) = self.streams.connection_for(
-                    retired.local_addr,
-                    retired.peer_addr,
-                    *t,
-                    false,
-                    agent.role(),
-                )
+                && let Some(id) = self.streams.inner().and_then(|s| {
+                    s.connection_for(
+                        retired.local_addr,
+                        retired.peer_addr,
+                        *t,
+                        false,
+                        agent.role(),
+                    )
+                })
             {
                 keep.push(id);
             }
@@ -1564,11 +1797,17 @@ impl RTCPeerConnection {
         let all = completed.len() == ids.len();
         let unused: Vec<(StreamId, Vec<TransportId>, SocketAddr, SocketAddr)> = self
             .streams
+            .inner()
+            .expect("streams inner initialized")
             .table
             .connections()
             .filter(|c| c.tag == ICE_TCP && c.state != StreamState::Closing)
             .filter_map(|c| {
-                let on: Vec<TransportId> = match self.streams.connection_transport.get(&c.id) {
+                let on: Vec<TransportId> = match self
+                    .streams
+                    .inner()
+                    .and_then(|s| s.connection_transport.get(&c.id))
+                {
                     Some(t) => completed
                         .iter()
                         .filter(|(done, keep)| done == t && !keep.contains(&c.id))
@@ -1597,7 +1836,9 @@ impl RTCPeerConnection {
                 continue;
             }
             debug!("{id} carries no selected pair: closed");
-            self.streams.table.close(id);
+            if let Some(inner) = self.streams.inner_mut() {
+                inner.table.close(id);
+            }
         }
     }
 
@@ -1608,6 +1849,7 @@ impl RTCPeerConnection {
     /// candidate's IP address, from any port ("from any of the IP addresses the offerer
     /// listed"); no connectivity check names it, since two lite agents send none.
     fn lite_pair(&self, on: TransportId) -> Option<(StreamId, SocketAddr, SocketAddr)> {
+        let inner = self.streams.inner()?;
         let agent = &self.ice_transport_of(on).agent;
         if !(agent.is_lite() && agent.is_remote_lite()) {
             return None;
@@ -1618,14 +1860,13 @@ impl RTCPeerConnection {
         }
         let (local, peer) = (local.base_addr(), remote.addr());
         let mut found = None;
-        for c in self.streams.table.connections() {
+        for c in inner.table.connections() {
             if c.tag != ICE_TCP
                 || c.state == StreamState::Closing
                 || !matches!(c.origin, StreamOrigin::Accepted(_))
                 || c.local != local
                 || c.remote.ip() != peer.ip()
-                || self
-                    .streams
+                || inner
                     .connection_transport
                     .get(&c.id)
                     .is_some_and(|t| *t != on)
@@ -1667,6 +1908,9 @@ impl RTCPeerConnection {
     /// each pair. The controlling agent does at once, in parallel with its updated offer; the
     /// controlled one once its pair is final (the update taken, or a single pair).
     fn open_lite_tcp_connections(&mut self) {
+        if self.streams.inner.is_none() {
+            return;
+        }
         for on in self.pipeline_context.transports.ids() {
             let agent = &self.ice_transport_of(on).agent;
             if !(agent.is_lite() && agent.is_remote_lite()) || agent.awaits_lite_update() {
@@ -1680,17 +1924,19 @@ impl RTCPeerConnection {
             }
             let (local, remote) = (local.base_addr(), remote.addr());
             let controlling = agent.role();
-            if !self.streams.manages(local)
-                || !self.streams.lite_connects.insert((on, local, remote))
-                || self
-                    .streams
+            let Some(inner) = self.streams.inner_mut() else {
+                return;
+            };
+            if !inner.manages(local)
+                || !inner.lite_connects.insert((on, local, remote))
+                || inner
                     .connection_for(local, remote, on, false, controlling)
                     .is_some()
             {
                 continue;
             }
             debug!("lite-lite: connecting the selected pair {local} -> {remote}");
-            self.streams.connect_active(on, local.ip(), remote);
+            inner.connect_active(on, local.ip(), remote);
         }
     }
 
@@ -1706,13 +1952,18 @@ impl RTCPeerConnection {
     /// transport waits; a pair of another kind (UDP, or this side's candidate active) has no
     /// parallel connection to match.
     fn settle_lite_tcp_updates(&mut self) {
-        if self.streams.lite_updates.is_empty() {
+        let Some(inner) = self.streams.inner() else {
+            return;
+        };
+        if inner.lite_updates.is_empty() {
             return;
         }
-        let pending: Vec<TransportId> = self.streams.lite_updates.iter().copied().collect();
+        let pending: Vec<TransportId> = inner.lite_updates.iter().copied().collect();
         for on in pending {
             if !self.pipeline_context.transports.ids().contains(&on) {
-                self.streams.lite_updates.remove(&on);
+                if let Some(inner) = self.streams.inner_mut() {
+                    inner.lite_updates.remove(&on);
+                }
                 continue;
             }
             let agent = &self.ice_transport_of(on).agent;
@@ -1720,12 +1971,16 @@ impl RTCPeerConnection {
                 continue;
             };
             if local.tcp_type() != TcpType::Passive || remote.tcp_type() != TcpType::Active {
-                self.streams.lite_updates.remove(&on);
+                if let Some(inner) = self.streams.inner_mut() {
+                    inner.lite_updates.remove(&on);
+                }
                 continue;
             }
             let kept = self.lite_pair(on).map(|(id, _, _)| id);
-            let others: Vec<StreamId> = self
-                .streams
+            let Some(inner) = self.streams.inner_mut() else {
+                return;
+            };
+            let others: Vec<StreamId> = inner
                 .table
                 .connections()
                 .filter(|c| {
@@ -1733,8 +1988,7 @@ impl RTCPeerConnection {
                         && c.state != StreamState::Closing
                         && matches!(c.origin, StreamOrigin::Accepted(_))
                         && Some(c.id) != kept
-                        && self
-                            .streams
+                        && inner
                             .connection_transport
                             .get(&c.id)
                             .is_none_or(|t| *t == on)
@@ -1744,10 +1998,10 @@ impl RTCPeerConnection {
             if kept.is_none() && others.is_empty() {
                 continue;
             }
-            self.streams.lite_updates.remove(&on);
+            inner.lite_updates.remove(&on);
             for id in &others {
                 debug!("lite-lite: {id} does not match the pair of the new offer: closed");
-                self.streams.table.close(*id);
+                inner.table.close(*id);
             }
             if kept.is_none() {
                 debug!("lite-lite: no connection matches the pair of the new offer: ICE restart");
@@ -1759,14 +2013,19 @@ impl RTCPeerConnection {
     /// `close()`: what is queued goes out, then every connection closes and every listener
     /// stops.
     pub(crate) fn close_streams(&mut self) {
-        self.route_stream_writes();
-        let ids: Vec<StreamId> = self.streams.table.connections().map(|c| c.id).collect();
-        for id in ids {
-            self.streams.table.close(id);
+        if self.streams.inner.is_none() {
+            return;
         }
-        let listeners: Vec<ListenerId> = self.streams.table.listeners().map(|l| l.0).collect();
-        for listener in listeners {
-            self.streams.table.stop_listening(listener);
+        self.route_stream_writes();
+        if let Some(inner) = self.streams.inner_mut() {
+            let ids: Vec<StreamId> = inner.table.connections().map(|c| c.id).collect();
+            for id in ids {
+                inner.table.close(id);
+            }
+            let listeners: Vec<ListenerId> = inner.table.listeners().map(|l| l.0).collect();
+            for listener in listeners {
+                inner.table.stop_listening(listener);
+            }
         }
     }
 }
@@ -1898,10 +2157,10 @@ mod tests {
                     .expect("the shared passive candidate is added")
             });
         }
-        let listener = pc
-            .streams
-            .table
-            .listen(shared, Framing::Rfc4571, ICE_TCP, false);
+        let listener =
+            pc.streams_inner_mut()
+                .table
+                .listen(shared, Framing::Rfc4571, ICE_TCP, false);
         pc.handle_stream_event(
             now,
             StreamEvent::Listening {
@@ -1918,11 +2177,17 @@ mod tests {
         pc.handle_stream_read(now, id, &framed(&[0x16, 0xfe, 0xfd, 0, 0]))
             .unwrap();
         assert_eq!(
-            pc.streams.connection_transport.get(&id),
+            pc.streams
+                .inner()
+                .and_then(|s| s.connection_transport.get(&id)),
             None,
             "DTLS names no transport"
         );
-        assert_eq!(pc.streams.unroutable, 1, "and is given to none");
+        assert_eq!(
+            pc.streams.inner().map_or(0, |s| s.unroutable),
+            1,
+            "and is given to none"
+        );
 
         let ufrag = pc
             .ice_transport_of(other)
@@ -1932,7 +2197,12 @@ mod tests {
             .clone();
         pc.handle_stream_read(now, id, &framed(&binding_request(&format!("{ufrag}:peer"))))
             .unwrap();
-        assert_eq!(pc.streams.connection_transport.get(&id), Some(&other));
+        assert_eq!(
+            pc.streams
+                .inner()
+                .and_then(|s| s.connection_transport.get(&id)),
+            Some(&other)
+        );
     }
 
     /// The same shared passive port with the default, shared ICE credentials: the receiver's
@@ -1973,10 +2243,10 @@ mod tests {
                 .get_local_credentials()
                 .ufrag
         );
-        let listener = pc
-            .streams
-            .table
-            .listen(shared, Framing::Rfc4571, ICE_TCP, false);
+        let listener =
+            pc.streams_inner_mut()
+                .table
+                .listen(shared, Framing::Rfc4571, ICE_TCP, false);
         pc.handle_stream_event(
             now,
             StreamEvent::Listening {
@@ -2005,7 +2275,12 @@ mod tests {
         let first = accept(&mut pc, 50000);
         pc.handle_stream_read(now, first, &check("rem", None))
             .unwrap();
-        assert_eq!(pc.streams.connection_transport.get(&first), None);
+        assert_eq!(
+            pc.streams
+                .inner()
+                .and_then(|s| s.connection_transport.get(&first)),
+            None
+        );
 
         // A remote with credentials of its own per transport: the sender's part names one.
         for (id, remote) in [(default, "remA"), (other, "remB")] {
@@ -2019,7 +2294,12 @@ mod tests {
         let second = accept(&mut pc, 50001);
         pc.handle_stream_read(now, second, &check("remB", Some(42)))
             .unwrap();
-        assert_eq!(pc.streams.connection_transport.get(&second), Some(&other));
+        assert_eq!(
+            pc.streams
+                .inner()
+                .and_then(|s| s.connection_transport.get(&second)),
+            Some(&other)
+        );
 
         // The remote shares its credentials too; a datagram check that was settled (by the
         // remote candidate it came from) taught the transport the remote agent's tie-breaker,
@@ -2066,6 +2346,11 @@ mod tests {
         let third = accept(&mut pc, 50002);
         pc.handle_stream_read(now, third, &check("rem", Some(7)))
             .unwrap();
-        assert_eq!(pc.streams.connection_transport.get(&third), Some(&default));
+        assert_eq!(
+            pc.streams
+                .inner()
+                .and_then(|s| s.connection_transport.get(&third)),
+            Some(&default)
+        );
     }
 }

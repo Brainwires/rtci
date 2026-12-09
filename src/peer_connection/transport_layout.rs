@@ -149,13 +149,17 @@ impl RTCPeerConnection {
         let dtls_transport_id = RTCTransportId::new(nonce, TransportKind::Dtls);
         let mut ice_transport =
             IceTransport::new(now, agent_config, crypto_provider.clone(), ice_transport_id)?;
-        ice_transport
-            .agent
-            .set_temporary_ipv6_addresses(self.temporary_ipv6_addresses.clone());
-        if !self.mdns_on_link_subnets.is_empty() {
-            ice_transport
-                .agent
-                .set_multicast_dns_on_link_subnets(self.mdns_on_link_subnets.clone());
+        if let Some(cold) = self.cold.as_ref() {
+            if !cold.temporary_ipv6_addresses.is_empty() {
+                ice_transport
+                    .agent
+                    .set_temporary_ipv6_addresses(cold.temporary_ipv6_addresses.clone());
+            }
+            if !cold.mdns_on_link_subnets.is_empty() {
+                ice_transport
+                    .agent
+                    .set_multicast_dns_on_link_subnets(cold.mdns_on_link_subnets.clone());
+            }
         }
         ice_transport.agent.set_failed_without_end_of_candidates(
             self.setting_engine.ice_failed_without_end_of_candidates,
@@ -164,7 +168,7 @@ impl RTCPeerConnection {
             self.setting_engine.ice_lite_keeps_unselected_candidates,
         );
         let certificates = self.dtls_transport().certificates.clone();
-        let resumption = self.dtls_transport().resumption.clone();
+        let resumption = self.dtls_transport().resumption().cloned();
         let dtls_transport = internal::new_dtls_transport(
             &self.setting_engine,
             certificates,
@@ -183,7 +187,9 @@ impl RTCPeerConnection {
             ..Default::default()
         };
         srtp.set_cryptex(default_srtp.cryptex);
-        srtp.set_encrypted_header_extensions(default_srtp.encrypted_header_extensions);
+        if let Some(encrypted) = default_srtp.encrypted_header_extensions() {
+            srtp.set_encrypted_header_extensions(encrypted);
+        }
         Ok((
             IceHandlerContext::new(ice_transport),
             DtlsHandlerContext::new(dtls_transport),
@@ -617,7 +623,7 @@ impl RTCPeerConnection {
         if default.state == RTCDtlsTransportState::New {
             return;
         }
-        let Some(group) = default.resumption.clone() else {
+        let Some(group) = default.resumption().cloned() else {
             return;
         };
         group.close_admission();
@@ -860,9 +866,8 @@ impl RTCPeerConnection {
             };
             let dtls = &bundle.dtls_handler_context.dtls_transport;
             let tls_id = dtls
-                .staged_local_tls_id
-                .clone()
-                .unwrap_or_else(|| dtls.local_tls_id.clone());
+                .staged_local_tls_id()
+                .map_or_else(|| dtls.local_tls_id.clone(), str::to_owned);
             let ice = &bundle.ice_handler_context.ice_transport;
             let (ufrag, pwd) = ice.get_local_user_credentials();
             let staged = match offer {
@@ -1104,7 +1109,11 @@ impl RTCPeerConnection {
                 .agent
                 .set_multicast_dns_on_link_subnets(subnets.clone());
         }
-        self.mdns_on_link_subnets = subnets;
+        if !subnets.is_empty() || self.cold.is_some() {
+            self.cold
+                .get_or_insert_with(Box::default)
+                .mdns_on_link_subnets = subnets;
+        }
     }
 
     /// Marks which local addresses are RFC 4941 temporary IPv6 addresses (replacing what was
@@ -1124,7 +1133,11 @@ impl RTCPeerConnection {
                 .agent
                 .set_temporary_ipv6_addresses(addresses.clone());
         }
-        self.temporary_ipv6_addresses = addresses;
+        if !addresses.is_empty() || self.cold.is_some() {
+            self.cold
+                .get_or_insert_with(Box::default)
+                .temporary_ipv6_addresses = addresses;
+        }
     }
 
     /// The connection's transports: for each, the mid and m= line index of its first section,
@@ -1139,9 +1152,9 @@ impl RTCPeerConnection {
     pub fn ice_transport_sections(&self) -> Vec<(String, u16)> {
         let desc = self
             .pending_local_description
-            .as_ref()
+            .as_deref()
             .or(self.current_local_description.as_ref())
-            .or(self.pending_remote_description.as_ref())
+            .or(self.pending_remote_description.as_deref())
             .or(self.current_remote_description.as_ref())
             .and_then(|d| d.parsed_cow());
         let Some(desc) = desc else {

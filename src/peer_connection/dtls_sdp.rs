@@ -74,7 +74,11 @@ impl RTCPeerConnection {
         {
             return Err(Error::ErrInvalidIdentityAssertion);
         }
-        self.identity_assertion = assertion;
+        if assertion.is_some() || self.cold.is_some() {
+            self.cold
+                .get_or_insert_with(Box::default)
+                .identity_assertion = assertion;
+        }
         Ok(())
     }
 
@@ -121,7 +125,11 @@ impl RTCPeerConnection {
         mut d: SessionDescription,
         is_offer: bool,
     ) -> Result<SessionDescription> {
-        if let Some(assertion) = &self.identity_assertion {
+        if let Some(assertion) = self
+            .cold
+            .as_ref()
+            .and_then(|c| c.identity_assertion.as_ref())
+        {
             d.attributes.push(Attribute::new(
                 ATTR_KEY_IDENTITY.to_owned(),
                 Some(assertion.clone()),
@@ -164,14 +172,14 @@ impl RTCPeerConnection {
             }
             // The new association the offer asks for has the `tls-id` staged for it
             // (`defer_remote_transport`).
-            match &self.dtls_transport().staged_local_tls_id {
+            match self.dtls_transport().staged_local_tls_id() {
                 Some(staged)
                     if self
                         .pending_remote_transport
                         .as_ref()
                         .is_some_and(|pending| pending.new_dtls_role.is_some()) =>
                 {
-                    staged.clone()
+                    staged.to_owned()
                 }
                 _ => self.dtls_transport().local_tls_id.clone(),
             }

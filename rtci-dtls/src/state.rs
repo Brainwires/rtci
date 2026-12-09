@@ -14,6 +14,55 @@ use std::io::{BufWriter, Cursor};
 use std::sync::Arc;
 use zeroize::Zeroize;
 
+/// DTLS-1.2 handshake, ticket and 0-RTT staging state on [`State`].
+///
+/// Lazily allocated on demand and dropped (`None`) once a DTLS 1.3 association is
+/// established and idle, saving ~416 B inline per idle peer.
+#[derive(Default)]
+pub(crate) struct Dtls12HandshakeState {
+    pub(crate) local_keypair: Option<Box<NamedCurveKeypair>>,
+    pub(crate) cookie: Vec<u8>,
+    pub(crate) server_name: String,
+    pub(crate) local_certificates_verify: Vec<u8>, // cache CertificateVerify
+    pub(crate) local_verify_data: Vec<u8>,         // cached VerifyData
+    pub(crate) local_key_signature: Vec<u8>,       // cached keySignature
+    /// The transcript and CertificateVerify signature whose check last passed, so that
+    /// re-parsing the same flight does not verify the same signature again.
+    pub(crate) verified_certificate_verify: Option<Vec<u8>>,
+    /// The hash and signature pairs the peer accepts signatures under. For a server: the
+    /// ClientHello's signature_algorithms, or the RFC 5246 7.4.1.4.1 defaults when it sent
+    /// none. For a client: the CertificateRequest's supported_signature_algorithms.
+    pub(crate) remote_signature_schemes: Vec<SignatureHashAlgorithm>,
+    /// Client: the certificate types the CertificateRequest listed (RFC 5246 7.4.4).
+    pub(crate) remote_certificate_types: Vec<ClientCertificateType>,
+    /// RFC 9146, DTLS 1.2. The connection id this client put in its ClientHello, kept so
+    /// that a repeated ClientHello carries the same one.
+    pub(crate) connection_id_offer: Option<Vec<u8>>,
+    /// DTLS 1.3 client: the 0-RTT data to send with the ClientHello, until it is offered.
+    pub(crate) early_data: Vec<u8>,
+    /// DTLS 1.3 client: the 0-RTT record, to go out after the ClientHello once.
+    pub(crate) early_datagrams: Vec<bytes::BytesMut>,
+    /// DTLS 1.2: the session id of this handshake (RFC 5246 7.4.1.2, 7.4.1.3). A client's
+    /// offer until the ServerHello, then the ServerHello's.
+    pub(crate) session_id: Vec<u8>,
+    /// DTLS 1.2 client: what its ClientHello's SessionTicket extension carries (RFC 5077
+    /// section 3.2): a ticket, or nothing to ask for one. `None`: no extension.
+    pub(crate) session_ticket_offer: Option<Vec<u8>>,
+    /// DTLS 1.2 client: the ticket the server sent in this handshake, if not empty, with its
+    /// lifetime hint in seconds (RFC 5077 section 3.3).
+    pub(crate) received_ticket: Option<(Vec<u8>, u32)>,
+    /// DTLS 1.2 server: the ticket it issued in this handshake (its id and when it expires),
+    /// retired if the association fails (RFC 5246 7.2.2).
+    pub(crate) issued_ticket: Option<([u8; 12], u64)>,
+    /// DTLS 1.2 server: the ticket the client presented and this handshake resumes (its id
+    /// and when it expires). Recorded as used once the client's Finished is verified, or once
+    /// the association fails (RFC 5077 section 3.3, RFC 5246 7.2.2), not before.
+    pub(crate) presented_ticket: Option<([u8; 12], u64)>,
+    /// DTLS 1.2 client: the id the session of this association is stored under, to forget it
+    /// if the association fails (RFC 5246 7.2.2).
+    pub(crate) stored_session_id: Option<Vec<u8>>,
+}
+
 // State holds the dtls connection state and implements both encoding.BinaryMarshaler and encoding.BinaryUnmarshaler
 /// The negotiated connection state: keys, sequence numbers, peer identity and the active
 /// cipher suite.
@@ -42,37 +91,19 @@ pub struct State {
     pub(crate) extended_master_secret: bool,
 
     pub(crate) named_curve: NamedCurve,
-    pub(crate) local_keypair: Option<NamedCurveKeypair>,
-    pub(crate) cookie: Vec<u8>,
     pub(crate) handshake_send_sequence: isize,
     pub(crate) handshake_recv_sequence: isize,
-    pub(crate) server_name: String,
     pub(crate) remote_requested_certificate: bool, // Did we get a CertificateRequest
-    pub(crate) local_certificates_verify: Vec<u8>, // cache CertificateVerify
-    pub(crate) local_verify_data: Vec<u8>,         // cached VerifyData
-    pub(crate) local_key_signature: Vec<u8>,       // cached keySignature
     pub(crate) peer_certificates_verified: bool,
-    /// The transcript and CertificateVerify signature whose check last passed, so that
-    /// re-parsing the same flight does not verify the same signature again.
-    pub(crate) verified_certificate_verify: Option<Vec<u8>>,
     /// Both ends signalled secure renegotiation in this handshake (RFC 5746 3.4, 3.6): the
     /// ClientHello carried an empty renegotiation_info or the signalling suite, and, for a
     /// client, the ServerHello answered with an empty renegotiation_info.
     pub(crate) secure_renegotiation: bool,
-    /// The hash and signature pairs the peer accepts signatures under. For a server: the
-    /// ClientHello's signature_algorithms, or the RFC 5246 7.4.1.4.1 defaults when it sent
-    /// none. For a client: the CertificateRequest's supported_signature_algorithms.
-    pub(crate) remote_signature_schemes: Vec<SignatureHashAlgorithm>,
-    /// Client: the certificate types the CertificateRequest listed (RFC 5246 7.4.4).
-    pub(crate) remote_certificate_types: Vec<ClientCertificateType>,
     /// Server: the ClientHello carried ec_point_formats, so the ServerHello may (RFC 8422 5.2).
     pub(crate) remote_offered_point_formats: bool,
     /// The application protocol ALPN selected (RFC 7301), once the server's hello (DTLS
     /// 1.2) or EncryptedExtensions (DTLS 1.3) has said: `None` without ALPN.
-    pub(crate) application_protocol: Option<String>,
-    /// RFC 9146, DTLS 1.2. The connection id this client put in its ClientHello, kept so
-    /// that a repeated ClientHello carries the same one.
-    pub(crate) connection_id_offer: Option<Vec<u8>>,
+    pub(crate) application_protocol: Alpn,
     /// The connection id the peer puts in the records it sends here, once the extension
     /// is negotiated (both hellos carried it). Empty: its records come without one.
     pub(crate) local_connection_id: Option<Vec<u8>>,
@@ -106,43 +137,74 @@ pub struct State {
     /// The latest `now` the association was given: what a ClientHello dates its ticket's
     /// age by (the engine reads no clock).
     pub(crate) clock: Option<std::time::Instant>,
-    /// DTLS 1.3 client: the 0-RTT data to send with the ClientHello, until it is offered.
-    pub(crate) early_data: Vec<u8>,
-    /// DTLS 1.3 client: the 0-RTT record, to go out after the ClientHello once.
-    pub(crate) early_datagrams: Vec<bytes::BytesMut>,
     /// DTLS 1.3: whether 0-RTT data was accepted; `None` when none was offered.
     pub(crate) early_data_accepted: Option<bool>,
-    /// DTLS 1.2: the session id of this handshake (RFC 5246 7.4.1.2, 7.4.1.3). A client's
-    /// offer until the ServerHello, then the ServerHello's.
-    pub(crate) session_id: Vec<u8>,
     /// DTLS 1.2 client: the session its ClientHello offers to resume.
-    pub(crate) dtls12_offer: Option<crate::session::Dtls12Session>,
-    /// DTLS 1.2 client: what its ClientHello's SessionTicket extension carries (RFC 5077
-    /// section 3.2): a ticket, or nothing to ask for one. `None`: no extension.
-    pub(crate) session_ticket_offer: Option<Vec<u8>>,
+    pub(crate) dtls12_offer: Option<Box<crate::session::Dtls12Session>>,
     /// DTLS 1.2: the session this abbreviated handshake resumes (RFC 5246 7.3).
-    pub(crate) resuming: Option<crate::session::Dtls12Session>,
+    pub(crate) resuming: Option<Box<crate::session::Dtls12Session>>,
     /// DTLS 1.2: a NewSessionTicket comes in the server's last flight (RFC 5077 section 3.3:
     /// the ServerHello carried an empty SessionTicket extension).
     pub(crate) new_session_ticket: bool,
-    /// DTLS 1.2 client: the ticket the server sent in this handshake, if not empty, with its
-    /// lifetime hint in seconds (RFC 5077 section 3.3).
-    pub(crate) received_ticket: Option<(Vec<u8>, u32)>,
-    /// DTLS 1.2 server: the ticket it issued in this handshake (its id and when it expires),
-    /// retired if the association fails (RFC 5246 7.2.2).
-    pub(crate) issued_ticket: Option<([u8; 12], u64)>,
-    /// DTLS 1.2 server: the ticket the client presented and this handshake resumes (its id
-    /// and when it expires). Recorded as used once the client's Finished is verified, or once
-    /// the association fails (RFC 5077 section 3.3, RFC 5246 7.2.2), not before.
-    pub(crate) presented_ticket: Option<([u8; 12], u64)>,
     /// DTLS 1.2 server: the NewSessionTicket of this handshake, once made.
     pub(crate) pending_ticket: Option<
-        crate::handshake::handshake_message_new_session_ticket::HandshakeMessageNewSessionTicket,
+        Box<
+            crate::handshake::handshake_message_new_session_ticket::HandshakeMessageNewSessionTicket,
+        >,
     >,
-    /// DTLS 1.2 client: the id the session of this association is stored under, to forget it
-    /// if the association fails (RFC 5246 7.2.2).
-    pub(crate) stored_session_id: Option<Vec<u8>>,
+    /// Boxed DTLS 1.2 handshake / ticket / 0-RTT staging fields.
+    pub(crate) v12_hs: Option<Box<Dtls12HandshakeState>>,
     //pub(crate) replay_detector: Vec<Box<dyn ReplayDetector>>,
+}
+
+/// Negotiated ALPN protocol (RFC 7301), stored inline without heap allocation
+/// for standard WebRTC protocols (`"webrtc"`, `"c-webrtc"`).
+///
+/// The cold `Other` variant double-boxes `str` so `Alpn` stays 16 bytes inline
+/// (smaller than `Option<String>`'s 24 bytes) while keeping zero heap allocations
+/// for `None`, `"webrtc"`, and `"c-webrtc"`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Alpn {
+    #[default]
+    None,
+    Webrtc,
+    CWebrtc,
+    Other(Box<Box<str>>),
+}
+
+impl Alpn {
+    pub(crate) fn from_str(protocol: &str) -> Self {
+        match protocol {
+            "webrtc" => Self::Webrtc,
+            "c-webrtc" => Self::CWebrtc,
+            other => Self::Other(Box::new(other.into())),
+        }
+    }
+
+    pub(crate) fn from_string(protocol: String) -> Self {
+        match protocol.as_str() {
+            "webrtc" => Self::Webrtc,
+            "c-webrtc" => Self::CWebrtc,
+            _ => Self::Other(Box::new(protocol.into_boxed_str())),
+        }
+    }
+
+    pub(crate) fn from_option(protocol: Option<&str>) -> Self {
+        match protocol {
+            Some(p) => Self::from_str(p),
+            None => Self::None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::Webrtc => Some("webrtc"),
+            Self::CWebrtc => Some("c-webrtc"),
+            Self::Other(s) => Some(s),
+        }
+    }
 }
 
 /// What [`State::marshal_binary`] writes. It holds the master secret, so it is zeroized when
@@ -191,6 +253,17 @@ impl<E> rkyv::ser::Writer<E> for SerializedLength {
 }
 
 impl State {
+    #[inline]
+    pub(crate) fn v12_hs(&self) -> Option<&Dtls12HandshakeState> {
+        self.v12_hs.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn v12_hs_mut(&mut self) -> &mut Dtls12HandshakeState {
+        self.v12_hs
+            .get_or_insert_with(|| Box::new(Dtls12HandshakeState::default()))
+    }
+
     /// The connection id a protected record sent to the peer carries (RFC 9146): `None`
     /// unless the extension was negotiated and the peer asked for a non-empty one.
     pub(crate) fn send_connection_id(&self) -> Option<&[u8]> {
@@ -234,23 +307,13 @@ impl State {
             extended_master_secret: false,
 
             named_curve: NamedCurve::Unsupported,
-            local_keypair: None,
-            cookie: vec![],
             handshake_send_sequence: 0,
             handshake_recv_sequence: 0,
-            server_name: "".to_string(),
             remote_requested_certificate: false,
-            local_certificates_verify: vec![],
-            local_verify_data: vec![],
-            local_key_signature: vec![],
             peer_certificates_verified: false,
-            verified_certificate_verify: None,
             secure_renegotiation: false,
-            remote_signature_schemes: vec![],
-            remote_certificate_types: vec![],
             remote_offered_point_formats: false,
-            application_protocol: None,
-            connection_id_offer: None,
+            application_protocol: Alpn::None,
             local_connection_id: None,
             remote_connection_id: None,
             local_signature_scheme: None,
@@ -262,19 +325,12 @@ impl State {
             key_exchange_group: None,
             resumed: false,
             clock: None,
-            early_data: vec![],
-            early_datagrams: vec![],
             early_data_accepted: None,
-            session_id: vec![],
             dtls12_offer: None,
-            session_ticket_offer: None,
             resuming: None,
             new_session_ticket: false,
-            received_ticket: None,
-            issued_ticket: None,
-            presented_ticket: None,
             pending_ticket: None,
-            stored_session_id: None,
+            v12_hs: None,
         }
     }
 }
@@ -509,7 +565,7 @@ impl State {
     /// once the handshake has settled it: `None` when either side used no ALPN. Not kept by
     /// [`marshal_binary`](Self::marshal_binary).
     pub fn application_protocol(&self) -> Option<&str> {
-        self.application_protocol.as_deref()
+        self.application_protocol.as_str()
     }
 
     /// The DTLS version the handshake negotiated, once it has: `None` before the ServerHello.

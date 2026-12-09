@@ -78,7 +78,7 @@ impl Flight for Flight3 {
                 ));
             }
 
-            state.cookie.clone_from(&h.cookie);
+            state.v12_hs_mut().cookie.clone_from(&h.cookie);
             state.handshake_recv_sequence = seq;
             return Ok(Box::new(Flight3 {}) as Box<dyn Flight>);
         }
@@ -98,7 +98,11 @@ impl Flight for Flight3 {
             )
             && let Some(HandshakeMessage::ServerHello(h)) = msgs.get(&HandshakeType::ServerHello)
         {
-            if !h.session_id.is_empty() && h.session_id == state.session_id {
+            if !h.session_id.is_empty()
+                && state
+                    .v12_hs()
+                    .is_some_and(|hs| h.session_id == hs.session_id)
+            {
                 return parse_abbreviated(state, cache, cfg, h);
             }
             state.dtls12_offer = None;
@@ -191,7 +195,7 @@ impl Flight for Flight3 {
             process_server_hello(state, cfg, h)?;
             // RFC 5246 7.4.1.3: the session this full handshake makes, if the server keeps
             // it. RFC 5077 section 3.3: a NewSessionTicket comes if the ServerHello said so.
-            state.session_id.clone_from(&h.session_id);
+            state.v12_hs_mut().session_id.clone_from(&h.session_id);
             state.new_session_ticket = server_announces_ticket(h)?;
         }
 
@@ -245,11 +249,9 @@ impl Flight for Flight3 {
             };
             state.remote_requested_certificate = true;
             // RFC 5246 7.4.4: what the client's certificate and CertificateVerify must fit.
-            state
-                .remote_certificate_types
-                .clone_from(&h.certificate_types);
-            state
-                .remote_signature_schemes
+            let hs = state.v12_hs_mut();
+            hs.remote_certificate_types.clone_from(&h.certificate_types);
+            hs.remote_signature_schemes
                 .clone_from(&h.signature_hash_algorithms);
         }
 
@@ -266,15 +268,21 @@ impl Flight for Flight3 {
         let extensions = client_hello_extensions(
             cfg,
             state.tls13_offer.as_deref(),
-            state.connection_id_offer.as_deref(),
-            state.session_ticket_offer.as_deref(),
+            state
+                .v12_hs()
+                .and_then(|hs| hs.connection_id_offer.as_deref()),
+            state
+                .v12_hs()
+                .and_then(|hs| hs.session_ticket_offer.as_deref()),
         );
 
         let mut client_hello = HandshakeMessageClientHello {
-            session_id: state.session_id.clone(),
+            session_id: state
+                .v12_hs()
+                .map_or_else(Vec::new, |hs| hs.session_id.clone()),
             version: PROTOCOL_VERSION1_2,
             random: state.local_random.clone(),
-            cookie: state.cookie.clone(),
+            cookie: state.v12_hs().map_or_else(Vec::new, |hs| hs.cookie.clone()),
 
             cipher_suites: super::flight1::client_hello_cipher_suites(cfg),
             compression_methods: default_compression_methods(),
@@ -333,8 +341,12 @@ fn process_server_hello(
     let offered: Vec<u16> = client_hello_extensions(
         cfg,
         state.tls13_offer.as_deref(),
-        state.connection_id_offer.as_deref(),
-        state.session_ticket_offer.as_deref(),
+        state
+            .v12_hs()
+            .and_then(|hs| hs.connection_id_offer.as_deref()),
+        state
+            .v12_hs()
+            .and_then(|hs| hs.session_ticket_offer.as_deref()),
     )
     .iter()
     .map(|extension| extension.extension_type())
@@ -363,12 +375,12 @@ fn process_server_hello(
     state.remote_connection_id = None;
     // RFC 7301 section 3.1: the ServerHello names exactly one protocol, one this client
     // offered (an ALPN extension the ClientHello did not carry was refused above).
-    state.application_protocol = None;
+    state.application_protocol = crate::state::Alpn::None;
     for extension in &h.extensions {
         match extension.as_alpn() {
             Some(Ok(protocols)) => match protocols.as_slice() {
                 [protocol] if cfg.alpn_protocols.contains(protocol) => {
-                    state.application_protocol = Some(protocol.clone());
+                    state.application_protocol = crate::state::Alpn::from_str(protocol);
                 }
                 _ => {
                     return Err((
@@ -398,9 +410,8 @@ fn process_server_hello(
         match extension.as_connection_id() {
             Some(Ok(connection_id)) => {
                 state.remote_connection_id = Some(connection_id.to_vec());
-                state
-                    .local_connection_id
-                    .clone_from(&state.connection_id_offer);
+                state.local_connection_id =
+                    state.v12_hs().and_then(|hs| hs.connection_id_offer.clone());
             }
             Some(Err(error)) => {
                 return Err((
@@ -571,7 +582,7 @@ fn parse_abbreviated(
     h: &HandshakeMessageServerHello,
 ) -> Result<Box<dyn Flight>, (Option<Alert>, Option<Error>)> {
     process_server_hello(state, cfg, h)?;
-    state.session_id.clone_from(&h.session_id);
+    state.v12_hs_mut().session_id.clone_from(&h.session_id);
     state.new_session_ticket = server_announces_ticket(h)?;
     crate::resumption::client_resume(state, cfg)?;
 
@@ -637,7 +648,7 @@ pub(crate) fn take_new_session_ticket(
             Error::ErrInvalidContentType,
         )),
         Some(HandshakeMessage::NewSessionTicket(ticket)) => {
-            state.received_ticket = (!ticket.ticket.is_empty())
+            state.v12_hs_mut().received_ticket = (!ticket.ticket.is_empty())
                 .then(|| (ticket.ticket.clone(), ticket.ticket_lifetime_hint));
             Ok(())
         }
@@ -717,7 +728,7 @@ pub(crate) fn handle_server_key_exchange(
             };
         state.key_exchange_group = Some(curve);
 
-        state.local_keypair = Some(local_keypair);
+        state.v12_hs_mut().local_keypair = Some(Box::new(local_keypair));
     }
 
     Ok(())

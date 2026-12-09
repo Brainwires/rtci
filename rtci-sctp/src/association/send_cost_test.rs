@@ -93,7 +93,11 @@ fn a_sack_repeating_its_blocks_costs_its_blocks() -> Result<()> {
         a.inflight_queue.first_outstanding(),
         "the earliest outstanding TSN"
     );
-    assert!(a.reneged_in_last_sack.is_empty());
+    assert!(
+        a.recovery
+            .as_ref()
+            .is_none_or(|r| r.reneged_in_last_sack.is_empty())
+    );
     bound(
         "1000 SACKs repeating a block over 1000 TSNs",
         work,

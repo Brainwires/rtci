@@ -19,28 +19,14 @@ use shared::{TransportContext, TransportMessage};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
-pub(crate) struct SctpHandlerContext {
-    pub(crate) sctp_transport: SctpTransport,
+type OrderedUntilReply = BTreeMap<(AssociationHandle, StreamId), (ReliabilityType, u32)>;
 
-    pub(crate) read_outs: VecDeque<TaggedRTCMessageInternal>,
-    pub(crate) write_outs: VecDeque<TaggedRTCMessageInternal>,
-    pub(crate) event_outs: VecDeque<TaggedRTCEventInternal>,
-    /// Direct buffer-release accounting `(stream_id, n_bytes)` drained inline by the pipeline
-    /// into `data_channels` without waking an 8-handler `pump_events` sweep on every SACK.
-    pub(crate) buffer_releases: Vec<(StreamId, usize)>,
-
-    // Batch-drain state: handle_read/handle_write/handle_timeout only INGEST (set
-    // `flush_dirty`); the single transmit flush runs in poll_write, once per driver
-    // event-loop iteration. Paired with the driver's burst-read, N received DATA
-    // chunks are processed before one flush, so the ack machine coalesces them into
-    // ONE SACK (1st arms Delay, 2nd+ stay Immediate until flushed) instead of one
-    // SACK per two packets — cutting sendto/recvfrom and amortizing per-iteration
-    // cost. `now` carries the newest timestamp seen into that flush.
-    flush_dirty: bool,
-
-    /// Set by [`SctpHandler::request_abort`]: abort every association at the next `poll_write`.
-    abort_requested: bool,
-
+/// Cold bookkeeping for [`SctpHandlerContext`]: back-pressure parking, DCEP
+/// handshake ordering, unannounced associations, and multi-chunk reassembly.
+/// Empty on an idle established peer, so boxing it lazily saves ~136 B inline
+/// per connection and frees the heap block once drained.
+#[derive(Default)]
+struct SctpHandlerCold {
     /// Streams left with unread data because the pipeline backlog was over its bound.
     ///
     /// This set is what makes bounded draining safe. `StreamEvent::Readable` is
@@ -54,19 +40,6 @@ pub(crate) struct SctpHandlerContext {
     /// `handle_read`, and from `handle_timeout`, for which `poll_timeout` reports a deadline as
     /// soon as the pipeline has room for it again (see [`SctpHandler::resumable`]).
     pending_readable: BTreeSet<(AssociationHandle, StreamId)>,
-
-    /// A drain from `poll_read` took data out of a receive buffer, and the SACK that tells
-    /// the peer about the space has not been flushed yet.
-    ///
-    /// RFC 9260 section 6.2: a receiver sends a SACK "to update the offered window as the
-    /// receiving application consumes new data", and once the window advertised as closed
-    /// opens again the association queues that SACK at once
-    /// (`Association::on_receive_buffer_drained`). The flush runs in `poll_write`, which a
-    /// caller has usually already made when it reads: without a deadline the SACK waited for
-    /// whatever woke the caller next, and the peer, stopped by a zero window, for its window
-    /// probe a retransmission timeout later. `poll_timeout` reports the deadline while this is
-    /// set; `poll_write` and `handle_timeout` clear it.
-    window_update_due: bool,
 
     /// Streams the peer created whose first message has not been drained yet.
     ///
@@ -90,7 +63,7 @@ pub(crate) struct SctpHandlerContext {
     /// which it must answer by resetting the stream. So the stream starts out ordered and is
     /// switched to unordered when its first message from the peer is drained; a stream enters
     /// here when its OPEN is written and leaves then, or when it closes.
-    ordered_until_reply: BTreeMap<(AssociationHandle, StreamId), (ReliabilityType, u32)>,
+    ordered_until_reply: OrderedUntilReply,
 
     /// Associations that came up here and whose `SCTPHandshakeComplete` still waits in
     /// `event_outs`.
@@ -107,6 +80,64 @@ pub(crate) struct SctpHandlerContext {
     /// event on, and the pipeline pumps the reads right after the events, so the held data
     /// follows at once.
     unannounced: BTreeSet<AssociationHandle>,
+
+    /// Messages SCTP gives out in parts (RFC 9260 6.9), put together here for the data
+    /// channels, which deliver whole messages only (W3C webrtc 6.2, "receiving messages").
+    reassembly: InboundReassembly,
+}
+
+impl SctpHandlerCold {
+    fn is_empty(&self) -> bool {
+        self.pending_readable.is_empty()
+            && self.peer_opened_streams.is_empty()
+            && self.ordered_until_reply.is_empty()
+            && self.unannounced.is_empty()
+            && self.reassembly.is_empty()
+    }
+
+    fn forget_association(&mut self, ch: AssociationHandle) {
+        self.pending_readable.retain(|(pch, _)| *pch != ch);
+        self.peer_opened_streams.retain(|(pch, _)| *pch != ch);
+        self.ordered_until_reply.retain(|(pch, _), _| *pch != ch);
+        self.unannounced.remove(&ch);
+        self.reassembly.forget_association(ch);
+    }
+}
+
+pub(crate) struct SctpHandlerContext {
+    pub(crate) sctp_transport: SctpTransport,
+
+    pub(crate) read_outs: VecDeque<TaggedRTCMessageInternal>,
+    pub(crate) write_outs: VecDeque<TaggedRTCMessageInternal>,
+    pub(crate) event_outs: VecDeque<TaggedRTCEventInternal>,
+    /// Direct buffer-release accounting `(stream_id, n_bytes)` drained inline by the pipeline
+    /// into `data_channels` without waking an 8-handler `pump_events` sweep on every SACK.
+    pub(crate) buffer_releases: Vec<(StreamId, usize)>,
+
+    // Batch-drain state: handle_read/handle_write/handle_timeout only INGEST (set
+    // `flush_dirty`); the single transmit flush runs in poll_write, once per driver
+    // event-loop iteration. Paired with the driver's burst-read, N received DATA
+    // chunks are processed before one flush, so the ack machine coalesces them into
+    // ONE SACK (1st arms Delay, 2nd+ stay Immediate until flushed) instead of one
+    // SACK per two packets — cutting sendto/recvfrom and amortizing per-iteration
+    // cost. `now` carries the newest timestamp seen into that flush.
+    flush_dirty: bool,
+
+    /// Set by [`SctpHandler::request_abort`]: abort every association at the next `poll_write`.
+    abort_requested: bool,
+
+    /// A drain from `poll_read` took data out of a receive buffer, and the SACK that tells
+    /// the peer about the space has not been flushed yet.
+    ///
+    /// RFC 9260 section 6.2: a receiver sends a SACK "to update the offered window as the
+    /// receiving application consumes new data", and once the window advertised as closed
+    /// opens again the association queues that SACK at once
+    /// (`Association::on_receive_buffer_drained`). The flush runs in `poll_write`, which a
+    /// caller has usually already made when it reads: without a deadline the SACK waited for
+    /// whatever woke the caller next, and the peer, stopped by a zero window, for its window
+    /// probe a retransmission timeout later. `poll_timeout` reports the deadline while this is
+    /// set; `poll_write` and `handle_timeout` clear it.
+    window_update_due: bool,
 
     /// Transport context of the most recent inbound datagram, **per association**.
     ///
@@ -131,9 +162,8 @@ pub(crate) struct SctpHandlerContext {
     /// (`IceHandlerContext::selected_pair_changes`).
     selected_pair_changes: u64,
 
-    /// Messages SCTP gives out in parts (RFC 9260 6.9), put together here for the data
-    /// channels, which deliver whole messages only (W3C webrtc 6.2, "receiving messages").
-    reassembly: InboundReassembly,
+    /// Cold transient/back-pressure/reassembly state; `None` while idle.
+    cold: Option<Box<SctpHandlerCold>>,
 
     /// Reusable scratch buffer for messages drained during `handle_read` / `handle_timeout`,
     /// avoiding a per-datagram `Vec<SctpMessage>` allocation.
@@ -160,19 +190,88 @@ impl SctpHandlerContext {
             buffer_releases: Vec::new(),
             flush_dirty: false,
             abort_requested: false,
-            pending_readable: BTreeSet::new(),
             window_update_due: false,
-            peer_opened_streams: BTreeSet::new(),
-            ordered_until_reply: BTreeMap::new(),
-            unannounced: BTreeSet::new(),
             association_transport: Vec::new(),
             path_dirty: false,
             route: None,
             selected_pair_changes: 0,
-            reassembly: InboundReassembly::default(),
+            cold: None,
             messages_scratch: Vec::new(),
             now,
         }
+    }
+
+    fn cold_mut(&mut self) -> &mut SctpHandlerCold {
+        self.cold.get_or_insert_with(Box::default)
+    }
+
+    /// Fast-path `poll_timeout` without constructing [`SctpHandler`]. Returns `None` only when
+    /// `cold` state requires checking `SctpHandler::resumable()` with the pipeline budget.
+    pub(crate) fn poll_timeout_fast(&self) -> Option<Option<Instant>> {
+        if self.window_update_due {
+            return Some(Some(self.now));
+        }
+        if self.cold.is_some() {
+            return None;
+        }
+        let mut eto: Option<Instant> = None;
+        for conn in self.sctp_transport.sctp_associations.values() {
+            if let Some(t) = conn.poll_timeout() {
+                eto = Some(eto.map_or(t, |curr| curr.min(t)));
+            }
+        }
+        Some(eto)
+    }
+
+    pub(crate) fn shrink_idle(&mut self) {
+        if self.cold.as_deref().is_some_and(SctpHandlerCold::is_empty) {
+            self.cold = None;
+        }
+        if self.messages_scratch.is_empty() {
+            self.messages_scratch.shrink_to_fit();
+        }
+        if self.buffer_releases.is_empty() {
+            self.buffer_releases.shrink_to_fit();
+        }
+    }
+
+    fn pending_readable_is_empty(&self) -> bool {
+        self.cold
+            .as_deref()
+            .is_none_or(|c| c.pending_readable.is_empty())
+    }
+
+    #[cfg(test)]
+    fn peer_opened_streams_is_empty(&self) -> bool {
+        self.cold
+            .as_deref()
+            .is_none_or(|c| c.peer_opened_streams.is_empty())
+    }
+
+    #[cfg(test)]
+    fn peer_opened_streams_contains(&self, key: &(AssociationHandle, StreamId)) -> bool {
+        self.cold
+            .as_deref()
+            .is_some_and(|c| c.peer_opened_streams.contains(key))
+    }
+
+    #[cfg(test)]
+    fn ordered_until_reply_is_empty(&self) -> bool {
+        self.cold
+            .as_deref()
+            .is_none_or(|c| c.ordered_until_reply.is_empty())
+    }
+
+    #[cfg(test)]
+    fn ordered_until_reply_len(&self) -> usize {
+        self.cold
+            .as_deref()
+            .map_or(0, |c| c.ordered_until_reply.len())
+    }
+
+    #[cfg(test)]
+    fn reassembly_held(&self, ch: AssociationHandle) -> usize {
+        self.cold.as_deref().map_or(0, |c| c.reassembly.held(ch))
     }
 
     #[inline]
@@ -236,7 +335,7 @@ impl SctpHandlerContext {
     /// back-pressure).
     pub(crate) fn read_due(&self, selected_pair_changes: u64) -> bool {
         !self.read_outs.is_empty()
-            || !self.pending_readable.is_empty()
+            || !self.pending_readable_is_empty()
             || self.path_refresh_due(selected_pair_changes)
     }
 
@@ -450,6 +549,10 @@ impl InboundReassembly {
         self.held.remove(&ch);
     }
 
+    fn is_empty(&self) -> bool {
+        self.messages.is_empty() && self.held.is_empty()
+    }
+
     fn clear(&mut self) {
         self.messages.clear();
         self.held.clear();
@@ -517,11 +620,7 @@ impl<'a> SctpHandler<'a> {
     /// (see [`Self::apply_peer_reliability`]) whichever of the two delivers it.
     #[allow(clippy::too_many_arguments)]
     fn drain_stream(
-        ctx_pending: &mut BTreeSet<(AssociationHandle, StreamId)>,
-        peer_opened: &mut BTreeSet<(AssociationHandle, StreamId)>,
-        ordered_until_reply: &mut BTreeMap<(AssociationHandle, StreamId), (ReliabilityType, u32)>,
-        unannounced: &BTreeSet<AssociationHandle>,
-        reassembly: &mut InboundReassembly,
+        cold: &mut Option<Box<SctpHandlerCold>>,
         conn: &mut Association,
         ch: AssociationHandle,
         id: StreamId,
@@ -540,10 +639,12 @@ impl<'a> SctpHandler<'a> {
         // level-triggered pending path retry it after Event::Connected.
         //
         // Nor once it is established but its `SCTPHandshakeComplete` has not reached the
-        // DataChannel handler yet (see `SctpHandlerContext::unannounced`): that handler opens
+        // DataChannel handler yet (see `SctpHandlerCold::unannounced`): that handler opens
         // the negotiated channels on that event, and would drop data for one not open yet.
-        if conn.is_handshaking() || unannounced.contains(&ch) {
-            ctx_pending.insert((ch, id));
+        if conn.is_handshaking() || cold.as_deref().is_some_and(|c| c.unannounced.contains(&ch)) {
+            cold.get_or_insert_with(Box::default)
+                .pending_readable
+                .insert((ch, id));
             return Ok(());
         }
 
@@ -554,7 +655,9 @@ impl<'a> SctpHandler<'a> {
         let mut stream = match conn.stream(id) {
             Ok(stream) => stream,
             Err(Error::ErrStreamNotExisted) => {
-                ctx_pending.remove(&(ch, id));
+                if let Some(c) = cold.as_deref_mut() {
+                    c.pending_readable.remove(&(ch, id));
+                }
                 return Ok(());
             }
             Err(err) => return Err(err),
@@ -562,7 +665,9 @@ impl<'a> SctpHandler<'a> {
         loop {
             if *budget == 0 {
                 // Leave the rest in the reassembly queue: that is what shrinks `a_rwnd`.
-                ctx_pending.insert((ch, id));
+                cold.get_or_insert_with(Box::default)
+                    .pending_readable
+                    .insert((ch, id));
                 return Ok(());
             }
             // Reading the stream's last message completes a stream reset that waited for it
@@ -581,7 +686,9 @@ impl<'a> SctpHandler<'a> {
                 Err(err) => return Err(err),
             };
             let Some(part) = part else {
-                ctx_pending.remove(&(ch, id));
+                if let Some(c) = cold.as_deref_mut() {
+                    c.pending_readable.remove(&(ch, id));
+                }
                 return Ok(());
             };
             let is_first = match &part {
@@ -593,16 +700,30 @@ impl<'a> SctpHandler<'a> {
             // (RFC 8832 section 6). The stream may be gone already, its reset completed by
             // this read, and then there is nothing left to configure.
             if is_first
-                && let Some((reliability_type, reliability_value)) =
-                    ordered_until_reply.remove(&(ch, id))
+                && let Some((reliability_type, reliability_value)) = cold
+                    .as_deref_mut()
+                    .and_then(|c| c.ordered_until_reply.remove(&(ch, id)))
             {
                 let _ = stream.set_reliability_params(true, reliability_type, reliability_value);
             }
             let outcome = match part {
                 ReadyMessagePart::Whole { ppi, payload, .. } => {
-                    reassembly.add_whole(ch, id, ppi, payload, limits)
+                    if let Some(c) = cold.as_deref_mut() {
+                        c.reassembly.add_whole(ch, id, ppi, payload, limits)
+                    } else if payload.len() > limits.message {
+                        PartOutcome::TooLarge
+                    } else {
+                        let buf = match payload.try_into_mut() {
+                            Ok(buf) => buf,
+                            Err(shared) => BytesMut::from(shared.as_ref()),
+                        };
+                        PartOutcome::Complete(ppi, buf)
+                    }
                 }
-                ReadyMessagePart::Part(part) => reassembly.add(ch, id, part, limits),
+                ReadyMessagePart::Part(part) => cold
+                    .get_or_insert_with(Box::default)
+                    .reassembly
+                    .add(ch, id, part, limits),
             };
             let (ppi, payload) = match outcome {
                 PartOutcome::Complete(ppi, payload) => (ppi, payload),
@@ -651,7 +772,11 @@ impl<'a> SctpHandler<'a> {
             // so only the first message of a stream the peer created can be the OPEN that
             // describes it. A first message that is not DCEP belongs to an out-of-band
             // negotiated channel, which this side configured itself.
-            if peer_opened.remove(&(ch, id)) && ppi == PayloadProtocolIdentifier::Dcep {
+            if cold
+                .as_deref_mut()
+                .is_some_and(|c| c.peer_opened_streams.remove(&(ch, id)))
+                && ppi == PayloadProtocolIdentifier::Dcep
+            {
                 Self::apply_peer_reliability(&mut stream, &payload)?;
             }
             messages.push(SctpMessage::Inbound(DataChannelMessage {
@@ -678,11 +803,7 @@ impl<'a> SctpHandler<'a> {
         now: Instant,
         event_outs: &mut VecDeque<TaggedRTCEventInternal>,
         buffer_releases: &mut Vec<(StreamId, usize)>,
-        pending_readable: &mut BTreeSet<(AssociationHandle, StreamId)>,
-        peer_opened: &mut BTreeSet<(AssociationHandle, StreamId)>,
-        ordered_until_reply: &mut BTreeMap<(AssociationHandle, StreamId), (ReliabilityType, u32)>,
-        unannounced: &mut BTreeSet<AssociationHandle>,
-        reassembly: &mut InboundReassembly,
+        cold: &mut Option<Box<SctpHandlerCold>>,
         limits: ReceiveLimits,
         budget: &mut usize,
         messages: &mut Vec<SctpMessage>,
@@ -704,7 +825,7 @@ impl<'a> SctpHandler<'a> {
                         event: RTCEventInternal::SCTPHandshakeComplete(ch.0),
                     });
                     // Its data waits for the event (see `unannounced`).
-                    unannounced.insert(ch);
+                    cold.get_or_insert_with(Box::default).unannounced.insert(ch);
                 }
                 // RFC 9260 section 5.2.4 action A: the peer lost its state and set the
                 // association up again. The old association's streams are gone with what was
@@ -712,10 +833,9 @@ impl<'a> SctpHandler<'a> {
                 // announced as one that just came up, its data held back until it is.
                 Event::Restarted => {
                     debug!("association_handle {} was restarted by the peer", ch.0);
-                    pending_readable.retain(|(handle, _)| *handle != ch);
-                    peer_opened.retain(|(handle, _)| *handle != ch);
-                    ordered_until_reply.retain(|(handle, _), _| *handle != ch);
-                    reassembly.forget_association(ch);
+                    if let Some(c) = cold.as_deref_mut() {
+                        c.forget_association(ch);
+                    }
                     // What each closed stream had sent, before its channel is closed: the
                     // channel's final `bufferedAmount` counts only what was never sent.
                     for (id, dequeued) in conn.streams_lost_in_restart() {
@@ -732,7 +852,7 @@ impl<'a> SctpHandler<'a> {
                         now,
                         event: RTCEventInternal::SCTPHandshakeComplete(ch.0),
                     });
-                    unannounced.insert(ch);
+                    cold.get_or_insert_with(Box::default).unannounced.insert(ch);
                 }
                 Event::AssociationLost { reason, id } => {
                     debug!("association_handle {} is closed due to {}", ch.0, reason);
@@ -745,8 +865,10 @@ impl<'a> SctpHandler<'a> {
                         ),
                     });
                     // The stream is gone, and with it what was remembered about it.
-                    ordered_until_reply.remove(&(ch, id));
-                    reassembly.forget(ch, id);
+                    if let Some(c) = cold.as_deref_mut() {
+                        c.ordered_until_reply.remove(&(ch, id));
+                        c.reassembly.forget(ch, id);
+                    }
                     // A stream reset (either side's close) is the channel's own
                     // closing procedure; the association going away under it is
                     // a failure the channel reports first.
@@ -823,13 +945,15 @@ impl<'a> SctpHandler<'a> {
                         reconfig,
                         now,
                         event_outs,
-                        ordered_until_reply,
+                        cold.as_deref_mut().map(|c| &mut c.ordered_until_reply),
                     );
                 }
                 Event::Stream(StreamEvent::Opened { id }) => {
                     // The peer's DATA created this stream. Its first message
                     // may be the OPEN this side's sends must follow.
-                    peer_opened.insert((ch, id));
+                    cold.get_or_insert_with(Box::default)
+                        .peer_opened_streams
+                        .insert((ch, id));
                 }
                 Event::Stream(StreamEvent::Readable { id }) => {
                     // Bounded: what is not read stays in the reassembly queue,
@@ -839,25 +963,15 @@ impl<'a> SctpHandler<'a> {
                     // messages already drained in this pass (this stream's and others') were
                     // acknowledged by SCTP, and an error here would lose them.
                     if let Err(err) = Self::drain_stream(
-                        pending_readable,
-                        peer_opened,
-                        ordered_until_reply,
-                        unannounced,
-                        reassembly,
-                        conn,
-                        ch,
-                        id,
-                        now,
-                        limits,
-                        budget,
-                        messages,
-                        event_outs,
+                        cold, conn, ch, id, now, limits, budget, messages, event_outs,
                     ) {
                         warn!(
                             "association_handle {} stream {id}: read failed: {err}",
                             ch.0
                         );
-                        pending_readable.remove(&(ch, id));
+                        if let Some(c) = cold.as_deref_mut() {
+                            c.pending_readable.remove(&(ch, id));
+                        }
                     }
                 }
                 // RFC 6458 6.1.7: the message being read in parts was abandoned by the
@@ -870,7 +984,10 @@ impl<'a> SctpHandler<'a> {
                          read in parts",
                         ch.0
                     );
-                    if reassembly.forget(ch, id) {
+                    if cold
+                        .as_deref_mut()
+                        .is_some_and(|c| c.reassembly.forget(ch, id))
+                    {
                         let _ = conn.stream(id).and_then(|mut stream| stream.close(now));
                     }
                 }
@@ -920,7 +1037,7 @@ impl<'a> SctpHandler<'a> {
         reconfig: ReconfigEvent,
         now: Instant,
         event_outs: &mut VecDeque<TaggedRTCEventInternal>,
-        ordered_until_reply: &mut BTreeMap<(AssociationHandle, StreamId), (ReliabilityType, u32)>,
+        mut ordered_until_reply: Option<&mut OrderedUntilReply>,
     ) {
         match reconfig {
             ReconfigEvent::OutgoingStreamsResetFailed { streams, denied } => {
@@ -929,7 +1046,9 @@ impl<'a> SctpHandler<'a> {
                     ch.0, streams, denied
                 );
                 for id in streams {
-                    ordered_until_reply.remove(&(ch, id));
+                    if let Some(map) = ordered_until_reply.as_deref_mut() {
+                        map.remove(&(ch, id));
+                    }
                     event_outs.push_back(TaggedRTCEventInternal {
                         now,
                         event: RTCEventInternal::SCTPStreamFailed(ch.0, id),
@@ -998,7 +1117,10 @@ impl<'a> SctpHandler<'a> {
     /// nothing left to deliver, and a parked stream that never drains would keep
     /// [`Self::resumable`], and with it `poll_timeout`, reporting work that never gets done.
     fn resume_pending_reads(&mut self, now: Instant) -> Result<bool> {
-        if self.ctx.pending_readable.is_empty() {
+        let Some(cold) = self.ctx.cold.as_deref() else {
+            return Ok(false);
+        };
+        if cold.pending_readable.is_empty() {
             return Ok(false);
         }
         let mut budget = self.read_budget();
@@ -1008,7 +1130,7 @@ impl<'a> SctpHandler<'a> {
 
         let limits = receive_limits(&self.ctx.sctp_transport);
         let mut pending: Vec<(AssociationHandle, StreamId)> =
-            self.ctx.pending_readable.iter().copied().collect();
+            cold.pending_readable.iter().copied().collect();
         pending.sort_unstable();
 
         let mut drained_any = false;
@@ -1018,7 +1140,9 @@ impl<'a> SctpHandler<'a> {
             }
             let Some(transport) = self.ctx.get_association_transport(ch) else {
                 // Never received a datagram, so it cannot have parked data.
-                self.ctx.pending_readable.remove(&(ch, id));
+                if let Some(c) = self.ctx.cold.as_deref_mut() {
+                    c.pending_readable.remove(&(ch, id));
+                }
                 continue;
             };
             let Some(conn) = self.ctx.sctp_transport.sctp_associations.get_mut(&ch) else {
@@ -1026,7 +1150,9 @@ impl<'a> SctpHandler<'a> {
                 // practice — the two sites that remove an association clear both maps with it
                 // — so this drops the transport entry too rather than leaving the one map to
                 // outlive the other.
-                self.ctx.pending_readable.remove(&(ch, id));
+                if let Some(c) = self.ctx.cold.as_deref_mut() {
+                    c.pending_readable.remove(&(ch, id));
+                }
                 self.ctx.remove_association_transport(ch);
                 continue;
             };
@@ -1035,11 +1161,7 @@ impl<'a> SctpHandler<'a> {
             // shared batch would let one association's messages inherit another's transport.
             let mut messages = vec![];
             if let Err(err) = Self::drain_stream(
-                &mut self.ctx.pending_readable,
-                &mut self.ctx.peer_opened_streams,
-                &mut self.ctx.ordered_until_reply,
-                &self.ctx.unannounced,
-                &mut self.ctx.reassembly,
+                &mut self.ctx.cold,
                 conn,
                 ch,
                 id,
@@ -1050,7 +1172,9 @@ impl<'a> SctpHandler<'a> {
                 &mut self.ctx.event_outs,
             ) {
                 warn!("parked sctp stream {id} cannot be read, forgetting it: {err}");
-                self.ctx.pending_readable.remove(&(ch, id));
+                if let Some(c) = self.ctx.cold.as_deref_mut() {
+                    c.pending_readable.remove(&(ch, id));
+                }
             }
 
             for message in messages {
@@ -1085,10 +1209,13 @@ impl<'a> SctpHandler<'a> {
     /// that cannot be read, or uses the room up, so the deadline never repeats without
     /// progress.
     fn resumable(&self) -> bool {
-        !self.ctx.pending_readable.is_empty()
+        let Some(cold) = self.ctx.cold.as_deref() else {
+            return false;
+        };
+        !cold.pending_readable.is_empty()
             && self.read_budget() > 0
-            && self.ctx.pending_readable.iter().any(|(ch, _)| {
-                !self.ctx.unannounced.contains(ch)
+            && cold.pending_readable.iter().any(|(ch, _)| {
+                !cold.unannounced.contains(ch)
                     && self.ctx.get_association_transport(*ch).is_some()
                     && self
                         .ctx
@@ -1141,7 +1268,7 @@ impl<'a> SctpHandler<'a> {
         let (ch, mut conn) = sctp_endpoint
             .connect(
                 now,
-                ClientConfig::new(sctp_transport_config),
+                ClientConfig::from_arc(sctp_transport_config),
                 TransportContext::default().peer_addr,
             )
             .map_err(|e| Error::Other(e.to_string()))?;
@@ -1285,11 +1412,7 @@ impl<'a> SctpHandler<'a> {
             }
             while association.poll().is_some() {}
         }
-        self.ctx.pending_readable.clear();
-        self.ctx.peer_opened_streams.clear();
-        self.ctx.ordered_until_reply.clear();
-        self.ctx.unannounced.clear();
-        self.ctx.reassembly.clear();
+        self.ctx.cold = None;
         self.flush_transmits(self.ctx.now);
     }
 
@@ -1440,11 +1563,7 @@ impl<'a>
                         now,
                         &mut self.ctx.event_outs,
                         &mut self.ctx.buffer_releases,
-                        &mut self.ctx.pending_readable,
-                        &mut self.ctx.peer_opened_streams,
-                        &mut self.ctx.ordered_until_reply,
-                        &mut self.ctx.unannounced,
-                        &mut self.ctx.reassembly,
+                        &mut self.ctx.cold,
                         limits,
                         &mut budget,
                         &mut messages,
@@ -1484,13 +1603,12 @@ impl<'a>
                     // Drop the per-association bookkeeping with it, or a long-lived endpoint
                     // accumulates entries for associations that no longer exist.
                     self.ctx.association_transport.retain(|(h, _)| *h != ch);
-                    self.ctx.pending_readable.retain(|(pch, _)| *pch != ch);
-                    self.ctx.peer_opened_streams.retain(|(pch, _)| *pch != ch);
-                    self.ctx
-                        .ordered_until_reply
-                        .retain(|(pch, _), _| *pch != ch);
-                    self.ctx.unannounced.remove(&ch);
-                    self.ctx.reassembly.forget_association(ch);
+                    if let Some(c) = self.ctx.cold.as_deref_mut() {
+                        c.forget_association(ch);
+                        if c.is_empty() {
+                            self.ctx.cold = None;
+                        }
+                    }
                 }
             }
             self.note_associations_removed(removed);
@@ -1565,7 +1683,7 @@ impl<'a>
         // remains. The moment back-pressure works the peer stops sending, so nothing arrives
         // to re-trigger the drain — without this the stream would deadlock precisely when the
         // feature engages.
-        if self.ctx.read_outs.is_empty() && !self.ctx.pending_readable.is_empty() {
+        if self.ctx.read_outs.is_empty() && !self.ctx.pending_readable_is_empty() {
             let now = self.ctx.now;
             match self.resume_pending_reads(now) {
                 // The window the peer was stopped by may have opened: the SACK saying so is
@@ -1670,17 +1788,23 @@ impl<'a>
                             // another scheduler configured the weight is recorded and unused.
                             stream.set_priority(data_channel_open.priority)?;
                             if ordered_until_reply {
-                                self.ctx.ordered_until_reply.insert(
-                                    stream_key,
-                                    (reliability_type, data_channel_open.reliability_parameter),
-                                );
-                            } else {
-                                self.ctx.ordered_until_reply.remove(&stream_key);
+                                self.ctx
+                                    .cold
+                                    .get_or_insert_with(Box::default)
+                                    .ordered_until_reply
+                                    .insert(
+                                        stream_key,
+                                        (reliability_type, data_channel_open.reliability_parameter),
+                                    );
+                            } else if let Some(c) = self.ctx.cold.as_deref_mut() {
+                                c.ordered_until_reply.remove(&stream_key);
                             }
                             // This side owns the stream's parameters now. A record left by an
                             // earlier, peer-created use of the same stream id must not let a
                             // later OPEN from the peer override them.
-                            self.ctx.peer_opened_streams.remove(&stream_key);
+                            if let Some(c) = self.ctx.cold.as_deref_mut() {
+                                c.peer_opened_streams.remove(&stream_key);
+                            }
 
                             // Out-of-band negotiated channels (W3C WebRTC
                             // `RTCDataChannelInit.negotiated`) only open the SCTP
@@ -1697,10 +1821,12 @@ impl<'a>
                                 "sctp data channel close for stream id {}",
                                 message.stream_id
                             );
-                            self.ctx.ordered_until_reply.remove(&(
-                                AssociationHandle(message.association_handle),
-                                message.stream_id,
-                            ));
+                            if let Some(c) = self.ctx.cold.as_deref_mut() {
+                                c.ordered_until_reply.remove(&(
+                                    AssociationHandle(message.association_handle),
+                                    message.stream_id,
+                                ));
+                            }
                             // A stream that is gone already (its reset completed while this
                             // close was on its way down) has nothing left to reset.
                             let Ok(mut stream) = conn.stream(message.stream_id) else {
@@ -1822,10 +1948,15 @@ impl<'a>
                     warn!("failed to close sctp association: {}", err);
                 }
             }
-            self.ctx.pending_readable.clear();
-            self.ctx.peer_opened_streams.clear();
-            self.ctx.ordered_until_reply.clear();
-            self.ctx.unannounced.clear();
+            if let Some(c) = self.ctx.cold.as_deref_mut() {
+                c.pending_readable.clear();
+                c.peer_opened_streams.clear();
+                c.ordered_until_reply.clear();
+                c.unannounced.clear();
+                if c.is_empty() {
+                    self.ctx.cold = None;
+                }
+            }
         }
 
         crate::peer_connection::event::queue_event(&mut self.ctx.event_outs, evt);
@@ -1837,8 +1968,13 @@ impl<'a>
         let evt = self.ctx.event_outs.pop_front()?;
         // The next handler takes this event before any read the pipeline pumps after it, so
         // the association's data may follow from now on (see `SctpHandlerContext::unannounced`).
-        if let RTCEventInternal::SCTPHandshakeComplete(handle) = &evt.event {
-            self.ctx.unannounced.remove(&AssociationHandle(*handle));
+        if let RTCEventInternal::SCTPHandshakeComplete(handle) = &evt.event
+            && let Some(c) = self.ctx.cold.as_deref_mut()
+        {
+            c.unannounced.remove(&AssociationHandle(*handle));
+            if c.is_empty() {
+                self.ctx.cold = None;
+            }
         }
         Some(evt)
     }
@@ -1872,11 +2008,7 @@ impl<'a>
                 now,
                 &mut self.ctx.event_outs,
                 &mut self.ctx.buffer_releases,
-                &mut self.ctx.pending_readable,
-                &mut self.ctx.peer_opened_streams,
-                &mut self.ctx.ordered_until_reply,
-                &mut self.ctx.unannounced,
-                &mut self.ctx.reassembly,
+                &mut self.ctx.cold,
                 limits,
                 &mut budget,
                 &mut messages,
@@ -1926,13 +2058,12 @@ impl<'a>
             sctp_endpoint.handle_event(ch, event); // handle drain event
             sctp_associations.remove(&ch);
             self.ctx.association_transport.retain(|(h, _)| *h != ch);
-            self.ctx.pending_readable.retain(|(pch, _)| *pch != ch);
-            self.ctx.peer_opened_streams.retain(|(pch, _)| *pch != ch);
-            self.ctx
-                .ordered_until_reply
-                .retain(|(pch, _), _| *pch != ch);
-            self.ctx.unannounced.remove(&ch);
-            self.ctx.reassembly.forget_association(ch);
+            if let Some(c) = self.ctx.cold.as_deref_mut() {
+                c.forget_association(ch);
+                if c.is_empty() {
+                    self.ctx.cold = None;
+                }
+            }
         }
         self.note_associations_removed(removed);
 
@@ -2585,7 +2716,7 @@ mod tests {
             "handshaking SCTP data must not reach the DataChannel handler"
         );
         assert!(
-            ctx.pending_readable.is_empty(),
+            ctx.pending_readable_is_empty(),
             "DATA in COOKIE-ECHOED is discarded, not kept"
         );
 
@@ -2612,7 +2743,7 @@ mod tests {
         };
 
         assert!(
-            ctx.pending_readable.is_empty(),
+            ctx.pending_readable_is_empty(),
             "the stream must be drained after SCTP becomes established"
         );
         assert!(
@@ -2716,7 +2847,7 @@ mod tests {
             "control: an empty pipeline must receive the messages"
         );
         assert!(
-            ctx_free.pending_readable.is_empty(),
+            ctx_free.pending_readable_is_empty(),
             "control: nothing should be parked when there is room"
         );
 
@@ -2726,7 +2857,7 @@ mod tests {
             ctx_full.read_outs.len()
         );
         assert!(
-            !ctx_full.pending_readable.is_empty(),
+            !ctx_full.pending_readable_is_empty(),
             "the stream must be remembered, or the edge-triggered Readable is lost forever"
         );
 
@@ -2762,7 +2893,7 @@ mod tests {
             }
         }
         assert!(ctx.read_outs.is_empty(), "precondition: nothing drained");
-        assert!(!ctx.pending_readable.is_empty(), "precondition: parked");
+        assert!(!ctx.pending_readable_is_empty(), "precondition: parked");
 
         // The application drains, so the pipeline has room again. Nothing else happens: no
         // packet arrives, and the peer — correctly throttled — sends nothing. The only call
@@ -2778,7 +2909,7 @@ mod tests {
              the peer is throttled so no new chunk will arrive to re-trigger the drain"
         );
         assert!(
-            ctx.pending_readable.is_empty(),
+            ctx.pending_readable_is_empty(),
             "a fully drained stream must stop being remembered"
         );
     }
@@ -2812,7 +2943,7 @@ mod tests {
                 handler.handle_read(msg).expect("read A");
             }
         }
-        assert!(!ctx.pending_readable.is_empty(), "A must be parked");
+        assert!(!ctx.pending_readable_is_empty(), "A must be parked");
 
         // A datagram from a *different* peer arrives afterwards. Under the old single
         // `last_transport` this is the value A's resumed messages would inherit.
@@ -2869,7 +3000,7 @@ mod tests {
             }
             while handler.poll_write().is_some() {}
         }
-        assert!(!ctx.pending_readable.is_empty(), "precondition: parked");
+        assert!(!ctx.pending_readable_is_empty(), "precondition: parked");
 
         // No room: nothing the timer could do, so no deadline at or before `now`.
         {
@@ -2898,7 +3029,7 @@ mod tests {
         }
         assert!(resumed > 0, "the timer did not resume the parked stream");
         assert!(
-            handler.ctx.pending_readable.is_empty(),
+            handler.ctx.pending_readable_is_empty(),
             "a fully drained stream must stop being remembered"
         );
         // Handled: the deadline is not repeated.
@@ -3280,7 +3411,7 @@ mod tests {
             EndpointConfig::default().into(),
             None,
         ));
-        transport.sctp_transport_config = Some(TransportConfig::default());
+        transport.sctp_transport_config = Some(std::sync::Arc::new(TransportConfig::default()));
         let mut ctx = SctpHandlerContext::new(t(0), transport);
 
         // No inbound SCTP has been seen, so nothing but the event has moved the retained
@@ -3708,8 +3839,8 @@ mod tests {
             "both messages must be delivered once and in order: {result:?}, {} delivered",
             payloads.len()
         );
-        assert!(ctx.pending_readable.is_empty());
-        assert!(ctx.peer_opened_streams.is_empty());
+        assert!(ctx.pending_readable_is_empty());
+        assert!(ctx.peer_opened_streams_is_empty());
         assert!(
             ctx.sctp_transport
                 .sctp_associations
@@ -3831,7 +3962,7 @@ mod tests {
             result.is_ok() && delivered == [(3, 7), (PEER_STREAM, DCEP_OPEN)],
             "both the OPEN and stream 3's message must be delivered: {result:?}, {delivered:?}"
         );
-        assert!(ctx.pending_readable.is_empty());
+        assert!(ctx.pending_readable_is_empty());
         let conn = ctx
             .sctp_transport
             .sctp_associations
@@ -4341,7 +4472,7 @@ mod tests {
             "precondition: not delivered before COOKIE-ACK"
         );
         assert!(
-            ctx.peer_opened_streams.is_empty() && ctx.pending_readable.is_empty(),
+            ctx.peer_opened_streams_is_empty() && ctx.pending_readable_is_empty(),
             "the discarded OPEN created no stream"
         );
 
@@ -4362,7 +4493,7 @@ mod tests {
             "precondition: the OPEN is delivered"
         );
         assert!(
-            ctx.peer_opened_streams.is_empty(),
+            ctx.peer_opened_streams_is_empty(),
             "draining the first message ends the record"
         );
 
@@ -4385,7 +4516,7 @@ mod tests {
             "precondition: the parked OPEN is delivered on resume"
         );
         assert!(
-            ctx.peer_opened_streams.is_empty(),
+            ctx.peer_opened_streams_is_empty(),
             "draining the first message ends the record"
         );
 
@@ -4412,7 +4543,7 @@ mod tests {
         client_read(&mut ctx, SCTP_PIPELINE_READ_BACKLOG_LIMIT, open, now);
         assert!(ctx.read_outs.is_empty(), "precondition: the OPEN is parked");
         assert!(
-            ctx.peer_opened_streams.contains(&(ch, PEER_STREAM)),
+            ctx.peer_opened_streams_contains(&(ch, PEER_STREAM)),
             "precondition: the stream is recorded as peer-opened"
         );
         (now, ctx, ch)
@@ -4532,7 +4663,7 @@ mod tests {
         let mut server_conn = e.server_conn;
         let ch = e.client_ch;
         let mut ctx = client_ctx(now, e.client_ep, ch, e.client_conn);
-        ctx.peer_opened_streams.insert((ch, PEER_STREAM));
+        ctx.cold_mut().peer_opened_streams.insert((ch, PEER_STREAM));
 
         client_write(
             &mut ctx,
@@ -4544,7 +4675,7 @@ mod tests {
         );
         let _ = flush(&mut ctx);
         assert!(
-            !ctx.peer_opened_streams.contains(&(ch, PEER_STREAM)),
+            !ctx.peer_opened_streams_contains(&(ch, PEER_STREAM)),
             "a stream this side opens is no longer peer-opened"
         );
 
@@ -4605,7 +4736,7 @@ mod tests {
             "precondition: both messages are read"
         );
         assert!(
-            ctx.peer_opened_streams.is_empty(),
+            ctx.peer_opened_streams_is_empty(),
             "the first message ends the record whatever it is"
         );
 
@@ -4657,7 +4788,7 @@ mod tests {
                 "{label}: the non-OPEN DCEP message is still delivered"
             );
             assert!(
-                ctx.peer_opened_streams.is_empty(),
+                ctx.peer_opened_streams_is_empty(),
                 "{label}: the first message ends the record"
             );
 
@@ -4676,16 +4807,16 @@ mod tests {
         // Drained at once by the `Readable` that announced it.
         let a = accept_peer_open(ChannelType::Reliable, 0);
         assert!(
-            a.ctx.peer_opened_streams.is_empty(),
+            a.ctx.peer_opened_streams_is_empty(),
             "the record must end with the immediate drain of the first message"
         );
 
         // Parked first, drained later by the resume.
         let (_, mut ctx, ch) = parked_peer_open();
-        assert!(ctx.peer_opened_streams.contains(&(ch, PEER_STREAM)));
+        assert!(ctx.peer_opened_streams_contains(&(ch, PEER_STREAM)));
         while SctpHandler::new(&mut ctx, 0).poll_read().is_some() {}
         assert!(
-            ctx.peer_opened_streams.is_empty(),
+            ctx.peer_opened_streams_is_empty(),
             "the record must end with the resumed drain of the first message"
         );
     }
@@ -4709,7 +4840,7 @@ mod tests {
             "precondition: the drained association is removed"
         );
         assert!(
-            ctx.peer_opened_streams.is_empty(),
+            ctx.peer_opened_streams_is_empty(),
             "a removed association's streams must not stay recorded"
         );
     }
@@ -4723,7 +4854,7 @@ mod tests {
             while handler.poll_write().is_some() {}
         }
         assert!(
-            ctx.peer_opened_streams.is_empty(),
+            ctx.peer_opened_streams_is_empty(),
             "an aborted association's streams must not stay recorded"
         );
     }
@@ -4738,7 +4869,7 @@ mod tests {
             })
             .expect("handle_event");
         assert!(
-            ctx.peer_opened_streams.is_empty(),
+            ctx.peer_opened_streams_is_empty(),
             "closed associations' streams must not stay recorded"
         );
     }
@@ -4965,7 +5096,7 @@ mod tests {
                     probe.unordered(),
                     "{channel_type:?}: after the peer's {reply_ppi} the channel sends unordered"
                 );
-                assert!(a.ctx.ordered_until_reply.is_empty());
+                assert!(a.ctx.ordered_until_reply_is_empty());
             }
         }
     }
@@ -5010,7 +5141,7 @@ mod tests {
             &dcep_open(ChannelType::ReliableUnordered, 0),
         );
         assert!(send_probe(&mut ctx, ch, 4, now).unordered());
-        assert!(ctx.ordered_until_reply.is_empty());
+        assert!(ctx.ordered_until_reply_is_empty());
 
         client_write(
             &mut ctx,
@@ -5021,7 +5152,7 @@ mod tests {
             &dcep_open(ChannelType::Reliable, 0),
         );
         let open = flush(&mut ctx);
-        assert!(ctx.ordered_until_reply.is_empty());
+        assert!(ctx.ordered_until_reply_is_empty());
         deliver_to_server(&mut server_ep, &mut server_conn, open, now);
         let ack = server_send(
             &mut server_conn,
@@ -5037,7 +5168,7 @@ mod tests {
     #[test]
     fn closing_a_channel_forgets_that_it_waited_for_a_reply() {
         let (mut a, _sent) = open_unordered_and_send_early(ChannelType::ReliableUnordered);
-        assert_eq!(a.ctx.ordered_until_reply.len(), 1);
+        assert_eq!(a.ctx.ordered_until_reply_len(), 1);
         client_write(
             &mut a.ctx,
             a.now,
@@ -5046,7 +5177,7 @@ mod tests {
             PayloadProtocolIdentifier::Dcep,
             &[0x01],
         );
-        assert!(a.ctx.ordered_until_reply.is_empty());
+        assert!(a.ctx.ordered_until_reply_is_empty());
     }
 
     /// RFC 8832 section 6: "All DCEP messages MUST be sent using ordered delivery and reliable
@@ -6412,7 +6543,7 @@ mod tests {
             ReconfigEvent::OutgoingStreamsReset { streams: vec![6] },
             now,
             &mut event_outs,
-            &mut ordered_until_reply,
+            Some(&mut ordered_until_reply),
         );
         SctpHandler::process_reconfig_event(
             ch,
@@ -6422,7 +6553,7 @@ mod tests {
             },
             now,
             &mut event_outs,
-            &mut ordered_until_reply,
+            Some(&mut ordered_until_reply),
         );
         assert!(event_outs.is_empty());
 
@@ -6434,7 +6565,7 @@ mod tests {
             },
             now,
             &mut event_outs,
-            &mut ordered_until_reply,
+            Some(&mut ordered_until_reply),
         );
         let events: Vec<RTCEventInternal> = event_outs.into_iter().map(|e| e.event).collect();
         assert!(
@@ -6467,7 +6598,7 @@ mod tests {
         let mut now = start;
         for _ in 0..steps {
             client_read(ctx, 0, dgrams, now);
-            held = held.max(ctx.reassembly.held(ch));
+            held = held.max(ctx.reassembly_held(ch));
             if done(ctx) {
                 break;
             }
@@ -6475,7 +6606,7 @@ mod tests {
             SctpHandler::new(ctx, 0)
                 .handle_timeout(now)
                 .expect("client timeout");
-            held = held.max(ctx.reassembly.held(ch));
+            held = held.max(ctx.reassembly_held(ch));
             let back = flush(ctx);
             deliver_to_server(server_ep, server_conn, back, now);
             if server_conn.poll_timeout().is_some_and(|at| at <= now) {
@@ -6536,7 +6667,7 @@ mod tests {
         );
         assert_eq!(delivered(&ctx), vec![(1, payload.to_vec())]);
         assert!(held > 0, "it was put together above the association");
-        assert_eq!(ctx.reassembly.held(e.client_ch), 0, "and released");
+        assert_eq!(ctx.reassembly_held(e.client_ch), 0, "and released");
     }
 
     /// RFC 8260 with RFC 9260 6.9: the bytes of incomplete messages held above an association
@@ -6611,7 +6742,7 @@ mod tests {
             .map(|(id, p)| (*id, p.to_vec()))
             .collect();
         assert_eq!(got, want, "the other two arrive whole");
-        assert_eq!(ctx.reassembly.held(e.client_ch), 0);
+        assert_eq!(ctx.reassembly_held(e.client_ch), 0);
     }
 
     /// `n` interleaved 64 KiB messages, one per stream, to a receiver with the default 1 MiB

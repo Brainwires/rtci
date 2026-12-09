@@ -421,6 +421,121 @@ struct RecordOutcome {
     out_of_order: bool,
 }
 
+/// Handshake-only state of [`Conn13`], dropped in [`Conn13::shrink_idle`] once established
+/// (when post-handshake authentication, ticket issuance and session storage are inactive) and
+/// lazily re-allocated if a post-handshake handshake record arrives later.
+pub(crate) struct Conn13Handshake {
+    pub(crate) transcript: Transcript,
+    plaintext_replay: SlidingWindowDetector,
+    /// The messages under reassembly, each as one or more readings: a protected message has
+    /// one, the peer's; an unprotected one may have several (anyone's, see
+    /// [`MAX_UNPROTECTED_READINGS`]), of which the first to complete and hold up is taken.
+    reassembly: BTreeMap<u16, Vec<Reassembly>>,
+    /// What `reassembly` holds (see [`reassembly_cost`]), counted with what the endpoint's
+    /// other associations hold.
+    reassembly_count: crate::fragment_buffer::ReassemblyCount,
+    /// The records of the peer's current flight that were processed or buffered.
+    received_records: Vec<RecordNumber>,
+    early_records: VecDeque<Vec<u8>>,
+    held_application_data: VecDeque<BytesMut>,
+    queued_writes: VecDeque<Vec<u8>>,
+    pub(crate) client_random: Vec<u8>,
+    /// Server: the PSK key exchange modes the client offered; tickets are sent only to a
+    /// client that offered one this server accepts (RFC 8446 section 4.2.9).
+    pub(crate) client_psk_modes: Vec<u8>,
+    pub(crate) client_hello: Vec<u8>,
+    pub(crate) offered_extensions: Vec<u16>,
+    pub(crate) peer_certificates: Vec<Vec<u8>>,
+    // The client's hello, until the server has answered it.
+    pub(crate) offer: Option<Box<ClientOffer>>,
+    pub(crate) certificate_requested: Option<Box<CertificateRequested>>,
+    /// Server: the endpoint's cookie secrets and the client's address, when the endpoint
+    /// left the cookie exchange to this association (see [`RetryKeys`]).
+    pub(crate) retry_keys: Option<Box<RetryKeys>>,
+    pub(crate) verified_retry: Option<Box<(Vec<u8>, RetryCookie)>>,
+}
+
+impl Conn13Handshake {
+    fn new(replay_protection_window: usize) -> Self {
+        Self {
+            transcript: Transcript::default(),
+            plaintext_replay: SlidingWindowDetector::new(
+                replay_protection_window,
+                MAX_SEQUENCE_NUMBER,
+            ),
+            reassembly: BTreeMap::new(),
+            reassembly_count: crate::fragment_buffer::ReassemblyCount::default(),
+            received_records: vec![],
+            early_records: VecDeque::new(),
+            held_application_data: VecDeque::new(),
+            queued_writes: VecDeque::new(),
+            client_random: vec![],
+            client_psk_modes: vec![],
+            client_hello: vec![],
+            offered_extensions: vec![],
+            peer_certificates: vec![],
+            offer: None,
+            certificate_requested: None,
+            retry_keys: None,
+            verified_retry: None,
+        }
+    }
+
+    fn can_drop(&self) -> bool {
+        self.reassembly.is_empty()
+            && self.received_records.is_empty()
+            && self.early_records.is_empty()
+            && self.held_application_data.is_empty()
+            && self.queued_writes.is_empty()
+    }
+}
+
+/// Cold CID, 0-RTT, SNI and post-handshake state of [`Conn13`], lazily allocated only
+/// when one of these features is used.
+#[derive(Default)]
+pub(crate) struct Conn13Cold {
+    pub(crate) server_name: String,
+    /// The connection id the peer puts in records to this side (empty: none).
+    pub(crate) local_connection_id: Vec<u8>,
+    /// The connection id this side puts in records to the peer (empty: none).
+    pub(crate) remote_connection_id: Vec<u8>,
+    /// Every connection id this side has handed out and still takes records under: the one
+    /// of the handshake and those of its NewConnectionId messages.
+    accepted_connection_ids: VecDeque<Vec<u8>>,
+    spare_connection_ids: VecDeque<Vec<u8>>,
+    /// Server: the 0-RTT data received, until the endpoint takes it.
+    pub(crate) early_data: VecDeque<BytesMut>,
+    /// Server: how much 0-RTT data it takes, and has taken.
+    pub(crate) early_data_limit: usize,
+    early_data_received: usize,
+    /// Server: the post-handshake CertificateRequests not yet answered, by context, each with
+    /// the transcript its answer continues (RFC 8446 section 4.6.2).
+    pub(crate) pending_certificate_requests: Vec<(Vec<u8>, Transcript)>,
+    /// Server: the answer to one of them, while it comes in.
+    pub(crate) client_authentication: Option<Box<super::handshake::ClientAuthentication>>,
+    /// Server: the client's certificates from its latest post-handshake answer, until the
+    /// association's state has taken them.
+    pub(crate) post_handshake_peer_certificates: Option<Vec<Vec<u8>>>,
+    pub(crate) post_handshake: Vec<Flight>,
+}
+
+impl Conn13Cold {
+    fn is_empty(&self) -> bool {
+        self.server_name.is_empty()
+            && self.local_connection_id.is_empty()
+            && self.remote_connection_id.is_empty()
+            && self.accepted_connection_ids.is_empty()
+            && self.spare_connection_ids.is_empty()
+            && self.early_data.is_empty()
+            && self.early_data_limit == 0
+            && self.early_data_received == 0
+            && self.pending_certificate_requests.is_empty()
+            && self.client_authentication.is_none()
+            && self.post_handshake_peer_certificates.is_none()
+            && self.post_handshake.is_empty()
+    }
+}
+
 /// A DTLS 1.3 association.
 pub(crate) struct Conn13 {
     pub(crate) cfg: Option<Arc<HandshakeConfig>>,
@@ -435,18 +550,21 @@ pub(crate) struct Conn13 {
     pub(crate) handshake_timeout: Option<Duration>,
     pub(crate) invalid_record_limit: Option<u64>,
     pub(crate) post_handshake_auth: bool,
+    pub(crate) peer_offered_post_handshake_auth: bool,
     pub(crate) has_ticket_issuer: bool,
+    pub(crate) has_session_store: bool,
+
+    // Boxed handshake-only and cold feature state.
+    pub(crate) hs: Option<Box<Conn13Handshake>>,
+    pub(crate) cold: Option<Box<Conn13Cold>>,
 
     // What was negotiated.
+    /// The application protocol ALPN selected (RFC 7301), stored inline for `"webrtc"` / `"c-webrtc"`
+    /// so negotiating ALPN never allocates [`Conn13Cold`].
+    pub(crate) application_protocol: crate::state::Alpn,
     pub(crate) suite: Option<Suite13>,
-    pub(crate) schedule: Option<KeySchedule>,
-    pub(crate) transcript: Transcript,
+    pub(crate) schedule: Option<Box<KeySchedule>>,
     pub(crate) srtp_profile: SrtpProtectionProfile,
-    /// The application protocol ALPN selected (RFC 7301), if either side used it.
-    pub(crate) application_protocol: Option<String>,
-    pub(crate) peer_certificates: Vec<Vec<u8>>,
-    pub(crate) server_name: String,
-    pub(crate) client_random: Vec<u8>,
     pub(crate) exporter_secret: Option<SecretVec>,
     /// The PSK the key schedule starts from, when the handshake uses one (RFC 8446 section
     /// 2.2), and whether it came without an (EC)DHE exchange (psk_ke).
@@ -462,21 +580,10 @@ pub(crate) struct Conn13 {
     pub(crate) external_psk: bool,
     /// `resumption_master_secret`, kept while tickets are to be made or taken from it.
     pub(crate) resumption_secret: Option<SecretVec>,
-    /// Server: the PSK key exchange modes the client offered; tickets are sent only to a
-    /// client that offered one this server accepts (RFC 8446 section 4.2.9).
-    pub(crate) client_psk_modes: Vec<u8>,
     /// How many tickets this association has issued: their nonces.
     pub(crate) tickets_issued: u8,
     /// The latest `now` this association was given (it reads no clock).
     pub(crate) clock: Option<Instant>,
-    /// Server: the post-handshake CertificateRequests not yet answered, by context, each with
-    /// the transcript its answer continues (RFC 8446 section 4.6.2).
-    pub(crate) pending_certificate_requests: Vec<(Vec<u8>, Transcript)>,
-    /// Server: the answer to one of them, while it comes in.
-    pub(crate) client_authentication: Option<Box<super::handshake::ClientAuthentication>>,
-    /// Server: the client's certificates from its latest post-handshake answer, until the
-    /// association's state has taken them.
-    pub(crate) post_handshake_peer_certificates: Option<Vec<Vec<u8>>>,
     /// Server: how many post-handshake answers have been verified.
     pub(crate) post_handshake_authentications: u64,
     /// Whether 0-RTT data was accepted (RFC 8446 section 4.2.10); `None` when none was
@@ -484,35 +591,20 @@ pub(crate) struct Conn13 {
     pub(crate) early_data_accepted: Option<bool>,
     /// The PSK the server selected, by its index in the client's list.
     pub(crate) psk_index: Option<u16>,
-    /// Server: the 0-RTT data received, until the endpoint takes it.
-    pub(crate) early_data: VecDeque<BytesMut>,
-    /// Server: how much 0-RTT data it takes, and has taken.
-    pub(crate) early_data_limit: usize,
-    early_data_received: usize,
 
     // The record layer.
     plaintext_send_sequence: u64,
-    plaintext_replay: SlidingWindowDetector,
     write: Vec<WriteEpoch>,
     read: Vec<ReadEpoch>,
     /// The application traffic secrets the current keys of each direction came from, from
     /// which a KeyUpdate derives the next.
     local_traffic_secret: Option<SecretVec>,
     remote_traffic_secret: Option<SecretVec>,
-    /// The connection id the peer puts in records to this side (empty: none).
-    pub(crate) local_connection_id: Vec<u8>,
-    /// The connection id this side puts in records to the peer (empty: none).
-    pub(crate) remote_connection_id: Vec<u8>,
-    /// Every connection id this side has handed out and still takes records under: the one
-    /// of the handshake and those of its NewConnectionId messages.
-    accepted_connection_ids: VecDeque<Vec<u8>>,
     /// Both sides sent the connection_id extension.
     pub(crate) connection_ids_negotiated: bool,
     /// The last datagram read held a record that authenticated and was newer than any
     /// before it: what RFC 9146 section 6 asks before a peer's address is updated.
     pub(crate) newest_record_read: bool,
-    spare_connection_ids: VecDeque<Vec<u8>>,
-    early_records: VecDeque<Vec<u8>>,
     pub(crate) authenticated_records: u64,
     /// The peer has shown it holds the handshake keys, so nothing unprotected is its word
     /// any more.
@@ -521,18 +613,10 @@ pub(crate) struct Conn13 {
     // Receiving the handshake.
     pub(crate) state: HandshakeState,
     next_receive_seq: u16,
-    /// The messages under reassembly, each as one or more readings: a protected message has
-    /// one, the peer's; an unprotected one may have several (anyone's, see
-    /// [`MAX_UNPROTECTED_READINGS`]), of which the first to complete and hold up is taken.
-    reassembly: BTreeMap<u16, Vec<Reassembly>>,
-    /// What `reassembly` holds (see [`reassembly_cost`]), counted with what the endpoint's
-    /// other associations hold.
-    reassembly_count: crate::fragment_buffer::ReassemblyCount,
 
     // Sending the handshake.
     pub(crate) next_send_seq: u16,
     pub(crate) flight: Option<Box<Flight>>,
-    pub(crate) post_handshake: Vec<Flight>,
     retransmit_interval: Duration,
     handshake_mtu: usize,
     /// The largest datagram sent: the configured MTU, or less when the transport reported
@@ -561,16 +645,12 @@ pub(crate) struct Conn13 {
     answered: Option<Option<Instant>>,
 
     // Acknowledging.
-    /// The records of the peer's current flight that were processed or buffered.
-    received_records: Vec<RecordNumber>,
     ack_now: bool,
     ack_delayed: bool,
     ack_timer: Option<Instant>,
 
     // Application data and the association's end.
     incoming: VecDeque<BytesMut>,
-    held_application_data: VecDeque<BytesMut>,
-    queued_writes: VecDeque<Vec<u8>>,
     pending_datagram: BytesMut,
     /// Reusable outbound record slab carved via `split()` for steady-state application data
     /// records (grows geometrically from 1 KiB to 64 KiB on active bursts; freed on idle).
@@ -605,20 +685,10 @@ pub(crate) struct Conn13 {
     /// How many records were discarded as invalid: malformed, or failing authentication.
     pub(crate) invalid_records: u64,
 
-    // The client's hello, until the server has answered it.
-    pub(crate) offer: Option<Box<ClientOffer>>,
-    pub(crate) client_hello: Vec<u8>,
     pub(crate) hello_retry_seen: bool,
-    pub(crate) offered_extensions: Vec<u16>,
-    pub(crate) certificate_requested: Option<Box<CertificateRequested>>,
     pub(crate) peer_signature_scheme: Option<SignatureHashAlgorithm>,
-    /// The server's: the secret of the cookies of a cookie exchange it runs itself, and the
-    /// cookie a caller has already verified for it.
+    /// The server's: the secret of the cookies of a cookie exchange it runs itself.
     pub(crate) cookie_secret: Option<SecretVec>,
-    /// Server: the endpoint's cookie secrets and the client's address, when the endpoint
-    /// left the cookie exchange to this association (see [`RetryKeys`]).
-    pub(crate) retry_keys: Option<Box<RetryKeys>>,
-    pub(crate) verified_retry: Option<Box<(Vec<u8>, RetryCookie)>>,
     pub(crate) address_verified: bool,
     pub(crate) client_certificate_expected: bool,
     /// Limits of the AEAD, which a test lowers to reach them.
@@ -653,6 +723,7 @@ impl Conn13 {
         let invalid_record_limit = cfg.invalid_record_limit;
         let post_handshake_auth = cfg.post_handshake_auth;
         let has_ticket_issuer = cfg.ticket_issuer.is_some();
+        let has_session_store = cfg.session_store.is_some();
         let maximum_transmission_unit = cfg.maximum_transmission_unit;
         Self {
             provider,
@@ -664,59 +735,40 @@ impl Conn13 {
             handshake_timeout,
             invalid_record_limit,
             post_handshake_auth,
+            peer_offered_post_handshake_auth: false,
             has_ticket_issuer,
+            has_session_store,
+            hs: Some(Box::new(Conn13Handshake::new(replay_protection_window))),
+            cold: None,
+            application_protocol: crate::state::Alpn::None,
             suite: None,
             schedule: None,
-            transcript: Transcript::default(),
             srtp_profile: SrtpProtectionProfile::Unsupported,
-            application_protocol: None,
-            peer_certificates: vec![],
-            server_name: String::new(),
-            client_random: vec![],
             exporter_secret: None,
             psk: None,
             psk_without_key_exchange: false,
             resumed: false,
             external_psk: false,
             resumption_secret: None,
-            client_psk_modes: vec![],
             tickets_issued: 0,
             clock: None,
-            pending_certificate_requests: vec![],
-            client_authentication: None,
-            post_handshake_peer_certificates: None,
             post_handshake_authentications: 0,
             early_data_accepted: None,
             psk_index: None,
-            early_data: VecDeque::new(),
-            early_data_limit: 0,
-            early_data_received: 0,
             plaintext_send_sequence: 0,
-            plaintext_replay: SlidingWindowDetector::new(
-                cfg.replay_protection_window,
-                MAX_SEQUENCE_NUMBER,
-            ),
             write: vec![],
             read: vec![],
             local_traffic_secret: None,
             remote_traffic_secret: None,
-            local_connection_id: vec![],
-            remote_connection_id: vec![],
-            accepted_connection_ids: VecDeque::new(),
             connection_ids_negotiated: false,
             key_exchange_group: None,
             newest_record_read: false,
-            spare_connection_ids: VecDeque::new(),
-            early_records: VecDeque::new(),
             authenticated_records: 0,
             peer_uses_keys: false,
             state,
             next_receive_seq: 0,
-            reassembly: BTreeMap::new(),
-            reassembly_count: crate::fragment_buffer::ReassemblyCount::default(),
             next_send_seq: 0,
             flight: None,
-            post_handshake: vec![],
             retransmit_interval: cfg_retransmit_interval,
             handshake_mtu: maximum_transmission_unit,
             datagram_limit: maximum_transmission_unit,
@@ -727,13 +779,10 @@ impl Conn13 {
             flight_asked_unauthenticated: false,
             early_data_seen: false,
             answered: None,
-            received_records: vec![],
             ack_now: false,
             ack_delayed: false,
             ack_timer: None,
             incoming: VecDeque::new(),
-            held_application_data: VecDeque::new(),
-            queued_writes: VecDeque::new(),
             pending_datagram: BytesMut::new(),
             send_slab: BytesMut::new(),
             send_slab_target: 0,
@@ -755,15 +804,9 @@ impl Conn13 {
             last_flight_activity: None,
             flight_activity: false,
             invalid_records: 0,
-            offer: None,
-            client_hello: vec![],
             hello_retry_seen: false,
-            offered_extensions: vec![],
-            certificate_requested: None,
             peer_signature_scheme: None,
             cookie_secret: None,
-            retry_keys: None,
-            verified_retry: None,
             address_verified: false,
             client_certificate_expected: false,
             confidentiality_limit: None,
@@ -771,6 +814,87 @@ impl Conn13 {
             message_epoch: 0,
             cfg: Some(cfg),
         }
+    }
+
+    #[inline]
+    pub(crate) fn hs(&self) -> Option<&Conn13Handshake> {
+        self.hs.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn hs_mut(&mut self) -> &mut Conn13Handshake {
+        let window = self.replay_protection_window;
+        self.hs
+            .get_or_insert_with(|| Box::new(Conn13Handshake::new(window)))
+    }
+
+    #[inline]
+    pub(crate) fn cold(&self) -> Option<&Conn13Cold> {
+        self.cold.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn cold_mut(&mut self) -> &mut Conn13Cold {
+        self.cold
+            .get_or_insert_with(|| Box::new(Conn13Cold::default()))
+    }
+
+    #[inline]
+    pub(crate) fn application_protocol(&self) -> Option<&str> {
+        self.application_protocol.as_str()
+    }
+
+    #[inline]
+    pub(crate) fn server_name(&self) -> &str {
+        self.cold.as_deref().map_or("", |c| c.server_name.as_str())
+    }
+
+    #[inline]
+    pub(crate) fn local_connection_id(&self) -> &[u8] {
+        self.cold
+            .as_deref()
+            .map_or(&[], |c| c.local_connection_id.as_slice())
+    }
+
+    #[inline]
+    pub(crate) fn remote_connection_id(&self) -> &[u8] {
+        self.cold
+            .as_deref()
+            .map_or(&[], |c| c.remote_connection_id.as_slice())
+    }
+
+    #[inline]
+    pub(crate) fn peer_certificates(&self) -> &[Vec<u8>] {
+        self.hs
+            .as_deref()
+            .map_or(&[], |hs| hs.peer_certificates.as_slice())
+    }
+
+    #[inline]
+    pub(crate) fn post_handshake_flights(&self) -> &[Flight] {
+        self.cold
+            .as_deref()
+            .map_or(&[], |c| c.post_handshake.as_slice())
+    }
+
+    #[inline]
+    pub(crate) fn pending_certificate_requests_is_empty(&self) -> bool {
+        self.cold
+            .as_deref()
+            .is_none_or(|c| c.pending_certificate_requests.is_empty())
+    }
+
+    #[inline]
+    pub(crate) fn pop_early_data(&mut self) -> Option<BytesMut> {
+        self.cold.as_deref_mut()?.early_data.pop_front()
+    }
+
+    #[inline]
+    pub(crate) fn take_post_handshake_peer_certificates(&mut self) -> Option<Vec<Vec<u8>>> {
+        self.cold
+            .as_deref_mut()?
+            .post_handshake_peer_certificates
+            .take()
     }
 
     #[inline]
@@ -802,9 +926,14 @@ impl Conn13 {
     // ------------------------------------------------------------------------------------
 
     fn record_keys(&self, secret: &[u8]) -> Result<RecordKeys> {
-        let schedule = self.schedule.as_ref().ok_or(Error::ErrCipherSuiteUnset)?;
-        let keys = schedule.traffic_keys(self.provider.crypto(), secret)?;
-        RecordKeys::new(self.provider.crypto(), self.suite()?, &keys)
+        let suite = self.suite()?;
+        let keys = KeySchedule::traffic_keys_for(
+            suite,
+            super::key_schedule::DTLS13_LABEL_PREFIX,
+            self.provider.crypto(),
+            secret,
+        )?;
+        RecordKeys::new(self.provider.crypto(), suite, &keys)
     }
 
     /// Starts protecting records of `epoch` with the keys of `secret`.
@@ -884,7 +1013,7 @@ impl Conn13 {
     fn prune_write_epochs(&mut self) {
         let current = self.send_epoch();
         let in_use: Vec<u64> = self
-            .post_handshake
+            .post_handshake_flights()
             .iter()
             .chain(self.flight.as_deref())
             .flat_map(|flight| flight.messages.iter().map(|message| message.epoch))
@@ -906,8 +1035,10 @@ impl Conn13 {
         self.local_traffic_secret = None;
         self.remote_traffic_secret = None;
         self.cookie_secret = None;
-        self.retry_keys = None;
-        self.offer = None;
+        if let Some(hs) = &mut self.hs {
+            hs.retry_keys = None;
+            hs.offer = None;
+        }
     }
 
     // ------------------------------------------------------------------------------------
@@ -925,9 +1056,10 @@ impl Conn13 {
         if epoch == 0 {
             PLAINTEXT_HEADER_LEN
         } else {
+            let cid_len = self.remote_connection_id().len();
             match self.suite {
-                Some(suite) => protected_record_overhead(suite, self.remote_connection_id.len()),
-                None => HeaderForm::FULL.header_len(self.remote_connection_id.len()) + 1 + 16,
+                Some(suite) => protected_record_overhead(suite, cid_len),
+                None => HeaderForm::FULL.header_len(cid_len) + 1 + 16,
             }
         }
     }
@@ -962,7 +1094,10 @@ impl Conn13 {
             .or(self.suite.map(|suite| suite.confidentiality_limit()))
             .unwrap_or(u64::MAX)
             .min(MAX_SEQUENCE_NUMBER);
-        let connection_id = &self.remote_connection_id;
+        let connection_id: &[u8] = self
+            .cold
+            .as_deref()
+            .map_or(&[], |c| c.remote_connection_id.as_slice());
         let write = self
             .write
             .iter_mut()
@@ -986,7 +1121,7 @@ impl Conn13 {
         {
             const SEND_SLAB_MIN: usize = 1024;
             const SEND_SLAB_MAX: usize = 64 * 1024;
-            if self.send_slab.capacity() < wire_len {
+            if self.send_slab.capacity() < wire_len && !self.send_slab.try_reclaim(wire_len) {
                 let target = if self.send_slab_target == 0 {
                     self.send_slab_target = SEND_SLAB_MIN * 2;
                     SEND_SLAB_MIN
@@ -1043,7 +1178,10 @@ impl Conn13 {
             .or(self.suite.map(|suite| suite.confidentiality_limit()))
             .unwrap_or(u64::MAX)
             .min(MAX_SEQUENCE_NUMBER);
-        let connection_id = &self.remote_connection_id;
+        let connection_id: &[u8] = self
+            .cold
+            .as_deref()
+            .map_or(&[], |c| c.remote_connection_id.as_slice());
         let write = self.write.iter_mut().find(|write| write.epoch == epoch)?;
         if write.next_sequence >= limit {
             return None;
@@ -1074,7 +1212,7 @@ impl Conn13 {
     #[cfg(test)]
     pub(crate) fn seal_oversized_for_test(&mut self, content_type: u8, content: &[u8]) -> Vec<u8> {
         let epoch = self.send_epoch();
-        let connection_id_len = self.remote_connection_id.len();
+        let connection_id_len = self.remote_connection_id().len();
         assert_eq!(
             connection_id_len, 0,
             "written for associations without connection ids"
@@ -1127,7 +1265,9 @@ impl Conn13 {
     /// The message_seq of every message under reassembly, in order.
     #[cfg(test)]
     pub(crate) fn reassembly_seqs_for_test(&self) -> Vec<u16> {
-        self.reassembly.keys().copied().collect()
+        self.hs
+            .as_deref()
+            .map_or_else(Vec::new, |hs| hs.reassembly.keys().copied().collect())
     }
 
     /// The connection ids this side takes records under, in the order they were handed out:
@@ -1135,13 +1275,17 @@ impl Conn13 {
     /// first NewConnectionId).
     #[cfg(test)]
     pub(crate) fn accepted_connection_ids_for_test(&self) -> Vec<Vec<u8>> {
-        self.accepted_connection_ids.iter().cloned().collect()
+        self.cold.as_deref().map_or_else(Vec::new, |c| {
+            c.accepted_connection_ids.iter().cloned().collect()
+        })
     }
 
     /// The records an ACK of this side's would list now (RFC 9147 section 7).
     #[cfg(test)]
     pub(crate) fn acknowledgeable_records(&self) -> &[RecordNumber] {
-        &self.received_records
+        self.hs
+            .as_deref()
+            .map_or(&[], |hs| hs.received_records.as_slice())
     }
 
     /// Moves this side's current sending epoch to `epoch` (same keys): for the tests of
@@ -1196,7 +1340,7 @@ impl Conn13 {
             return Err(Error::ErrRecordOverflow);
         }
         if !self.established {
-            self.queued_writes.push_back(data.to_vec());
+            self.hs_mut().queued_writes.push_back(data.to_vec());
             return Ok(());
         }
         self.write_application_data(data)
@@ -1307,7 +1451,9 @@ impl Conn13 {
         self.flight = Some(Box::new(flight));
         // RFC 9147 section 7: what was received of the peer's flight is answered by this
         // one, and the list of records to acknowledge starts again.
-        self.received_records.clear();
+        if let Some(hs) = &mut self.hs {
+            hs.received_records.clear();
+        }
         self.ack_now = false;
         self.ack_delayed = false;
         self.ack_timer = None;
@@ -1483,7 +1629,10 @@ impl Conn13 {
         }
 
         let mut finished = vec![];
-        let mut flights = std::mem::take(&mut self.post_handshake);
+        let mut flights = self
+            .cold
+            .as_deref_mut()
+            .map_or_else(Vec::new, |c| std::mem::take(&mut c.post_handshake));
         for flight in &mut flights {
             let progressed = Self::acknowledge(flight, &numbers);
             if flight.acknowledged() {
@@ -1494,7 +1643,9 @@ impl Conn13 {
             }
         }
         flights.retain(|flight| !flight.acknowledged());
-        self.post_handshake = flights;
+        if !flights.is_empty() {
+            self.cold_mut().post_handshake = flights;
+        }
         for kind in finished {
             self.on_flight_acknowledged(kind);
         }
@@ -1560,19 +1711,22 @@ impl Conn13 {
         self.ack_delayed = false;
         self.ack_timer = None;
         let epoch = self.send_epoch();
-        self.received_records.sort_unstable();
-        self.received_records.dedup();
-        // RFC 9147 section 7: an ACK travels in an epoch no lower than the records it names.
         let room = self
             .datagram_limit
             .saturating_sub(self.record_overhead(epoch) + 2)
             / 16;
-        let mut numbers: Vec<RecordNumber> = self
-            .received_records
-            .iter()
-            .filter(|number| number.epoch <= epoch || epoch >= EPOCH_APPLICATION)
-            .copied()
-            .collect();
+        let mut numbers: Vec<RecordNumber> = if let Some(hs) = &mut self.hs {
+            hs.received_records.sort_unstable();
+            hs.received_records.dedup();
+            // RFC 9147 section 7: an ACK travels in an epoch no lower than the records it names.
+            hs.received_records
+                .iter()
+                .filter(|number| number.epoch <= epoch || epoch >= EPOCH_APPLICATION)
+                .copied()
+                .collect()
+        } else {
+            vec![]
+        };
         // The most recent ones, if they do not all fit.
         let most = room.clamp(1, MAX_ACK_RECORD_NUMBERS);
         if numbers.len() > most {
@@ -1581,12 +1735,14 @@ impl Conn13 {
         if let Err(err) = self.write_record(epoch, CONTENT_TYPE_ACK, &encode_ack(&numbers)) {
             debug!("could not send an ACK: {err}");
         }
-        if self.established {
+        if self.established
+            && let Some(hs) = &mut self.hs
+        {
             // After the handshake each record is acknowledged once (section 7). A server
             // keeps the records of the client's last flight, to acknowledge them again
             // when the client repeats it (section 5.8.1).
             let keep_handshake = !self.is_client;
-            self.received_records
+            hs.received_records
                 .retain(|number| keep_handshake && number.epoch == EPOCH_HANDSHAKE);
         }
     }
@@ -1597,10 +1753,11 @@ impl Conn13 {
     }
 
     fn note_received_record(&mut self, number: RecordNumber) {
-        if !self.received_records.contains(&number) {
-            self.received_records.push(number);
-            if self.received_records.len() > MAX_ACK_RECORDS {
-                self.received_records.remove(0);
+        let hs = self.hs_mut();
+        if !hs.received_records.contains(&number) {
+            hs.received_records.push(number);
+            if hs.received_records.len() > MAX_ACK_RECORDS {
+                hs.received_records.remove(0);
             }
         }
     }
@@ -1633,7 +1790,7 @@ impl Conn13 {
             || self.flight_asked_unauthenticated
             || self.flight_activity
             || self.flight.is_some()
-            || !self.post_handshake.is_empty()
+            || !self.post_handshake_flights().is_empty()
             || self.ack_now
             || self.ack_delayed
             || (self.retransmit_interval != self.cfg_retransmit_interval
@@ -1692,7 +1849,7 @@ impl Conn13 {
             .flight
             .as_deref()
             .into_iter()
-            .chain(self.post_handshake.iter())
+            .chain(self.post_handshake_flights().iter())
             .all(|flight| flight.timer.is_none() && flight.retransmissions == 0);
         if idle
             && !self.flight_activity
@@ -1705,17 +1862,21 @@ impl Conn13 {
         }
         if std::mem::take(&mut self.flight_activity)
             || self.flight.is_some()
-            || !self.post_handshake.is_empty()
+            || !self.post_handshake_flights().is_empty()
         {
             self.last_flight_activity = Some(now);
         }
 
         let interval = self.retransmit_interval;
+        let post_handshake_mut = self
+            .cold
+            .as_deref_mut()
+            .map_or(&mut [][..], |c| c.post_handshake.as_mut_slice());
         for flight in self
             .flight
             .as_deref_mut()
             .into_iter()
-            .chain(self.post_handshake.iter_mut())
+            .chain(post_handshake_mut.iter_mut())
         {
             if std::mem::take(&mut flight.arm) && flight.kind != FlightKind::HelloRetryRequest {
                 flight.timer = Some(now + interval);
@@ -1750,6 +1911,7 @@ impl Conn13 {
             .map_or(0, |flight| flight.retransmissions)
     }
 
+    #[inline]
     pub(crate) fn next_timeout(&self) -> Option<Instant> {
         if self.failed {
             return None;
@@ -1757,16 +1919,25 @@ impl Conn13 {
         // Steady-state fast path: after handshake completion with no active flight, post-handshake
         // message, or pending ACK timer, only the server's handshake-keys grace deadline can exist.
         if self.established
+            && !self.closed
             && self.flight.is_none()
-            && self.post_handshake.is_empty()
             && self.ack_timer.is_none()
+            && self
+                .cold
+                .as_deref()
+                .is_none_or(|c| c.post_handshake.is_empty())
         {
             return self.handshake_keys_deadline;
         }
+        self.next_timeout_slow()
+    }
+
+    #[cold]
+    fn next_timeout_slow(&self) -> Option<Instant> {
         self.flight
             .as_deref()
             .into_iter()
-            .chain(self.post_handshake.iter())
+            .chain(self.post_handshake_flights().iter())
             .filter_map(|flight| flight.timer)
             .chain(self.ack_timer)
             .chain(self.handshake_deadline())
@@ -1789,12 +1960,16 @@ impl Conn13 {
             self.fail();
             return Err(Error::ErrHandshakeTimeout);
         }
+        let mut handshake_keys_expired = false;
         if self.handshake_keys_deadline.is_some_and(|at| now >= at) {
             self.handshake_keys_deadline = None;
             self.drop_read_epoch(EPOCH_HANDSHAKE);
-            if !self.is_client {
-                self.received_records.clear();
+            if !self.is_client
+                && let Some(hs) = &mut self.hs
+            {
+                hs.received_records.clear();
             }
+            handshake_keys_expired = true;
         }
         if self.ack_timer.is_some_and(|at| now >= at) {
             self.send_ack();
@@ -1832,7 +2007,10 @@ impl Conn13 {
                 self.flight = Some(flight);
             }
         }
-        let mut flights = std::mem::take(&mut self.post_handshake);
+        let mut flights = self
+            .cold
+            .as_deref_mut()
+            .map_or_else(Vec::new, |c| std::mem::take(&mut c.post_handshake));
         for flight in &mut flights {
             if flight.timer.is_some_and(|at| now >= at) {
                 flight.timer = None;
@@ -1845,12 +2023,18 @@ impl Conn13 {
                 }
             }
         }
-        self.post_handshake = flights;
+        if !flights.is_empty() {
+            self.cold_mut().post_handshake = flights;
+        }
         if expired {
             // RFC 9147 section 5.8.2: the timer doubles at each retransmission.
             self.retransmit_interval = (self.retransmit_interval * 2).min(maximum).max(floor);
         }
-        self.drive(now)
+        self.drive(now)?;
+        if handshake_keys_expired {
+            self.shrink_idle();
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------------------------
@@ -1884,7 +2068,7 @@ impl Conn13 {
         }
         self.newest_record_read = false;
         while !datagram.is_empty() {
-            let (kind, taken) = match next_record(&datagram, self.local_connection_id.len()) {
+            let (kind, taken) = match next_record(&datagram, self.local_connection_id().len()) {
                 Ok((
                     DatagramRecord::Plaintext {
                         content_type,
@@ -1915,11 +2099,12 @@ impl Conn13 {
                     let early =
                         header.epoch_bits == 1 && connection_id.is_empty() && !self.established;
                     if !early
-                        && connection_id != &self.local_connection_id[..]
-                        && !self
-                            .accepted_connection_ids
-                            .iter()
-                            .any(|accepted| accepted == connection_id)
+                        && connection_id != self.local_connection_id()
+                        && !self.cold.as_deref().is_some_and(|c| {
+                            c.accepted_connection_ids
+                                .iter()
+                                .any(|accepted| accepted == connection_id)
+                        })
                     {
                         debug!("discarded a record with another connection id");
                         break;
@@ -1945,7 +2130,9 @@ impl Conn13 {
     ) -> std::result::Result<(), Refusal> {
         // Anti-replay for the unprotected epoch: the window moves only for a record that
         // delivered a message, since anyone can send one (RFC 9147 section 4.5.1).
-        if !self.plaintext_replay.check(sequence) {
+        if let Some(hs) = &mut self.hs
+            && !hs.plaintext_replay.check(sequence)
+        {
             return Ok(());
         }
         let number = RecordNumber { epoch: 0, sequence };
@@ -1982,8 +2169,10 @@ impl Conn13 {
                         // that record has been deprotected successfully"; an unprotected record
                         // proves nothing until it delivers what was expected, and message_seq
                         // already tells a repeat apart (section 5.2).
-                        if outcome.processed {
-                            self.plaintext_replay.accept();
+                        if outcome.processed
+                            && let Some(hs) = &mut self.hs
+                        {
+                            hs.plaintext_replay.accept();
                         }
                         for record in &outcome.acknowledge {
                             self.note_received_record(*record);
@@ -2014,7 +2203,9 @@ impl Conn13 {
                     && *description != alert::CLOSE_NOTIFY
                     && *description != alert::USER_CANCELED
                 {
-                    self.plaintext_replay.accept();
+                    if let Some(hs) = &mut self.hs {
+                        hs.plaintext_replay.accept();
+                    }
                     debug!("<- plaintext alert {description}");
                     self.fatal_alert_received = Some(*description);
                     self.fail();
@@ -2075,11 +2266,14 @@ impl Conn13 {
         else {
             // No keys for it (yet): a record that arrived ahead of the message that makes
             // them is held, a few of them, and tried again.
-            if !self.established && self.early_records.len() < MAX_EARLY_RECORDS {
-                self.early_records.push_back(record.to_vec());
-                // RFC 9147 section 7.1: say that nothing of it could be read.
-                if self.is_client && self.state == HandshakeState::ClientWaitServerHello {
-                    self.ack_delayed = true;
+            if !self.established {
+                let hs = self.hs_mut();
+                if hs.early_records.len() < MAX_EARLY_RECORDS {
+                    hs.early_records.push_back(record.to_vec());
+                    // RFC 9147 section 7.1: say that nothing of it could be read.
+                    if self.is_client && self.state == HandshakeState::ClientWaitServerHello {
+                        self.ack_delayed = true;
+                    }
                 }
             }
             return Ok(());
@@ -2201,7 +2395,12 @@ impl Conn13 {
                         self.peer_retransmitted = true;
                     }
                 }
-                if outcome.out_of_order && !self.received_records.is_empty() {
+                if outcome.out_of_order
+                    && self
+                        .hs
+                        .as_deref()
+                        .is_some_and(|hs| !hs.received_records.is_empty())
+                {
                     // Section 7.1: a sign of disruption in the peer's flight.
                     self.ack_now = true;
                 }
@@ -2217,14 +2416,15 @@ impl Conn13 {
                 // 4.6.1: more is an unexpected_message).
                 if epoch == EPOCH_EARLY && !self.is_client && self.early_data_accepted == Some(true)
                 {
-                    self.early_data_received += record.len();
-                    if self.early_data_received > self.early_data_limit {
+                    let cold = self.cold_mut();
+                    cold.early_data_received += record.len();
+                    if cold.early_data_received > cold.early_data_limit {
                         return Err(refuse(
                             alert::UNEXPECTED_MESSAGE,
                             Error::Other("more 0-RTT data than max_early_data_size".to_owned()),
                         ));
                     }
-                    self.early_data.push_back(BytesMut::from(&record[..]));
+                    cold.early_data.push_back(BytesMut::from(&record[..]));
                     return Ok(());
                 }
                 // RFC 8446 section 5: application data is never protected under the
@@ -2244,11 +2444,12 @@ impl Conn13 {
                     if !std::mem::replace(&mut self.early_data_seen, true) {
                         self.peer_retransmitted = true;
                     }
-                    let held: usize = self.held_application_data.iter().map(BytesMut::len).sum();
-                    if self.held_application_data.len() < MAX_PRE_HANDSHAKE_APPLICATION_DATA_PACKETS
+                    let hs = self.hs_mut();
+                    let held: usize = hs.held_application_data.iter().map(BytesMut::len).sum();
+                    if hs.held_application_data.len() < MAX_PRE_HANDSHAKE_APPLICATION_DATA_PACKETS
                         && held + record.len() <= MAX_PRE_HANDSHAKE_APPLICATION_DATA_BYTES
                     {
-                        self.held_application_data
+                        hs.held_application_data
                             .push_back(BytesMut::from(&record[..]));
                     }
                 }
@@ -2282,12 +2483,16 @@ impl Conn13 {
 
     /// Tries the records that arrived before their keys again.
     pub(crate) fn replay_early_records(&mut self) -> std::result::Result<(), Refusal> {
-        let records: Vec<Vec<u8>> = self.early_records.drain(..).collect();
+        let records: Vec<Vec<u8>> = self
+            .hs
+            .as_deref_mut()
+            .map_or_else(Vec::new, |hs| hs.early_records.drain(..).collect());
+        let cid_len = self.local_connection_id().len();
         for record in records {
             if self.failed {
                 break;
             }
-            if let Ok(header) = UnifiedHeader::parse(&record, self.local_connection_id.len()) {
+            if let Ok(header) = UnifiedHeader::parse(&record, cid_len) {
                 let rec = BytesMut::from(&record[..header.record_len]);
                 self.read_ciphertext_owned(&header, rec)?;
             }
@@ -2346,12 +2551,14 @@ impl Conn13 {
     /// The bytes held for reassembly are counted afresh: a handful of messages
     /// ([`MESSAGE_SEQ_WINDOW`]) at most.
     fn count_reassembly(&mut self) {
-        let held = self
-            .reassembly
-            .values()
-            .map(|readings| reassembly_cost(readings))
-            .sum();
-        self.reassembly_count.set(held);
+        if let Some(hs) = &mut self.hs {
+            let held = hs
+                .reassembly
+                .values()
+                .map(|readings| reassembly_cost(readings))
+                .sum();
+            hs.reassembly_count.set(held);
+        }
     }
 
     /// How little message `message_seq` is wanted: 0 for the next expected one, then by how far
@@ -2362,7 +2569,9 @@ impl Conn13 {
 
     /// The message under reassembly that is least wanted (see [`Self::reassembly_rank`]).
     fn least_wanted_reassembly(&self) -> Option<u16> {
-        self.reassembly
+        self.hs
+            .as_deref()?
+            .reassembly
             .keys()
             .copied()
             .max_by_key(|seq| self.reassembly_rank(*seq))
@@ -2376,11 +2585,17 @@ impl Conn13 {
     /// `message_seq` went.
     fn keep_reassembly_within_bound(&mut self, message_seq: u16) -> bool {
         self.count_reassembly();
-        while self.reassembly_count.held() > MAX_REASSEMBLY_BYTES {
+        while self
+            .hs
+            .as_deref()
+            .is_some_and(|hs| hs.reassembly_count.held() > MAX_REASSEMBLY_BYTES)
+        {
             let Some(victim) = self.least_wanted_reassembly() else {
                 break;
             };
-            self.reassembly.remove(&victim);
+            if let Some(hs) = &mut self.hs {
+                hs.reassembly.remove(&victim);
+            }
             self.count_reassembly();
             if victim == message_seq {
                 return false;
@@ -2395,12 +2610,14 @@ impl Conn13 {
         &mut self,
         total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
-        self.reassembly_count.share(total);
+        self.hs_mut().reassembly_count.share(total);
     }
 
     /// The bytes held for reassembly (see [`reassembly_cost`]).
     pub(crate) fn reassembly_bytes(&self) -> usize {
-        self.reassembly_count.held()
+        self.hs
+            .as_deref()
+            .map_or(0, |hs| hs.reassembly_count.held())
     }
 
     /// Drops the message under reassembly that is least wanted, and returns the bytes that
@@ -2408,15 +2625,17 @@ impl Conn13 {
     /// association holding the most. Messages that hold nothing (of length 0) go on the way,
     /// so that they cannot stop the endpoint from taking bytes.
     pub(crate) fn shed_least_wanted_reassembly(&mut self) -> usize {
-        let before = self.reassembly_count.held();
+        let before = self.reassembly_bytes();
         while let Some(victim) = self.least_wanted_reassembly() {
-            self.reassembly.remove(&victim);
+            if let Some(hs) = &mut self.hs {
+                hs.reassembly.remove(&victim);
+            }
             self.count_reassembly();
-            if self.reassembly_count.held() < before {
+            if self.reassembly_bytes() < before {
                 break;
             }
         }
-        before - self.reassembly_count.held()
+        before - self.reassembly_bytes()
     }
 
     /// The handshake fragments of one record, put in their messages, and the messages that are
@@ -2463,15 +2682,19 @@ impl Conn13 {
             if fragment.message_seq != self.next_receive_seq {
                 outcome.out_of_order = true;
             }
-            let readings = self.reassembly.entry(fragment.message_seq).or_default();
-            let taken = if authenticated {
-                Self::take_protected(readings, number, &fragment)?
-            } else {
-                Self::take_unprotected(readings, number, &fragment)
+            let taken = {
+                let hs = self.hs_mut();
+                let readings = hs.reassembly.entry(fragment.message_seq).or_default();
+                let taken = if authenticated {
+                    Self::take_protected(readings, number, &fragment)?
+                } else {
+                    Self::take_unprotected(readings, number, &fragment)
+                };
+                if readings.is_empty() {
+                    hs.reassembly.remove(&fragment.message_seq);
+                }
+                taken
             };
-            if readings.is_empty() {
-                self.reassembly.remove(&fragment.message_seq);
-            }
             let Some(in_order) = taken else {
                 continue;
             };
@@ -2485,12 +2708,16 @@ impl Conn13 {
             let epoch = number.epoch;
 
             // Process every message that is now complete and next in order.
-            while let Some(readings) = self.reassembly.get_mut(&self.next_receive_seq) {
-                let Some(index) = readings.iter().position(Reassembly::is_complete) else {
+            loop {
+                let next_seq = self.next_receive_seq;
+                let Some(message) = self.hs.as_deref_mut().and_then(|hs| {
+                    let readings = hs.reassembly.get_mut(&next_seq)?;
+                    let index = readings.iter().position(Reassembly::is_complete)?;
+                    Some(readings.remove(index))
+                }) else {
                     break;
                 };
-                let message = readings.remove(index);
-                let message_seq = self.next_receive_seq;
+                let message_seq = next_seq;
                 self.next_receive_seq = self.next_receive_seq.wrapping_add(1);
                 debug!(
                     "<- handshake type {} (seq {message_seq}, epoch {epoch})",
@@ -2499,7 +2726,9 @@ impl Conn13 {
                 match self.on_handshake_message(message.handshake_type, &message.data, epoch) {
                     Ok(()) => {
                         // Its other readings, if any, were not the peer's.
-                        self.reassembly.remove(&message_seq);
+                        if let Some(hs) = &mut self.hs {
+                            hs.reassembly.remove(&message_seq);
+                        }
                         outcome.kept = true;
                         outcome.processed = true;
                         self.acknowledge_processed(&message.records, &mut outcome);
@@ -2516,16 +2745,18 @@ impl Conn13 {
                         self.next_receive_seq = message_seq;
                         outcome.kept = false;
                         let another = self
-                            .reassembly
-                            .get(&message_seq)
+                            .hs
+                            .as_deref()
+                            .and_then(|hs| hs.reassembly.get(&message_seq))
                             .is_some_and(|readings| readings.iter().any(Reassembly::is_complete));
                         if !another {
-                            if self
-                                .reassembly
-                                .get(&message_seq)
-                                .is_some_and(|readings| readings.is_empty())
+                            if let Some(hs) = &mut self.hs
+                                && hs
+                                    .reassembly
+                                    .get(&message_seq)
+                                    .is_some_and(|readings| readings.is_empty())
                             {
-                                self.reassembly.remove(&message_seq);
+                                hs.reassembly.remove(&message_seq);
                             }
                             return Ok(outcome);
                         }
@@ -2536,7 +2767,12 @@ impl Conn13 {
                     return Ok(outcome);
                 }
             }
-            if !self.reassembly.is_empty() && self.state != HandshakeState::Established {
+            if self
+                .hs
+                .as_deref()
+                .is_some_and(|hs| !hs.reassembly.is_empty())
+                && self.state != HandshakeState::Established
+            {
                 // Part of a flight is here and the rest is not (section 7.1).
                 self.ack_delayed = true;
             }
@@ -2650,11 +2886,12 @@ impl Conn13 {
     /// buffering (`dtls1_process_handshake_fragments`), but never drops a buffered message.
     fn acknowledge_processed(&self, records: &[RecordNumber], outcome: &mut RecordOutcome) {
         for record in records {
-            let still_held = self
-                .reassembly
-                .values()
-                .flatten()
-                .any(|message| message.records.contains(record));
+            let still_held = self.hs.as_deref().is_some_and(|hs| {
+                hs.reassembly
+                    .values()
+                    .flatten()
+                    .any(|message| message.records.contains(record))
+            });
             if !still_held && !outcome.acknowledge.contains(record) {
                 outcome.acknowledge.push(*record);
             }
@@ -2723,7 +2960,9 @@ impl Conn13 {
         self.failed = true;
         self.closed = true;
         self.flight = None;
-        self.post_handshake.clear();
+        if let Some(cold) = &mut self.cold {
+            cold.post_handshake.clear();
+        }
         self.ack_timer = None;
         self.handshake_keys_deadline = None;
         self.forget_secrets();
@@ -2777,32 +3016,38 @@ impl Conn13 {
             // application keys; the server never writes in EPOCH_HANDSHAKE again.
             self.drop_write_epoch(EPOCH_HANDSHAKE);
         }
-        if !(self.is_client && self.post_handshake_auth)
-            && !(!self.is_client && self.post_handshake_auth_offered())
-        {
-            self.transcript.release();
-        }
-        self.early_records = VecDeque::new();
-        self.client_hello = Vec::new();
-        if self.reassembly.is_empty() {
-            self.reassembly = BTreeMap::new();
-        }
+        let keep_transcript = (self.is_client && self.post_handshake_auth)
+            || (!self.is_client && self.post_handshake_auth_offered());
+        let queued = if let Some(hs) = &mut self.hs {
+            if !keep_transcript {
+                hs.transcript.release();
+            }
+            hs.early_records = VecDeque::new();
+            hs.client_hello = Vec::new();
+            if hs.reassembly.is_empty() {
+                hs.reassembly = BTreeMap::new();
+            }
+            hs.offer = None;
+            hs.verified_retry = None;
+            hs.retry_keys = None;
+            hs.certificate_requested = None;
+            self.incoming.extend(hs.held_application_data.drain(..));
+            hs.held_application_data = VecDeque::new();
+            std::mem::take(&mut hs.queued_writes)
+        } else {
+            VecDeque::new()
+        };
         if self.pending_datagram.is_empty() {
             self.pending_datagram = BytesMut::new();
         }
-        self.offer = None;
-        self.verified_retry = None;
-        self.retry_keys = None;
-        self.certificate_requested = None;
-        if self.early_data.is_empty() {
-            self.early_data = VecDeque::new();
+        if let Some(cold) = &mut self.cold
+            && cold.early_data.is_empty()
+        {
+            cold.early_data = VecDeque::new();
         }
-        self.incoming.extend(self.held_application_data.drain(..));
-        self.held_application_data = VecDeque::new();
-        while let Some(data) = self.queued_writes.pop_front() {
+        for data in queued {
             self.write_application_data(&data)?;
         }
-        self.queued_writes = VecDeque::new();
         Ok(())
     }
 
@@ -2820,37 +3065,65 @@ impl Conn13 {
             self.datagrams = VecDeque::new();
         }
         if self.established {
-            if !self.has_ticket_issuer && !self.peer_certificates.is_empty() {
-                self.peer_certificates = Vec::new();
+            self.cookie_secret = None;
+            let keep_handshake_state = self.post_handshake_auth
+                || self.peer_offered_post_handshake_auth
+                || self.has_ticket_issuer
+                || self.has_session_store;
+            if !keep_handshake_state {
+                self.schedule = None;
+                if self.hs.as_deref().is_some_and(Conn13Handshake::can_drop) {
+                    self.hs = None;
+                }
             }
-            if !self.offered_extensions.is_empty() {
-                self.offered_extensions = Vec::new();
+            if let Some(hs) = &mut self.hs {
+                if !self.has_ticket_issuer
+                    && !self.has_session_store
+                    && !hs.peer_certificates.is_empty()
+                {
+                    hs.peer_certificates = Vec::new();
+                }
+                if !hs.offered_extensions.is_empty() {
+                    hs.offered_extensions = Vec::new();
+                }
+                if !hs.client_psk_modes.is_empty() {
+                    hs.client_psk_modes = Vec::new();
+                }
+                if hs.received_records.is_empty() && hs.received_records.capacity() > 0 {
+                    hs.received_records = Vec::new();
+                }
             }
-            if !self.client_psk_modes.is_empty() {
-                self.client_psk_modes = Vec::new();
-            }
-            if self.pending_certificate_requests.is_empty()
-                && self.pending_certificate_requests.capacity() > 0
+        } else if let Some(hs) = &mut self.hs
+            && hs.received_records.is_empty()
+            && hs.received_records.capacity() > 0
+        {
+            hs.received_records = Vec::new();
+        }
+        if let Some(cold) = &mut self.cold {
+            if cold.pending_certificate_requests.is_empty()
+                && cold.pending_certificate_requests.capacity() > 0
             {
-                self.pending_certificate_requests = Vec::new();
+                cold.pending_certificate_requests = Vec::new();
             }
-            if self
+            if cold
                 .post_handshake_peer_certificates
                 .as_ref()
                 .is_some_and(Vec::is_empty)
             {
-                self.post_handshake_peer_certificates = None;
+                cold.post_handshake_peer_certificates = None;
             }
-            self.cookie_secret = None;
+            if cold.post_handshake.is_empty() && cold.post_handshake.capacity() > 0 {
+                cold.post_handshake = Vec::new();
+            }
+            if cold.early_data.is_empty() && cold.early_data.capacity() > 0 {
+                cold.early_data = VecDeque::new();
+            }
+            if cold.is_empty() {
+                self.cold = None;
+            }
         }
         if self.incoming.is_empty() && self.incoming.capacity() > 0 {
             self.incoming = VecDeque::new();
-        }
-        if self.received_records.is_empty() && self.received_records.capacity() > 0 {
-            self.received_records = Vec::new();
-        }
-        if self.post_handshake.is_empty() && self.post_handshake.capacity() > 0 {
-            self.post_handshake = Vec::new();
         }
         if self.read.capacity() > self.read.len() {
             self.read.shrink_to_fit();
@@ -2866,11 +3139,11 @@ impl Conn13 {
 
     /// How many post-handshake messages of this side wait for their acknowledgement.
     pub(crate) fn unacknowledged_post_handshake_messages(&self) -> usize {
-        self.post_handshake.len()
+        self.post_handshake_flights().len()
     }
 
     pub(crate) fn key_update_outstanding(&self) -> bool {
-        self.post_handshake
+        self.post_handshake_flights()
             .iter()
             .any(|flight| flight.kind == FlightKind::KeyUpdate)
     }
@@ -2885,7 +3158,7 @@ impl Conn13 {
         flight.push(self.next_send_seq, self.send_epoch(), handshake_type, body);
         self.next_send_seq = self.next_send_seq.wrapping_add(1);
         self.transmit(&mut flight)?;
-        self.post_handshake.push(flight);
+        self.cold_mut().post_handshake.push(flight);
         Ok(())
     }
 
@@ -2902,7 +3175,7 @@ impl Conn13 {
             self.next_send_seq = self.next_send_seq.wrapping_add(1);
         }
         self.transmit(&mut flight)?;
-        self.post_handshake.push(flight);
+        self.cold_mut().post_handshake.push(flight);
         Ok(())
     }
 
@@ -2941,13 +3214,17 @@ impl Conn13 {
 
     /// The peer acknowledged this side's KeyUpdate: the next sending keys take over.
     fn advance_write_keys(&mut self) -> Result<()> {
-        let schedule = self.schedule.as_ref().ok_or(Error::ErrCipherSuiteUnset)?;
+        let suite = self.suite()?;
         let current = self
             .local_traffic_secret
             .as_ref()
             .ok_or(Error::ErrCipherSuiteUnset)?;
-        let next =
-            schedule.next_application_traffic_secret(self.provider.crypto(), current.as_ref())?;
+        let next = KeySchedule::next_application_traffic_secret_for(
+            suite,
+            super::key_schedule::DTLS13_LABEL_PREFIX,
+            self.provider.crypto(),
+            current.as_ref(),
+        )?;
         let epoch = self.send_epoch() + 1;
         self.install_write_epoch(epoch, next.as_ref())?;
         self.local_traffic_secret = Some(next);
@@ -2956,13 +3233,17 @@ impl Conn13 {
 
     /// The peer sent a KeyUpdate: its next records are under its next keys.
     fn advance_read_keys(&mut self) -> Result<()> {
-        let schedule = self.schedule.as_ref().ok_or(Error::ErrCipherSuiteUnset)?;
+        let suite = self.suite()?;
         let current = self
             .remote_traffic_secret
             .as_ref()
             .ok_or(Error::ErrCipherSuiteUnset)?;
-        let next =
-            schedule.next_application_traffic_secret(self.provider.crypto(), current.as_ref())?;
+        let next = KeySchedule::next_application_traffic_secret_for(
+            suite,
+            super::key_schedule::DTLS13_LABEL_PREFIX,
+            self.provider.crypto(),
+            current.as_ref(),
+        )?;
         let epoch = self
             .read
             .iter()
@@ -3008,11 +3289,12 @@ impl Conn13 {
         }
         // RFC 9147 section 9: not without a negotiated, non-empty connection id, and one
         // NewConnectionId at a time.
-        if !self.connection_ids_negotiated || self.local_connection_id.is_empty() {
+        let local_cid_len = self.local_connection_id().len();
+        if !self.connection_ids_negotiated || local_cid_len == 0 {
             return Err(Error::Other("no connection id was negotiated".to_owned()));
         }
         if self
-            .post_handshake
+            .post_handshake_flights()
             .iter()
             .any(|flight| flight.kind == FlightKind::NewConnectionId)
         {
@@ -3022,10 +3304,7 @@ impl Conn13 {
         }
         // The length of a connection id is not in a record, so every id this side hands out
         // has the length of the first.
-        if connection_ids
-            .iter()
-            .any(|id| id.len() != self.local_connection_id.len())
-        {
+        if connection_ids.iter().any(|id| id.len() != local_cid_len) {
             return Err(Error::Other(
                 "connection ids of one association have one length".to_owned(),
             ));
@@ -3034,15 +3313,16 @@ impl Conn13 {
         let body = new_connection_id(&connection_ids, usage);
         // Records under the ids handed out so far are still taken: the peer goes on using
         // the old one until this message reaches it.
-        if self.accepted_connection_ids.is_empty() {
-            self.accepted_connection_ids
-                .push_back(self.local_connection_id.clone());
+        let cold = self.cold_mut();
+        if cold.accepted_connection_ids.is_empty() {
+            cold.accepted_connection_ids
+                .push_back(cold.local_connection_id.clone());
         }
         for connection_id in &connection_ids {
-            self.accepted_connection_ids
+            cold.accepted_connection_ids
                 .push_back(connection_id.clone());
-            if self.accepted_connection_ids.len() > 2 * MAX_SPARE_CONNECTION_IDS {
-                self.accepted_connection_ids.pop_front();
+            if cold.accepted_connection_ids.len() > 2 * MAX_SPARE_CONNECTION_IDS {
+                cold.accepted_connection_ids.pop_front();
             }
         }
         self.send_post_handshake(FlightKind::NewConnectionId, NEW_CONNECTION_ID, body)
@@ -3054,7 +3334,7 @@ impl Conn13 {
             return Err(Error::ErrConnClosed);
         }
         // Not when this side sends an empty connection id, and one request at a time.
-        if !self.connection_ids_negotiated || self.remote_connection_id.is_empty() {
+        if !self.connection_ids_negotiated || self.remote_connection_id().is_empty() {
             return Err(Error::Other("no connection id was negotiated".to_owned()));
         }
         if self.connection_id_request_outstanding {
@@ -3074,14 +3354,17 @@ impl Conn13 {
     /// association: how an endpoint finds the association of a datagram from an address it
     /// does not know (RFC 9146 section 6).
     pub(crate) fn owns_connection_id(&self, datagram: &[u8]) -> bool {
-        let length = self.local_connection_id.len();
+        let Some(cold) = self.cold.as_deref() else {
+            return false;
+        };
+        let length = cold.local_connection_id.len();
         let Some(connection_id) = datagram.get(1..1 + length) else {
             return false;
         };
         length > 0
             && datagram[0] & 0xf0 == 0x30
-            && (connection_id == &self.local_connection_id[..]
-                || self
+            && (connection_id == cold.local_connection_id.as_slice()
+                || cold
                     .accepted_connection_ids
                     .iter()
                     .any(|accepted| accepted == connection_id))
@@ -3090,9 +3373,12 @@ impl Conn13 {
     /// Switches to the next spare connection id the peer provided, as an endpoint does when
     /// it sends on a new path (RFC 9147 section 9). `false` when there is none.
     pub(crate) fn use_next_connection_id(&mut self) -> bool {
-        match self.spare_connection_ids.pop_front() {
+        let Some(cold) = self.cold.as_deref_mut() else {
+            return false;
+        };
+        match cold.spare_connection_ids.pop_front() {
             Some(connection_id) => {
-                self.remote_connection_id = connection_id;
+                cold.remote_connection_id = connection_id;
                 true
             }
             None => false,
@@ -3108,7 +3394,10 @@ impl Conn13 {
         let unexpected = || refuse(alert::UNEXPECTED_MESSAGE, Error::ErrUnhandledContextType);
         // RFC 8446 section 4.6.2: the messages of a client's answer to a CertificateRequest
         // come together, with nothing of another type in between.
-        if self.client_authentication.is_some()
+        if self
+            .cold
+            .as_deref()
+            .is_some_and(|c| c.client_authentication.is_some())
             && !matches!(handshake_type, CERTIFICATE_VERIFY | FINISHED)
         {
             return Err(unexpected());
@@ -3161,16 +3450,17 @@ impl Conn13 {
             NEW_CONNECTION_ID => {
                 // RFC 9147 section 9: only when connection ids were negotiated and the
                 // peer is not being sent an empty one.
-                if !self.connection_ids_negotiated || self.remote_connection_id.is_empty() {
+                if !self.connection_ids_negotiated || self.remote_connection_id().is_empty() {
                     return Err(unexpected());
                 }
                 let (connection_ids, usage) = parse_new_connection_id(body)?;
                 self.connection_id_request_outstanding = false;
                 let mut connection_ids: VecDeque<Vec<u8>> = connection_ids.into();
+                let cold = self.cold_mut();
                 if usage == CID_IMMEDIATE {
                     // One of the new ones is used for every record from now on.
                     match connection_ids.pop_front() {
-                        Some(connection_id) => self.remote_connection_id = connection_id,
+                        Some(connection_id) => cold.remote_connection_id = connection_id,
                         None => {
                             return Err(refuse(
                                 alert::ILLEGAL_PARAMETER,
@@ -3181,13 +3471,14 @@ impl Conn13 {
                 }
                 // Spare ones are used in the order given; more than are wanted are dropped.
                 for connection_id in connection_ids {
-                    if self.spare_connection_ids.len() < MAX_SPARE_CONNECTION_IDS {
-                        self.spare_connection_ids.push_back(connection_id);
+                    if cold.spare_connection_ids.len() < MAX_SPARE_CONNECTION_IDS {
+                        cold.spare_connection_ids.push_back(connection_id);
                     }
                 }
             }
             REQUEST_CONNECTION_ID => {
-                if !self.connection_ids_negotiated || self.local_connection_id.is_empty() {
+                let local_cid_len = self.local_connection_id().len();
+                if !self.connection_ids_negotiated || local_cid_len == 0 {
                     return Err(unexpected());
                 }
                 let count = parse_request_connection_id(body)?;
@@ -3205,7 +3496,7 @@ impl Conn13 {
                 let count = usize::from(count).min(MAX_SPARE_CONNECTION_IDS);
                 let mut connection_ids = vec![];
                 for _ in 0..count {
-                    let mut connection_id = vec![0u8; self.local_connection_id.len()];
+                    let mut connection_id = vec![0u8; local_cid_len];
                     self.provider
                         .random()
                         .fill(&mut connection_id)
