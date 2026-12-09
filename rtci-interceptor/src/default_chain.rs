@@ -2123,8 +2123,14 @@ impl Interceptor for DefaultMediaChain {
         }
 
         // Stage 6 (2_500): CircuitBreaker
-        if let Some(cb) = &mut s0.circuit_breaker {
+        let cb_has_reads = if let Some(cb) = &mut s0.circuit_breaker {
             cb.on_read_raw_rtcp_direct(now, summary.reporting_interval, raw);
+            !cb.read_quiescent()
+        } else {
+            false
+        };
+        if cb_has_reads {
+            self.read_dirty = true;
         }
 
         // Stage 9 (8_000): TwccReceiver
@@ -2166,6 +2172,18 @@ impl Interceptor for DefaultMediaChain {
             let (target, pause) =
                 s0.pacer
                     .on_target_bitrate_direct(now, target, update.minimum_bps);
+            let pacer_has_reads = !s0.pacer.read_quiescent();
+            let pacer_has_writes = !s0.pacer.write_quiescent();
+            if pacer_has_writes {
+                need_collect_writes = true;
+            }
+            // If Pacer::update_pause flushed a collapsed queue, walk its `PacerDiscard` and
+            // `RetransmissionsLeft` notices through stages 7..17 before NackResponder and the
+            // application see the target carrier.
+            if pacer_has_reads {
+                self.walk_read_from(7);
+                need_collect_writes = true;
+            }
             // Stage 8 (4_000): NackResponder
             let (target, nack_wrote) = self.nack_responder.on_target_bitrate_direct(
                 now,
@@ -2176,13 +2194,18 @@ impl Interceptor for DefaultMediaChain {
             if nack_wrote {
                 need_collect_writes = true;
             }
-            // Stage 9 (8_000): TwccReceiver
-            if let Some(twcc_rx) = &mut s0.twcc_receiver {
-                twcc_rx.on_send_estimate_direct(now, update.send_estimate_bps);
+            if !self.nack_responder.read_quiescent() {
+                self.walk_read_from(8);
+                need_collect_writes = true;
             }
-            // Stage 10 (9_000): Rfc8888
-            if let Some(rfc8888) = &mut s0.rfc8888 {
-                rfc8888.on_send_estimate_direct(now, update.send_estimate_bps);
+            // Stage 9 (8_000): TwccReceiver & Stage 10 (9_000): Rfc8888
+            if let Some(s0) = self.session0.as_deref_mut() {
+                if let Some(twcc_rx) = &mut s0.twcc_receiver {
+                    twcc_rx.on_send_estimate_direct(now, update.send_estimate_bps);
+                }
+                if let Some(rfc8888) = &mut s0.rfc8888 {
+                    rfc8888.on_send_estimate_direct(now, update.send_estimate_bps);
+                }
             }
             // Stage 13 (10_450): RedAudio
             let target = if let Some(red) = &mut self.red_audio {
@@ -2216,6 +2239,9 @@ impl Interceptor for DefaultMediaChain {
                 transport,
                 message,
             });
+            if !self.all_stages_read_quiescent() {
+                self.read_dirty = true;
+            }
         }
 
         if need_collect_writes {

@@ -3140,14 +3140,9 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
             return Ok(());
         }
         // RFC 8837 section 5: the association's congestion control starts over when its
-        // codepoint changed (a channel of another priority came or went).
-        if !self
-            .pipeline_context
-            .sctp_handler_context
-            .sctp_transport
-            .sctp_associations
-            .is_empty()
-        {
+        // codepoint changed (a channel of another priority came or went). Run as soon as any
+        // data channel exists so `last_data_dscp` is seeded before the first transfer.
+        if !self.data_channels.is_empty() || self.last_data_dscp.is_some() {
             self.restart_sctp_congestion_control_on_dscp_change(now);
         }
         // RFC 8835 section 4.2: a marked media flow the network blocks goes back to DSCP 0.

@@ -1584,13 +1584,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
                 self.sent.push(now, wire_len);
             }
         }
-        if let Some(probing) = self.probing.as_ref()
-            && !self.probe_unanswered
-            && !(self
-                .probe_asked
-                .is_none_or(|(_, asked)| now < asked + PROBE_RESULT_TIMEOUT)
-                && probing.can_skip_rtp_poll(now, self.estimator.target_bitrate()))
-        {
+        if self.probing.is_some() {
             self.poll_probe(now);
         }
         !self.read_queue.is_empty()

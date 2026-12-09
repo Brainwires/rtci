@@ -438,13 +438,10 @@ impl PayloadQueue {
     /// two runs are never adjacent in them: the blocks are those a walk of every TSN held made.
     pub(crate) fn get_gap_ack_blocks(&self, cumulative_tsn: u32, max: usize) -> Vec<GapAckBlock> {
         self.tsns
-            .runs()
-            .take(max)
-            .map(|(first, last)| GapAckBlock {
+            .collect_runs_mapped(max, |first, last| GapAckBlock {
                 start: first.wrapping_sub(cumulative_tsn) as u16,
                 end: last.wrapping_sub(cumulative_tsn) as u16,
             })
-            .collect()
     }
 
     /// Whether any TSN is held, so that a SACK would carry a Gap Ack Block.

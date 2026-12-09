@@ -65,7 +65,34 @@ impl Iterator for RawRunsIter<'_> {
             Self::Many(it) => it.next().map(|(&s, &e)| (s, e)),
         }
     }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Empty => (0, Some(0)),
+            Self::Single(slot) => {
+                let n = usize::from(slot.is_some());
+                (n, Some(n))
+            }
+            Self::Many(it) => it.size_hint(),
+        }
+    }
+
+    #[inline]
+    fn fold<B, F>(self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        match self {
+            Self::Empty => init,
+            Self::Single(Some(pair)) => f(init, pair),
+            Self::Single(None) => init,
+            Self::Many(it) => it.fold(init, |acc, (&s, &e)| f(acc, (s, e))),
+        }
+    }
 }
+
+impl ExactSizeIterator for RawRunsIter<'_> {}
 
 /// The TSNs held, as disjoint, non-adjacent runs `start -> end` (inclusive) of their serial
 /// extensions.
@@ -108,6 +135,29 @@ impl TsnRanges {
             Runs::Empty => RawRunsIter::Empty,
             &Runs::Single(s, e) => RawRunsIter::Single(Some((s, e))),
             Runs::Many(map) => RawRunsIter::Many(map.iter()),
+        }
+    }
+
+    /// Maps up to `max` runs in order into a pre-sized `Vec` without per-element enum dispatch.
+    #[inline]
+    pub(crate) fn collect_runs_mapped<T>(
+        &self,
+        max: usize,
+        mut f: impl FnMut(u32, u32) -> T,
+    ) -> Vec<T> {
+        if max == 0 {
+            return Vec::new();
+        }
+        match &self.runs {
+            Runs::Empty => Vec::new(),
+            &Runs::Single(s, e) => vec![f(s as u32, e as u32)],
+            Runs::Many(map) => {
+                let mut out = Vec::with_capacity(map.len().min(max));
+                for (&s, &e) in map.iter().take(max) {
+                    out.push(f(s as u32, e as u32));
+                }
+                out
+            }
         }
     }
 
