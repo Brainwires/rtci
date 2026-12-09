@@ -473,10 +473,11 @@ impl MediaStream {
     /// }
     /// # }
     /// ```
-    pub fn get_track_by_id(&self, track_id: &MediaStreamTrackId) -> Option<&MediaStreamTrack> {
+    pub fn get_track_by_id(&self, track_id: impl AsRef<str>) -> Option<&MediaStreamTrack> {
+        let track_id = track_id.as_ref();
         self.tracks
             .iter()
-            .find(|track| track.track_id() == track_id)
+            .find(|track| track.track_id().as_str() == track_id)
     }
 
     /// Returns a mutable reference to the track with the specified ID, if it exists.
@@ -495,11 +496,12 @@ impl MediaStream {
     /// See [MediaStream.getTrackById()](https://www.w3.org/TR/mediacapture-streams/#dom-mediastream-gettrackbyid).
     pub fn get_track_by_id_mut(
         &mut self,
-        track_id: &MediaStreamTrackId,
+        track_id: impl AsRef<str>,
     ) -> Option<&mut MediaStreamTrack> {
+        let track_id = track_id.as_ref();
         self.tracks
             .iter_mut()
-            .find(|track| track.track_id() == track_id)
+            .find(|track| track.track_id().as_str() == track_id)
     }
 
     /// Adds a track to this stream.
@@ -591,11 +593,12 @@ impl MediaStream {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn remove_track(&mut self, track_id: &MediaStreamTrackId) -> Option<MediaStreamTrack> {
+    pub fn remove_track(&mut self, track_id: impl AsRef<str>) -> Option<MediaStreamTrack> {
+        let track_id = track_id.as_ref();
         let index = self
             .tracks
             .iter()
-            .position(|track| track.track_id() == track_id)?;
+            .position(|track| track.track_id().as_str() == track_id)?;
         Some(self.tracks.remove(index))
     }
 }
@@ -622,21 +625,19 @@ mod tests {
         assert_eq!(stream.get_tracks().count(), 2);
         assert_eq!(stream.get_audio_tracks().count(), 1);
         assert_eq!(stream.get_video_tracks().count(), 1);
-        assert!(stream.get_track_by_id(&"v".to_owned()).is_some());
-        assert!(stream.get_track_by_id(&"x".to_owned()).is_none());
+        assert!(stream.get_track_by_id("v").is_some());
+        assert!(stream.get_track_by_id("x").is_none());
 
         let mut again = track("a", RtpCodecKind::Audio);
         again.set_enabled(false);
         stream.add_track(again);
         assert_eq!(stream.get_tracks().count(), 2, "a track already in the set");
         assert!(
-            stream
-                .get_track_by_id(&"a".to_owned())
-                .is_some_and(|t| t.enabled()),
+            stream.get_track_by_id("a").is_some_and(|t| t.enabled()),
             "is not added again"
         );
-        assert!(stream.remove_track(&"a".to_owned()).is_some());
-        assert!(stream.remove_track(&"a".to_owned()).is_none());
+        assert!(stream.remove_track("a").is_some());
+        assert!(stream.remove_track("a").is_none());
         assert_eq!(
             stream
                 .get_tracks()

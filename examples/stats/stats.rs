@@ -348,7 +348,7 @@ async fn run(
                 // Print inbound RTP stream stats
                 for inbound_stats in report.inbound_rtp_streams() {
                     let codec = track_id_to_codec
-                        .get(&inbound_stats.track_identifier)
+                        .get(inbound_stats.track_identifier.as_str())
                         .map(|s| s.as_str())
                         .unwrap_or("unknown");
                     println!("\nInbound RTP Stats for: {}", codec);

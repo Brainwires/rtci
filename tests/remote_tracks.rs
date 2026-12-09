@@ -56,7 +56,7 @@ fn stream_changes(events: &[RTCTrackEvent]) -> Vec<RTCRemoteStreamsChange> {
         .collect()
 }
 
-fn closed(events: &[RTCTrackEvent]) -> Vec<String> {
+fn closed(events: &[RTCTrackEvent]) -> Vec<rtci::media_stream::MediaStreamTrackId> {
     events
         .iter()
         .filter_map(|event| match event {
@@ -66,7 +66,10 @@ fn closed(events: &[RTCTrackEvent]) -> Vec<String> {
         .collect()
 }
 
-fn receiver_track(pc: &mut RTCPeerConnection, id: RTCRtpTransceiverId) -> (String, bool) {
+fn receiver_track(
+    pc: &mut RTCPeerConnection,
+    id: RTCRtpTransceiverId,
+) -> (rtci::media_stream::MediaStreamTrackId, bool) {
     let receiver = pc.rtp_receiver(id.into()).expect("receiver");
     let track = receiver.track();
     (track.track_id().clone(), track.muted())

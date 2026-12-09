@@ -204,7 +204,7 @@ fn receiver_track(world: &mut World, at: usize, id: RTCRtpTransceiverId) -> Stri
         .expect("the receiver")
         .track()
         .track_id()
-        .clone()
+        .to_string()
 }
 
 /// The codec name the receiver of transceiver `id` has established for its first stream.

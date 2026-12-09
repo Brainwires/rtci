@@ -465,6 +465,10 @@ impl Interceptor for RembGeneratorInterceptor {
         true
     }
 
+    fn read_quiescent(&self) -> bool {
+        self.read_queue.is_empty()
+    }
+
     fn write_quiescent(&self) -> bool {
         self.write_queue.is_empty()
     }
@@ -629,6 +633,10 @@ impl Interceptor for AbsSendTimeInterceptor {
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true
+    }
+
+    fn read_quiescent(&self) -> bool {
+        self.read_queue.is_empty()
     }
 
     fn write_quiescent(&self) -> bool {

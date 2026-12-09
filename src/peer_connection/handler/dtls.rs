@@ -849,7 +849,8 @@ impl<'a>
                     TaggedRTCEventInternal {
                         now: msg.now,
                         event: RTCEventInternal::DTLSHandshakeComplete(
-                            srtp_contexts.map(|deferred| SrtpKeyMaterial::Deferred(Box::new(deferred))),
+                            srtp_contexts
+                                .map(|deferred| SrtpKeyMaterial::Deferred(Box::new(deferred))),
                         ),
                     },
                 );
@@ -1194,18 +1195,18 @@ impl<'a> DtlsHandler<'a> {
             profile,
             ..Default::default()
         };
-        srtp_config.remote_rtp_options = Some(srtp_replay_protection(if replay_protection.srtp != 0 {
-            replay_protection.srtp
-        } else {
-            Self::DEFAULT_SESSION_SRTP_REPLAY_PROTECTION_WINDOW
-        })?);
-        srtp_config.remote_rtcp_options = Some(srtcp_replay_protection(
-            if replay_protection.srtcp != 0 {
+        srtp_config.remote_rtp_options =
+            Some(srtp_replay_protection(if replay_protection.srtp != 0 {
+                replay_protection.srtp
+            } else {
+                Self::DEFAULT_SESSION_SRTP_REPLAY_PROTECTION_WINDOW
+            })?);
+        srtp_config.remote_rtcp_options =
+            Some(srtcp_replay_protection(if replay_protection.srtcp != 0 {
                 replay_protection.srtcp
             } else {
                 Self::DEFAULT_SESSION_SRTCP_REPLAY_PROTECTION_WINDOW
-            },
-        )?);
+            })?);
 
         let keying_material = state.export_keying_material(
             srtp::config::LABEL_EXTRACTOR_DTLS_SRTP,
@@ -1665,10 +1666,9 @@ mod tests {
             );
             assert_eq!(pair.context.dtls_transport.srtp_negotiated, Some(false));
             assert!(
-                pair.events.iter().any(|event| matches!(
-                    event,
-                    RTCEventInternal::DTLSHandshakeComplete(None)
-                )),
+                pair.events
+                    .iter()
+                    .any(|event| matches!(event, RTCEventInternal::DTLSHandshakeComplete(None))),
                 "{role}: the handshake completed without SRTP contexts"
             );
             assert_eq!(pair.stats.transport.srtp_cipher, "", "{role}");
@@ -1699,10 +1699,11 @@ mod tests {
                 RTCDtlsTransportState::Connected
             );
             assert_eq!(pair.context.dtls_transport.srtp_negotiated, Some(true));
-            assert!(pair.events.iter().any(|event| matches!(
-                event,
-                RTCEventInternal::DTLSHandshakeComplete(Some(_))
-            )));
+            assert!(
+                pair.events
+                    .iter()
+                    .any(|event| matches!(event, RTCEventInternal::DTLSHandshakeComplete(Some(_))))
+            );
             assert_eq!(
                 pair.stats.transport.srtp_cipher,
                 "SRTP_AES128_CM_HMAC_SHA1_80"

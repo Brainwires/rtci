@@ -487,6 +487,59 @@ impl Cipher for CipherAeadAesGcm {
         Ok(())
     }
 
+    fn encrypt_rtcp_in_place(
+        &mut self,
+        buf: &mut BytesMut,
+        srtcp_index: usize,
+        ssrc: u32,
+        encrypt: bool,
+        mki: &[u8],
+    ) -> Result<()> {
+        if buf.len() < RTCP_CLEAR_LEN {
+            return Err(Error::ErrTooShortRtcp);
+        }
+        let keys = self.srtcp_keys(srtcp_index)?;
+        let iv = keys.iv(srtcp_index, ssrc);
+        let esrtcp = esrtcp_word(srtcp_index, encrypt);
+
+        let mut tag = [0u8; CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN];
+        if encrypt {
+            // RFC 7714 section 9.2: the first 8 octets and the ESRTCP word are the associated
+            // data, everything else the plaintext.
+            let mut aad = [0u8; RTCP_CLEAR_LEN + SRTCP_INDEX_SIZE];
+            aad[..RTCP_CLEAR_LEN].copy_from_slice(&buf[..RTCP_CLEAR_LEN]);
+            aad[RTCP_CLEAR_LEN..].copy_from_slice(&esrtcp);
+            keys.aead
+                .seal_in_place(&iv, &aad, &mut buf[RTCP_CLEAR_LEN..], &mut tag)
+                .map_err(crypto_error)?;
+        } else {
+            // RFC 7714 section 9.3: the whole packet and the ESRTCP word are the associated
+            // data, there is no plaintext, and the cipher is the tag alone.
+            let aad_len = buf.len() + SRTCP_INDEX_SIZE;
+            if aad_len <= 1536 {
+                let mut stack_aad = [0u8; 1536];
+                stack_aad[..buf.len()].copy_from_slice(buf);
+                stack_aad[buf.len()..aad_len].copy_from_slice(&esrtcp);
+                keys.aead
+                    .seal_in_place(&iv, &stack_aad[..aad_len], &mut [], &mut tag)
+                    .map_err(crypto_error)?;
+            } else {
+                let mut aad = Vec::with_capacity(aad_len);
+                aad.extend_from_slice(buf);
+                aad.extend_from_slice(&esrtcp);
+                keys.aead
+                    .seal_in_place(&iv, &aad, &mut [], &mut tag)
+                    .map_err(crypto_error)?;
+            }
+        }
+
+        buf.reserve(CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN + SRTCP_INDEX_SIZE + mki.len());
+        buf.extend_from_slice(&tag);
+        buf.extend_from_slice(&esrtcp);
+        buf.extend_from_slice(mki);
+        Ok(())
+    }
+
     fn encrypt_rtcp(
         &mut self,
         decrypted: &[u8],
@@ -498,41 +551,67 @@ impl Cipher for CipherAeadAesGcm {
         if decrypted.len() < RTCP_CLEAR_LEN {
             return Err(Error::ErrTooShortRtcp);
         }
-        let keys = self.srtcp_keys(srtcp_index)?;
-        let iv = keys.iv(srtcp_index, ssrc);
-        let esrtcp = esrtcp_word(srtcp_index, encrypt);
-
         let mut writer = BytesMut::with_capacity(
             decrypted.len() + CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN + SRTCP_INDEX_SIZE + mki.len(),
         );
         writer.extend_from_slice(decrypted);
+        self.encrypt_rtcp_in_place(&mut writer, srtcp_index, ssrc, encrypt, mki)?;
+        Ok(writer)
+    }
 
-        let mut tag = [0; CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN];
-        if encrypt {
-            // RFC 7714 section 9.2: the first 8 octets and the ESRTCP word are the associated
-            // data, everything else the plaintext.
-            let mut aad = [0u8; RTCP_CLEAR_LEN + SRTCP_INDEX_SIZE];
-            aad[..RTCP_CLEAR_LEN].copy_from_slice(&decrypted[..RTCP_CLEAR_LEN]);
-            aad[RTCP_CLEAR_LEN..].copy_from_slice(&esrtcp);
-            keys.aead
-                .seal_in_place(&iv, &aad, &mut writer[RTCP_CLEAR_LEN..], &mut tag)
-                .map_err(crypto_error)?;
-        } else {
-            // RFC 7714 section 9.3: the whole packet and the ESRTCP word are the associated
-            // data, there is no plaintext, and the cipher is the tag alone.
-            let mut aad = Vec::with_capacity(decrypted.len() + SRTCP_INDEX_SIZE);
-            aad.extend_from_slice(decrypted);
-            aad.extend_from_slice(&esrtcp);
-            keys.aead
-                .seal_in_place(&iv, &aad, &mut [], &mut tag)
-                .map_err(crypto_error)?;
+    fn decrypt_rtcp_in_place(
+        &mut self,
+        buf: &mut BytesMut,
+        srtcp_index: usize,
+        ssrc: u32,
+        mki_len: usize,
+    ) -> Result<()> {
+        let trailer_len = CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN + SRTCP_INDEX_SIZE + mki_len;
+        if buf.len() < RTCP_CLEAR_LEN + trailer_len {
+            // Too short to hold the SRTCP header + tag; the AEAD would reject it.
+            return Err(Error::ErrFailedToVerifyAuthTag);
         }
 
-        writer.extend_from_slice(&tag);
-        writer.extend_from_slice(&esrtcp);
-        writer.extend_from_slice(mki);
+        let keys = self.srtcp_keys(srtcp_index)?;
+        let nonce = keys.iv(srtcp_index, ssrc);
 
-        Ok(writer)
+        let tag_start = buf.len() - trailer_len;
+        let esrtcp_start = tag_start + CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN;
+        let mut tag = [0u8; CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN];
+        tag.copy_from_slice(&buf[tag_start..esrtcp_start]);
+        // The ESRTCP word as received. It is associated data in both layouts, so the E flag
+        // that selects the layout is itself authenticated: a flipped flag fails the tag.
+        let mut esrtcp = [0u8; SRTCP_INDEX_SIZE];
+        esrtcp.copy_from_slice(&buf[esrtcp_start..esrtcp_start + SRTCP_INDEX_SIZE]);
+
+        if esrtcp[0] & RTCP_ENCRYPTION_FLAG != 0 {
+            let mut aad = [0u8; RTCP_CLEAR_LEN + SRTCP_INDEX_SIZE];
+            aad[..RTCP_CLEAR_LEN].copy_from_slice(&buf[..RTCP_CLEAR_LEN]);
+            aad[RTCP_CLEAR_LEN..].copy_from_slice(&esrtcp);
+            keys.aead
+                .open_in_place(&nonce, &aad, &mut buf[RTCP_CLEAR_LEN..tag_start], &tag)
+                .map_err(|_| Error::ErrFailedToVerifyAuthTag)?;
+        } else {
+            // RFC 7714 section 9.3: tagged, not encrypted.
+            let aad_len = tag_start + SRTCP_INDEX_SIZE;
+            if aad_len <= 1536 {
+                let mut stack_aad = [0u8; 1536];
+                stack_aad[..tag_start].copy_from_slice(&buf[..tag_start]);
+                stack_aad[tag_start..aad_len].copy_from_slice(&esrtcp);
+                keys.aead
+                    .open_in_place(&nonce, &stack_aad[..aad_len], &mut [], &tag)
+                    .map_err(|_| Error::ErrFailedToVerifyAuthTag)?;
+            } else {
+                let mut aad = Vec::with_capacity(aad_len);
+                aad.extend_from_slice(&buf[..tag_start]);
+                aad.extend_from_slice(&esrtcp);
+                keys.aead
+                    .open_in_place(&nonce, &aad, &mut [], &tag)
+                    .map_err(|_| Error::ErrFailedToVerifyAuthTag)?;
+            }
+        }
+        buf.truncate(tag_start);
+        Ok(())
     }
 
     fn decrypt_rtcp(
@@ -542,40 +621,8 @@ impl Cipher for CipherAeadAesGcm {
         ssrc: u32,
         mki_len: usize,
     ) -> Result<BytesMut> {
-        let trailer_len = CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN + SRTCP_INDEX_SIZE + mki_len;
-        if encrypted.len() < RTCP_CLEAR_LEN + trailer_len {
-            // Too short to hold the SRTCP header + tag; the AEAD would reject it.
-            return Err(Error::ErrFailedToVerifyAuthTag);
-        }
-
-        let keys = self.srtcp_keys(srtcp_index)?;
-        let nonce = keys.iv(srtcp_index, ssrc);
-
-        let tag_start = encrypted.len() - trailer_len;
-        let esrtcp_start = tag_start + CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN;
-        let tag = &encrypted[tag_start..esrtcp_start];
-        // The ESRTCP word as received. It is associated data in both layouts, so the E flag
-        // that selects the layout is itself authenticated: a flipped flag fails the tag.
-        let esrtcp = &encrypted[esrtcp_start..esrtcp_start + SRTCP_INDEX_SIZE];
-        let mut writer = BytesMut::with_capacity(tag_start);
-        writer.extend_from_slice(&encrypted[..tag_start]);
-
-        if esrtcp[0] & RTCP_ENCRYPTION_FLAG != 0 {
-            let mut aad = [0u8; RTCP_CLEAR_LEN + SRTCP_INDEX_SIZE];
-            aad[..RTCP_CLEAR_LEN].copy_from_slice(&encrypted[..RTCP_CLEAR_LEN]);
-            aad[RTCP_CLEAR_LEN..].copy_from_slice(esrtcp);
-            keys.aead
-                .open_in_place(&nonce, &aad, &mut writer[RTCP_CLEAR_LEN..], tag)
-                .map_err(|_| Error::ErrFailedToVerifyAuthTag)?;
-        } else {
-            // RFC 7714 section 9.3: tagged, not encrypted.
-            let mut aad = Vec::with_capacity(tag_start + SRTCP_INDEX_SIZE);
-            aad.extend_from_slice(&encrypted[..tag_start]);
-            aad.extend_from_slice(esrtcp);
-            keys.aead
-                .open_in_place(&nonce, &aad, &mut [], tag)
-                .map_err(|_| Error::ErrFailedToVerifyAuthTag)?;
-        }
+        let mut writer = BytesMut::from(encrypted);
+        self.decrypt_rtcp_in_place(&mut writer, srtcp_index, ssrc, mki_len)?;
         Ok(writer)
     }
 

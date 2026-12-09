@@ -77,8 +77,8 @@ fn a_clone_has_a_new_id_and_the_same_state() {
     let stream = MediaStream::new("original".to_owned(), vec![audio.clone(), video.clone()]);
     let cloned = stream.clone_stream();
     assert_ne!(cloned.stream_id(), stream.stream_id());
-    let original_ids: Vec<&String> = stream.get_tracks().map(|t| t.track_id()).collect();
-    let clone_ids: Vec<&String> = cloned.get_tracks().map(|t| t.track_id()).collect();
+    let original_ids: Vec<&str> = stream.get_tracks().map(|t| t.track_id().as_str()).collect();
+    let clone_ids: Vec<&str> = cloned.get_tracks().map(|t| t.track_id().as_str()).collect();
     assert_eq!(clone_ids.len(), 2);
     assert!(clone_ids.iter().all(|id| !original_ids.contains(id)));
     assert_eq!(

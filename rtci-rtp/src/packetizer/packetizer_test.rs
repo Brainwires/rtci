@@ -78,7 +78,8 @@ fn test_packetizer_abs_send_time() -> Result<()> {
             extensions: vec![Extension {
                 id: 1,
                 payload: Bytes::from_static(&[0x40, 0, 0]),
-            }],
+            }]
+            .into(),
             extensions_padding: 0,
             padding_size: 0,
         },

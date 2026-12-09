@@ -860,6 +860,11 @@ fn receipt_times_block(
 }
 
 impl XrReportInterceptor {
+    /// Direct fast path for an RTT measurement from `RtcpSession`.
+    pub(crate) fn on_rtt_direct(&mut self, rtt: Duration) {
+        self.round_trip = Some(rtt);
+    }
+
     /// Returns `true` when no remote stream negotiated RTCP XR.
     pub(crate) fn streams_is_empty(&self) -> bool {
         self.streams.is_empty()
@@ -957,6 +962,10 @@ impl Interceptor for XrReportInterceptor {
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true
+    }
+
+    fn read_quiescent(&self) -> bool {
+        self.read_queue.is_empty()
     }
 
     fn write_quiescent(&self) -> bool {

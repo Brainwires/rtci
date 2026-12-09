@@ -338,6 +338,7 @@ impl<E: BandwidthEstimator> CongestionControlBuilder<E> {
             probe_unanswered: false,
             probe_chain_changed: false,
             probe_senders: std::collections::BTreeSet::new(),
+            last_prune: None,
             sent: SentWindow::default(),
             last_target: None,
             last_published_stats: None,
@@ -636,6 +637,8 @@ pub struct CongestionControlInterceptor<E: BandwidthEstimator> {
     wall_clock: Option<shared::time::SystemInstant>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
+    /// Last instant `history.prune_before` ran during `handle_timeout`.
+    last_prune: Option<Instant>,
 }
 
 /// The most departures [`SentWindow`] keeps.
@@ -1534,6 +1537,91 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
         false
     }
 
+    /// Direct fast path for a validated inbound compound RTCP packet containing only
+    /// `SR | RR | SDES | XR(RRTR/DLRR)`.
+    ///
+    /// Returns `Some(carrier)` if a target bitrate announcement must walk stages 2..17.
+    pub(crate) fn on_read_raw_rtcp_direct(
+        &mut self,
+        now: Instant,
+        transport: &shared::TransportContext,
+        wire: &[u8],
+    ) -> Option<TaggedPacket> {
+        if !wire.is_empty() {
+            self.observe_path(now, transport);
+            crate::rtcp_wire::for_each_subpacket(wire, |sub| {
+                if matches!(sub.pt, 200 | 201)
+                    && let Some(ssrc) = crate::rtcp_wire::parse_ssrc(sub.body)
+                {
+                    self.tmmbr_owner_seen(now, ssrc);
+                    if !self.per_packet_feedback {
+                        crate::rtcp_wire::for_each_report_block(sub, |report| {
+                            if self.streams.contains_key(&report.ssrc) {
+                                let mut fraction_lost = f64::from(report.fraction_lost) / 256.0;
+                                if let Some(interval) = self
+                                    .never_sent
+                                    .get_mut(&report.ssrc)
+                                    .and_then(|never_sent| {
+                                        never_sent.on_report(
+                                            report.last_sequence_number,
+                                            report.cumulative_lost(),
+                                        )
+                                    })
+                                    && interval.never_sent() > 0
+                                {
+                                    fraction_lost = interval.fraction_lost();
+                                }
+                                self.estimator.on_receiver_report(now, fraction_lost);
+                                lock(&self.shared).feedback += 1;
+                            }
+                        });
+                    }
+                }
+            });
+        }
+        if self.tmmbn_owed {
+            let named = std::mem::take(&mut self.tmmbn_from);
+            self.tmmbn_owed = false;
+            self.send_tmmbn(now, named);
+        }
+        self.send_tmmbr(now);
+        self.apply_bounds(now);
+        self.tell_rtcp(now);
+        if let Some(attribute) = self.publish() {
+            let mut message = AttributedPacket::new(Packet::Rtcp(Vec::new())).with(attribute);
+            message.add(self.estimate_attribute());
+            if let Some(minimum) = self.minimum_attribute() {
+                message.add(minimum);
+            }
+            return Some(TaggedPacket {
+                now,
+                transport: *transport,
+                message,
+            });
+        }
+        None
+    }
+
+    /// Returns `true` when `handle_timeout(now)` has due timers, external bound updates, or
+    /// periodic history pruning work to perform.
+    pub(crate) fn needs_timeout(&mut self, now: Instant) -> bool {
+        if self.shared.dirty.load(Ordering::Acquire) {
+            return true;
+        }
+        if self
+            .circuit_breaker
+            .as_ref()
+            .is_some_and(|b| b.rate_limit() != self.last_breaker)
+        {
+            return true;
+        }
+        if self.poll_timeout().is_some_and(|t| t <= now) {
+            return true;
+        }
+        self.last_prune
+            .is_none_or(|p| now.saturating_duration_since(p) >= Duration::from_secs(1))
+    }
+
     pub(crate) fn has_pending_write(&self) -> bool {
         !self.write_queue.is_empty()
     }
@@ -1732,6 +1820,7 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
     }
 
     fn handle_timeout(&mut self, now: Instant) -> Result<(), Self::Error> {
+        self.last_prune = Some(now);
         self.history
             .prune_before(now.checked_sub(self.prune_horizon).unwrap_or(now));
 
@@ -1799,6 +1888,10 @@ impl<E: BandwidthEstimator> Interceptor for CongestionControlInterceptor<E> {
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true
+    }
+
+    fn read_quiescent(&self) -> bool {
+        self.read_queue.is_empty()
     }
 
     fn write_quiescent(&self) -> bool {

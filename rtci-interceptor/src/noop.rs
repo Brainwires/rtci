@@ -129,6 +129,10 @@ impl Interceptor for NoopInterceptor {
         true
     }
 
+    fn read_quiescent(&self) -> bool {
+        self.read_queue.is_empty()
+    }
+
     fn write_quiescent(&self) -> bool {
         self.write_queue.is_empty()
     }

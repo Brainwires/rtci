@@ -85,11 +85,7 @@ impl<V> SmallStrMap<V> {
         None
     }
 
-    pub(crate) fn get_or_insert_with(
-        &mut self,
-        key: String,
-        f: impl FnOnce() -> V,
-    ) -> &mut V {
+    pub(crate) fn get_or_insert_with(&mut self, key: String, f: impl FnOnce() -> V) -> &mut V {
         if let Some(idx) = self.index_of(&key) {
             return &mut self.entries[idx].1;
         }
@@ -144,7 +140,10 @@ impl<V> Index<&str> for SmallStrMap<V> {
 
 impl<'a, V> IntoIterator for &'a SmallStrMap<V> {
     type Item = (&'a String, &'a V);
-    type IntoIter = std::iter::Map<std::slice::Iter<'a, (String, V)>, fn(&'a (String, V)) -> (&'a String, &'a V)>;
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, (String, V)>,
+        fn(&'a (String, V)) -> (&'a String, &'a V),
+    >;
 
     fn into_iter(self) -> Self::IntoIter {
         self.entries.iter().map(|(k, v)| (k, v))

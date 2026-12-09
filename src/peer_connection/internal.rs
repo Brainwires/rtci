@@ -3391,7 +3391,7 @@ impl RTCPeerConnection {
                 let mut incoming_track = incoming_track;
                 if incoming_track.track_id.is_empty() {
                     incoming_track.track_id = if receiver.track().track_id().is_empty() {
-                        math_rand_alpha(16)
+                        math_rand_alpha(16).into()
                     } else {
                         receiver.track().track_id().clone()
                     };
@@ -5065,7 +5065,7 @@ impl RTCPeerConnection {
                 let sender = transceiver.sender().as_ref()?;
                 Some((
                     transceiver_id,
-                    sender.attached_track()?.track_id().clone(),
+                    sender.attached_track()?.track_id().as_str().to_owned(),
                     sender.kind(),
                 ))
             })
@@ -5207,7 +5207,7 @@ impl RTCPeerConnection {
             .as_ref()?;
         Some((
             transceiver_id,
-            sender.attached_track()?.track_id().clone(),
+            sender.attached_track()?.track_id().as_str().to_owned(),
             sender.kind(),
         ))
     }

@@ -919,14 +919,14 @@ pub(crate) fn track_details_from_sdp(
                             track.mid = mid_value.to_string();
                             track.kind = codec_type;
                             stream_id.clone_into(&mut track.stream_id);
-                            track_id.clone_into(&mut track.track_id);
+                            track.track_id = track_id.into();
                             track.ssrc = Some(ssrc);
                         } else {
                             let track_details = TrackDetails {
                                 mid: mid_value.to_string(),
                                 kind: codec_type,
                                 stream_id: stream_id.to_owned(),
-                                track_id: track_id.to_owned(),
+                                track_id: track_id.into(),
                                 ssrc: Some(ssrc),
                                 ..Default::default()
                             };
@@ -988,7 +988,7 @@ pub(crate) fn track_details_from_sdp(
             if has_media_msid {
                 // One track, whichever `a=ssrc` line it was read from.
                 stream_id.clone_into(&mut track.stream_id);
-                track_id.clone_into(&mut track.track_id);
+                track.track_id = track_id.into();
             }
             track.stream_ids = stream_ids_of(&track.stream_id);
         }
@@ -1011,7 +1011,7 @@ pub(crate) fn track_details_from_sdp(
                     kind: codec_type,
                     stream_id: stream_id.to_owned(),
                     stream_ids: stream_ids_of(stream_id),
-                    track_id: track_id.to_owned(),
+                    track_id: track_id.into(),
                     rids: rids.iter().map(|r| r.id.clone()).collect(),
                     rid_restrictions: rids
                         .iter()
@@ -1044,7 +1044,7 @@ pub(crate) fn track_details_from_sdp(
                     kind: codec_type,
                     stream_id: stream_id.to_owned(),
                     stream_ids: stream_ids_of(stream_id),
-                    track_id: track_id.to_owned(),
+                    track_id: track_id.into(),
                     ..Default::default()
                 };
 

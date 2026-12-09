@@ -873,6 +873,8 @@ impl RtcpSessionBuilder {
             bye: None,
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
+            wire_slab: bytes::BytesMut::new(),
+            raw_wire_output: false,
         }
     }
 }
@@ -1042,6 +1044,29 @@ impl RateWindow {
     }
 }
 
+/// Item queued on [`RtcpSessionInterceptor::write_queue`].
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum QueuedWrite {
+    /// Standard typed packet.
+    Packet(TaggedPacket),
+    /// Pre-serialized compound RTCP wire bytes (with spare tail capacity for in-place SRTCP).
+    RawRtcp {
+        now: Instant,
+        transport: TransportContext,
+        bytes: bytes::BytesMut,
+    },
+}
+
+/// Summary of an inbound fast-path raw RTCP compound packet processed by
+/// [`RtcpSessionInterceptor::on_read_raw_rtcp_direct`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RawRtcpReadSummary {
+    pub reporting_interval: Option<RtcpReportingInterval>,
+    pub bandwidth_share: Option<RtcpBandwidthShare>,
+    pub latest_rtt: Option<Duration>,
+    pub has_read_events: bool,
+}
+
 /// How a compound packet is put together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shape {
@@ -1206,7 +1231,12 @@ pub struct RtcpSessionInterceptor {
     bye: Option<ByeBackoff>,
 
     read_queue: VecDeque<TaggedPacket>,
-    write_queue: VecDeque<TaggedPacket>,
+    write_queue: VecDeque<QueuedWrite>,
+    /// Reusable slab for zero-alloc direct wire RTCP compound serialization.
+    wire_slab: bytes::BytesMut,
+    /// When enabled by `DefaultMediaChain`, steady-state full compound reports are serialized
+    /// directly to wire bytes instead of allocating `Vec<Box<dyn rtcp::Packet>>`.
+    raw_wire_output: bool,
 }
 
 fn boxed<P: rtcp::Packet + 'static>(packet: P) -> Box<dyn rtcp::Packet> {
@@ -1432,11 +1462,12 @@ impl RtcpSessionInterceptor {
         let size =
             (wire_size(&packets) + self.srtcp_overhead) as f64 / reporting_ssrcs(&packets) as f64;
         self.avg_rtcp_size = update_avg_rtcp_size(self.avg_rtcp_size, size);
-        self.write_queue.push_back(TaggedPacket {
-            now,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(packets)),
-        });
+        self.write_queue
+            .push_back(QueuedWrite::Packet(TaggedPacket {
+                now,
+                transport: TransportContext::default(),
+                message: AttributedPacket::new(Packet::Rtcp(packets)),
+            }));
     }
 
     // ---- who is in the session -------------------------------------------------------
@@ -2945,6 +2976,371 @@ impl RtcpSessionInterceptor {
         rest
     }
 
+    /// Writes a single 24-byte RFC 3550 reception report block directly to `buf`.
+    #[inline]
+    fn write_report_block(buf: &mut bytes::BytesMut, rb: &ReceptionReport) {
+        buf.extend_from_slice(&rb.ssrc.to_be_bytes());
+        buf.extend_from_slice(&[
+            rb.fraction_lost,
+            ((rb.total_lost >> 16) & 0xFF) as u8,
+            ((rb.total_lost >> 8) & 0xFF) as u8,
+            (rb.total_lost & 0xFF) as u8,
+        ]);
+        buf.extend_from_slice(&rb.last_sequence_number.to_be_bytes());
+        buf.extend_from_slice(&rb.jitter.to_be_bytes());
+        buf.extend_from_slice(&rb.last_sender_report.to_be_bytes());
+        buf.extend_from_slice(&rb.delay.to_be_bytes());
+    }
+
+    /// Zero-allocation fast path for `send_compound(now, first, Shape::Full)` in steady state.
+    ///
+    /// Returns `Some((included_indices, included_len))` when serialized directly to `wire_slab`
+    /// and queued as `QueuedWrite::RawRtcp`, or `None` to fall back to the full boxed path.
+    fn send_compound_raw(&mut self, now: Instant, first: usize) -> Option<([usize; 8], usize)> {
+        if !self.raw_wire_output
+            || !self.pending.is_empty()
+            || !self.repeats.is_empty()
+            || !self.held_for_regular.is_empty()
+            || self.clock_rate_switch.is_some()
+            || self.report_from_every_ssrc
+            || self.locals.len() > 8
+            || self.cname_bytes.len() > 255
+            || self.reference_times.len() > 8
+            || self
+                .remotes
+                .values()
+                .any(|remote| remote.ecn_summary && !remote.gone)
+        {
+            return None;
+        }
+
+        let mut budget = self.mtu;
+        let chunk = self
+            .locals
+            .iter()
+            .map(|local| self.sdes_chunk_size(local.ssrc, true))
+            .max()
+            .unwrap_or_else(|| self.sdes_chunk_size(0, true));
+        let block = 24usize;
+        let reporter = self.reporter();
+        let limit = self.report_aggregation_limit.unwrap_or(usize::MAX);
+        let reporter_in = match reporter {
+            None => true,
+            Some(index) if index == first => true,
+            Some(_) => 1 < limit,
+        };
+
+        // Check remote candidates and ensure they fit in a single SR/RR without lossy-priority
+        // sorting or overflow RRs; otherwise bail out to the full path.
+        let mut candidate_ssrcs = [0u32; MAX_REPORT_BLOCKS];
+        let mut candidate_len = 0usize;
+        if reporter_in {
+            let participants = self
+                .locals
+                .iter()
+                .filter(|l| l.participates())
+                .count()
+                .min(limit.max(1));
+            let room = budget.saturating_sub(participants * (28 + chunk) + 4) / block;
+            let max_blocks = room.clamp(1, MAX_REPORT_BLOCKS);
+            for &ssrc in &self.remote_order {
+                if self
+                    .remotes
+                    .get(&ssrc)
+                    .is_some_and(|remote| !remote.gone && remote.stream.has_received())
+                {
+                    if candidate_len >= max_blocks {
+                        return None;
+                    }
+                    candidate_ssrcs[candidate_len] = ssrc;
+                    candidate_len += 1;
+                }
+            }
+        }
+
+        // Generate reception report blocks on the stack (in the same round-robin order as
+        // `report_blocks` when all candidates fit).
+        let mut blocks: [ReceptionReport; MAX_REPORT_BLOCKS] =
+            std::array::from_fn(|_| ReceptionReport::default());
+        let mut blocks_len = 0usize;
+        if candidate_len > 0 {
+            let start = self.report_cursor % candidate_len;
+            self.report_cursor = (start + candidate_len) % candidate_len;
+            for offset in 0..candidate_len {
+                let ssrc = candidate_ssrcs[(start + offset) % candidate_len];
+                if let Some(remote) = self.remotes.get_mut(&ssrc) {
+                    blocks[blocks_len] = remote.stream.generate_reception_report(now);
+                    blocks_len += 1;
+                }
+            }
+        }
+
+        let carries_blocks = |index: usize| Some(index) == reporter || reporter.is_none();
+
+        // Reserve slab space with tail headroom for in-place SRTCP encryption.
+        let tail_reserve = self.srtcp_overhead.max(24);
+        let needed = self.mtu.max(512) + tail_reserve + 64;
+        if self.wire_slab.capacity() < needed {
+            self.wire_slab = bytes::BytesMut::with_capacity(16_384.max(needed));
+        }
+        self.wire_slab.clear();
+
+        // Helper closure to write one local's SR or RR and return its wire size.
+        let write_local_report =
+            |this: &mut Self, index: usize, rbs: &[ReceptionReport]| -> usize {
+                let we_sent = this.we_sent(index, now);
+                let local = &mut this.locals[index];
+                local.rtcp_sent = true;
+                let rc = rbs.len();
+                if we_sent
+                    && let Some(sr) = local.stream.generate_report(now)
+                    && !near_leap_second(sr.ntp_time)
+                {
+                    local
+                        .sent_reports
+                        .push_back(((sr.ntp_time >> 16) as u32, now));
+                    while local.sent_reports.len() > 8 {
+                        local.sent_reports.pop_front();
+                    }
+                    let word_len = (6 + 6 * rc) as u16;
+                    this.wire_slab.extend_from_slice(&[
+                        (2u8 << 6) | (rc as u8),
+                        200u8,
+                        (word_len >> 8) as u8,
+                        (word_len & 0xFF) as u8,
+                    ]);
+                    this.wire_slab.extend_from_slice(&sr.ssrc.to_be_bytes());
+                    this.wire_slab.extend_from_slice(&sr.ntp_time.to_be_bytes());
+                    this.wire_slab.extend_from_slice(&sr.rtp_time.to_be_bytes());
+                    this.wire_slab
+                        .extend_from_slice(&sr.packet_count.to_be_bytes());
+                    this.wire_slab
+                        .extend_from_slice(&sr.octet_count.to_be_bytes());
+                    for rb in rbs {
+                        Self::write_report_block(&mut this.wire_slab, rb);
+                    }
+                    28 + 24 * rc
+                } else {
+                    let word_len = (1 + 6 * rc) as u16;
+                    this.wire_slab.extend_from_slice(&[
+                        (2u8 << 6) | (rc as u8),
+                        201u8,
+                        (word_len >> 8) as u8,
+                        (word_len & 0xFF) as u8,
+                    ]);
+                    this.wire_slab.extend_from_slice(&local.ssrc.to_be_bytes());
+                    for rb in rbs {
+                        Self::write_report_block(&mut this.wire_slab, rb);
+                    }
+                    8 + 24 * rc
+                }
+            };
+
+        let mut included = [0usize; 8];
+        included[0] = first;
+        let mut included_len = 1usize;
+
+        let first_rbs = if carries_blocks(first) {
+            &blocks[..blocks_len]
+        } else {
+            &[]
+        };
+        let first_size = write_local_report(self, first, first_rbs);
+        budget = budget.saturating_sub(first_size + 4 + chunk);
+
+        // Collect other participating locals on the stack in exact RFC 8108 5.3.2 order.
+        let mut others = [0usize; 8];
+        let mut others_len = 0usize;
+        for (index, local) in self.locals.iter().enumerate() {
+            if index != first && local.participates() && local.timing.is_some() {
+                others[others_len] = index;
+                others_len += 1;
+            }
+        }
+        others[..others_len].sort_by_key(|&index| {
+            (
+                !self.we_sent(index, now),
+                self.locals[index].timing.map(|timing| timing.tn),
+            )
+        });
+        if let Some(rep) = reporter
+            && let Some(pos) = others[..others_len].iter().position(|&idx| idx == rep)
+        {
+            others[..=pos].rotate_right(1);
+        }
+        for &index in &others[..others_len] {
+            if included_len >= limit {
+                break;
+            }
+            let rbs = if carries_blocks(index) {
+                &blocks[..blocks_len]
+            } else {
+                &[]
+            };
+            let est_size = 28 + block * rbs.len() + chunk;
+            if est_size > budget && Some(index) != reporter {
+                continue;
+            }
+            let actual_size = write_local_report(self, index, rbs);
+            budget = budget.saturating_sub(actual_size + chunk);
+            included[included_len] = index;
+            included_len += 1;
+        }
+
+        // Write SDES packet directly into `wire_slab`.
+        let sdes_start = self.wire_slab.len();
+        self.wire_slab
+            .extend_from_slice(&[(2u8 << 6) | (included_len as u8), 202u8, 0, 0]);
+        for &index in &included[..included_len] {
+            let ssrc = self.locals[index].ssrc;
+            let chunk_start = self.wire_slab.len();
+            self.wire_slab.extend_from_slice(&ssrc.to_be_bytes());
+            // CNAME item
+            self.wire_slab
+                .extend_from_slice(&[1u8, self.cname_bytes.len() as u8]);
+            self.wire_slab.extend_from_slice(&self.cname_bytes);
+            // Optional identifiers (MID / RID / RRID)
+            if self.sdes_identifiers_due(ssrc)
+                && let Some(identifiers) = self.identifiers.get(&ssrc)
+            {
+                for item in identifiers {
+                    self.wire_slab
+                        .extend_from_slice(&[u8::from(item.sdes_type), item.text.len() as u8]);
+                    self.wire_slab.extend_from_slice(&item.text);
+                }
+            }
+            // END byte + zero padding to 32-bit boundary
+            self.wire_slab.extend_from_slice(&[0u8]);
+            let chunk_len = self.wire_slab.len() - chunk_start;
+            let pad = (4 - (chunk_len & 3)) & 3;
+            if pad > 0 {
+                self.wire_slab.extend_from_slice(&[0u8; 3][..pad]);
+            }
+        }
+        let sdes_total = self.wire_slab.len() - sdes_start;
+        let sdes_words = ((sdes_total / 4) - 1) as u16;
+        self.wire_slab[sdes_start + 2] = (sdes_words >> 8) as u8;
+        self.wire_slab[sdes_start + 3] = (sdes_words & 0xFF) as u8;
+
+        // Optional XR packet (RRTR BT=4 and/or DLRR BT=5).
+        let want_rrtr = self
+            .remotes
+            .values()
+            .any(|remote| remote.rrtr && !remote.gone);
+        let rrtr_ntp = if want_rrtr {
+            let wall_clock = *self
+                .wall_clock
+                .get_or_insert_with(|| SystemInstant::shared(now));
+            let ntp = wall_clock.ntp(now);
+            (!near_leap_second(ntp)).then_some(ntp)
+        } else {
+            None
+        };
+        let any_sender = included[..included_len]
+            .iter()
+            .any(|&index| self.we_sent(index, now));
+        let want_dlrr = any_sender && !self.reference_times.is_empty();
+        if rrtr_ntp.is_some() || want_dlrr {
+            let xr_ssrc = self.locals[reporter
+                .filter(|r| included[..included_len].contains(r))
+                .unwrap_or(first)]
+            .ssrc;
+            let xr_start = self.wire_slab.len();
+            self.wire_slab.extend_from_slice(&[2u8 << 6, 207u8, 0, 0]);
+            self.wire_slab.extend_from_slice(&xr_ssrc.to_be_bytes());
+            if let Some(ntp) = rrtr_ntp {
+                self.wire_slab.extend_from_slice(&[4u8, 0u8, 0u8, 2u8]);
+                self.wire_slab.extend_from_slice(&ntp.to_be_bytes());
+            }
+            if want_dlrr {
+                let fit = self
+                    .dlrr_limits
+                    .values()
+                    .min()
+                    .map_or(usize::MAX, |octets| octets.saturating_sub(4) / 12)
+                    .max(1);
+                let mut waiting: [(u32, ReferenceTime); 8] = [(
+                    0,
+                    ReferenceTime {
+                        last_rr: 0,
+                        arrived: now,
+                        answered: None,
+                    },
+                ); 8];
+                let mut waiting_len = 0usize;
+                for (&ssrc, &time) in &self.reference_times {
+                    waiting[waiting_len] = (ssrc, time);
+                    waiting_len += 1;
+                }
+                waiting[..waiting_len]
+                    .sort_by_key(|(ssrc, time)| (time.answered, time.arrived, *ssrc));
+                let count = waiting_len.min(fit);
+                let block_words = (3 * count) as u16;
+                self.wire_slab.extend_from_slice(&[
+                    5u8,
+                    0u8,
+                    (block_words >> 8) as u8,
+                    (block_words & 0xFF) as u8,
+                ]);
+                for &(ssrc, time) in &waiting[..count] {
+                    self.dlrr_turns += 1;
+                    if let Some(kept) = self.reference_times.get_mut(&ssrc) {
+                        kept.answered = Some(self.dlrr_turns);
+                    }
+                    let dlrr = (now.saturating_duration_since(time.arrived).as_secs_f64() * 65536.0)
+                        as u64 as u32;
+                    self.wire_slab.extend_from_slice(&ssrc.to_be_bytes());
+                    self.wire_slab
+                        .extend_from_slice(&time.last_rr.to_be_bytes());
+                    self.wire_slab.extend_from_slice(&dlrr.to_be_bytes());
+                }
+            }
+            let xr_total = self.wire_slab.len() - xr_start;
+            let xr_words = ((xr_total / 4) - 1) as u16;
+            self.wire_slab[xr_start + 2] = (xr_words >> 8) as u8;
+            self.wire_slab[xr_start + 3] = (xr_words & 0xFF) as u8;
+        }
+
+        // Update session state identically to `send_compound` + `send`.
+        self.early_at = None;
+        self.compound_sent = true;
+        for &index in &included[..included_len] {
+            let ssrc = self.locals[index].ssrc;
+            if let Some(sent) = self.identifier_reports.get_mut(&ssrc) {
+                *sent += 1;
+            }
+        }
+
+        let wire_len = self.wire_slab.len();
+        let total_wire = LOWER_LAYER_OVERHEAD + wire_len + self.srtcp_overhead;
+        let reporters = included_len.max(1) as f64;
+        if self.outside_budget {
+            self.congestion_feedback_rate.add(now, total_wire);
+        }
+        let per_reporter = total_wire as f64 / reporters;
+        if self.sending_regular {
+            self.regular_size = if self.regular_size > 0.0 {
+                update_avg_rtcp_size(self.regular_size, per_reporter)
+            } else {
+                per_reporter
+            };
+        }
+        self.avg_rtcp_size = update_avg_rtcp_size(self.avg_rtcp_size, per_reporter);
+
+        // Split out the compound packet with `tail_reserve` spare capacity for in-place SRTCP.
+        self.wire_slab.resize(wire_len + tail_reserve, 0);
+        let mut bytes = self.wire_slab.split();
+        bytes.truncate(wire_len);
+
+        self.write_queue.push_back(QueuedWrite::RawRtcp {
+            now,
+            transport: TransportContext::default(),
+            bytes,
+        });
+
+        Some((included, included_len))
+    }
+
     /// Builds and sends a compound packet led by the local SSRC `first`.
     ///
     /// `Shape::Full` aggregates the other local SSRCs (RFC 8108 5.3.2) and returns the
@@ -3449,6 +3845,38 @@ impl RtcpSessionInterceptor {
     /// carried (RFC 8108 5.3.2, steps a to d).
     fn send_regular(&mut self, now: Instant, first: usize) {
         self.sending_regular = true;
+        if let Some((included, included_len)) = self.send_compound_raw(now, first) {
+            self.sending_regular = false;
+            let mut offsets = [0.0f64; 8];
+            let mut offsets_len = 1usize;
+            for &index in &included[1..included_len] {
+                let Some(mut timing) = self.locals[index].timing else {
+                    continue;
+                };
+                for _ in 0..64 {
+                    let t = self.interval(index, now);
+                    if after(timing.tp, t) <= timing.tn {
+                        break;
+                    }
+                    timing.tn = after(timing.tp, t);
+                }
+                offsets[offsets_len] = seconds_between(now, timing.tn).max(0.0);
+                offsets_len += 1;
+            }
+            let sum: f64 = offsets[..offsets_len].iter().sum();
+            let tt_avg = after(now, sum / offsets_len as f64);
+            for &index in &included[..included_len] {
+                if let Some(timing) = self.locals[index].timing.as_mut() {
+                    timing.initial = false;
+                    timing.t_rr_last = Some(tt_avg);
+                }
+                let t = self.interval(index, now);
+                if let Some(timing) = self.locals[index].timing.as_mut() {
+                    timing.rescheduled(tt_avg, t);
+                }
+            }
+            return;
+        }
         let included = self.send_compound(now, first, Shape::Full);
         self.sending_regular = false;
 
@@ -3716,6 +4144,201 @@ impl RtcpSessionInterceptor {
         true
     }
 
+    pub(crate) fn enable_raw_wire_output(&mut self) {
+        self.raw_wire_output = true;
+    }
+
+    pub(crate) fn poll_write_queued(&mut self) -> Option<QueuedWrite> {
+        self.write_queue.pop_front()
+    }
+
+    /// Direct zero-allocation inbound RTCP fast path for validated compound packets containing
+    /// only `SR | RR | SDES | XR(RRTR/DLRR)`.
+    pub(crate) fn on_read_raw_rtcp_direct(
+        &mut self,
+        now: Instant,
+        wire: &[u8],
+    ) -> RawRtcpReadSummary {
+        self.sync(now);
+        let mut latest_rtt: Option<Duration> = None;
+
+        if !wire.is_empty() {
+            // Count distinct reporting SSRCs across SR/RR subpackets.
+            let mut rep_stack = [0u32; 8];
+            let mut rep_len = 0usize;
+            crate::rtcp_wire::for_each_subpacket(wire, |sub| {
+                if matches!(sub.pt, 200 | 201)
+                    && let Some(ssrc) = crate::rtcp_wire::parse_ssrc(sub.body)
+                    && !rep_stack[..rep_len].contains(&ssrc)
+                    && rep_len < rep_stack.len()
+                {
+                    rep_stack[rep_len] = ssrc;
+                    rep_len += 1;
+                }
+            });
+            let reporters = rep_len.max(1) as f64;
+            let size = (LOWER_LAYER_OVERHEAD + wire.len() + self.srtcp_overhead) as f64 / reporters;
+
+            crate::rtcp_wire::for_each_subpacket(wire, |sub| match sub.pt {
+                202 => {
+                    // SDES
+                    let mut last_source: Option<u32> = None;
+                    crate::rtcp_wire::for_each_sdes_item(sub, |source, item_type, text| {
+                        if self.local_index(source).is_some() {
+                            return;
+                        }
+                        if last_source != Some(source) {
+                            last_source = Some(source);
+                            self.heard(now, source, false);
+                        }
+                        if item_type == 1
+                            && let Some(member) = self.members.get_mut(&source)
+                            && member.cname.as_deref().map(str::as_bytes) != Some(text)
+                        {
+                            let cname = String::from_utf8_lossy(text).into_owned();
+                            if member.cname.as_deref() != Some(cname.as_str()) {
+                                member.cname = Some(cname.clone());
+                                self.emit(
+                                    now,
+                                    RtcpSessionEvent::RemoteCname {
+                                        ssrc: source,
+                                        cname,
+                                    },
+                                );
+                            }
+                        }
+                    });
+                }
+                200 => {
+                    // Sender Report
+                    let Some(sr) = crate::rtcp_wire::parse_sr_header(sub.body) else {
+                        return;
+                    };
+                    if self.local_index(sr.ssrc).is_some() {
+                        self.collision(now, sr.ssrc);
+                        return;
+                    }
+                    self.heard(now, sr.ssrc, false);
+                    if let Some(remote) = self.remotes.get_mut(&sr.ssrc)
+                        && !near_leap_second(sr.ntp_time)
+                    {
+                        let sr_pkt = SenderReport {
+                            ssrc: sr.ssrc,
+                            ntp_time: sr.ntp_time,
+                            rtp_time: sr.rtp_time,
+                            packet_count: sr.packet_count,
+                            octet_count: sr.octet_count,
+                            ..Default::default()
+                        };
+                        remote.stream.process_sender_report(now, &sr_pkt);
+                    }
+                    crate::rtcp_wire::for_each_report_block(sub, |rb| {
+                        if rb.last_sender_report == 0 {
+                            return;
+                        }
+                        let Some(index) = self.local_index(rb.ssrc) else {
+                            return;
+                        };
+                        let Some(&(_, sent)) = self.locals[index]
+                            .sent_reports
+                            .iter()
+                            .find(|(compact_ntp, _)| *compact_ntp == rb.last_sender_report)
+                        else {
+                            return;
+                        };
+                        let elapsed = now.saturating_duration_since(sent).as_secs_f64();
+                        let rtt = (elapsed - f64::from(rb.delay) / 65536.0).max(0.0);
+                        latest_rtt = Some(Duration::from_secs_f64(rtt));
+                    });
+                }
+                201 => {
+                    // Receiver Report
+                    let Some(ssrc) = crate::rtcp_wire::parse_ssrc(sub.body) else {
+                        return;
+                    };
+                    if self.local_index(ssrc).is_some() {
+                        self.collision(now, ssrc);
+                        return;
+                    }
+                    self.heard(now, ssrc, false);
+                    crate::rtcp_wire::for_each_report_block(sub, |rb| {
+                        if rb.last_sender_report == 0 {
+                            return;
+                        }
+                        let Some(index) = self.local_index(rb.ssrc) else {
+                            return;
+                        };
+                        let Some(&(_, sent)) = self.locals[index]
+                            .sent_reports
+                            .iter()
+                            .find(|(compact_ntp, _)| *compact_ntp == rb.last_sender_report)
+                        else {
+                            return;
+                        };
+                        let elapsed = now.saturating_duration_since(sent).as_secs_f64();
+                        let rtt = (elapsed - f64::from(rb.delay) / 65536.0).max(0.0);
+                        latest_rtt = Some(Duration::from_secs_f64(rtt));
+                    });
+                }
+                207 => {
+                    // Extended Report (RRTR BT=4 / DLRR BT=5)
+                    let Some(sender_ssrc) = crate::rtcp_wire::parse_ssrc(sub.body) else {
+                        return;
+                    };
+                    if self.local_index(sender_ssrc).is_some() {
+                        self.collision(now, sender_ssrc);
+                        return;
+                    }
+                    self.heard(now, sender_ssrc, false);
+                    crate::rtcp_wire::for_each_xr_block(
+                        sub,
+                        |xr_sender, ntp_timestamp| {
+                            if !near_leap_second(ntp_timestamp)
+                                && (self.reference_times.len() < MAX_REFERENCE_TIMES
+                                    || self.reference_times.contains_key(&xr_sender))
+                            {
+                                let answered = self
+                                    .reference_times
+                                    .get(&xr_sender)
+                                    .and_then(|time| time.answered);
+                                self.reference_times.insert(
+                                    xr_sender,
+                                    ReferenceTime {
+                                        last_rr: (ntp_timestamp >> 16) as u32,
+                                        arrived: now,
+                                        answered,
+                                    },
+                                );
+                            }
+                        },
+                        |_, _, _, _| {},
+                    );
+                }
+                _ => {}
+            });
+
+            if self.bye.is_none() {
+                self.avg_rtcp_size = update_avg_rtcp_size(self.avg_rtcp_size, size);
+            }
+        }
+
+        let (reporting_interval, bandwidth_share) = if self.started && !wire.is_empty() {
+            (
+                Some(self.reporting_interval(now)),
+                Some(self.bandwidth_share(now)),
+            )
+        } else {
+            (None, None)
+        };
+
+        RawRtcpReadSummary {
+            reporting_interval,
+            bandwidth_share,
+            latest_rtt,
+            has_read_events: !self.read_queue.is_empty(),
+        }
+    }
+
     pub(crate) fn has_pending_write(&self) -> bool {
         !self.write_queue.is_empty()
     }
@@ -3749,11 +4372,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
             // What this session calculates as the reporting interval, for the circuit breaker
             // application-ward (RFC 8083 section 3, Tdr).
             let interval = self.reporting_interval(now);
-            msg.message.add(Attribute::Custom(Arc::new(interval)));
+            msg.message.add(Attribute::RtcpReportingInterval(interval));
             // And what the RTCP bandwidth gives this endpoint, for the congestion control
             // feedback generators' cadence.
             let share = self.bandwidth_share(now);
-            msg.message.add(Attribute::Custom(Arc::new(share)));
+            msg.message.add(Attribute::RtcpBandwidthShare(share));
         }
         if pass {
             crate::enqueue(&mut self.read_queue, msg);
@@ -3793,7 +4416,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
             // After the BYE nothing more is said (RFC 3550 6.1: BYE is the last packet), and
             // before the session joins there is no RTP session to say it in.
             if matches!(msg.message.packet, Packet::Rtp(_)) {
-                crate::enqueue(&mut self.write_queue, msg);
+                crate::enqueue(&mut self.write_queue, QueuedWrite::Packet(msg));
             }
             return Ok(());
         }
@@ -3818,11 +4441,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
                     // A repair SSRC joins with its first packet.
                     self.sync(now);
                 }
-                crate::enqueue(&mut self.write_queue, msg);
+                crate::enqueue(&mut self.write_queue, QueuedWrite::Packet(msg));
             }
             // An attribute carrier (see `Packet::Rtcp`): not the session's.
             Packet::Rtcp(ref packets) if packets.is_empty() => {
-                crate::enqueue(&mut self.write_queue, msg);
+                crate::enqueue(&mut self.write_queue, QueuedWrite::Packet(msg));
             }
             Packet::Rtcp(packets) => {
                 let congestion_feedback = !packets.is_empty()
@@ -3863,7 +4486,22 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
     }
 
     fn poll_write(&mut self) -> Option<Self::Wout> {
-        self.write_queue.pop_front()
+        match self.write_queue.pop_front()? {
+            QueuedWrite::Packet(pkt) => Some(pkt),
+            QueuedWrite::RawRtcp {
+                now,
+                transport,
+                bytes,
+            } => {
+                let mut slice = bytes.as_ref();
+                let packets = rtcp::packet::unmarshal(&mut slice).unwrap_or_default();
+                Some(TaggedPacket {
+                    now,
+                    transport,
+                    message: AttributedPacket::new(Packet::Rtcp(packets)),
+                })
+            }
+        }
     }
 
     fn handle_timeout(&mut self, now: Self::Time) -> Result<(), Self::Error> {
@@ -3884,6 +4522,10 @@ impl Interceptor for RtcpSessionInterceptor {
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true
+    }
+
+    fn read_quiescent(&self) -> bool {
+        self.read_queue.is_empty()
     }
 
     fn write_quiescent(&self) -> bool {

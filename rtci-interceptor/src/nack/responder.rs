@@ -2741,6 +2741,21 @@ fn padding_packet(
 }
 
 impl NackResponderInterceptor {
+    /// Direct fast path for an RTT measurement from `RtcpSession`.
+    pub(crate) fn on_rtt_direct(&mut self, rtt: Duration) {
+        self.round_trip_time = Some(rtt);
+        self.release_at = None;
+    }
+
+    /// Returns `true` when `handle_timeout(now)` has pending retransmissions, active reserve,
+    /// or remembered repairs to expire.
+    pub(crate) fn needs_timeout(&mut self, now: Instant) -> bool {
+        !self.pending.is_empty()
+            || self.announced_reserve > 0.0
+            || self.poll_timeout().is_some_and(|t| t <= now)
+            || self.streams.values().any(|s| !s.repairs_order.is_empty())
+    }
+
     /// Direct fast path for a steady-state outbound RTP packet with empty attributes.
     ///
     /// Returns `false` if FlexFEC repair numbering or pending NACK retransmission release
@@ -3116,6 +3131,10 @@ impl Interceptor for NackResponderInterceptor {
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true
+    }
+
+    fn read_quiescent(&self) -> bool {
+        self.read_queue.is_empty()
     }
 
     fn write_quiescent(&self) -> bool {

@@ -214,7 +214,7 @@ impl RTCRtpReceiverInternal {
     /// state and ready state (W3C webrtc 5.3: the track is created with the receiver and
     /// keeps its identity).
     pub(crate) fn set_remote_track(&mut self, mut track: MediaStreamTrack) {
-        self.remote_track_id = std::mem::take(&mut track.track_id);
+        self.remote_track_id = std::mem::take(&mut track.track_id).as_str().to_owned();
         track.track_id = self.track.track_id.clone();
         track.label = self.track.label.clone();
         track.set_muted(self.track.muted());
@@ -1323,7 +1323,7 @@ impl RTCRtpReceiverInternal {
     /// generates, live and muted, with the old one's stream, codings and label.
     pub(crate) fn renew_track(&mut self) {
         let mut track = self.track.clone();
-        track.track_id = shared::util::math_rand_alpha(16);
+        track.track_id = shared::util::math_rand_alpha(16).into();
         track.renew();
         track.set_muted(true);
         self.track = track;

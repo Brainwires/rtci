@@ -318,7 +318,10 @@ impl<'a> IceHandler<'a> {
     #[inline]
     fn count_on_pair_in_use(&mut self, count: impl FnOnce(&mut IceCandidatePairAccumulator)) {
         if let Some((generation, index)) = self.ctx.selected_pair_slot
-            && let Some(pair) = self.stats.ice_candidate_pairs.get_index_mut(generation, index)
+            && let Some(pair) = self
+                .stats
+                .ice_candidate_pairs
+                .get_index_mut(generation, index)
         {
             count(pair);
             return;
@@ -328,7 +331,11 @@ impl<'a> IceHandler<'a> {
         {
             let generation = self.stats.ice_candidate_pairs.generation();
             self.ctx.selected_pair_slot = Some((generation, index));
-            if let Some(pair) = self.stats.ice_candidate_pairs.get_index_mut(generation, index) {
+            if let Some(pair) = self
+                .stats
+                .ice_candidate_pairs
+                .get_index_mut(generation, index)
+            {
                 count(pair);
                 return;
             }

@@ -222,6 +222,11 @@ fn plaintext_of(
             RTCCapturedKind::Rtcp,
             rtcp::packet::marshal(packets).ok()?.freeze(),
         )),
+        (CapturePoint::Srtp, RTCMessageInternal::Rtp(RTPMessage::RawRtcp(raw)))
+            if !raw.is_empty() =>
+        {
+            Some((RTCCapturedKind::Rtcp, Bytes::copy_from_slice(raw)))
+        }
         (CapturePoint::Dtls, RTCMessageInternal::Dtls(DTLSMessage::Raw(packet))) => {
             Some((RTCCapturedKind::Sctp, Bytes::copy_from_slice(packet)))
         }

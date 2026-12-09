@@ -370,4 +370,181 @@ impl RTCStatsAccumulator {
             }
         }
     }
+
+    /// Zero-allocation fast path for [`Self::on_rtcp_received`] on validated compound RTCP
+    /// packets containing only `SR | RR | SDES | XR(RRTR/DLRR)`.
+    pub(crate) fn on_raw_rtcp_received(&mut self, wire: &[u8], now: Instant) {
+        use interceptor::rtcp_wire;
+
+        // Pass 1: SDES CNAMEs + report_count (< 31 blocks) + Sender Reports (before DLRR).
+        let mut report_count: u64 = 0;
+        rtcp_wire::for_each_subpacket(wire, |sub| match sub.pt {
+            rtcp_wire::PT_SDES => {
+                rtcp_wire::for_each_sdes_item(sub, |source, item_type, text| {
+                    if item_type == rtcp_wire::SDES_CNAME {
+                        if let Some(existing) = self.remote_cname_of.get(&source)
+                            && existing.as_bytes() == text
+                        {
+                            return;
+                        }
+                        if self.remote_cname_of.len() < 1024
+                            || self.remote_cname_of.contains_key(&source)
+                        {
+                            self.remote_cname_of
+                                .insert(source, String::from_utf8_lossy(text).into_owned());
+                        }
+                    }
+                });
+            }
+            rtcp_wire::PT_SR => {
+                if sub.count < 31 {
+                    report_count += 1;
+                }
+                if let Some(sr) = rtcp_wire::parse_sr_header(sub.body)
+                    && let Some(stream) = self.inbound_rtp_streams.get_mut(&sr.ssrc)
+                {
+                    if shared::time::near_leap_second(sr.ntp_time) {
+                        stream.on_rtcp_sr_counts(
+                            u64::from(sr.packet_count),
+                            u64::from(sr.octet_count),
+                        );
+                    } else {
+                        stream.on_rtcp_sr_received(
+                            u64::from(sr.packet_count),
+                            u64::from(sr.octet_count),
+                            sr.ntp_time,
+                            now,
+                        );
+                        stream.on_rtcp_sr_rtp_time(sr.rtp_time);
+                    }
+                }
+            }
+            rtcp_wire::PT_RR if sub.count < 31 => {
+                report_count += 1;
+            }
+            _ => {}
+        });
+
+        let has_ecn_validation = self
+            .outbound_rtp_streams
+            .values()
+            .any(|stream| stream.ecn_validation.is_some());
+
+        if report_count > 0 {
+            let transport = self.active_transport();
+            *self.reception_report_packets.entry(transport).or_default() += report_count;
+            if has_ecn_validation {
+                for (ssrc, stream) in self.outbound_rtp_streams.iter_mut() {
+                    if let Some(validation) = stream.ecn_validation.as_deref_mut() {
+                        let mut was_reported = false;
+                        rtcp_wire::for_each_subpacket(wire, |sub| {
+                            if !was_reported
+                                && matches!(sub.pt, rtcp_wire::PT_SR | rtcp_wire::PT_RR)
+                                && sub.count < 31
+                            {
+                                rtcp_wire::for_each_report_block(sub, |r| {
+                                    if r.fraction_lost < 255 && r.ssrc == *ssrc {
+                                        was_reported = true;
+                                    }
+                                });
+                            }
+                        });
+                        if was_reported {
+                            validation.on_reception_reported();
+                        } else {
+                            validation.on_report_without_reception(now);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: reception report blocks (and ECN initiation check when active) + XR DLRR.
+        rtcp_wire::for_each_subpacket(wire, |sub| match sub.pt {
+            rtcp_wire::PT_SR | rtcp_wire::PT_RR => {
+                rtcp_wire::for_each_report_block(sub, |report| {
+                    if let Some(stream) = self.outbound_rtp_streams.get_mut(&report.ssrc) {
+                        if has_ecn_validation
+                            && !stream.ccfb_negotiated
+                            && let Some(validation) = stream.ecn_validation.as_deref_mut()
+                        {
+                            validation
+                                .on_reception_report_without_ecn(now, report.last_sequence_number);
+                        }
+                        stream.on_receiver_report(&report, now);
+                    }
+                });
+            }
+            rtcp_wire::PT_XR => {
+                rtcp_wire::for_each_xr_block(
+                    sub,
+                    |_, _| {},
+                    |_sender_ssrc, ssrc, last_rr, dlrr| {
+                        if let Some(stream) = self
+                            .inbound_rtp_streams
+                            .values_mut()
+                            .find(|s| s.receiver_ssrc == Some(ssrc))
+                        {
+                            stream.on_dlrr_received(last_rr, dlrr, now);
+                        }
+                    },
+                );
+            }
+            _ => {}
+        });
+    }
+
+    /// Zero-allocation fast path for [`Self::on_rtcp_sent`] on serialized regular compound RTCP
+    /// packets (`SR | RR | SDES | XR(RRTR/DLRR)`).
+    pub(crate) fn on_raw_rtcp_sent(&mut self, wire: &[u8], now: Instant) {
+        use interceptor::rtcp_wire;
+
+        rtcp_wire::for_each_subpacket(wire, |sub| match sub.pt {
+            rtcp_wire::PT_SR => {
+                if let Some(sr) = rtcp_wire::parse_sr_header(sub.body) {
+                    if let Some(stream) = self.outbound_rtp_streams.get_mut(&sr.ssrc) {
+                        stream.on_sender_report_sent(sr.ntp_time, now);
+                    }
+                    rtcp_wire::for_each_report_block(sub, |report| {
+                        if let Some(stream) = self.inbound_rtp_streams.get_mut(&report.ssrc) {
+                            stream.on_rtcp_rr_generated(
+                                i64::from(report.cumulative_lost()),
+                                report.jitter,
+                            );
+                            stream.receiver_ssrc = Some(sr.ssrc);
+                        }
+                    });
+                }
+            }
+            rtcp_wire::PT_RR => {
+                if let Some(reporter_ssrc) = rtcp_wire::parse_ssrc(sub.body) {
+                    rtcp_wire::for_each_report_block(sub, |report| {
+                        if let Some(stream) = self.inbound_rtp_streams.get_mut(&report.ssrc) {
+                            stream.on_rtcp_rr_generated(
+                                i64::from(report.cumulative_lost()),
+                                report.jitter,
+                            );
+                            stream.receiver_ssrc = Some(reporter_ssrc);
+                        }
+                    });
+                }
+            }
+            rtcp_wire::PT_XR => {
+                rtcp_wire::for_each_xr_block(
+                    sub,
+                    |xr_sender_ssrc, ntp_timestamp| {
+                        if let Some(stream) = self
+                            .inbound_rtp_streams
+                            .values_mut()
+                            .find(|s| s.receiver_ssrc == Some(xr_sender_ssrc))
+                        {
+                            stream.on_reference_time_sent((ntp_timestamp >> 16) as u32, now);
+                        }
+                    },
+                    |_, _, _, _| {},
+                );
+            }
+            _ => {}
+        });
+    }
 }

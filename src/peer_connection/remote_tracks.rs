@@ -287,16 +287,17 @@ impl RTCPeerConnection {
     /// Queues the events of `changes` in the spec's order. A track that is ended, or already
     /// muted, is not muted again.
     fn announce_remote_track_changes(&mut self, changes: RemoteTrackChanges) {
-        let track_id =
-            |pc: &RTCPeerConnection, id: RTCRtpTransceiverId| -> Option<(String, bool, bool)> {
-                let receiver = pc.rtp_transceivers.get(id)?.receiver().as_ref()?;
-                let track = receiver.track();
-                Some((
-                    track.track_id().clone(),
-                    track.muted(),
-                    track.ready_state() == MediaStreamTrackState::Ended,
-                ))
-            };
+        let track_id = |pc: &RTCPeerConnection,
+                        id: RTCRtpTransceiverId|
+         -> Option<(crate::media_stream::MediaStreamTrackId, bool, bool)> {
+            let receiver = pc.rtp_transceivers.get(id)?.receiver().as_ref()?;
+            let track = receiver.track();
+            Some((
+                track.track_id().clone(),
+                track.muted(),
+                track.ready_state() == MediaStreamTrackState::Ended,
+            ))
+        };
         for id in changes.mute {
             let Some((track, muted, ended)) = track_id(self, id) else {
                 continue;

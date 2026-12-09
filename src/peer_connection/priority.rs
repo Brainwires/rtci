@@ -776,10 +776,9 @@ impl crate::peer_connection::RTCPeerConnection {
         // DTLS (RFC 7983): content types 20 to 63.
         matches!(bytes.first(), Some(20..=63))
             && (self.pipeline_context.fragmentable_datagrams.is_empty()
-                || !self
-                    .pipeline_context
-                    .fragmentable_datagrams
-                    .contains(&crate::peer_connection::handler::PipelineContext::datagram_hash(bytes)))
+                || !self.pipeline_context.fragmentable_datagrams.contains(
+                    &crate::peer_connection::handler::PipelineContext::datagram_hash(bytes),
+                ))
     }
 
     fn video_flow(&self) -> RTCFlowType {

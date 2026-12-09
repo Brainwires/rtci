@@ -648,6 +648,32 @@ impl Interceptor for BuiltChain {
         }
     }
 
+    fn supports_raw_rtcp_read(&self) -> bool {
+        match self {
+            Self::Generic(_) => false,
+            Self::Default(c) => c.supports_raw_rtcp_read(),
+        }
+    }
+
+    fn handle_read_raw_rtcp(
+        &mut self,
+        now: std::time::Instant,
+        transport: shared::TransportContext,
+        raw: &[u8],
+    ) -> Result<(), shared::error::Error> {
+        match self {
+            Self::Generic(_) => Ok(()),
+            Self::Default(c) => c.handle_read_raw_rtcp(now, transport, raw),
+        }
+    }
+
+    fn poll_write_raw(&mut self) -> Option<crate::WritePoll> {
+        match self {
+            Self::Generic(c) => sansio::Protocol::poll_write(c).map(crate::WritePoll::Packet),
+            Self::Default(c) => c.poll_write_raw(),
+        }
+    }
+
     fn bind_local_stream(&mut self, info: &crate::stream_info::StreamInfo) {
         match self {
             Self::Generic(c) => c.bind_local_stream(info),

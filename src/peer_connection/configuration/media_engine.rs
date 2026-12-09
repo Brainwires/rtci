@@ -753,6 +753,8 @@ pub struct MediaEngine {
     pub(crate) audio_packet_time: RTCPacketTime,
     /// See [`MediaEngine::set_default_audio_maxptime`].
     pub(crate) default_audio_maxptime: bool,
+    /// Monotonically incremented whenever codecs or negotiated header extensions change.
+    pub(crate) generation: u64,
 }
 
 /// A media engine with no codecs, its settings at the defaults of
@@ -805,7 +807,23 @@ impl MediaEngine {
             default_audio_maxptime: true,
             offered_header_extensions: Default::default(),
             own_payload_types_in_answers: Default::default(),
+            generation: 0,
         }
+    }
+
+    /// Cheap validation key for per-packet lookup caches (`InterceptorHandlerContext`).
+    #[inline]
+    pub(crate) fn hot_cache_key(&self) -> (u64, u32, usize) {
+        let flags = u32::from(self.negotiated_video)
+            | (u32::from(self.negotiated_audio) << 1)
+            | (u32::from(self.negotiated_application) << 2);
+        let counts = self.negotiated_video_codecs.len()
+            ^ (self.negotiated_audio_codecs.len() << 8)
+            ^ (self.negotiated_application_codecs.len() << 16)
+            ^ (self.video_codecs.len() << 24)
+            ^ (self.audio_codecs.len() << 32)
+            ^ (self.negotiated_header_extensions.len() << 40);
+        (self.generation, flags, counts)
     }
 
     /// The behaviour profile this media engine was made for ([`Self::for_profile`]; that of
@@ -2006,6 +2024,7 @@ impl MediaEngine {
                     negotiated.is_video = true;
                 }
                 self.negotiated_header_extensions.insert(id, negotiated);
+                self.generation = self.generation.wrapping_add(1);
             }
         }
     }
@@ -2041,6 +2060,7 @@ impl MediaEngine {
                 .collect();
             self.sframe_payload_types.extend(added);
         }
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// The formats a section of `kind` offers and matches against: those of the negotiated

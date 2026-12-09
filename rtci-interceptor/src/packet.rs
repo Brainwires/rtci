@@ -123,6 +123,16 @@ pub enum Attribute {
         bits_per_second: f64,
     },
 
+    /// Calculated RTCP reporting interval (RFC 8083 §3); stored inline to avoid a per-RTCP
+    /// `Arc` allocation, and still accessible via [`AttributedPacket::custom`].
+    #[doc(hidden)]
+    RtcpReportingInterval(crate::RtcpReportingInterval),
+
+    /// Endpoint's share of RTCP bandwidth; stored inline to avoid a per-RTCP `Arc` allocation,
+    /// and still accessible via [`AttributedPacket::custom`].
+    #[doc(hidden)]
+    RtcpBandwidthShare(crate::RtcpBandwidthShare),
+
     /// Anything an application defines, so this enum is never a bottleneck on it.
     ///
     /// `Arc` rather than `Box` so an attributed packet stays cheap to clone — the NACK responder
@@ -149,6 +159,8 @@ impl std::fmt::Debug for Attribute {
                 .debug_struct("TargetBitrateChanged")
                 .field("bits_per_second", bits_per_second)
                 .finish(),
+            Self::RtcpReportingInterval(v) => std::fmt::Debug::fmt(v, f),
+            Self::RtcpBandwidthShare(v) => std::fmt::Debug::fmt(v, f),
             // The payload is `dyn Any`, which is not `Debug`.
             Self::Custom(_) => f.write_str("Custom(..)"),
         }
@@ -211,6 +223,8 @@ impl AttributedPacket {
             .iter()
             .find_map(|attribute| match attribute {
                 Attribute::Custom(value) => value.downcast_ref::<T>(),
+                Attribute::RtcpReportingInterval(v) => (v as &dyn Any).downcast_ref::<T>(),
+                Attribute::RtcpBandwidthShare(v) => (v as &dyn Any).downcast_ref::<T>(),
                 _ => None,
             })
     }

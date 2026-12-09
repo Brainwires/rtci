@@ -755,8 +755,7 @@ impl RTCPeerConnectionBuilder {
         {
             return Err(Error::ErrRtcpCnameLength);
         }
-        let interceptor =
-            with_rtcp_session(self.interceptor_registry, &setting_engine).build();
+        let interceptor = with_rtcp_session(self.interceptor_registry, &setting_engine).build();
         let mut pc = RTCPeerConnection::new(
             now,
             self.configuration,
@@ -779,8 +778,7 @@ impl RTCPeerConnectionBuilder {
 /// Shared default `SettingEngine` (with resolved default crypto provider) reused across
 /// default-configured `RTCPeerConnection` instances to avoid ~1.3 KiB/pc of duplicated config.
 fn default_setting_engine_arc() -> Result<std::sync::Arc<SettingEngine>> {
-    static DEFAULT: std::sync::OnceLock<std::sync::Arc<SettingEngine>> =
-        std::sync::OnceLock::new();
+    static DEFAULT: std::sync::OnceLock<std::sync::Arc<SettingEngine>> = std::sync::OnceLock::new();
     if let Some(shared) = DEFAULT.get() {
         return Ok(std::sync::Arc::clone(shared));
     }
@@ -789,8 +787,10 @@ fn default_setting_engine_arc() -> Result<std::sync::Arc<SettingEngine>> {
             "peer connection requires a crypto provider: {error}; configure one with SettingEngineBuilder::with_crypto_provider"
         ))
     })?;
-    let mut engine = SettingEngine::default();
-    engine.crypto_provider = Some(provider);
+    let engine = SettingEngine {
+        crypto_provider: Some(provider),
+        ..SettingEngine::default()
+    };
     let arc = std::sync::Arc::new(engine);
     let _ = DEFAULT.set(std::sync::Arc::clone(&arc));
     Ok(arc)

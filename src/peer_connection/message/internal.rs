@@ -59,6 +59,9 @@ pub(crate) enum DTLSMessage {
 #[derive(Debug, Clone)]
 pub(crate) enum RTPMessage {
     Raw(BytesMut),
+    /// Decrypted, framing-validated compound RTCP bytes flowing between `SrtpHandler` and
+    /// `InterceptorHandler` without intermediate `Vec<Box<dyn rtcp::Packet>>` boxing.
+    RawRtcp(BytesMut),
     Packet(Packet),
     TrackPacket(TrackPacket),
     /// RTCP an interceptor instance of RTP session (transport) `.0` wrote, on its way from the
@@ -95,7 +98,7 @@ impl RTCMessageInternal {
                 },
             },
             RTCMessageInternal::Rtp(msg) => match msg {
-                RTPMessage::Raw(bytes) => bytes.len(),
+                RTPMessage::Raw(bytes) | RTPMessage::RawRtcp(bytes) => bytes.len(),
                 RTPMessage::Packet(packet) => match packet {
                     // RTP header is typically 12 bytes + CSRC + extensions
                     Packet::Rtp(rtp) => rtp.marshal_size(),

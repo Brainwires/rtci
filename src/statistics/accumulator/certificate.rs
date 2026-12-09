@@ -66,10 +66,7 @@ impl CertificateStatsAccumulator {
             fingerprint: self.fingerprint.clone(),
             fingerprint_algorithm: self.fingerprint_algorithm.clone(),
             base64_certificate: if self.base64_certificate.is_empty() {
-                self.der
-                    .as_deref()
-                    .map(base64_encode)
-                    .unwrap_or_default()
+                self.der.as_deref().map(base64_encode).unwrap_or_default()
             } else {
                 self.base64_certificate.clone()
             },

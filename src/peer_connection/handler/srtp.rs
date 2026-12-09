@@ -105,6 +105,19 @@ pub(crate) struct SrtpHandlerContext {
     pub(crate) send_slab: bytes::BytesMut,
 }
 
+/// Validates decrypted RTCP framing (and optional RFC 3550 Appendix A.2 strict rules) without
+/// allocating `Vec<Box<dyn rtcp::packet::Packet>>`.
+fn validate_received_rtcp_raw(decrypted: &[u8], strict: bool, reduced_size: bool) -> Result<()> {
+    if strict {
+        if reduced_size {
+            rtcp::compound_packet::validate_reduced_size(decrypted)?;
+        } else {
+            rtcp::compound_packet::validate_compound_headers(decrypted)?;
+        }
+    }
+    interceptor::rtcp_wire::validate_rtcp_framing(decrypted)
+}
+
 /// Parses a decrypted RTCP datagram for the chain.
 ///
 /// RFC 8834 section 4.1 (RFC 3550 section 6.1): of a compound packet, the packets that can be
@@ -391,10 +404,9 @@ impl<'a> SrtpHandler<'a> {
         rtcp: bool,
         may_hold: bool,
     ) -> Result<()> {
-        // On the steady-state RTP path (no previous association keys lingering and not awaiting
+        // On the steady-state path (no previous association keys lingering and not awaiting
         // new keys), decrypt directly in place inside `message` with zero buffer copies.
-        if !rtcp
-            && self.ctx.previous_remote_srtp_context.is_none()
+        if self.ctx.previous_remote_srtp_context.is_none()
             && !(may_hold && self.ctx.awaiting_new_keys)
         {
             let context = self
@@ -402,8 +414,18 @@ impl<'a> SrtpHandler<'a> {
                 .remote_srtp_context
                 .as_mut()
                 .ok_or_else(|| Error::Other("no inbound SRTP context".to_owned()))?;
-            context.decrypt_rtp_in_place(&mut message)?;
-            let packet = RTPMessage::Packet(Packet::Rtp(rtp::Packet::unmarshal(&mut message)?));
+            let packet = if rtcp {
+                context.decrypt_rtcp_in_place(&mut message)?;
+                validate_received_rtcp_raw(
+                    &message,
+                    self.ctx.strict_rtcp_validity,
+                    self.ctx.rtcp_reduced_size,
+                )?;
+                RTPMessage::RawRtcp(message)
+            } else {
+                context.decrypt_rtp_in_place(&mut message)?;
+                RTPMessage::Packet(Packet::Rtp(rtp::Packet::unmarshal(&mut message)?))
+            };
             self.ctx.read_outs.push_back(TaggedRTCMessageInternal {
                 now,
                 transport,
@@ -421,11 +443,12 @@ impl<'a> SrtpHandler<'a> {
             }
         };
         let message = if rtcp {
-            RTPMessage::Packet(Packet::Rtcp(parse_received_rtcp(
+            validate_received_rtcp_raw(
                 &decrypted,
                 self.ctx.strict_rtcp_validity,
                 self.ctx.rtcp_reduced_size,
-            )?))
+            )?;
+            RTPMessage::RawRtcp(decrypted)
         } else {
             let mut decrypted = decrypted;
             RTPMessage::Packet(Packet::Rtp(rtp::Packet::unmarshal(&mut decrypted)?))
@@ -622,14 +645,58 @@ impl<'a>
             self.ctx.ensure_materialized()?;
 
             let encrypted = match message {
+                RTPMessage::RawRtcp(mut buf) => {
+                    if buf.is_empty() {
+                        return Err(Error::Other("empty rtcp_packets".to_string()));
+                    }
+                    if let Some(context) = self.ctx.local_srtp_context.as_mut() {
+                        let overhead = context.srtcp_protection_overhead();
+                        if buf.capacity() >= buf.len() + overhead {
+                            context.encrypt_rtcp_in_place(&mut buf)?;
+                            buf
+                        } else {
+                            let wire_len = buf.len();
+                            let total = wire_len + overhead;
+                            if self.ctx.send_slab.capacity() < total {
+                                self.ctx.send_slab =
+                                    bytes::BytesMut::with_capacity(total.max(65_536));
+                            }
+                            self.ctx.send_slab.resize(total, 0);
+                            let mut slab = self.ctx.send_slab.split_to(total);
+                            slab[..wire_len].copy_from_slice(&buf);
+                            slab.truncate(wire_len);
+                            context.encrypt_rtcp_in_place(&mut slab)?;
+                            slab
+                        }
+                    } else {
+                        return Err(Error::Other(format!(
+                            "local_srp_context is not set yet for rtcp_packet {:?}",
+                            msg.transport.peer_addr
+                        )));
+                    }
+                }
                 RTPMessage::Packet(Packet::Rtcp(rtcp_packets)) => {
                     if rtcp_packets.is_empty() {
                         return Err(Error::Other("empty rtcp_packets".to_string()));
                     };
 
                     if let Some(context) = self.ctx.local_srtp_context.as_mut() {
-                        let packet = rtcp::packet::marshal(&rtcp_packets)?;
-                        context.encrypt_rtcp(&packet)?
+                        let wire_len: usize = rtcp_packets.iter().map(|p| p.marshal_size()).sum();
+                        let total = wire_len + context.srtcp_protection_overhead();
+                        if self.ctx.send_slab.capacity() < total {
+                            self.ctx.send_slab = bytes::BytesMut::with_capacity(total.max(65_536));
+                        }
+                        self.ctx.send_slab.resize(total, 0);
+                        let mut buf = self.ctx.send_slab.split_to(total);
+                        let mut off = 0usize;
+                        for packet in &rtcp_packets {
+                            let sz = packet.marshal_size();
+                            let written = packet.marshal_to(&mut buf[off..off + sz])?;
+                            off += written;
+                        }
+                        buf.truncate(off);
+                        context.encrypt_rtcp_in_place(&mut buf)?;
+                        buf
                     } else {
                         return Err(Error::Other(format!(
                             "local_srp_context is not set yet for rtcp_packet {:?}",
@@ -1183,6 +1250,9 @@ mod tests {
             .unwrap();
         match SrtpHandler::new(ctx).poll_read().map(|m| m.message) {
             Some(RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtcp(packets)))) => packets,
+            Some(RTCMessageInternal::Rtp(RTPMessage::RawRtcp(raw))) => {
+                rtcp::packet::unmarshal_lenient(&mut &raw[..]).unwrap()
+            }
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -1255,6 +1325,9 @@ mod tests {
             .unwrap();
         match SrtpHandler::new(ctx).poll_read().map(|m| m.message) {
             Some(RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtcp(packets)))) => packets,
+            Some(RTCMessageInternal::Rtp(RTPMessage::RawRtcp(raw))) => {
+                rtcp::packet::unmarshal_lenient(&mut &raw[..]).unwrap()
+            }
             other => panic!("unexpected {other:?}"),
         }
     }

@@ -705,7 +705,9 @@ impl RTCPeerConnection {
                 // itself) does not leave.
                 if matches!(
                     &msg.message,
-                    RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtcp(_)))
+                    RTCMessageInternal::Rtp(
+                        RTPMessage::Packet(Packet::Rtcp(_)) | RTPMessage::RawRtcp(_)
+                    )
                 ) && !{
                     let ctx = &self.pipeline_context.interceptor_handler_context;
                     ctx.rtcp_joined.contains(&id.0) || ctx.rtcp_leaving.contains(&id.0)
@@ -731,6 +733,18 @@ impl RTCPeerConnection {
                                     continue;
                                 }
                                 *packets = mapped;
+                            }
+                            RTCMessageInternal::Rtp(RTPMessage::RawRtcp(raw)) => {
+                                if let Ok(packets) = rtcp::packet::unmarshal_lenient(&mut &raw[..])
+                                {
+                                    let mapped = map.map_rtcp(&packets);
+                                    if mapped.is_empty() {
+                                        continue;
+                                    }
+                                    msg.message = RTCMessageInternal::Rtp(RTPMessage::Packet(
+                                        Packet::Rtcp(mapped),
+                                    ));
+                                }
                             }
                             _ => {}
                         }
@@ -1013,6 +1027,25 @@ impl RTCPeerConnection {
                 .iter()
                 .flat_map(|packet| packet.destination_ssrc())
                 .collect(),
+            RTCMessageInternal::Rtp(RTPMessage::RawRtcp(raw)) => {
+                let mut found = None;
+                ::interceptor::rtcp_wire::for_each_subpacket(raw, |sub| {
+                    if found.is_some() {
+                        return;
+                    }
+                    if matches!(
+                        sub.pt,
+                        ::interceptor::rtcp_wire::PT_SR | ::interceptor::rtcp_wire::PT_RR
+                    ) {
+                        ::interceptor::rtcp_wire::for_each_report_block(sub, |rb| {
+                            if found.is_none() {
+                                found = self.transport_of_ssrc(rb.ssrc);
+                            }
+                        });
+                    }
+                });
+                return found;
+            }
             _ => return None,
         };
         ssrcs
