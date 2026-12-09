@@ -13,8 +13,9 @@ is at four kinds of boundary:
 - **rtci-video**: the codec libraries it binds (libvpx and libdav1d loaded at run time, rav1d's
   C-compatible interface), each behind an opt-in feature (`libvpx`, `dav1d`, `av1`); the
   default build compiles none of it.
-- **rtci-stream-driver**: socket options the standard library does not expose (`recvmsg` with
-  ancillary data, `if_nametoindex`).
+- **rtci-stream-driver**: socket options and batched UDP syscalls the standard library does not
+  expose (`recvmsg` / `recvmmsg` / `sendmmsg` with ancillary data, Linux `UDP_GRO` / `UDP_SEGMENT`,
+  `if_nametoindex`).
 
 The tests use more (custom global allocators that look for key bytes in freed memory, threads
 on stacks they own to read dead frames), as does the benchmark harness's allocation counter;
@@ -33,7 +34,7 @@ crate without unsafe code does not forbid it, or when the table below is out of 
 |---|---:|---:|---|
 | `rtci` (root) | 0 | 25 | `forbid(unsafe_code)` |
 | `benchmarks/compare/common` | 0 | 10 | not a library |
-| `rtci-stream-driver` (examples/stream-driver) | 10 | 0 | `deny(unsafe_op_in_unsafe_fn)` |
+| `rtci-stream-driver` (examples/stream-driver) | 28 | 0 | `deny(unsafe_op_in_unsafe_fn)` |
 | `rtci-crypto` | 16 | 21 | `deny(unsafe_op_in_unsafe_fn)` |
 | `rtci-datachannel` | 0 | 0 | `forbid(unsafe_code)` |
 | `rtci-dtls` | 0 | 11 | `forbid(unsafe_code)` |
@@ -53,7 +54,7 @@ crate without unsafe code does not forbid it, or when the table below is out of 
 | `rtci-turn` | 0 | 0 | `forbid(unsafe_code)` |
 | `rtci-video` | 62 | 0 | `deny(unsafe_op_in_unsafe_fn)` |
 | `rtci-whip` | 0 | 0 | `forbid(unsafe_code)` |
-| **Total** | **110** | **124** | |
+| **Total** | **128** | **124** | |
 <!-- unsafe-inventory:end -->
 
 ## Miri and the sanitizers

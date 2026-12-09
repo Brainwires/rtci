@@ -162,6 +162,9 @@ jobs:
       # The built-in runtimes other than tokio (off by default): their tests need the features.
       - name: Stream driver on every built-in runtime
         run: cargo test --package rtci-stream-driver --features runtime-smol,runtime-mock --verbose
+      # Single-threaded mio shard reactor (`shard` feature, opt-in so no-runtime builds stay clean).
+      - name: Stream driver mio shard reactor
+        run: cargo test --package rtci-stream-driver --features shard --test shard --verbose
       # The SFU example's virtual-time tests (examples/sfu, docs/sfu.md): `MockRuntime` is behind
       # the package's `virtual-time` feature, off in the workspace build.
       - name: SFU example on virtual time

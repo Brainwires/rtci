@@ -18,11 +18,11 @@ path = "src/main.rs"
 [dependencies]
 bench-common = { path = "../common" }
 rtci = { path = "../../.." }
-# The reference socket driver, each peer connection run as a task of its own (`task::task`).
-rtci-stream-driver = { path = "../../../examples/stream-driver", default-features = false, features = ["peer", "runtime-tokio"] }
+# The sharded mio socket driver (`rtci_stream_driver::shard::ShardPool`), one OS thread per core
+# with `recvmmsg` / `sendmmsg`, optional UDP GSO, and reusable `BytesMut` receive slabs.
+rtci-stream-driver = { path = "../../../examples/stream-driver", default-features = false, features = ["shard"] }
 bytes = "1"
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 
 # The same release profile for every Rust driver.
 [profile.release]

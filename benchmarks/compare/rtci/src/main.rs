@@ -1,25 +1,22 @@
 //! bench-rtci: the rtci driver of the comparison harness (`benchmarks/compare/README.md`).
 //!
-//! Every peer connection is an `RTCPeerConnection` driven by the reference socket driver
-//! (`rtci_stream_driver::peer::PeerDriver`) on loopback UDP, run as a task of its own
-//! (`rtci_stream_driver::task`): the application reaches it through `PeerHandle::call` and
-//! reads what it reports from `PeerEvents`, which is how an application with its own tasks
-//! uses the engine. One "pump" task per connection reads its events (trickled candidates go to
-//! the other side, data channel messages and RTP are counted, echoed or forwarded).
+//! Every peer connection is an `RTCPeerConnection` driven by `rtci-stream-driver`'s single-threaded
+//! `mio` reactor pool (`rtci_stream_driver::shard::ShardPool`, one OS thread per core) on loopback
+//! UDP, with `recvmmsg` / `sendmmsg`, optional UDP GSO, and reusable `BytesMut` receive slabs.
 //!
 //! Configuration: the default media engine and the default interceptor chain
-//! (`register_default_interceptors_with_options`), no mDNS sockets (plain loopback host
-//! candidates). For the media scenarios the congestion controller's start and floor are set to
-//! twice the offered rate, so the pacer releases media as it is written and the figures are
-//! the packet path's cost, not congestion control's ramp (README, "Configuration per stack").
+//! (`register_default_interceptors_with_options`), host candidates on 127.0.0.1 UDP only (no mDNS
+//! sockets, no ICE-TCP gathering, matching `benchmarks/compare/README.md`). For the media
+//! scenarios the congestion controller's start and floor are set to twice the offered rate, so the
+//! pacer releases media as it is written and the figures measure the packet path's cost rather
+//! than congestion control's ramp.
 
 use bench_common::{
-    Args, Counters, Failure, HIGH_WATER, IDLE_CONCURRENCY, LOW_WATER, Outcome, Pacer, RTT_WARMUP,
-    Scenario, Snapshot, alloc,
+    Args, Counters, Failure, HIGH_WATER, IDLE_CONCURRENCY, LOW_WATER, Outcome, PACING_TICK, Pacer,
+    RTT_WARMUP, Scenario, Snapshot, alloc,
 };
 use bytes::{Bytes, BytesMut};
 use rtci::data_channel::{RTCDataChannelId, RTCDataChannelInit};
-use rtci::peer_connection::RTCPeerConnectionBuilder;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
 use rtci::peer_connection::configuration::interceptor_registry::{
     DefaultInterceptorOptions, Registry, register_default_interceptors_with_options,
@@ -27,19 +24,20 @@ use rtci::peer_connection::configuration::interceptor_registry::{
 use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent};
-use rtci::peer_connection::message::RTCMessage;
+use rtci::peer_connection::message::{RTCMessage, TaggedRTCMessage};
 use rtci::peer_connection::state::RTCPeerConnectionState;
+use rtci::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtci::rtp_transceiver::rtp_sender::{RTCRtpEncodingParameters, RtpCodecKind};
 use rtci::rtp_transceiver::{
     RTCRtpTransceiverDirection, RTCRtpTransceiverId, RTCRtpTransceiverInit,
 };
-use rtci_stream_driver::peer::{PeerDriver, PeerDriverConfig};
-use rtci_stream_driver::task::{self, PeerEvents, PeerHandle, PeerTaskEvent};
+use rtci_stream_driver::shard::{
+    PreboundSocket, ShardContext, ShardHandler, ShardPeerConfig, ShardPeerId, ShardPool,
+};
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-use tokio::sync::{Semaphore, mpsc, watch};
 
 bench_common::install_counting_allocator!();
 
@@ -53,31 +51,272 @@ const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// What a connection does with what it reads.
-#[derive(Clone)]
-enum Role {
-    /// Nothing beyond connecting.
-    Plain,
-    /// Fills its data channel between the watermarks with messages of this payload.
-    BulkSender(Bytes),
-    /// Counts data channel messages and RTP packets.
-    Sink(Arc<Counters>),
-    /// Sends every data channel message back.
-    Echo,
-    /// Reports each echoed message's sequence number and arrival.
-    Pinger(mpsc::UnboundedSender<(u64, Instant)>),
-    /// Hands every RTP packet to each subscriber's queue.
-    Forwarder(Arc<Vec<mpsc::UnboundedSender<rtci::rtp::Packet>>>),
+/// Connection readiness observed by the main thread.
+#[derive(Default)]
+struct Status {
+    connected: AtomicBool,
+    failed: AtomicBool,
+    open: AtomicBool,
 }
 
-/// One peer connection, run as a task.
-struct Peer {
-    handle: PeerHandle,
-    events: Option<PeerEvents>,
-    connected: watch::Receiver<Option<bool>>,
-    connected_tx: Option<watch::Sender<Option<bool>>>,
-    open: watch::Receiver<Option<RTCDataChannelId>>,
-    open_tx: Option<watch::Sender<Option<RTCDataChannelId>>>,
+/// Inline round-trip latency pinger running directly on shard 0.
+struct Ping {
+    size: usize,
+    total: u64,
+    next: u64,
+    sent_at: Instant,
+    samples: Vec<Duration>,
+    done: Option<mpsc::Sender<Vec<Duration>>>,
+}
+
+/// Inline paced RTP sender running directly on its peer's shard thread.
+struct MediaSender {
+    transceiver: RTCRtpTransceiverId,
+    ssrc: u32,
+    payload_type: u8,
+    pps: u32,
+    pacer: Option<Pacer>,
+    payload: Bytes,
+    seq: u16,
+    sent: Arc<AtomicU64>,
+    go: Arc<AtomicBool>,
+    armed: bool,
+}
+
+/// Target of a same-shard SFU fan-out write.
+#[derive(Clone, Copy)]
+struct ForwardOut {
+    peer_id: ShardPeerId,
+    transceiver: RTCRtpTransceiverId,
+    ssrc: u32,
+    payload_type: u8,
+}
+
+/// What a peer connection does inline on its shard thread.
+enum Role {
+    Plain,
+    BulkSender(Bytes),
+    Sink(Arc<Counters>),
+    Echo,
+    Pinger(Ping),
+    MediaSender(MediaSender),
+    Forwarder(Vec<ForwardOut>),
+}
+
+struct PeerHandler {
+    status: Arc<Status>,
+    role: Role,
+}
+
+impl PeerHandler {
+    fn new(status: Arc<Status>, role: Role) -> Self {
+        Self { status, role }
+    }
+}
+
+/// Sends messages until the channel's buffered amount reaches the high watermark.
+fn fill(pc: &mut RTCPeerConnection, now: Instant, id: RTCDataChannelId, message: &Bytes) {
+    let Some(mut dc) = pc.data_channel(id) else {
+        return;
+    };
+    if dc.buffered_amount_low_threshold() != LOW_WATER as u32 {
+        dc.set_buffered_amount_low_threshold(LOW_WATER as u32);
+    }
+    while (dc.buffered_amount() as usize) < HIGH_WATER {
+        if dc.send(now, BytesMut::from(&message[..])).is_err() {
+            return;
+        }
+    }
+}
+
+fn send_ping(pc: &mut RTCPeerConnection, now: Instant, id: RTCDataChannelId, ping: &mut Ping) {
+    let payload = bench_common::payload(ping.size, ping.next);
+    ping.sent_at = Instant::now();
+    if let Some(mut dc) = pc.data_channel(id) {
+        let _ = dc.send(now, BytesMut::from(&payload[..]));
+    }
+}
+
+fn write_rtp_packet(
+    pc: &mut RTCPeerConnection,
+    now: Instant,
+    out: ForwardOut,
+    sequence_number: u16,
+    timestamp: u32,
+    marker: bool,
+    payload: Bytes,
+) {
+    let Some(sender) = pc.rtp_transceiver(out.transceiver).and_then(|t| t.sender()) else {
+        return;
+    };
+    let Some(mut sender) = pc.rtp_sender(sender) else {
+        return;
+    };
+    let _ = sender.write_rtp(
+        now,
+        rtci::rtp::Packet {
+            header: rtci::rtp::header::Header {
+                version: 2,
+                payload_type: out.payload_type,
+                sequence_number,
+                timestamp,
+                ssrc: out.ssrc,
+                marker,
+                ..Default::default()
+            },
+            payload,
+        },
+    );
+}
+
+impl ShardHandler for PeerHandler {
+    fn on_connection_event(
+        &mut self,
+        ctx: &mut ShardContext<'_>,
+        id: ShardPeerId,
+        event: RTCPeerConnectionEvent,
+    ) {
+        match event {
+            RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => match state {
+                RTCPeerConnectionState::Connected => {
+                    self.status.connected.store(true, Ordering::Release);
+                    if let Role::MediaSender(m) = &mut self.role
+                        && !m.armed
+                    {
+                        m.armed = true;
+                        ctx.schedule_tick(id, ctx.now() + PACING_TICK);
+                    }
+                }
+                RTCPeerConnectionState::Failed => {
+                    self.status.failed.store(true, Ordering::Release);
+                }
+                _ => {}
+            },
+            RTCPeerConnectionEvent::OnDataChannel(
+                RTCDataChannelEvent::OnOpen(dc_id) | RTCDataChannelEvent::OnDataChannel(dc_id),
+            ) => {
+                self.status.open.store(true, Ordering::Release);
+                let now = ctx.now();
+                match &mut self.role {
+                    Role::BulkSender(message) => {
+                        if let Some(pc) = ctx.pc_mut(id) {
+                            fill(pc, now, dc_id, message);
+                        }
+                    }
+                    Role::Pinger(ping) => {
+                        if let Some(pc) = ctx.pc_mut(id) {
+                            send_ping(pc, now, dc_id, ping);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnBufferedAmountLow(
+                dc_id,
+            )) => {
+                if let Role::BulkSender(message) = &self.role {
+                    let now = ctx.now();
+                    if let Some(pc) = ctx.pc_mut(id) {
+                        fill(pc, now, dc_id, message);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_message(
+        &mut self,
+        ctx: &mut ShardContext<'_>,
+        id: ShardPeerId,
+        message: TaggedRTCMessage,
+    ) {
+        match (message.message, &mut self.role) {
+            (RTCMessage::DataChannelMessage(_, m), Role::Sink(c)) => c.add(m.data.len()),
+            (RTCMessage::DataChannelMessage(dc_id, m), Role::Echo) => {
+                let now = ctx.now();
+                if let Some(pc) = ctx.pc_mut(id)
+                    && let Some(mut dc) = pc.data_channel(dc_id)
+                {
+                    let _ = dc.send(now, m.data);
+                }
+            }
+            (RTCMessage::DataChannelMessage(dc_id, m), Role::Pinger(ping))
+                if bench_common::seq_of(&m.data) == Some(ping.next) =>
+            {
+                if ping.next >= RTT_WARMUP as u64 {
+                    ping.samples.push(ping.sent_at.elapsed());
+                }
+                ping.next += 1;
+                if ping.next < ping.total {
+                    let now = ctx.now();
+                    if let Some(pc) = ctx.pc_mut(id) {
+                        send_ping(pc, now, dc_id, ping);
+                    }
+                } else if let Some(done) = ping.done.take() {
+                    let _ = done.send(std::mem::take(&mut ping.samples));
+                }
+            }
+            (RTCMessage::RtpPacket(_, p), Role::Sink(c)) => c.add(p.payload.len()),
+            (RTCMessage::RtpPacket(_, p), Role::Forwarder(outs)) => {
+                let now = ctx.now();
+                let seq = p.header.sequence_number;
+                let ts = p.header.timestamp;
+                let marker = p.header.marker;
+                let payload = p.payload;
+                for &out in outs.iter() {
+                    if let Some(pc) = ctx.pc_mut(out.peer_id) {
+                        write_rtp_packet(pc, now, out, seq, ts, marker, payload.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_tick(&mut self, ctx: &mut ShardContext<'_>, id: ShardPeerId) {
+        let Role::MediaSender(m) = &mut self.role else {
+            return;
+        };
+        let now = ctx.now();
+        ctx.schedule_tick(id, now + PACING_TICK);
+        if !m.go.load(Ordering::Acquire) {
+            return;
+        }
+        let pacer = m.pacer.get_or_insert_with(|| Pacer::new(m.pps));
+        let n = pacer.due(now);
+        if n == 0 {
+            return;
+        }
+        let Some(pc) = ctx.pc_mut(id) else {
+            return;
+        };
+        let Some(sender_id) = pc.rtp_transceiver(m.transceiver).and_then(|t| t.sender()) else {
+            return;
+        };
+        let Some(mut sender) = pc.rtp_sender(sender_id) else {
+            return;
+        };
+        for _ in 0..n {
+            m.seq = m.seq.wrapping_add(1);
+            let _ = sender.write_rtp(
+                now,
+                rtci::rtp::Packet {
+                    header: rtci::rtp::header::Header {
+                        version: 2,
+                        payload_type: m.payload_type,
+                        sequence_number: m.seq,
+                        timestamp: u32::from(m.seq).wrapping_mul(3000),
+                        ssrc: m.ssrc,
+                        marker: true,
+                        ..Default::default()
+                    },
+                    payload: m.payload.clone(),
+                },
+            );
+        }
+        m.sent.fetch_add(n, Ordering::Relaxed);
+    }
 }
 
 /// What the media scenarios need of the interceptor chain: the controller's start and floor
@@ -93,7 +332,7 @@ fn interceptor_options(media_bps: Option<f64>) -> DefaultInterceptorOptions {
     options
 }
 
-fn new_peer(media_bps: Option<f64>) -> Result<Peer, BoxError> {
+fn new_pc(media_bps: Option<f64>) -> Result<RTCPeerConnection, BoxError> {
     let mut media_engine = MediaEngine::default();
     media_engine.register_default_codecs()?;
     let (registry, _handles) = register_default_interceptors_with_options(
@@ -101,185 +340,17 @@ fn new_peer(media_bps: Option<f64>) -> Result<Peer, BoxError> {
         &mut media_engine,
         &interceptor_options(media_bps),
     )?;
+    // Host candidates on 127.0.0.1 UDP only (benchmarks/compare/README.md).
+    let setting_engine = SettingEngineBuilder::new()
+        .with_tcp_candidate_gathering(false)
+        .build();
     let pc = RTCPeerConnectionBuilder::new()
         .with_configuration(RTCConfigurationBuilder::new().build())
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
-        .with_setting_engine(SettingEngineBuilder::new().build())
+        .with_setting_engine(setting_engine)
         .build(Instant::now())?;
-    let driver = PeerDriver::new(
-        pc,
-        PeerDriverConfig::on(vec![LOOPBACK]).with_mdns_sockets(false),
-    );
-    let (task, handle, events) = task::task(driver);
-    // Dropping the join handle detaches the task; it ends when every handle is dropped.
-    drop(task.spawn());
-    let (connected_tx, connected) = watch::channel(None);
-    let (open_tx, open) = watch::channel(None);
-    Ok(Peer {
-        handle,
-        events: Some(events),
-        connected,
-        connected_tx: Some(connected_tx),
-        open,
-        open_tx: Some(open_tx),
-    })
-}
-
-/// Offer from `a`, answer from `b`. Candidates queue in each side's events until the pumps
-/// start, after both descriptions are set.
-async fn negotiate(a: &Peer, b: &Peer) -> Result<(), BoxError> {
-    let offer = a
-        .handle
-        .call(|d| {
-            let offer = d.pc_mut().create_offer(None)?;
-            let now = d.runtime().now();
-            d.pc_mut().set_local_description(now, offer.clone())?;
-            Ok::<_, rtci::shared::error::Error>(offer)
-        })
-        .await??;
-    let answer = b
-        .handle
-        .call(move |d| {
-            let now = d.runtime().now();
-            d.pc_mut().set_remote_description(now, offer)?;
-            let answer = d.pc_mut().create_answer(None)?;
-            d.pc_mut().set_local_description(now, answer.clone())?;
-            Ok::<_, rtci::shared::error::Error>(answer)
-        })
-        .await??;
-    a.handle
-        .call(move |d| {
-            let now = d.runtime().now();
-            d.pc_mut().set_remote_description(now, answer)
-        })
-        .await??;
-    Ok(())
-}
-
-/// Sends messages until the channel's buffered amount reaches the high watermark.
-fn fill(d: &mut PeerDriver, id: RTCDataChannelId, message: &Bytes) {
-    let now = d.runtime().now();
-    let Some(mut dc) = d.pc_mut().data_channel(id) else {
-        return;
-    };
-    if dc.buffered_amount_low_threshold() != LOW_WATER as u32 {
-        dc.set_buffered_amount_low_threshold(LOW_WATER as u32);
-    }
-    while (dc.buffered_amount() as usize) < HIGH_WATER {
-        if dc.send(now, BytesMut::from(&message[..])).is_err() {
-            return;
-        }
-    }
-}
-
-/// Reads one connection's events for as long as it runs.
-fn spawn_pump(peer: &mut Peer, other: PeerHandle, role: Role) {
-    let events = peer.events.take().expect("one pump per peer");
-    let me = peer.handle.clone();
-    let connected = peer.connected_tx.take().expect("one pump per peer");
-    let open = peer.open_tx.take().expect("one pump per peer");
-    tokio::spawn(async move {
-        while let Some(event) = events.recv().await {
-            match event {
-                PeerTaskEvent::Connection(event) => match *event {
-                    RTCPeerConnectionEvent::OnIceCandidateEvent(e) => {
-                        if let Some(c) = e.candidate.filter(|c| !c.end_of_candidates)
-                            && let Ok(init) = c.to_json()
-                        {
-                            let _ = other
-                                .call(move |d| {
-                                    let _ = d.pc_mut().add_remote_candidate(init);
-                                })
-                                .await;
-                        }
-                    }
-                    RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => match state {
-                        RTCPeerConnectionState::Connected => {
-                            connected.send_replace(Some(true));
-                        }
-                        RTCPeerConnectionState::Failed => {
-                            connected.send_replace(Some(false));
-                        }
-                        _ => {}
-                    },
-                    RTCPeerConnectionEvent::OnDataChannel(
-                        RTCDataChannelEvent::OnOpen(id) | RTCDataChannelEvent::OnDataChannel(id),
-                    ) => {
-                        open.send_replace(Some(id));
-                        if let Role::BulkSender(message) = &role {
-                            let message = message.clone();
-                            let _ = me.call(move |d| fill(d, id, &message)).await;
-                        }
-                    }
-                    RTCPeerConnectionEvent::OnDataChannel(
-                        RTCDataChannelEvent::OnBufferedAmountLow(id),
-                    ) => {
-                        if let Role::BulkSender(message) = &role {
-                            let message = message.clone();
-                            let _ = me.call(move |d| fill(d, id, &message)).await;
-                        }
-                    }
-                    _ => {}
-                },
-                PeerTaskEvent::Message(message) => match (message.message, &role) {
-                    (RTCMessage::DataChannelMessage(_, m), Role::Sink(c)) => c.add(m.data.len()),
-                    (RTCMessage::DataChannelMessage(id, m), Role::Echo) => {
-                        let _ = me
-                            .call(move |d| {
-                                let now = d.runtime().now();
-                                if let Some(mut dc) = d.pc_mut().data_channel(id) {
-                                    let _ = dc.send(now, m.data);
-                                }
-                            })
-                            .await;
-                    }
-                    (RTCMessage::DataChannelMessage(_, m), Role::Pinger(tx)) => {
-                        if let Some(seq) = bench_common::seq_of(&m.data) {
-                            let _ = tx.send((seq, Instant::now()));
-                        }
-                    }
-                    (RTCMessage::RtpPacket(_, p), Role::Sink(c)) => c.add(p.payload.len()),
-                    (RTCMessage::RtpPacket(_, p), Role::Forwarder(outs)) => {
-                        for out in outs.iter() {
-                            let _ = out.send(p.clone());
-                        }
-                    }
-                    _ => {}
-                },
-                PeerTaskEvent::Ended => break,
-                _ => {}
-            }
-        }
-    });
-}
-
-/// Waits until `peer` is connected (and, with `channel`, has a data channel open).
-async fn wait_up(peer: &Peer, channel: bool, timeout: Duration) -> Result<(), BoxError> {
-    let mut connected = peer.connected.clone();
-    let mut open = peer.open.clone();
-    tokio::time::timeout(timeout, async {
-        let state = connected.wait_for(Option::is_some).await?.unwrap_or(false);
-        if !state {
-            return Err::<(), BoxError>("connection failed".into());
-        }
-        if channel {
-            open.wait_for(Option::is_some).await?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|_| "timed out connecting")?
-}
-
-/// A connected pair: `a` offered, `b` answered.
-struct Pair {
-    a: Peer,
-    b: Peer,
-    /// `a`'s data channel, when it made one.
-    channel: Option<RTCDataChannelId>,
-    /// `a`'s send-only video transceiver, when it made one.
-    video: Option<RTCRtpTransceiverId>,
+    Ok(pc)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -290,75 +361,18 @@ struct PairSpec {
     media_bps: Option<f64>,
 }
 
-async fn connect_pair(
-    spec: PairSpec,
-    role_a: Role,
-    role_b: Role,
-    timeout: Duration,
-) -> Result<Pair, BoxError> {
-    let mut a = new_peer(spec.media_bps)?;
-    let mut b = new_peer(spec.media_bps)?;
-    let ordered = spec.ordered;
-    let channel = if spec.channel {
-        Some(
-            a.handle
-                .call(move |d| {
-                    d.pc_mut()
-                        .create_data_channel(
-                            "bench",
-                            Some(RTCDataChannelInit {
-                                ordered,
-                                ..Default::default()
-                            }),
-                        )
-                        .map(|dc| dc.id())
-                })
-                .await??,
-        )
-    } else {
-        None
-    };
-    let video = if spec.video {
-        Some(
-            a.handle
-                .call(|d| {
-                    d.pc_mut().add_transceiver_from_kind(
-                        RtpCodecKind::Video,
-                        Some(RTCRtpTransceiverInit {
-                            direction: RTCRtpTransceiverDirection::Sendonly,
-                            streams: vec![],
-                            send_encodings: vec![RTCRtpEncodingParameters {
-                                active: true,
-                                ..Default::default()
-                            }],
-                        }),
-                    )
-                })
-                .await??,
-        )
-    } else {
-        None
-    };
-    negotiate(&a, &b).await?;
-    let (ha, hb) = (a.handle.clone(), b.handle.clone());
-    spawn_pump(&mut a, hb, role_a);
-    spawn_pump(&mut b, ha, role_b);
-    wait_up(&a, spec.channel, timeout).await?;
-    wait_up(&b, spec.channel, timeout).await?;
-    Ok(Pair {
-        a,
-        b,
-        channel,
-        video,
-    })
+struct BuiltPair {
+    pc_a: RTCPeerConnection,
+    pc_b: RTCPeerConnection,
+    sock_a: PreboundSocket,
+    sock_b: PreboundSocket,
+    video: Option<(RTCRtpTransceiverId, u32, u8)>,
 }
 
-/// The SSRC and VP8 payload type of a send-only video transceiver, once negotiated.
-fn video_sender(
-    d: &mut PeerDriver,
+fn video_sender_params(
+    pc: &mut RTCPeerConnection,
     transceiver: RTCRtpTransceiverId,
 ) -> Result<(u32, u8), BoxError> {
-    let pc = d.pc_mut();
     let sender = pc
         .rtp_transceiver(transceiver)
         .and_then(|t| t.sender())
@@ -380,116 +394,135 @@ fn video_sender(
     Ok((ssrc, payload_type))
 }
 
-/// Writes `packets` on the video transceiver (SSRC and payload type rewritten to its own).
-fn write_video(
-    d: &mut PeerDriver,
-    transceiver: RTCRtpTransceiverId,
-    ssrc: u32,
-    payload_type: u8,
-    packets: impl IntoIterator<Item = (u16, u32, Bytes)>,
-) {
-    let now = d.runtime().now();
-    let pc = d.pc_mut();
-    let Some(sender) = pc.rtp_transceiver(transceiver).and_then(|t| t.sender()) else {
-        return;
-    };
-    let Some(mut sender) = pc.rtp_sender(sender) else {
-        return;
-    };
-    for (sequence_number, timestamp, payload) in packets {
-        let _ = sender.write_rtp(
-            now,
-            rtci::rtp::Packet {
-                header: rtci::rtp::header::Header {
-                    version: 2,
-                    payload_type,
-                    sequence_number,
-                    timestamp,
-                    ssrc,
-                    marker: true,
-                    ..Default::default()
-                },
-                payload,
-            },
-        );
+/// Builds a negotiated offerer/answerer pair with pre-bound loopback UDP host sockets and
+/// candidates already exchanged in-process (no trickle round-trips).
+fn build_pair(spec: PairSpec) -> Result<BuiltPair, BoxError> {
+    let mut pc_a = new_pc(spec.media_bps)?;
+    let mut pc_b = new_pc(spec.media_bps)?;
+    if spec.channel {
+        pc_a.create_data_channel(
+            "bench",
+            Some(RTCDataChannelInit {
+                ordered: spec.ordered,
+                ..Default::default()
+            }),
+        )?;
     }
-}
-
-/// Paces media on `a`'s video transceiver: `pps` packets of `payload` a second, counted in
-/// `sent`.
-fn spawn_media_sender(pair: &Pair, pps: u32, payload: Bytes, sent: Arc<AtomicU64>) {
-    let handle = pair.a.handle.clone();
-    let transceiver = pair.video.expect("a video transceiver");
-    tokio::spawn(async move {
-        let Ok(Ok((ssrc, pt))) = handle.call(move |d| video_sender(d, transceiver)).await else {
-            return;
-        };
-        let mut pacer = Pacer::new(pps);
-        let mut seq: u16 = 0;
-        let mut interval = tokio::time::interval(bench_common::PACING_TICK);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            interval.tick().await;
-            let n = pacer.due(Instant::now());
-            if n == 0 {
-                continue;
-            }
-            let batch: Vec<(u16, u32, Bytes)> = (0..n)
-                .map(|_| {
-                    seq = seq.wrapping_add(1);
-                    (seq, u32::from(seq).wrapping_mul(3000), payload.clone())
-                })
-                .collect();
-            if handle
-                .call(move |d| write_video(d, transceiver, ssrc, pt, batch))
-                .await
-                .is_err()
-            {
-                return;
-            }
-            sent.fetch_add(n, Ordering::Relaxed);
-        }
-    });
-}
-
-/// Writes what the forwarder queues for one subscriber, in batches, on its connection.
-async fn forward_to(pair: &Pair, mut queue: mpsc::UnboundedReceiver<rtci::rtp::Packet>) {
-    let handle = pair.a.handle.clone();
-    let transceiver = pair.video.expect("a video transceiver");
-    let Ok(Ok((ssrc, pt))) = handle.call(move |d| video_sender(d, transceiver)).await else {
-        return;
+    let tx_id = if spec.video {
+        Some(pc_a.add_transceiver_from_kind(
+            RtpCodecKind::Video,
+            Some(RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Sendonly,
+                streams: vec![],
+                send_encodings: vec![RTCRtpEncodingParameters {
+                    active: true,
+                    ..Default::default()
+                }],
+            }),
+        )?)
+    } else {
+        None
     };
-    tokio::spawn(async move {
-        while let Some(first) = queue.recv().await {
-            let mut batch = vec![first];
-            while let Ok(p) = queue.try_recv() {
-                batch.push(p);
-            }
-            let batch: Vec<(u16, u32, Bytes)> = batch
-                .into_iter()
-                .map(|p| (p.header.sequence_number, p.header.timestamp, p.payload))
-                .collect();
-            if handle
-                .call(move |d| write_video(d, transceiver, ssrc, pt, batch))
-                .await
-                .is_err()
-            {
-                return;
-            }
+
+    let now = Instant::now();
+    let offer = pc_a.create_offer(None)?;
+    pc_a.set_local_description(now, offer.clone())?;
+    let (sock_a, cand_a) = PreboundSocket::bind(LOOPBACK, None, "0", Some(0))?;
+    let eoc = rtci::peer_connection::transport::RTCIceCandidateInit {
+        candidate: String::new(),
+        sdp_mid: Some("0".to_owned()),
+        sdp_mline_index: Some(0),
+        ..Default::default()
+    };
+    pc_a.add_local_candidate(cand_a.clone())?;
+    pc_a.add_local_candidate(eoc.clone())?;
+
+    pc_b.set_remote_description(now, offer)?;
+    let answer = pc_b.create_answer(None)?;
+    pc_b.set_local_description(now, answer.clone())?;
+    let (sock_b, cand_b) = PreboundSocket::bind(LOOPBACK, None, "0", Some(0))?;
+    pc_b.add_local_candidate(cand_b.clone())?;
+    pc_b.add_local_candidate(eoc.clone())?;
+
+    pc_a.set_remote_description(now, answer)?;
+    pc_a.add_remote_candidate(cand_b)?;
+    pc_a.add_remote_candidate(eoc.clone())?;
+    pc_b.add_remote_candidate(cand_a)?;
+    pc_b.add_remote_candidate(eoc)?;
+
+    let video = if let Some(tx) = tx_id {
+        let (ssrc, pt) = video_sender_params(&mut pc_a, tx)?;
+        Some((tx, ssrc, pt))
+    } else {
+        None
+    };
+
+    Ok(BuiltPair {
+        pc_a,
+        pc_b,
+        sock_a,
+        sock_b,
+        video,
+    })
+}
+
+fn start_pair(
+    pool: &ShardPool,
+    built: BuiltPair,
+    shard_a: usize,
+    shard_b: usize,
+    role_a: Role,
+    role_b: Role,
+) -> Result<([ShardPeerId; 2], [Arc<Status>; 2]), BoxError> {
+    let status_a = Arc::new(Status::default());
+    let status_b = Arc::new(Status::default());
+    let cfg = ShardPeerConfig::on(vec![LOOPBACK]).with_gso(true);
+    let id_a = pool.shard(shard_a).add_peer(
+        built.pc_a,
+        cfg.clone(),
+        vec![built.sock_a],
+        false,
+        Box::new(PeerHandler::new(Arc::clone(&status_a), role_a)),
+    )?;
+    let id_b = pool.shard(shard_b).add_peer(
+        built.pc_b,
+        cfg,
+        vec![built.sock_b],
+        false,
+        Box::new(PeerHandler::new(Arc::clone(&status_b), role_b)),
+    )?;
+    Ok(([id_a, id_b], [status_a, status_b]))
+}
+
+fn wait_up(statuses: &[Arc<Status>], channel: bool, timeout: Duration) -> Result<(), Failure> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if statuses.iter().any(|s| s.failed.load(Ordering::Acquire)) {
+            return Err(Failure::Error("connection failed".into()));
         }
-    });
+        let ready = statuses.iter().all(|s| {
+            s.connected.load(Ordering::Acquire) && (!channel || s.open.load(Ordering::Acquire))
+        });
+        if ready {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure::Error("timed out connecting".into()));
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
 }
 
 /// The window: `warmup`, then `seconds` between two snapshots (allocations counted inside it
 /// when asked).
-async fn window(args: &Args, counters: &Counters) -> (Snapshot, Snapshot) {
-    tokio::time::sleep(args.warmup_time()).await;
+fn window(args: &Args, counters: &Counters, sent: &AtomicU64) -> (Snapshot, Snapshot, u64) {
+    std::thread::sleep(args.warmup_time());
     alloc::enable(args.count_allocs);
-    let a = Snapshot::take(counters);
-    tokio::time::sleep(args.window()).await;
-    let b = Snapshot::take(counters);
+    let (a, s0) = (Snapshot::take(counters), sent.load(Ordering::Relaxed));
+    std::thread::sleep(args.window());
+    let (b, s1) = (Snapshot::take(counters), sent.load(Ordering::Relaxed));
     alloc::enable(false);
-    (a, b)
+    (a, b, s1 - s0)
 }
 
 /// Bits a second of `pps` packets of `size` payload bytes, with RTP and SRTP overhead.
@@ -497,177 +530,193 @@ fn media_bps(pps: u32, size: usize) -> f64 {
     f64::from(pps) * (size as f64 + 12.0 + 10.0 + 28.0) * 8.0
 }
 
-async fn throughput(args: &Args) -> Outcome {
+fn throughput(args: &Args, pool: &ShardPool) -> Outcome {
     let counters = Arc::new(Counters::default());
     let message = Bytes::from(bench_common::payload(args.size, 0));
-    let mut pairs = vec![];
-    for _ in 0..args.conns {
-        pairs.push(
-            connect_pair(
-                PairSpec {
-                    channel: true,
-                    ordered: args.ordered,
-                    ..Default::default()
-                },
-                Role::BulkSender(message.clone()),
-                Role::Sink(counters.clone()),
-                args.connect_timeout(),
-            )
-            .await
-            .map_err(Failure::from)?,
-        );
+    let mut statuses = Vec::with_capacity(args.conns * 2);
+    for i in 0..args.conns {
+        let built = build_pair(PairSpec {
+            channel: true,
+            ordered: args.ordered,
+            ..Default::default()
+        })
+        .map_err(Failure::from)?;
+        let (_, s) = start_pair(
+            pool,
+            built,
+            2 * i,
+            2 * i + 1,
+            Role::BulkSender(message.clone()),
+            Role::Sink(Arc::clone(&counters)),
+        )
+        .map_err(Failure::from)?;
+        statuses.extend(s);
     }
-    let (a, b) = window(args, &counters).await;
+    wait_up(&statuses, true, args.connect_timeout())?;
+    let (a, b, _) = window(args, &counters, &AtomicU64::new(0));
     Ok(bench_common::throughput_metrics(&a, &b))
 }
 
-async fn rtt(args: &Args) -> Outcome {
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let pair = connect_pair(
-        PairSpec {
-            channel: true,
-            ordered: true,
-            ..Default::default()
-        },
-        Role::Pinger(tx),
-        Role::Echo,
-        args.connect_timeout(),
-    )
-    .await
+fn rtt(args: &Args, pool: &ShardPool) -> Outcome {
+    let (tx, rx) = mpsc::channel();
+    let ping = Ping {
+        size: args.size,
+        total: (RTT_WARMUP + args.count) as u64,
+        next: 0,
+        sent_at: Instant::now(),
+        samples: Vec::with_capacity(args.count),
+        done: Some(tx),
+    };
+    let built = build_pair(PairSpec {
+        channel: true,
+        ordered: true,
+        ..Default::default()
+    })
     .map_err(Failure::from)?;
-    let id = pair.channel.expect("a channel");
-    let mut samples = Vec::with_capacity(args.count);
-    for seq in 0..(RTT_WARMUP + args.count) as u64 {
-        let message = BytesMut::from(&bench_common::payload(args.size, seq)[..]);
-        let start = Instant::now();
-        pair.a
-            .handle
-            .call(move |d| {
-                let now = d.runtime().now();
-                d.pc_mut()
-                    .data_channel(id)
-                    .ok_or(rtci::shared::error::Error::ErrDataChannelClosed)?
-                    .send(now, message)
-            })
-            .await
-            .map_err(Failure::from)?
-            .map_err(Failure::from)?;
-        let (got, at) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .map_err(|_| Failure::Error(format!("no echo of message {seq}")))?
-            .ok_or("the pump ended")?;
-        if got != seq {
-            return Err(Failure::Error(format!("echo {got} for message {seq}")));
-        }
-        if seq >= RTT_WARMUP as u64 {
-            samples.push(at - start);
-        }
-    }
+    let (_, statuses) =
+        start_pair(pool, built, 0, 1, Role::Pinger(ping), Role::Echo).map_err(Failure::from)?;
+    wait_up(&statuses, true, args.connect_timeout())?;
+    let mut samples = rx
+        .recv_timeout(Duration::from_secs(5) + Duration::from_millis(5 * args.count as u64))
+        .map_err(|_| Failure::Error("the round trips did not complete".into()))?;
     Ok(bench_common::latency_metrics(&mut samples, "us"))
 }
 
-async fn media(args: &Args) -> Outcome {
+fn media(args: &Args, pool: &ShardPool) -> Outcome {
     let counters = Arc::new(Counters::default());
     let sent = Arc::new(AtomicU64::new(0));
+    let go = Arc::new(AtomicBool::new(false));
     let payload = Bytes::from(bench_common::payload(args.size, 0));
     let spec = PairSpec {
         video: true,
         media_bps: Some(media_bps(args.pps, args.size)),
         ..Default::default()
     };
-    let mut pairs = vec![];
-    for _ in 0..args.conns {
-        pairs.push(
-            connect_pair(
-                spec,
-                Role::Plain,
-                Role::Sink(counters.clone()),
-                args.connect_timeout(),
-            )
-            .await
-            .map_err(Failure::from)?,
-        );
+    let mut statuses = Vec::with_capacity(args.conns * 2);
+    for i in 0..args.conns {
+        let built = build_pair(spec).map_err(Failure::from)?;
+        let (transceiver, ssrc, payload_type) = built.video.expect("video transceiver");
+        let sender = MediaSender {
+            transceiver,
+            ssrc,
+            payload_type,
+            pps: args.pps,
+            pacer: None,
+            payload: payload.clone(),
+            seq: 0,
+            sent: Arc::clone(&sent),
+            go: Arc::clone(&go),
+            armed: false,
+        };
+        let (_, s) = start_pair(
+            pool,
+            built,
+            2 * i,
+            2 * i + 1,
+            Role::MediaSender(sender),
+            Role::Sink(Arc::clone(&counters)),
+        )
+        .map_err(Failure::from)?;
+        statuses.extend(s);
     }
-    for pair in &pairs {
-        spawn_media_sender(pair, args.pps, payload.clone(), sent.clone());
-    }
-    tokio::time::sleep(args.warmup_time()).await;
-    alloc::enable(args.count_allocs);
-    let (a, s0) = (Snapshot::take(&counters), sent.load(Ordering::Relaxed));
-    tokio::time::sleep(args.window()).await;
-    let (b, s1) = (Snapshot::take(&counters), sent.load(Ordering::Relaxed));
-    alloc::enable(false);
-    Ok(bench_common::packet_metrics(&a, &b, s1 - s0))
+    wait_up(&statuses, false, args.connect_timeout())?;
+    go.store(true, Ordering::Release);
+    let (a, b, s) = window(args, &counters, &sent);
+    Ok(bench_common::packet_metrics(&a, &b, s))
 }
 
-async fn forward(args: &Args) -> Outcome {
+fn forward(args: &Args, pool: &ShardPool) -> Outcome {
     let counters = Arc::new(Counters::default());
     let sent = Arc::new(AtomicU64::new(0));
+    let go = Arc::new(AtomicBool::new(false));
     let spec = PairSpec {
         video: true,
         media_bps: Some(media_bps(args.pps, args.size)),
         ..Default::default()
     };
-    // The forwarder's side of each subscription offers, its subscriber answers.
-    let mut queues = vec![];
-    let mut subscriptions = vec![];
-    for _ in 0..args.receivers {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let pair = connect_pair(
-            spec,
+    let rest = (pool.len() - 1).max(1);
+    let mut statuses = Vec::with_capacity((args.receivers + 1) * 2);
+    let mut forward_outs = Vec::with_capacity(args.receivers);
+    // All forwarder-side connections sit on shard 0 so forwarding is same-shard and zero-channel.
+    for i in 0..args.receivers {
+        let built = build_pair(spec).map_err(Failure::from)?;
+        let (transceiver, ssrc, payload_type) = built.video.expect("video transceiver");
+        let sub_shard = 1 + (i % rest);
+        let (ids, s) = start_pair(
+            pool,
+            built,
+            0,
+            sub_shard,
             Role::Plain,
-            Role::Sink(counters.clone()),
-            args.connect_timeout(),
+            Role::Sink(Arc::clone(&counters)),
         )
-        .await
         .map_err(Failure::from)?;
-        forward_to(&pair, rx).await;
-        queues.push(tx);
-        subscriptions.push(pair);
+        forward_outs.push(ForwardOut {
+            peer_id: ids[0],
+            transceiver,
+            ssrc,
+            payload_type,
+        });
+        statuses.extend(s);
     }
-    // The publisher offers, the forwarder's inbound connection answers.
-    let publisher = connect_pair(
-        spec,
-        Role::Plain,
-        Role::Forwarder(Arc::new(queues)),
-        args.connect_timeout(),
+    let pub_built = build_pair(spec).map_err(Failure::from)?;
+    let (pub_tx, pub_ssrc, pub_pt) = pub_built.video.expect("video transceiver");
+    let pub_sender = MediaSender {
+        transceiver: pub_tx,
+        ssrc: pub_ssrc,
+        payload_type: pub_pt,
+        pps: args.pps,
+        pacer: None,
+        payload: Bytes::from(bench_common::payload(args.size, 0)),
+        seq: 0,
+        sent: Arc::clone(&sent),
+        go: Arc::clone(&go),
+        armed: false,
+    };
+    let pub_shard = 1 % pool.len();
+    let (_, s) = start_pair(
+        pool,
+        pub_built,
+        pub_shard,
+        0,
+        Role::MediaSender(pub_sender),
+        Role::Forwarder(forward_outs),
     )
-    .await
     .map_err(Failure::from)?;
-    let payload = Bytes::from(bench_common::payload(args.size, 0));
-    spawn_media_sender(&publisher, args.pps, payload, sent.clone());
-    tokio::time::sleep(args.warmup_time()).await;
-    alloc::enable(args.count_allocs);
-    let (a, s0) = (Snapshot::take(&counters), sent.load(Ordering::Relaxed));
-    tokio::time::sleep(args.window()).await;
-    let (b, s1) = (Snapshot::take(&counters), sent.load(Ordering::Relaxed));
-    alloc::enable(false);
-    let mut m = bench_common::packet_metrics(&a, &b, (s1 - s0) * args.receivers as u64);
+    statuses.extend(s);
+
+    wait_up(&statuses, false, args.connect_timeout())?;
+    go.store(true, Ordering::Release);
+    let (a, b, s) = window(args, &counters, &sent);
+    let mut m = bench_common::packet_metrics(&a, &b, s * args.receivers as u64);
     m.insert("receivers".into(), serde_json::json!(args.receivers));
     Ok(m)
 }
 
-async fn setup(args: &Args) -> Outcome {
+fn setup(args: &Args, pool: &ShardPool) -> Outcome {
     let mut samples = Vec::with_capacity(args.count);
     let mut failures = 0u64;
     for _ in 0..args.count {
         let start = Instant::now();
-        match connect_pair(
-            PairSpec {
-                channel: true,
-                ordered: true,
-                ..Default::default()
-            },
-            Role::Plain,
-            Role::Plain,
-            args.connect_timeout(),
-        )
-        .await
-        {
-            Ok(pair) => {
-                samples.push(start.elapsed());
-                let _ = pair.a.handle.shutdown(Duration::ZERO).await;
-                let _ = pair.b.handle.shutdown(Duration::ZERO).await;
+        let built = match build_pair(PairSpec {
+            channel: true,
+            ordered: true,
+            ..Default::default()
+        }) {
+            Ok(b) => b,
+            Err(_) => {
+                failures += 1;
+                continue;
+            }
+        };
+        match start_pair(pool, built, 0, 1, Role::Plain, Role::Plain) {
+            Ok((ids, statuses)) => {
+                match wait_up(&statuses, true, args.connect_timeout()) {
+                    Ok(()) => samples.push(start.elapsed()),
+                    Err(_) => failures += 1,
+                }
+                let _ = pool.shard(0).remove_peer(ids[0]);
+                let _ = pool.shard(1).remove_peer(ids[1]);
             }
             Err(_) => failures += 1,
         }
@@ -677,68 +726,67 @@ async fn setup(args: &Args) -> Outcome {
     Ok(m)
 }
 
-async fn idle(args: &Args) -> Outcome {
+fn idle(args: &Args, pool: &ShardPool) -> Outcome {
     let counters = Counters::default();
     let rss_before = bench_common::proc::rss_kib();
     let pss_before = bench_common::proc::pss_kib();
-    let start = Instant::now();
-    let limit = Arc::new(Semaphore::new(IDLE_CONCURRENCY));
-    let mut tasks = vec![];
-    for _ in 0..args.conns {
-        let limit = limit.clone();
-        let timeout = args.connect_timeout();
-        tasks.push(tokio::spawn(async move {
-            let _permit = limit.acquire_owned().await;
-            connect_pair(
-                PairSpec {
-                    channel: true,
-                    ordered: true,
-                    ..Default::default()
-                },
-                Role::Plain,
-                Role::Plain,
-                timeout,
-            )
-            .await
-            .ok()
-        }));
-    }
-    let mut pairs = vec![];
-    for t in tasks {
-        if let Ok(Some(pair)) = t.await {
-            pairs.push(pair);
+    let begin = Instant::now();
+    let mut connected = 0usize;
+    let mut all_ids: Vec<(usize, ShardPeerId)> = Vec::with_capacity(args.conns * 2);
+    for batch in (0..args.conns).collect::<Vec<_>>().chunks(IDLE_CONCURRENCY) {
+        let mut batch_statuses = Vec::with_capacity(batch.len());
+        for &i in batch {
+            let built = build_pair(PairSpec {
+                channel: true,
+                ordered: true,
+                ..Default::default()
+            })
+            .map_err(Failure::from)?;
+            let sa = 2 * i;
+            let sb = 2 * i + 1;
+            let (ids, statuses) =
+                start_pair(pool, built, sa, sb, Role::Plain, Role::Plain).map_err(Failure::from)?;
+            all_ids.push((sa, ids[0]));
+            all_ids.push((sb, ids[1]));
+            batch_statuses.push(statuses);
         }
+        connected += batch_statuses
+            .iter()
+            .filter(|s| wait_up(&s[..], true, args.connect_timeout()).is_ok())
+            .count();
     }
-    let connect_s = start.elapsed().as_secs_f64();
-    tokio::time::sleep(args.warmup_time()).await;
+    let connect_s = begin.elapsed().as_secs_f64();
+    std::thread::sleep(args.warmup_time());
     let a = Snapshot::take(&counters);
-    tokio::time::sleep(args.window()).await;
+    std::thread::sleep(args.window());
     let b = Snapshot::take(&counters);
     let m = bench_common::idle_metrics(
-        args.conns,
-        pairs.len(),
-        rss_before,
-        pss_before,
-        connect_s,
-        &a,
-        &b,
+        args.conns, connected, rss_before, pss_before, connect_s, &a, &b,
     );
-    drop(pairs);
+    for (s, id) in all_ids {
+        let _ = pool.shard(s).remove_peer(id);
+    }
     Ok(m)
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     alloc::mark_installed();
     let started = Instant::now();
     let args = Args::from_env(STACK, VERSION);
-    let outcome = match args.scenario {
-        Scenario::Throughput => throughput(&args).await,
-        Scenario::Rtt => rtt(&args).await,
-        Scenario::Media => media(&args).await,
-        Scenario::Forward => forward(&args).await,
-        Scenario::Setup => setup(&args).await,
-        Scenario::Idle => idle(&args).await,
+    let shards = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .max(2);
+    let outcome = match ShardPool::new(shards) {
+        Err(e) => Err(Failure::from(e)),
+        Ok(pool) => match args.scenario {
+            Scenario::Throughput => throughput(&args, &pool),
+            Scenario::Rtt => rtt(&args, &pool),
+            Scenario::Media => media(&args, &pool),
+            Scenario::Forward => forward(&args, &pool),
+            Scenario::Setup => setup(&args, &pool),
+            Scenario::Idle => idle(&args, &pool),
+        },
     };
     bench_common::emit(STACK, VERSION, &args, started, outcome);
 }
