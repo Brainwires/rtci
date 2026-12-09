@@ -5578,7 +5578,7 @@ impl Association {
     fn ensure_send_slab(&mut self, needed: usize) {
         const SEND_SLAB_MIN: usize = 1024;
         const SEND_SLAB_MAX: usize = 64 * 1024;
-        if self.send_slab.capacity() < needed {
+        if self.send_slab.capacity() < needed && !self.send_slab.try_reclaim(needed) {
             let target = if self.send_slab_target == 0 {
                 self.send_slab_target = SEND_SLAB_MIN * 2;
                 SEND_SLAB_MIN

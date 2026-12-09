@@ -1141,7 +1141,7 @@ impl<'a> SctpHandler<'a> {
         let (ch, mut conn) = sctp_endpoint
             .connect(
                 now,
-                ClientConfig::new(sctp_transport_config),
+                ClientConfig::from_arc(sctp_transport_config),
                 TransportContext::default().peer_addr,
             )
             .map_err(|e| Error::Other(e.to_string()))?;
@@ -3280,7 +3280,7 @@ mod tests {
             EndpointConfig::default().into(),
             None,
         ));
-        transport.sctp_transport_config = Some(TransportConfig::default());
+        transport.sctp_transport_config = Some(std::sync::Arc::new(TransportConfig::default()));
         let mut ctx = SctpHandlerContext::new(t(0), transport);
 
         // No inbound SCTP has been seen, so nothing but the event has moved the retained

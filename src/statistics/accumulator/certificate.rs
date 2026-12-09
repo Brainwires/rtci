@@ -22,6 +22,9 @@ pub struct CertificateStatsAccumulator {
     /// Raw DER bytes for lazy base64 encoding at `get_stats()` time, avoiding eager base64
     /// allocations during DTLS handshakes on peers that never snapshot certificate stats.
     pub(crate) der: Option<Arc<[u8]>>,
+    /// When `der` has been deduplicated on an idle single-transport peer connection, points back
+    /// to `(is_remote, chain_index)` on transport 0's `DtlsTransport`.
+    pub(crate) der_source: Option<(bool, u16)>,
     /// ID of the issuer certificate stats (for certificate chains).
     pub issuer_certificate_id: String,
 }

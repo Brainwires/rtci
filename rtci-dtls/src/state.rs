@@ -42,7 +42,7 @@ pub struct State {
     pub(crate) extended_master_secret: bool,
 
     pub(crate) named_curve: NamedCurve,
-    pub(crate) local_keypair: Option<NamedCurveKeypair>,
+    pub(crate) local_keypair: Option<Box<NamedCurveKeypair>>,
     pub(crate) cookie: Vec<u8>,
     pub(crate) handshake_send_sequence: isize,
     pub(crate) handshake_recv_sequence: isize,
@@ -116,12 +116,12 @@ pub struct State {
     /// offer until the ServerHello, then the ServerHello's.
     pub(crate) session_id: Vec<u8>,
     /// DTLS 1.2 client: the session its ClientHello offers to resume.
-    pub(crate) dtls12_offer: Option<crate::session::Dtls12Session>,
+    pub(crate) dtls12_offer: Option<Box<crate::session::Dtls12Session>>,
     /// DTLS 1.2 client: what its ClientHello's SessionTicket extension carries (RFC 5077
     /// section 3.2): a ticket, or nothing to ask for one. `None`: no extension.
     pub(crate) session_ticket_offer: Option<Vec<u8>>,
     /// DTLS 1.2: the session this abbreviated handshake resumes (RFC 5246 7.3).
-    pub(crate) resuming: Option<crate::session::Dtls12Session>,
+    pub(crate) resuming: Option<Box<crate::session::Dtls12Session>>,
     /// DTLS 1.2: a NewSessionTicket comes in the server's last flight (RFC 5077 section 3.3:
     /// the ServerHello carried an empty SessionTicket extension).
     pub(crate) new_session_ticket: bool,
@@ -137,7 +137,9 @@ pub struct State {
     pub(crate) presented_ticket: Option<([u8; 12], u64)>,
     /// DTLS 1.2 server: the NewSessionTicket of this handshake, once made.
     pub(crate) pending_ticket: Option<
-        crate::handshake::handshake_message_new_session_ticket::HandshakeMessageNewSessionTicket,
+        Box<
+            crate::handshake::handshake_message_new_session_ticket::HandshakeMessageNewSessionTicket,
+        >,
     >,
     /// DTLS 1.2 client: the id the session of this association is stored under, to forget it
     /// if the association fails (RFC 5246 7.2.2).

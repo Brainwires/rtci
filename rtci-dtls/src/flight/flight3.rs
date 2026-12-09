@@ -717,7 +717,7 @@ pub(crate) fn handle_server_key_exchange(
             };
         state.key_exchange_group = Some(curve);
 
-        state.local_keypair = Some(local_keypair);
+        state.local_keypair = Some(Box::new(local_keypair));
     }
 
     Ok(())

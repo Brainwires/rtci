@@ -30,6 +30,9 @@ pub struct RecvSlab {
     batch_size: usize,
     current_slots: usize,
     refill_at: usize,
+    /// Number of bytes from the start of the current backing allocation that have been
+    /// initialized at least once, so in-place `try_reclaim` skips redundant zeroing.
+    initialized_cap: usize,
 }
 
 impl RecvSlab {
@@ -52,6 +55,7 @@ impl RecvSlab {
             batch_size,
             current_slots,
             refill_at,
+            initialized_cap: total,
         }
     }
 
@@ -101,12 +105,26 @@ impl RecvSlab {
                 // Reclaim the existing slab in place whenever all previously split slices have
                 // been dropped (the common steady-state case), falling back to an exact
                 // `target`-sized allocation rather than `BytesMut::reserve`'s capacity doubling.
-                if !self.buf.try_reclaim(needed) {
+                if self.buf.try_reclaim(needed) {
+                    if self.initialized_cap >= target && self.buf.capacity() >= target {
+                        // SAFETY: `try_reclaim` succeeded in place on the same backing
+                        // allocation whose first `initialized_cap >= target` bytes were
+                        // already initialized to `u8` values on initial allocation/growth,
+                        // and `target <= self.buf.capacity()`.
+                        unsafe {
+                            self.buf.set_len(target);
+                        }
+                    } else {
+                        self.buf.resize(target, 0);
+                        self.initialized_cap = self.initialized_cap.max(target);
+                    }
+                } else {
                     let mut fresh = BytesMut::with_capacity(target);
                     fresh.extend_from_slice(&self.buf);
+                    fresh.resize(target, 0);
                     self.buf = fresh;
+                    self.initialized_cap = target;
                 }
-                self.buf.resize(target, 0);
             }
         }
         self.ready_slots()
@@ -272,6 +290,7 @@ impl BatchIoState {
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct SocketRecvHint {
     pub(crate) last_recv_count: usize,
+    pub(crate) consecutive_single_hits: u8,
     pub(crate) burst_mode: bool,
     pub(crate) ecn_rx: bool,
     pub(crate) gro_rx: bool,
@@ -290,6 +309,7 @@ where
 {
     let mut hint = SocketRecvHint {
         last_recv_count: 0,
+        consecutive_single_hits: 0,
         burst_mode: true,
         ecn_rx: true,
         gro_rx: true,
@@ -448,6 +468,7 @@ where
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::WouldBlock {
                     hint.last_recv_count = 0;
+                    hint.consecutive_single_hits = 0;
                     return Ok((0, true));
                 }
                 return Err(err);
@@ -458,6 +479,15 @@ where
                 on_datagram(slot, from, None);
             }
             if !drain_single_shot {
+                hint.last_recv_count = 1;
+                hint.consecutive_single_hits = 1;
+                return Ok((1, false));
+            }
+            hint.consecutive_single_hits = hint.consecutive_single_hits.saturating_add(1);
+            if hint.consecutive_single_hits < 3 {
+                // Fast turnaround in ping-pong (1 follow-up datagram arrived while flushing):
+                // hand it to the engine immediately so the reply leaves without paying for
+                // 8-slot `recvmmsg` setup. Real bursts (3+ queued datagrams) promote below.
                 hint.last_recv_count = 1;
                 return Ok((1, false));
             }

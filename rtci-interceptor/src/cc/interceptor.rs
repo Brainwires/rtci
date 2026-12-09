@@ -424,7 +424,31 @@ pub struct CongestionControlHandle {
     shared: Arc<SharedHandle>,
 }
 
+/// Weak reference to a [`CongestionControlHandle`] so lazy chains do not keep
+/// discarded handles alive on data-channel-only peer connections.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct WeakCongestionControlHandle {
+    shared: std::sync::Weak<SharedHandle>,
+}
+
+impl WeakCongestionControlHandle {
+    /// Upgrades to a strong handle if the caller still holds one.
+    pub fn upgrade(&self) -> Option<CongestionControlHandle> {
+        self.shared
+            .upgrade()
+            .map(|shared| CongestionControlHandle { shared })
+    }
+}
+
 impl CongestionControlHandle {
+    /// Creates a weak reference to this handle.
+    #[doc(hidden)]
+    pub fn downgrade(&self) -> WeakCongestionControlHandle {
+        WeakCongestionControlHandle {
+            shared: Arc::downgrade(&self.shared),
+        }
+    }
     /// Creates a handle seeded with an estimator's initial target bitrate and stats, to be
     /// wired into [`CongestionControlBuilder::build_with_existing_handle`] when the first RTP
     /// session materializes.
@@ -1498,7 +1522,9 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
                 self.sent.push(now, wire_len);
             }
         }
-        self.poll_probe(now);
+        if self.probing.is_some() {
+            self.poll_probe(now);
+        }
         !self.read_queue.is_empty()
     }
 
@@ -1516,26 +1542,38 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
         attributes: &mut Vec<Attribute>,
     ) -> bool {
         self.observe_path(now, transport);
-        self.tmmbr_requests.on_rtp(
-            rtp_packet.header.ssrc,
-            wire_len.saturating_sub(rtp_packet.payload.len()),
-            transport.peer_addr.is_ipv6(),
-        );
+        if self.tmmbr_requests.has_negotiated() {
+            self.tmmbr_requests.on_rtp(
+                rtp_packet.header.ssrc,
+                wire_len.saturating_sub(rtp_packet.payload.len()),
+                transport.peer_addr.is_ipv6(),
+            );
+        }
         if self.tmmbn_owed {
             let named = std::mem::take(&mut self.tmmbn_from);
             self.tmmbn_owed = false;
             self.send_tmmbn(now, named);
         }
-        self.send_tmmbr(now);
-        self.apply_bounds(now);
-        self.tell_rtcp(now);
-        if let Some(attribute) = self.publish() {
-            attributes.push(attribute);
-            attributes.push(self.estimate_attribute());
-            if let Some(minimum) = self.minimum_attribute() {
-                attributes.push(minimum);
+        if self.tmmbr_requests.has_active_request() {
+            self.send_tmmbr(now);
+        }
+        let bounds_active = self.remb.is_some()
+            || !self.tmmbr.is_empty()
+            || self.circuit_breaker.is_some()
+            || self.shared.dirty.load(Ordering::Acquire);
+        if bounds_active {
+            self.apply_bounds(now);
+        }
+        if bounds_active || self.last_target.is_none() {
+            self.tell_rtcp(now);
+            if let Some(attribute) = self.publish() {
+                attributes.push(attribute);
+                attributes.push(self.estimate_attribute());
+                if let Some(minimum) = self.minimum_attribute() {
+                    attributes.push(minimum);
+                }
+                return true;
             }
-            return true;
         }
         false
     }

@@ -21,11 +21,12 @@ use crate::audio_red::{AudioRedundancy, RedAudioBuilder, RedAudioInterceptor};
 use crate::cc::feedback_cadence::CongestionFeedbackCadence;
 use crate::cc::interceptor::{
     CongestionControlBuilder, CongestionControlHandle, CongestionControlInterceptor,
+    WeakCongestionControlHandle,
 };
 use crate::cc::probe::AfterDropProbe;
 use crate::circuit_breaker::{
     CircuitBreakerBuilder, CircuitBreakerHandle, CircuitBreakerInterceptor,
-    PacketSize as CircuitBreakerPacketSize,
+    PacketSize as CircuitBreakerPacketSize, WeakCircuitBreakerHandle,
 };
 use crate::gcc::estimator::Gcc;
 use crate::gcc::loss_based_v2::LossBasedEstimator;
@@ -130,10 +131,12 @@ pub struct DefaultRedAudioConfig {
     pub on_loss: bool,
 }
 
-/// Configuration for building a [`DefaultMediaChain`] lazily on first media activity.
+/// Shared, immutable options for building a [`DefaultMediaChain`] lazily on first media
+/// activity. Default configurations are cached once behind an [`Arc`] and shared across all
+/// peer connections.
 #[doc(hidden)]
-pub struct DefaultMediaChainConfig {
-    /// Builder for per-session RTCP sessions.
+pub struct DefaultMediaChainOptions {
+    /// Template builder for per-session RTCP sessions (when no custom RNG is attached).
     pub rtcp_session: RtcpSessionBuilder,
     /// Congestion controller initial/min/max bitrates.
     pub cc_start: f64,
@@ -195,12 +198,6 @@ pub struct DefaultMediaChainConfig {
     pub feedback_max_interval: Duration,
     /// Feedback stability stretch flag.
     pub feedback_stretch: bool,
-    /// Pre-created session 0 congestion control handle.
-    pub session0_cc_handle: CongestionControlHandle,
-    /// Callback registering a newly created non-zero session's congestion control handle.
-    pub on_session_cc: Box<dyn Fn(usize, CongestionControlHandle) + Send + Sync>,
-    /// Callback returning the circuit breaker handle for a session.
-    pub breaker_for_session: Box<dyn Fn(usize) -> CircuitBreakerHandle + Send + Sync>,
     /// Whether NTP timestamp extension interceptor is enabled.
     pub has_ntp_timestamp: bool,
     /// NACK responder rate limit.
@@ -219,109 +216,128 @@ pub struct DefaultMediaChainConfig {
     pub nack_initial_rtt: Duration,
     /// Minimum interval for key-frame requests.
     pub key_frame_request_min_interval: Duration,
+}
+
+/// Optional weak external handles attached when the caller requested
+/// `DefaultInterceptorHandles`. Using weak references allows discarded handles to be freed
+/// immediately while still wiring into live caller handles on first media activity.
+#[doc(hidden)]
+pub struct DefaultChainHandles {
+    /// Weak handle to session 0's congestion controller.
+    pub session0_cc_handle: WeakCongestionControlHandle,
+    /// Weak handle to session 0's circuit breaker.
+    pub session0_cb_handle: WeakCircuitBreakerHandle,
+    /// Callback registering a newly created non-zero session's congestion control handle.
+    pub on_session_cc: Box<dyn Fn(usize, CongestionControlHandle) + Send + Sync>,
+    /// Callback returning the circuit breaker handle for a session if `TransportHandles` is live.
+    pub breaker_for_session: Box<dyn Fn(usize) -> Option<CircuitBreakerHandle> + Send + Sync>,
+}
+
+/// Configuration for building a [`DefaultMediaChain`] lazily on first media activity.
+#[doc(hidden)]
+pub struct DefaultMediaChainConfig {
+    /// Shared immutable media-chain options.
+    pub options: Arc<DefaultMediaChainOptions>,
+    /// Override RTCP session builder when a custom RNG is attached.
+    pub rtcp_session_override: Option<Box<RtcpSessionBuilder>>,
+    /// External handle wiring when the caller requested handles.
+    pub handles: Option<Box<DefaultChainHandles>>,
     /// Audio RED settings (installed by `RTCPeerConnectionBuilder`).
     pub red_audio: Option<DefaultRedAudioConfig>,
 }
 
 struct SessionFactory {
     rtcp_factory: Box<dyn FnMut() -> RtcpSessionInterceptor + Send + Sync>,
-    cc_start: f64,
-    cc_min: f64,
-    cc_max: f64,
-    initial_target: f64,
-    gcc_threshold_time_base: ThresholdTimeBase,
-    gcc_one_decrease_per_round_trip: bool,
-    gcc_received_rate_bound: ReceivedRateBound,
-    gcc_loss_based_estimator: LossBasedEstimator,
-    cc_unnegotiated_tmmbr: bool,
-    cc_bandwidth_probing: bool,
-    cc_probe_after_drop: AfterDropProbe,
-    cc_recovery_probing: bool,
-    cc_send_rate_told_to_rtcp: bool,
-    rfc8888_leap_second_window: bool,
-    wall_clock: Option<SystemInstant>,
-    has_twcc_sender: bool,
-    has_circuit_breaker: bool,
-    cb_packet_size: CircuitBreakerPacketSize,
-    cb_automatic_restart: bool,
-    pacer_immediate_release: bool,
-    pacer_queue_overflow: PacerQueueOverflow,
-    pacer_backlog: PacerBacklog,
-    pacer_audio_in_share: bool,
-    has_twcc_receiver: bool,
-    twcc_rereport_received: bool,
-    has_rfc8888: bool,
-    feedback_cadence: CongestionFeedbackCadence,
-    feedback_share: f64,
-    feedback_max_interval: Duration,
-    feedback_stretch: bool,
-    session0_cc_handle: CongestionControlHandle,
-    on_session_cc: Box<dyn Fn(usize, CongestionControlHandle) + Send + Sync>,
-    breaker_for_session: Box<dyn Fn(usize) -> CircuitBreakerHandle + Send + Sync>,
+    options: Arc<DefaultMediaChainOptions>,
+    handles: Option<Box<DefaultChainHandles>>,
 }
 
 impl SessionFactory {
     fn build(&mut self, session: usize) -> MediaSession {
+        let opt = &self.options;
         let mut rtcp_session = (self.rtcp_factory)();
         rtcp_session.enable_raw_wire_output();
-        let estimator = Gcc::new(self.cc_start, self.cc_min, self.cc_max)
-            .with_threshold_time_base(self.gcc_threshold_time_base)
-            .with_one_decrease_per_round_trip(self.gcc_one_decrease_per_round_trip)
-            .with_received_rate_bound(self.gcc_received_rate_bound)
-            .with_loss_based_estimator(self.gcc_loss_based_estimator);
+        let cb_handle = self
+            .handles
+            .as_ref()
+            .and_then(|h| {
+                (h.breaker_for_session)(session).or_else(|| {
+                    if session == 0 {
+                        h.session0_cb_handle.upgrade()
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or_default();
+        let estimator = Gcc::new(opt.cc_start, opt.cc_min, opt.cc_max)
+            .with_threshold_time_base(opt.gcc_threshold_time_base)
+            .with_one_decrease_per_round_trip(opt.gcc_one_decrease_per_round_trip)
+            .with_received_rate_bound(opt.gcc_received_rate_bound)
+            .with_loss_based_estimator(opt.gcc_loss_based_estimator);
         let cc_builder = CongestionControlBuilder::new(estimator)
-            .with_circuit_breaker((self.breaker_for_session)(session))
-            .with_unnegotiated_tmmbr(self.cc_unnegotiated_tmmbr)
-            .with_bandwidth_probing(self.cc_bandwidth_probing)
-            .with_after_drop_probe(self.cc_probe_after_drop)
-            .with_recovery_probing(self.cc_recovery_probing)
-            .with_send_rate_told_to_rtcp(self.cc_send_rate_told_to_rtcp)
-            .with_leap_second_window(self.rfc8888_leap_second_window);
-        let cc_builder = match self.wall_clock {
+            .with_circuit_breaker(cb_handle.clone())
+            .with_unnegotiated_tmmbr(opt.cc_unnegotiated_tmmbr)
+            .with_bandwidth_probing(opt.cc_bandwidth_probing)
+            .with_after_drop_probe(opt.cc_probe_after_drop)
+            .with_recovery_probing(opt.cc_recovery_probing)
+            .with_send_rate_told_to_rtcp(opt.cc_send_rate_told_to_rtcp)
+            .with_leap_second_window(opt.rfc8888_leap_second_window);
+        let cc_builder = match opt.wall_clock {
             Some(anchor) => cc_builder.with_wall_clock(anchor),
             None => cc_builder,
         };
         let cc = if session == 0 {
-            cc_builder.build_with_existing_handle(&self.session0_cc_handle)
+            if let Some(existing) = self
+                .handles
+                .as_ref()
+                .and_then(|h| h.session0_cc_handle.upgrade())
+            {
+                cc_builder.build_with_existing_handle(&existing)
+            } else {
+                cc_builder.build_with_handle().0
+            }
         } else {
             let (controller, handle) = cc_builder.build_with_handle();
-            (self.on_session_cc)(session, handle);
+            if let Some(h) = &self.handles {
+                (h.on_session_cc)(session, handle);
+            }
             controller
         };
-        let twcc_sender = self
+        let twcc_sender = opt
             .has_twcc_sender
             .then(|| TwccSenderBuilder::new().build());
-        let remote_bitrate_limit = RemoteBitrateLimitInterceptor::new(self.initial_target);
-        let circuit_breaker = self.has_circuit_breaker.then(|| {
+        let remote_bitrate_limit = RemoteBitrateLimitInterceptor::new(opt.initial_target);
+        let circuit_breaker = opt.has_circuit_breaker.then(|| {
             CircuitBreakerBuilder::new()
-                .with_packet_size(self.cb_packet_size)
-                .with_automatic_restart(self.cb_automatic_restart)
-                .build_with_handle(&(self.breaker_for_session)(session))
+                .with_packet_size(opt.cb_packet_size)
+                .with_automatic_restart(opt.cb_automatic_restart)
+                .build_with_handle(&cb_handle)
         });
         let pacer = PacerBuilder::new()
-            .with_target_bitrate(self.initial_target)
-            .with_immediate_release(self.pacer_immediate_release)
-            .with_queue_overflow(self.pacer_queue_overflow)
-            .with_backlog(self.pacer_backlog)
-            .with_audio_in_share(self.pacer_audio_in_share)
+            .with_target_bitrate(opt.initial_target)
+            .with_immediate_release(opt.pacer_immediate_release)
+            .with_queue_overflow(opt.pacer_queue_overflow)
+            .with_backlog(opt.pacer_backlog)
+            .with_audio_in_share(opt.pacer_audio_in_share)
             .build();
-        let twcc_receiver = self.has_twcc_receiver.then(|| {
+        let twcc_receiver = opt.has_twcc_receiver.then(|| {
             TwccReceiverBuilder::new()
-                .with_rereport_received(self.twcc_rereport_received)
-                .with_cadence(self.feedback_cadence)
-                .with_feedback_share(self.feedback_share)
-                .with_max_adaptive_interval(self.feedback_max_interval)
-                .with_stability_stretch(self.feedback_stretch)
+                .with_rereport_received(opt.twcc_rereport_received)
+                .with_cadence(opt.feedback_cadence)
+                .with_feedback_share(opt.feedback_share)
+                .with_max_adaptive_interval(opt.feedback_max_interval)
+                .with_stability_stretch(opt.feedback_stretch)
                 .build()
         });
-        let rfc8888 = self.has_rfc8888.then(|| {
+        let rfc8888 = opt.has_rfc8888.then(|| {
             let builder = Rfc8888Builder::new()
-                .with_cadence(self.feedback_cadence)
-                .with_feedback_share(self.feedback_share)
-                .with_max_adaptive_interval(self.feedback_max_interval)
-                .with_leap_second_window(self.rfc8888_leap_second_window)
-                .with_stability_stretch(self.feedback_stretch);
-            match self.wall_clock {
+                .with_cadence(opt.feedback_cadence)
+                .with_feedback_share(opt.feedback_share)
+                .with_max_adaptive_interval(opt.feedback_max_interval)
+                .with_leap_second_window(opt.rfc8888_leap_second_window)
+                .with_stability_stretch(opt.feedback_stretch);
+            match opt.wall_clock {
                 Some(anchor) => builder.with_wall_clock(anchor),
                 None => builder,
             }
@@ -641,14 +657,18 @@ pub(crate) struct DefaultMediaChain {
 
 impl DefaultMediaChain {
     fn from_config(config: DefaultMediaChainConfig) -> Self {
-        let rtcp_factory = config
-            .rtcp_session
+        let opt = &config.options;
+        let rtcp_builder = match config.rtcp_session_override {
+            Some(custom) => *custom,
+            None => opt.rtcp_session.clone_template(),
+        };
+        let rtcp_factory = rtcp_builder
             .with_joins_on_start(true)
             .with_first_report_at_join(true)
             .into_factory();
-        let ntp_timestamp = config.has_ntp_timestamp.then(|| {
+        let ntp_timestamp = opt.has_ntp_timestamp.then(|| {
             let builder = NtpTimestampBuilder::new();
-            match config.wall_clock {
+            match opt.wall_clock {
                 Some(anchor) => builder.with_wall_clock(anchor),
                 None => builder,
             }
@@ -656,10 +676,10 @@ impl DefaultMediaChain {
         });
         let abs_send_time = AbsSendTimeInterceptor::new();
         let nack_responder = NackResponderBuilder::new()
-            .with_rate_limit(config.nack_rate_limit)
-            .with_max_repair_age(config.nack_max_repair_age)
-            .with_repair_backlog_bound(config.nack_repair_backlog_bound)
-            .with_probe_padding(config.nack_probe_padding)
+            .with_rate_limit(opt.nack_rate_limit)
+            .with_max_repair_age(opt.nack_max_repair_age)
+            .with_repair_backlog_bound(opt.nack_repair_backlog_bound)
+            .with_probe_padding(opt.nack_probe_padding)
             .build();
         let remb_generator = RembGeneratorBuilder::new().build();
         let xr_report = XrReportBuilder::new().build();
@@ -671,48 +691,17 @@ impl DefaultMediaChain {
                 .build()
         });
         let nack_generator = NackGeneratorBuilder::new()
-            .with_max_nacks_per_packet(config.nack_max_nacks_per_packet)
-            .with_interval(config.nack_interval)
-            .with_round_trip_time(config.nack_initial_rtt)
+            .with_max_nacks_per_packet(opt.nack_max_nacks_per_packet)
+            .with_interval(opt.nack_interval)
+            .with_round_trip_time(opt.nack_initial_rtt)
             .build();
-        let key_frame_requests = KeyFrameRequestInterceptor::new()
-            .with_min_interval(config.key_frame_request_min_interval);
+        let key_frame_requests =
+            KeyFrameRequestInterceptor::new().with_min_interval(opt.key_frame_request_min_interval);
         let tstn_responder = TstnResponderBuilder::new().build();
         let session_factory = SessionFactory {
             rtcp_factory,
-            cc_start: config.cc_start,
-            cc_min: config.cc_min,
-            cc_max: config.cc_max,
-            initial_target: config.initial_target,
-            gcc_threshold_time_base: config.gcc_threshold_time_base,
-            gcc_one_decrease_per_round_trip: config.gcc_one_decrease_per_round_trip,
-            gcc_received_rate_bound: config.gcc_received_rate_bound,
-            gcc_loss_based_estimator: config.gcc_loss_based_estimator,
-            cc_unnegotiated_tmmbr: config.cc_unnegotiated_tmmbr,
-            cc_bandwidth_probing: config.cc_bandwidth_probing,
-            cc_probe_after_drop: config.cc_probe_after_drop,
-            cc_recovery_probing: config.cc_recovery_probing,
-            cc_send_rate_told_to_rtcp: config.cc_send_rate_told_to_rtcp,
-            rfc8888_leap_second_window: config.rfc8888_leap_second_window,
-            wall_clock: config.wall_clock,
-            has_twcc_sender: config.has_twcc_sender,
-            has_circuit_breaker: config.has_circuit_breaker,
-            cb_packet_size: config.cb_packet_size,
-            cb_automatic_restart: config.cb_automatic_restart,
-            pacer_immediate_release: config.pacer_immediate_release,
-            pacer_queue_overflow: config.pacer_queue_overflow,
-            pacer_backlog: config.pacer_backlog,
-            pacer_audio_in_share: config.pacer_audio_in_share,
-            has_twcc_receiver: config.has_twcc_receiver,
-            twcc_rereport_received: config.twcc_rereport_received,
-            has_rfc8888: config.has_rfc8888,
-            feedback_cadence: config.feedback_cadence,
-            feedback_share: config.feedback_share,
-            feedback_max_interval: config.feedback_max_interval,
-            feedback_stretch: config.feedback_stretch,
-            session0_cc_handle: config.session0_cc_handle,
-            on_session_cc: config.on_session_cc,
-            breaker_for_session: config.breaker_for_session,
+            options: config.options,
+            handles: config.handles,
         };
         Self {
             session0: None,

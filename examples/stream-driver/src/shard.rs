@@ -410,6 +410,7 @@ struct PeerSlot {
     sockets: Vec<ShardSocket>,
     handler: Option<Box<dyn ShardHandler>>,
     dirty: bool,
+    timer_dirty: bool,
     next_timeout: Option<Instant>,
     timeout_gen: u64,
     next_tick: Option<Instant>,
@@ -433,12 +434,14 @@ struct TimerEntry {
 
 struct ShardInner {
     poll: Poll,
+    events: Events,
     rx: Receiver<ShardCmd>,
     peers: Vec<Option<PeerSlot>>,
     free_peers: Vec<usize>,
     tokens: Vec<Option<(ShardPeerId, usize)>>,
     free_tokens: Vec<usize>,
     dirty: Vec<ShardPeerId>,
+    timer_dirty: Vec<ShardPeerId>,
     timers: BinaryHeap<Reverse<TimerEntry>>,
     slab: RecvSlab,
     io_state: BatchIoState,
@@ -528,12 +531,14 @@ impl ShardInner {
     fn new(poll: Poll, rx: Receiver<ShardCmd>, enable_gro: bool) -> Self {
         Self {
             poll,
+            events: Events::with_capacity(1024),
             rx,
             peers: Vec::new(),
             free_peers: Vec::new(),
             tokens: Vec::new(),
             free_tokens: Vec::new(),
             dirty: Vec::new(),
+            timer_dirty: Vec::new(),
             timers: BinaryHeap::new(),
             slab: if enable_gro {
                 RecvSlab::for_gro()
@@ -547,7 +552,7 @@ impl ShardInner {
     }
 
     fn run(&mut self) {
-        let mut events = Events::with_capacity(1024);
+        let mut events = std::mem::replace(&mut self.events, Events::with_capacity(0));
         let mut now = Instant::now();
         while !self.stop {
             let timeout = self.next_poll_timeout(now);
@@ -587,6 +592,7 @@ impl ShardInner {
             self.fire_due_timers(now);
             self.flush_dirty(now);
         }
+        self.events = events;
     }
 
     fn next_poll_timeout(&mut self, now: Instant) -> Option<Duration> {
@@ -668,6 +674,7 @@ impl ShardInner {
             sockets: Vec::new(),
             handler: Some(handler),
             dirty: false,
+            timer_dirty: false,
             next_timeout: None,
             timeout_gen: 0,
             next_tick: None,
@@ -780,6 +787,7 @@ impl ShardInner {
             writable_interest: false,
             recv_hint: SocketRecvHint {
                 last_recv_count: 0,
+                consecutive_single_hits: 0,
                 burst_mode: false,
                 ecn_rx,
                 gro_rx,
@@ -895,7 +903,10 @@ impl ShardInner {
                 Ok((0, _)) => break,
                 Ok((_, drained)) => {
                     self.mark_dirty(peer_id);
-                    self.flush_dirty(now);
+                    // Flush events, messages, and outbound UDP writes immediately so replies and
+                    // forwarded media hit the socket BEFORE `pc.poll_timeout()` / timer updates;
+                    // timer refreshes run once at the end of the reactor turn in `flush_dirty`.
+                    self.flush_dirty_io_only(now);
                     if drained {
                         break;
                     }
@@ -1027,17 +1038,41 @@ impl ShardInner {
         }
     }
 
-    fn flush_dirty(&mut self, now: Instant) {
+    fn mark_timer_dirty(&mut self, id: ShardPeerId) {
+        if let Some(slot) = self.peers.get_mut(id.0).and_then(|s| s.as_mut())
+            && !slot.timer_dirty
+        {
+            slot.timer_dirty = true;
+            self.timer_dirty.push(id);
+        }
+    }
+
+    fn flush_dirty_io_only(&mut self, now: Instant) {
         while let Some(id) = self.dirty.pop() {
             let Some(slot) = self.peers.get_mut(id.0).and_then(|s| s.as_mut()) else {
                 continue;
             };
             slot.dirty = false;
-            self.flush_peer(id, now);
+            self.flush_peer_io(id, now);
+            self.mark_timer_dirty(id);
         }
     }
 
-    fn flush_peer(&mut self, id: ShardPeerId, now: Instant) {
+    fn flush_dirty(&mut self, now: Instant) {
+        self.flush_dirty_io_only(now);
+        while let Some(id) = self.timer_dirty.pop() {
+            let Some(slot) = self.peers.get_mut(id.0).and_then(|s| s.as_mut()) else {
+                continue;
+            };
+            slot.timer_dirty = false;
+            self.refresh_peer_timeout(id, now);
+            if !self.dirty.is_empty() {
+                self.flush_dirty_io_only(now);
+            }
+        }
+    }
+
+    fn flush_peer_io(&mut self, id: ShardPeerId, now: Instant) {
         // 1. Drain connection events (handling internal gathering/socket lifecycle first).
         loop {
             let event = {
@@ -1101,7 +1136,9 @@ impl ShardInner {
 
         // 3. Drain outbound UDP datagrams and transmit in batches (`sendmmsg` / optional GSO).
         self.flush_peer_writes(id, now);
+    }
 
+    fn refresh_peer_timeout(&mut self, id: ShardPeerId, now: Instant) {
         // 4. Drive an immediate zero-delay engine timeout (such as a newly armed DTLS first
         //    flight once ICE selects a pair) inline to avoid an extra epoll round-trip, and
         //    update the timer heap from a single `pc.poll_timeout()` call in the common case.

@@ -628,31 +628,49 @@ fn parse_chunks(raw: &Bytes, mut offset: usize) -> Result<PacketChunks> {
             }
             break;
         }
-        let chunk_buf = raw.slice(offset..offset + chunk_length);
         let c = match ChunkType(raw[offset]) {
-            CT_PAYLOAD_DATA | CT_I_DATA => {
-                PacketChunk::PayloadData(ChunkPayloadData::unmarshal(&chunk_buf)?)
+            CT_SACK => PacketChunk::SelectiveAck(ChunkSelectiveAck::unmarshal_slice(
+                &raw[offset..offset + chunk_length],
+            )?),
+            typ => {
+                let chunk_buf = raw.slice(offset..offset + chunk_length);
+                match typ {
+                    CT_PAYLOAD_DATA | CT_I_DATA => {
+                        PacketChunk::PayloadData(ChunkPayloadData::unmarshal(&chunk_buf)?)
+                    }
+                    CT_INIT | CT_INIT_ACK => {
+                        PacketChunk::Init(Box::new(ChunkInit::unmarshal(&chunk_buf)?))
+                    }
+                    CT_ABORT => PacketChunk::Abort(ChunkAbort::unmarshal(&chunk_buf)?),
+                    CT_COOKIE_ECHO => {
+                        PacketChunk::CookieEcho(ChunkCookieEcho::unmarshal(&chunk_buf)?)
+                    }
+                    CT_COOKIE_ACK => PacketChunk::CookieAck(ChunkCookieAck::unmarshal(&chunk_buf)?),
+                    CT_HEARTBEAT => PacketChunk::Heartbeat(ChunkHeartbeat::unmarshal(&chunk_buf)?),
+                    CT_HEARTBEAT_ACK => {
+                        PacketChunk::HeartbeatAck(ChunkHeartbeatAck::unmarshal(&chunk_buf)?)
+                    }
+                    CT_RECONFIG => {
+                        PacketChunk::Reconfig(Box::new(ChunkReconfig::unmarshal(&chunk_buf)?))
+                    }
+                    CT_PAD => PacketChunk::Padding(ChunkPadding::unmarshal(&chunk_buf)?),
+                    CT_FORWARD_TSN => {
+                        PacketChunk::ForwardTsn(ChunkForwardTsn::unmarshal(&chunk_buf)?)
+                    }
+                    CT_I_FORWARD_TSN => {
+                        PacketChunk::IForwardTsn(ChunkIForwardTsn::unmarshal(&chunk_buf)?)
+                    }
+                    CT_ERROR => PacketChunk::Error(ChunkError::unmarshal(&chunk_buf)?),
+                    CT_SHUTDOWN => PacketChunk::Shutdown(ChunkShutdown::unmarshal(&chunk_buf)?),
+                    CT_SHUTDOWN_ACK => {
+                        PacketChunk::ShutdownAck(ChunkShutdownAck::unmarshal(&chunk_buf)?)
+                    }
+                    CT_SHUTDOWN_COMPLETE => {
+                        PacketChunk::ShutdownComplete(ChunkShutdownComplete::unmarshal(&chunk_buf)?)
+                    }
+                    _ => PacketChunk::Unknown(ChunkUnknown::unmarshal(&chunk_buf)?),
+                }
             }
-            CT_SACK => PacketChunk::SelectiveAck(ChunkSelectiveAck::unmarshal(&chunk_buf)?),
-            CT_INIT | CT_INIT_ACK => PacketChunk::Init(Box::new(ChunkInit::unmarshal(&chunk_buf)?)),
-            CT_ABORT => PacketChunk::Abort(ChunkAbort::unmarshal(&chunk_buf)?),
-            CT_COOKIE_ECHO => PacketChunk::CookieEcho(ChunkCookieEcho::unmarshal(&chunk_buf)?),
-            CT_COOKIE_ACK => PacketChunk::CookieAck(ChunkCookieAck::unmarshal(&chunk_buf)?),
-            CT_HEARTBEAT => PacketChunk::Heartbeat(ChunkHeartbeat::unmarshal(&chunk_buf)?),
-            CT_HEARTBEAT_ACK => {
-                PacketChunk::HeartbeatAck(ChunkHeartbeatAck::unmarshal(&chunk_buf)?)
-            }
-            CT_RECONFIG => PacketChunk::Reconfig(Box::new(ChunkReconfig::unmarshal(&chunk_buf)?)),
-            CT_PAD => PacketChunk::Padding(ChunkPadding::unmarshal(&chunk_buf)?),
-            CT_FORWARD_TSN => PacketChunk::ForwardTsn(ChunkForwardTsn::unmarshal(&chunk_buf)?),
-            CT_I_FORWARD_TSN => PacketChunk::IForwardTsn(ChunkIForwardTsn::unmarshal(&chunk_buf)?),
-            CT_ERROR => PacketChunk::Error(ChunkError::unmarshal(&chunk_buf)?),
-            CT_SHUTDOWN => PacketChunk::Shutdown(ChunkShutdown::unmarshal(&chunk_buf)?),
-            CT_SHUTDOWN_ACK => PacketChunk::ShutdownAck(ChunkShutdownAck::unmarshal(&chunk_buf)?),
-            CT_SHUTDOWN_COMPLETE => {
-                PacketChunk::ShutdownComplete(ChunkShutdownComplete::unmarshal(&chunk_buf)?)
-            }
-            _ => PacketChunk::Unknown(ChunkUnknown::unmarshal(&chunk_buf)?),
         };
         // By the length on the wire, not the one the parsed chunk would be written with.
         offset += chunk_length + get_padding_size(chunk_length);

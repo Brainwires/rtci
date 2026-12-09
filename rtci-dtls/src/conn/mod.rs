@@ -528,7 +528,7 @@ impl DTLSConn {
     /// Like [`Self::shrink_idle`], and on single-association endpoints drops the retained
     /// `Arc<HandshakeConfig>` once DTLS 1.3 is established without ticket issuance, session
     /// store or post-handshake authentication (~1.2 KiB/peer freed).
-    pub(crate) fn shrink_idle_drop_config(&mut self) {
+    pub(crate) fn shrink_idle_drop_config(&mut self, clear_peer_certificates: bool) {
         self.shrink_idle();
         if let Some(v13) = self.v13.as_deref_mut()
             && v13.established
@@ -539,6 +539,9 @@ impl DTLSConn {
         {
             v13.cfg = None;
             self.inner.handshake_config = None;
+            if clear_peer_certificates && !self.inner.state.peer_certificates.is_empty() {
+                self.inner.state.peer_certificates = Vec::new();
+            }
         }
     }
 

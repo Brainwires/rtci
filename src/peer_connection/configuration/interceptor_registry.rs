@@ -240,7 +240,8 @@ pub fn register_default_interceptors(
     registry: Registry,
     media_engine: &mut MediaEngine,
 ) -> Result<Registry> {
-    register_default_interceptors_with_handles(registry, media_engine)
+    let options = DefaultInterceptorOptions::for_profile(media_engine.behaviour_profile());
+    register_default_interceptors_inner(registry, media_engine, &options, false)
         .map(|(registry, _handles)| registry)
 }
 
@@ -268,6 +269,19 @@ pub struct TransportHandles {
     shared: std::sync::Arc<std::sync::Mutex<TransportHandleTable>>,
 }
 
+#[derive(Clone)]
+struct WeakTransportHandles {
+    shared: std::sync::Weak<std::sync::Mutex<TransportHandleTable>>,
+}
+
+impl WeakTransportHandles {
+    fn upgrade(&self) -> Option<TransportHandles> {
+        self.shared
+            .upgrade()
+            .map(|shared| TransportHandles { shared })
+    }
+}
+
 #[derive(Default)]
 struct TransportHandleTable {
     session0_cc: Option<CongestionControlHandle>,
@@ -277,6 +291,12 @@ struct TransportHandleTable {
 }
 
 impl TransportHandles {
+    fn downgrade(&self) -> WeakTransportHandles {
+        WeakTransportHandles {
+            shared: std::sync::Arc::downgrade(&self.shared),
+        }
+    }
+
     fn table(&self) -> std::sync::MutexGuard<'_, TransportHandleTable> {
         self.shared
             .lock()
@@ -1108,6 +1128,116 @@ fn try_apply_default_media_engine_cache(
     true
 }
 
+fn matches_rfc_base_default_chain_options(options: &DefaultInterceptorOptions) -> bool {
+    let d = DefaultInterceptorOptions::rfc_base();
+    options.rtcp_random.is_none()
+        && options.wall_clock.is_none()
+        && options.congestion_feedback == d.congestion_feedback
+        && options.unnegotiated_tmmbr == d.unnegotiated_tmmbr
+        && options.pacer_immediate_release == d.pacer_immediate_release
+        && options.pacer_queue_overflow == d.pacer_queue_overflow
+        && options.pacer_backlog == d.pacer_backlog
+        && options.pacer_audio_in_share == d.pacer_audio_in_share
+        && options.bandwidth_probing == d.bandwidth_probing
+        && options.probe_padding == d.probe_padding
+        && options.probe_after_drop == d.probe_after_drop
+        && options.recovery_probing == d.recovery_probing
+        && options.rapid_synchronisation == d.rapid_synchronisation
+        && options.rtcp_t_rr_interval == d.rtcp_t_rr_interval
+        && options.rtcp_immediate_congestion_feedback == d.rtcp_immediate_congestion_feedback
+        && options.rtcp_max_feedback_delay == d.rtcp_max_feedback_delay
+        && options.rtcp_report_from_every_ssrc == d.rtcp_report_from_every_ssrc
+        && options.rtcp_report_aggregation_limit == d.rtcp_report_aggregation_limit
+        && options.twcc_rereport_received == d.twcc_rereport_received
+        && options.gcc_threshold_time_base == d.gcc_threshold_time_base
+        && options.gcc_one_decrease_per_round_trip == d.gcc_one_decrease_per_round_trip
+        && options.gcc_received_rate_bound == d.gcc_received_rate_bound
+        && options.gcc_loss_based_estimator == d.gcc_loss_based_estimator
+        && options.congestion_start_bitrate.to_bits() == d.congestion_start_bitrate.to_bits()
+        && options.congestion_min_bitrate.to_bits() == d.congestion_min_bitrate.to_bits()
+        && options.congestion_max_bitrate.to_bits() == d.congestion_max_bitrate.to_bits()
+        && options.circuit_breaker_packet_size == d.circuit_breaker_packet_size
+        && options.circuit_breaker == d.circuit_breaker
+        && options.circuit_breaker_automatic_restart == d.circuit_breaker_automatic_restart
+        && options.rtcp_congestion_feedback_in_budget == d.rtcp_congestion_feedback_in_budget
+        && options.rtcp_minimum_session_bandwidth == d.rtcp_minimum_session_bandwidth
+        && options.rtcp_share_follows_send_rate == d.rtcp_share_follows_send_rate
+        && options.congestion_feedback_cadence == d.congestion_feedback_cadence
+        && options.congestion_feedback_share.to_bits() == d.congestion_feedback_share.to_bits()
+        && options.congestion_feedback_stretch_when_stable
+            == d.congestion_feedback_stretch_when_stable
+        && options.congestion_feedback_max_interval == d.congestion_feedback_max_interval
+        && options.rfc8888_leap_second_window == d.rfc8888_leap_second_window
+        && options.nack_max_nacks_per_packet == d.nack_max_nacks_per_packet
+        && options.nack_interval == d.nack_interval
+        && options.nack_initial_rtt == d.nack_initial_rtt
+        && options.nack_retransmission_rate_limit == d.nack_retransmission_rate_limit
+        && options.nack_max_repair_age == d.nack_max_repair_age
+        && options.nack_repair_backlog_bound == d.nack_repair_backlog_bound
+        && options.key_frame_request_min_interval == d.key_frame_request_min_interval
+}
+
+fn build_default_media_chain_options(
+    options: &DefaultInterceptorOptions,
+    start: f64,
+    min: f64,
+    max: f64,
+    initial_target: f64,
+) -> std::sync::Arc<interceptor::DefaultMediaChainOptions> {
+    let make = |opts: &DefaultInterceptorOptions| {
+        let (nack_max_repair_age, nack_repair_backlog_bound) = nack_repair_bounds(opts);
+        std::sync::Arc::new(interceptor::DefaultMediaChainOptions {
+            rtcp_session: opts.rtcp_session(),
+            cc_start: start,
+            cc_min: min,
+            cc_max: max,
+            initial_target,
+            gcc_threshold_time_base: opts.gcc_threshold_time_base,
+            gcc_one_decrease_per_round_trip: opts.gcc_one_decrease_per_round_trip,
+            gcc_received_rate_bound: opts.gcc_received_rate_bound,
+            gcc_loss_based_estimator: opts.gcc_loss_based_estimator,
+            cc_unnegotiated_tmmbr: opts.unnegotiated_tmmbr,
+            cc_bandwidth_probing: opts.bandwidth_probing,
+            cc_probe_after_drop: opts.probe_after_drop,
+            cc_recovery_probing: opts.recovery_probing,
+            cc_send_rate_told_to_rtcp: opts.rtcp_share_follows_send_rate,
+            rfc8888_leap_second_window: opts.rfc8888_leap_second_window,
+            wall_clock: opts.wall_clock,
+            has_twcc_sender: opts.congestion_feedback.offers_twcc(),
+            has_circuit_breaker: opts.circuit_breaker,
+            cb_packet_size: opts.circuit_breaker_packet_size,
+            cb_automatic_restart: opts.circuit_breaker_automatic_restart,
+            pacer_immediate_release: opts.pacer_immediate_release,
+            pacer_queue_overflow: opts.pacer_queue_overflow,
+            pacer_backlog: opts.pacer_backlog,
+            pacer_audio_in_share: opts.pacer_audio_in_share,
+            has_twcc_receiver: opts.congestion_feedback.offers_twcc(),
+            twcc_rereport_received: opts.twcc_rereport_received,
+            has_rfc8888: opts.congestion_feedback.offers_rfc8888(),
+            feedback_cadence: opts.congestion_feedback_cadence,
+            feedback_share: opts.congestion_feedback_share,
+            feedback_max_interval: opts.congestion_feedback_max_interval,
+            feedback_stretch: opts.congestion_feedback_stretch_when_stable,
+            has_ntp_timestamp: opts.rapid_synchronisation,
+            nack_rate_limit: opts.nack_retransmission_rate_limit,
+            nack_max_repair_age,
+            nack_repair_backlog_bound,
+            nack_probe_padding: opts.probe_padding,
+            nack_max_nacks_per_packet: opts.nack_max_nacks_per_packet,
+            nack_interval: opts.nack_interval,
+            nack_initial_rtt: opts.nack_initial_rtt,
+            key_frame_request_min_interval: opts.key_frame_request_min_interval.unwrap_or_default(),
+        })
+    };
+    if matches_rfc_base_default_chain_options(options) {
+        static CACHED: std::sync::OnceLock<std::sync::Arc<interceptor::DefaultMediaChainOptions>> =
+            std::sync::OnceLock::new();
+        CACHED.get_or_init(|| make(options)).clone()
+    } else {
+        make(options)
+    }
+}
+
 /// [`register_default_interceptors_with_handles`] with settings other than the defaults.
 ///
 /// # Errors
@@ -1118,6 +1248,17 @@ pub fn register_default_interceptors_with_options(
     media_engine: &mut MediaEngine,
     options: &DefaultInterceptorOptions,
 ) -> Result<(Registry, DefaultInterceptorHandles)> {
+    let (registry, handles) =
+        register_default_interceptors_inner(registry, media_engine, options, true)?;
+    Ok((registry, handles.expect("handles requested")))
+}
+
+fn register_default_interceptors_inner(
+    registry: Registry,
+    media_engine: &mut MediaEngine,
+    options: &DefaultInterceptorOptions,
+    return_handles: bool,
+) -> Result<(Registry, Option<DefaultInterceptorHandles>)> {
     let use_default_chain =
         registry.is_empty() && !options.video_red_ulpfec && !options.video_flexfec;
 
@@ -1327,71 +1468,44 @@ pub fn register_default_interceptors_with_options(
     };
 
     let registry = if use_default_chain {
-        let (nack_max_repair_age, nack_repair_backlog_bound) = nack_repair_bounds(options);
-        let transports_cc = transports.clone();
-        let transports_cb = transports.clone();
+        let chain_options =
+            build_default_media_chain_options(options, start, min, max, initial_target);
+        let rtcp_session_override = options
+            .rtcp_random
+            .is_some()
+            .then(|| Box::new(options.rtcp_session()));
+        let chain_handles = return_handles.then(|| {
+            let transports_cc = transports.downgrade();
+            let transports_cb = transports.downgrade();
+            Box::new(interceptor::DefaultChainHandles {
+                session0_cc_handle: handle.downgrade(),
+                session0_cb_handle: circuit_breaker.downgrade(),
+                on_session_cc: Box::new(move |session, cc_handle| {
+                    if let Some(t) = transports_cc.upgrade() {
+                        t.insert_congestion_control(session, cc_handle);
+                    }
+                }),
+                breaker_for_session: Box::new(move |session| {
+                    transports_cb.upgrade().map(|t| t.breaker_for(session))
+                }),
+            })
+        });
         registry.with_default_media_chain_config(interceptor::DefaultMediaChainConfig {
-            rtcp_session: options.rtcp_session(),
-            cc_start: start,
-            cc_min: min,
-            cc_max: max,
-            initial_target,
-            gcc_threshold_time_base: options.gcc_threshold_time_base,
-            gcc_one_decrease_per_round_trip: options.gcc_one_decrease_per_round_trip,
-            gcc_received_rate_bound: options.gcc_received_rate_bound,
-            gcc_loss_based_estimator: options.gcc_loss_based_estimator,
-            cc_unnegotiated_tmmbr: options.unnegotiated_tmmbr,
-            cc_bandwidth_probing: options.bandwidth_probing,
-            cc_probe_after_drop: options.probe_after_drop,
-            cc_recovery_probing: options.recovery_probing,
-            cc_send_rate_told_to_rtcp: options.rtcp_share_follows_send_rate,
-            rfc8888_leap_second_window: options.rfc8888_leap_second_window,
-            wall_clock: options.wall_clock,
-            has_twcc_sender: options.congestion_feedback.offers_twcc(),
-            has_circuit_breaker: options.circuit_breaker,
-            cb_packet_size: options.circuit_breaker_packet_size,
-            cb_automatic_restart: options.circuit_breaker_automatic_restart,
-            pacer_immediate_release: options.pacer_immediate_release,
-            pacer_queue_overflow: options.pacer_queue_overflow,
-            pacer_backlog: options.pacer_backlog,
-            pacer_audio_in_share: options.pacer_audio_in_share,
-            has_twcc_receiver: options.congestion_feedback.offers_twcc(),
-            twcc_rereport_received: options.twcc_rereport_received,
-            has_rfc8888: options.congestion_feedback.offers_rfc8888(),
-            feedback_cadence: options.congestion_feedback_cadence,
-            feedback_share: options.congestion_feedback_share,
-            feedback_max_interval: options.congestion_feedback_max_interval,
-            feedback_stretch: options.congestion_feedback_stretch_when_stable,
-            session0_cc_handle: handle.clone(),
-            on_session_cc: Box::new(move |session, cc_handle| {
-                transports_cc.insert_congestion_control(session, cc_handle);
-            }),
-            breaker_for_session: Box::new(move |session| transports_cb.breaker_for(session)),
-            has_ntp_timestamp: options.rapid_synchronisation,
-            nack_rate_limit: options.nack_retransmission_rate_limit,
-            nack_max_repair_age,
-            nack_repair_backlog_bound,
-            nack_probe_padding: options.probe_padding,
-            nack_max_nacks_per_packet: options.nack_max_nacks_per_packet,
-            nack_interval: options.nack_interval,
-            nack_initial_rtt: options.nack_initial_rtt,
-            key_frame_request_min_interval: options
-                .key_frame_request_min_interval
-                .unwrap_or_default(),
+            options: chain_options,
+            rtcp_session_override,
+            handles: chain_handles,
             red_audio: None,
         })
     } else {
         registry
     };
 
-    Ok((
-        registry,
-        DefaultInterceptorHandles {
-            congestion_control: handle,
-            circuit_breaker,
-            transports,
-        },
-    ))
+    let out_handles = return_handles.then_some(DefaultInterceptorHandles {
+        congestion_control: handle,
+        circuit_breaker,
+        transports,
+    });
+    Ok((registry, out_handles))
 }
 
 /// The standard set without congestion control: no estimator, no pacer, no transport-wide

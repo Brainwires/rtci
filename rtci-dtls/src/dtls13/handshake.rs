@@ -254,13 +254,15 @@ impl Conn13 {
     fn enter_handshake_keys(&mut self, shared_secret: &[u8]) -> std::result::Result<(), Refusal> {
         let suite = self.suite().map_err(internal)?;
         let hash = self.transcript_hash()?;
-        let mut schedule = match &self.psk {
-            Some(psk) => {
-                KeySchedule::with_psk(self.crypto(), suite, DTLS13_LABEL_PREFIX, psk.as_ref())
+        let mut schedule = Box::new(
+            match &self.psk {
+                Some(psk) => {
+                    KeySchedule::with_psk(self.crypto(), suite, DTLS13_LABEL_PREFIX, psk.as_ref())
+                }
+                None => KeySchedule::new(self.crypto(), suite, DTLS13_LABEL_PREFIX),
             }
-            None => KeySchedule::new(self.crypto(), suite, DTLS13_LABEL_PREFIX),
-        }
-        .map_err(internal)?;
+            .map_err(internal)?,
+        );
         schedule
             .enter_handshake(self.crypto(), shared_secret, &hash)
             .map_err(internal)?;

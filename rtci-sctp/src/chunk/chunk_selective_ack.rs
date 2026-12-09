@@ -74,56 +74,52 @@ impl fmt::Display for ChunkSelectiveAck {
 
 pub(crate) const SELECTIVE_ACK_HEADER_SIZE: usize = 12;
 
-impl Chunk for ChunkSelectiveAck {
-    fn header(&self) -> ChunkHeader {
-        ChunkHeader {
-            typ: CT_SACK,
-            flags: 0,
-            value_length: self.value_length() as u16,
+impl ChunkSelectiveAck {
+    /// Parses a SACK chunk directly from a byte slice without cloning or slicing `Bytes`.
+    pub(crate) fn unmarshal_slice(raw: &[u8]) -> Result<Self> {
+        if raw.len() < CHUNK_HEADER_SIZE {
+            return Err(Error::ErrChunkHeaderTooSmall);
         }
-    }
-
-    fn unmarshal(raw: &Bytes) -> Result<Self> {
-        let header = ChunkHeader::unmarshal(raw)?;
-
-        if header.typ != CT_SACK {
+        let typ = ChunkType(raw[0]);
+        if typ != CT_SACK {
             return Err(Error::ErrChunkTypeNotSack);
         }
-
-        if header.value_length() < SELECTIVE_ACK_HEADER_SIZE {
+        let total_len = u16::from_be_bytes([raw[2], raw[3]]) as usize;
+        if total_len < CHUNK_HEADER_SIZE {
+            return Err(Error::ErrChunkHeaderInvalidLength);
+        }
+        let value_length = total_len - CHUNK_HEADER_SIZE;
+        if value_length < SELECTIVE_ACK_HEADER_SIZE {
             return Err(Error::ErrChunkUnmarshalSack);
         }
-
-        if raw.len() < CHUNK_HEADER_SIZE + SELECTIVE_ACK_HEADER_SIZE {
+        if raw.len() < CHUNK_HEADER_SIZE + SELECTIVE_ACK_HEADER_SIZE
+            || raw.len() < CHUNK_HEADER_SIZE + value_length
+        {
             return Err(Error::ErrSackSizeNotLargeEnoughInfo);
         }
 
-        let reader = &mut raw.slice(CHUNK_HEADER_SIZE..CHUNK_HEADER_SIZE + header.value_length());
+        let mut reader = &raw[CHUNK_HEADER_SIZE..CHUNK_HEADER_SIZE + value_length];
 
         let cumulative_tsn_ack = reader.get_u32();
         let advertised_receiver_window_credit = reader.get_u32();
         let gap_ack_blocks_len = reader.get_u16() as usize;
         let duplicate_tsn_len = reader.get_u16() as usize;
 
-        if header.value_length()
-            < SELECTIVE_ACK_HEADER_SIZE + 4 * gap_ack_blocks_len + 4 * duplicate_tsn_len
+        if value_length < SELECTIVE_ACK_HEADER_SIZE + 4 * gap_ack_blocks_len + 4 * duplicate_tsn_len
         {
             return Err(Error::ErrChunkUnmarshalSack);
         }
 
-        // Here we must account for case where the buffer contains another chunk
-        // right after this one. Testing for equality would incorrectly fail the
-        // parsing of this chunk and incorrectly close the transport.
-        if raw.len()
-            < CHUNK_HEADER_SIZE
-                + SELECTIVE_ACK_HEADER_SIZE
-                + (4 * gap_ack_blocks_len + 4 * duplicate_tsn_len)
-        {
-            return Err(Error::ErrSackSizeNotLargeEnoughInfo);
-        }
-
-        let mut gap_ack_blocks = vec![];
-        let mut duplicate_tsn = vec![];
+        let mut gap_ack_blocks = if gap_ack_blocks_len > 0 {
+            Vec::with_capacity(gap_ack_blocks_len)
+        } else {
+            Vec::new()
+        };
+        let mut duplicate_tsn = if duplicate_tsn_len > 0 {
+            Vec::with_capacity(duplicate_tsn_len)
+        } else {
+            Vec::new()
+        };
         for _ in 0..gap_ack_blocks_len {
             let start = reader.get_u16();
             let end = reader.get_u16();
@@ -139,6 +135,20 @@ impl Chunk for ChunkSelectiveAck {
             gap_ack_blocks,
             duplicate_tsn,
         })
+    }
+}
+
+impl Chunk for ChunkSelectiveAck {
+    fn header(&self) -> ChunkHeader {
+        ChunkHeader {
+            typ: CT_SACK,
+            flags: 0,
+            value_length: self.value_length() as u16,
+        }
+    }
+
+    fn unmarshal(raw: &Bytes) -> Result<Self> {
+        Self::unmarshal_slice(raw)
     }
 
     fn marshal_to(&self, writer: &mut BytesMut) -> Result<usize> {

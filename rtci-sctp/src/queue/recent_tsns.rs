@@ -108,7 +108,7 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
         self.order.push_back((tsn, seq));
         if CAP.is_power_of_two() {
             if self.ring.is_empty() {
-                self.ring = vec![None; CAP.min(16)];
+                self.ring = vec![None; CAP.min(2)];
             }
             let mut slot = (tsn as usize) & (self.ring.len() - 1);
             if let Some((r_tsn, _, _)) = self.ring[slot]

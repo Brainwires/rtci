@@ -389,6 +389,23 @@ pub struct CircuitBreakerHandle {
     shared: Arc<SharedHandle>,
 }
 
+/// Weak reference to a [`CircuitBreakerHandle`] so lazy chains do not keep
+/// discarded handles alive on data-channel-only peer connections.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct WeakCircuitBreakerHandle {
+    shared: std::sync::Weak<SharedHandle>,
+}
+
+impl WeakCircuitBreakerHandle {
+    /// Upgrades to a strong handle if the caller still holds one.
+    pub fn upgrade(&self) -> Option<CircuitBreakerHandle> {
+        self.shared
+            .upgrade()
+            .map(|shared| CircuitBreakerHandle { shared })
+    }
+}
+
 impl Default for CircuitBreakerHandle {
     fn default() -> Self {
         Self::new()
@@ -396,6 +413,13 @@ impl Default for CircuitBreakerHandle {
 }
 
 impl CircuitBreakerHandle {
+    /// Creates a weak reference to this handle.
+    #[doc(hidden)]
+    pub fn downgrade(&self) -> WeakCircuitBreakerHandle {
+        WeakCircuitBreakerHandle {
+            shared: Arc::downgrade(&self.shared),
+        }
+    }
     /// A handle with no interceptor yet: [`CircuitBreakerBuilder::build_with_handle`] builds
     /// the one it watches.
     pub fn new() -> Self {

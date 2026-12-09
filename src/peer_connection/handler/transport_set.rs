@@ -25,7 +25,6 @@ use crate::peer_connection::state::ice_connection_state::RTCIceConnectionState;
 use crate::peer_connection::state::ice_gathering_state::RTCIceGatheringState;
 use crate::peer_connection::state::peer_connection_state::RTCPeerConnectionState;
 use crate::peer_connection::transport::dtls::state::RTCDtlsTransportState;
-use crate::peer_connection::transport::ice::candidate_pair::RTCIceCandidatePair;
 use crate::peer_connection::transport::ice::state::RTCIceTransportState;
 use shared::TransportContext;
 use std::collections::HashMap;
@@ -54,10 +53,14 @@ pub(crate) struct TransportBundle {
 #[derive(Debug)]
 pub(crate) struct TransportAnnounced {
     pub(crate) ice: RTCIceTransportState,
-    pub(crate) selected_pair: Option<Box<RTCIceCandidatePair>>,
+    /// 128-bit fingerprint of the last announced `RTCIceCandidatePair` (avoids retaining a
+    /// cloned `Box<RTCIceCandidatePair>` + candidate `String`s ~544 B/peer solely for duplicate
+    /// event suppression).
+    pub(crate) selected_pair_fingerprint: Option<(u64, u64)>,
     /// Compact fingerprint `(local_fp, remote_fp, remote_exposed)` of the candidates
-    /// [`Self::selected_pair`] was made from: avoids both rebuilding `RTCIceCandidatePair` and
-    /// retaining two cloned `ice::candidate::Candidate` (~528 B heap) per peer.
+    /// [`Self::selected_pair_fingerprint`] was made from: avoids both rebuilding
+    /// `RTCIceCandidatePair` and retaining two cloned `ice::candidate::Candidate` (~528 B heap)
+    /// per peer.
     pub(crate) selected_pair_source: Option<(u64, u64, bool)>,
     /// Last `ice::Agent::selected_pair_version()` observed by `announce_selected_candidate_pair`.
     /// When unchanged, `get_selected_candidate_pair` and `remote_address_exposed` cannot have
@@ -80,7 +83,7 @@ impl Default for TransportAnnounced {
     fn default() -> Self {
         Self {
             ice: RTCIceTransportState::New,
-            selected_pair: None,
+            selected_pair_fingerprint: None,
             selected_pair_source: None,
             selected_pair_version: u64::MAX,
             dtls: RTCDtlsTransportState::New,
@@ -177,14 +180,22 @@ fn claim<K: std::hash::Hash + Eq>(
         .or_insert(Some(id));
 }
 
+/// Multi-transport routing tables allocated lazily when sections are explicitly assigned
+/// or when multiple transports share a local address.
+#[derive(Default)]
+struct MultiTransportRouting {
+    /// The transport of each m= section that has been given one; a mid that is not here is
+    /// on the default transport.
+    by_mid: HashMap<String, TransportId>,
+    /// What routing learned on local addresses several transports share.
+    learned: Learned,
+}
+
 /// The transports of a peer connection; never empty.
 pub(crate) struct TransportSet {
     bundles: Vec<TransportBundle>,
     /// The id the next transport gets: ids are never reused.
     next: usize,
-    /// The transport of each m= section that has been given one; a mid that is not here is
-    /// on the default transport.
-    by_mid: HashMap<String, TransportId>,
     /// The first transport: the BUNDLE transport while every section is bundled, and what
     /// the single-transport accessors (`ice_transport()`, `dtls_transport()`) return.
     default: TransportId,
@@ -193,8 +204,8 @@ pub(crate) struct TransportSet {
     /// The transport the pipeline's ICE, DTLS and SRTP handlers act on: the default one,
     /// except while a datagram routed to another is read.
     active: TransportId,
-    /// What routing learned on local addresses several transports share.
-    learned: Learned,
+    /// Multi-transport routing state (`None` on single-transport bundled connections).
+    routing: Option<Box<MultiTransportRouting>>,
 }
 
 fn agent_of(bundle: &TransportBundle) -> &ice::Agent {
@@ -239,11 +250,10 @@ impl TransportSet {
                 announced: TransportAnnounced::default(),
             }],
             next: 1,
-            by_mid: HashMap::new(),
             default: id,
             data: id,
             active: id,
-            learned: Learned::default(),
+            routing: None,
         }
     }
 
@@ -282,9 +292,9 @@ impl TransportSet {
 
     /// The id of the transport the m= section `mid` uses.
     pub(crate) fn transport_id_for(&self, mid: &str) -> TransportId {
-        self.by_mid
-            .get(mid)
-            .copied()
+        self.routing
+            .as_ref()
+            .and_then(|r| r.by_mid.get(mid).copied())
             .filter(|id| self.index(*id).is_some())
             .unwrap_or(self.default)
     }
@@ -309,12 +319,17 @@ impl TransportSet {
 
     /// Puts the m= section `mid` on the transport `id`.
     pub(crate) fn assign(&mut self, mid: &str, id: TransportId) {
-        self.by_mid.insert(mid.to_owned(), id);
+        self.routing
+            .get_or_insert_with(Default::default)
+            .by_mid
+            .insert(mid.to_owned(), id);
     }
 
     /// Takes the m= section `mid` off its transport: it is on the default one again.
     pub(crate) fn unassign(&mut self, mid: &str) {
-        self.by_mid.remove(mid);
+        if let Some(r) = self.routing.as_mut() {
+            r.by_mid.remove(mid);
+        }
     }
 
     /// The id of the transport the SCTP association runs over.
@@ -426,7 +441,11 @@ impl TransportSet {
         }
         // Rule 4: a tie-breaker one transport alone was reached with (`claim` makes one that
         // two transports saw decide nothing).
-        match self.learned.tie_breakers.get(&request.tie_breaker?) {
+        match self
+            .routing
+            .as_ref()
+            .and_then(|r| r.learned.tie_breakers.get(&request.tie_breaker?))
+        {
             Some(Some(id)) if named.contains(id) => Some(*id),
             _ => None,
         }
@@ -473,10 +492,23 @@ impl TransportSet {
             return;
         }
         let key = (transport.local_addr, transport.peer_addr);
-        if self.learned.paths.get(&key) == Some(&Some(id)) || !self.is_shared(key.0) {
+        if self
+            .routing
+            .as_ref()
+            .is_some_and(|r| r.learned.paths.get(&key) == Some(&Some(id)))
+            || !self.is_shared(key.0)
+        {
             return;
         }
-        claim(&mut self.learned.paths, key, id);
+        claim(
+            &mut self
+                .routing
+                .get_or_insert_with(Default::default)
+                .learned
+                .paths,
+            key,
+            id,
+        );
     }
 
     /// Whether several transports gathered on `local`.
@@ -523,7 +555,10 @@ impl TransportSet {
             }
         }
         // Rule 2: the path a transport has used.
-        if let Some(Some(id)) = self.learned.paths.get(&(local, peer))
+        if let Some(Some(id)) = self
+            .routing
+            .as_ref()
+            .and_then(|r| r.learned.paths.get(&(local, peer)))
             && candidates.contains(id)
         {
             let id = *id;
@@ -553,7 +588,10 @@ impl TransportSet {
             // Rule 4: the remote agent's tie-breaker.
             if let Direction::Inbound = direction
                 && let Some(tie_breaker) = request.tie_breaker
-                && let Some(Some(id)) = self.learned.tie_breakers.get(&tie_breaker)
+                && let Some(Some(id)) = self
+                    .routing
+                    .as_ref()
+                    .and_then(|r| r.learned.tie_breakers.get(&tie_breaker))
                 && candidates.contains(id)
             {
                 let id = *id;
@@ -584,13 +622,14 @@ impl TransportSet {
         direction: Direction,
     ) -> TransportId {
         if let Direction::Inbound = direction {
+            let learned = &mut self.routing.get_or_insert_with(Default::default).learned;
             claim(
-                &mut self.learned.paths,
+                &mut learned.paths,
                 (transport.local_addr, transport.peer_addr),
                 id,
             );
             if let Some(tie_breaker) = request.tie_breaker {
-                claim(&mut self.learned.tie_breakers, tie_breaker, id);
+                claim(&mut learned.tie_breakers, tie_breaker, id);
             }
         }
         id
@@ -656,9 +695,11 @@ impl TransportSet {
                 announced: TransportAnnounced::default(),
             },
         );
-        self.by_mid.retain(|_, on| *on != id);
-        self.learned.paths.retain(|_, on| *on != Some(id));
-        self.learned.tie_breakers.retain(|_, on| *on != Some(id));
+        if let Some(r) = self.routing.as_mut() {
+            r.by_mid.retain(|_, on| *on != id);
+            r.learned.paths.retain(|_, on| *on != Some(id));
+            r.learned.tie_breakers.retain(|_, on| *on != Some(id));
+        }
         Some(old)
     }
 
@@ -671,9 +712,11 @@ impl TransportSet {
         }
         let index = self.index(id)?;
         let bundle = self.bundles.remove(index);
-        self.by_mid.retain(|_, on| *on != id);
-        self.learned.paths.retain(|_, on| *on != Some(id));
-        self.learned.tie_breakers.retain(|_, on| *on != Some(id));
+        if let Some(r) = self.routing.as_mut() {
+            r.by_mid.retain(|_, on| *on != id);
+            r.learned.paths.retain(|_, on| *on != Some(id));
+            r.learned.tie_breakers.retain(|_, on| *on != Some(id));
+        }
         let first = self.bundles[0].id;
         if self.default == id {
             self.default = first;
@@ -719,15 +762,18 @@ impl TransportSet {
 
     /// The transport the m= section `mid` was assigned to, if any.
     pub(crate) fn assignment(&self, mid: &str) -> Option<TransportId> {
-        self.by_mid
-            .get(mid)
-            .copied()
+        self.routing
+            .as_ref()
+            .and_then(|r| r.by_mid.get(mid).copied())
             .filter(|id| self.index(*id).is_some())
     }
 
     /// The m= sections assigned to `id`.
     pub(crate) fn mids_on(&self, id: TransportId) -> Vec<String> {
-        let mut mids: Vec<String> = self
+        let Some(r) = self.routing.as_ref() else {
+            return Vec::new();
+        };
+        let mut mids: Vec<String> = r
             .by_mid
             .iter()
             .filter(|(_, on)| **on == id)
@@ -779,11 +825,16 @@ impl super::PipelineContext {
     pub(crate) fn describe_section_transports(&mut self) {
         let sections: Vec<(String, usize)> = self
             .transports
-            .by_mid
-            .iter()
-            .filter(|(_, id)| self.transports.index(**id).is_some())
-            .map(|(mid, id)| (mid.clone(), id.0))
-            .collect();
+            .routing
+            .as_ref()
+            .map(|r| {
+                r.by_mid
+                    .iter()
+                    .filter(|(_, id)| self.transports.index(**id).is_some())
+                    .map(|(mid, id)| (mid.clone(), id.0))
+                    .collect()
+            })
+            .unwrap_or_default();
         let default = self.transports.default_id().0;
         self.stats.set_section_transports(&sections, default);
     }

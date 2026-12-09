@@ -1951,7 +1951,7 @@ impl RTCPeerConnection {
     pub fn discarded_rtp_packets(&self) -> u64 {
         self.pipeline_context
             .endpoint_handler_context
-            .discarded_rtp_packets
+            .discarded_rtp_packets()
     }
 
     /// How many RTP packets of a received stream were ignored because their payload type is
@@ -1965,7 +1965,7 @@ impl RTCPeerConnection {
     pub fn unnegotiated_payload_type_rtp_packets(&self) -> u64 {
         self.pipeline_context
             .endpoint_handler_context
-            .unnegotiated_payload_type_rtp_packets
+            .unnegotiated_payload_type_rtp_packets()
     }
 
     /// How many RTP packets the connection's senders sent with a payload type
@@ -2521,6 +2521,7 @@ impl RTCPeerConnection {
                 let replaced_path = self.ice_transport().agent.media_path();
                 let replaced_established =
                     self.dtls_transport().state() == RTCDtlsTransportState::Connected;
+                self.pipeline_context.hydrate_certificate_ders();
                 let association = self.dtls_transport_mut().update_remote(
                     local_ice_role,
                     remote_dtls_parameters.clone(),
@@ -3240,8 +3241,7 @@ impl RTCPeerConnection {
             .clear();
         self.pipeline_context
             .endpoint_handler_context
-            .ssrc_owners
-            .clear();
+            .clear_ssrc_owners();
 
         if let Some(parsed_remote_description) = &remote_description.parsed {
             // Detect trickle ICE support from remote SDP (RFC 8838/RFC 9429 section 4.1.17)
@@ -6057,6 +6057,7 @@ impl RTCPeerConnection {
         self.update_codec_stats();
         // The media source of each track a sender has attached
         self.update_media_source_stats();
+        self.pipeline_context.hydrate_certificate_ders();
         self.pipeline_context
             .stats
             .snapshot_with_selector(now, selector)

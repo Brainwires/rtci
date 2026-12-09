@@ -400,7 +400,7 @@ impl crate::conn::DTLSConnInner {
                 .state
                 .named_curve
                 .generate_keypair_with_crypto(self.handshake_config().provider().crypto())?;
-            self.state.local_keypair = Some(keypair);
+            self.state.local_keypair = Some(Box::new(keypair));
         }
         Ok(())
     }

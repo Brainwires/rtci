@@ -149,6 +149,35 @@ pub(crate) struct PipelineScratch {
 pub(crate) const FRAGMENTABLE_KEPT: usize = 1024;
 
 impl PipelineContext {
+    /// Restores any deduplicated certificate stats DER slices from transport 0's live chains.
+    pub(crate) fn hydrate_certificate_ders(&mut self) {
+        let Some(bundle) = self.transports.iter().next() else {
+            return;
+        };
+        let dtls_transport = &bundle.dtls_handler_context.dtls_transport;
+        let local_chain = dtls_transport
+            .certificates
+            .first()
+            .map(|c| c.dtls_certificate.certificate.as_slice())
+            .unwrap_or(&[]);
+        let remote_chain = dtls_transport.remote_certificates.as_slice();
+        for cert in self.stats.certificates.values_mut() {
+            if cert.der.is_none()
+                && let Some((is_remote, idx)) = cert.der_source
+            {
+                let raw = if is_remote {
+                    remote_chain.get(idx as usize).map(Vec::as_slice)
+                } else {
+                    local_chain.get(idx as usize).map(AsRef::as_ref)
+                };
+                if let Some(bytes) = raw {
+                    cert.der = Some(std::sync::Arc::from(bytes));
+                    cert.der_source = None;
+                }
+            }
+        }
+    }
+
     pub(crate) fn observe(&mut self, now: Instant) {
         self.now = self.now.max(now);
     }
@@ -199,7 +228,7 @@ impl PipelineContext {
                 .dtls_endpoint
                 .as_mut()
             {
-                ep.shrink_idle_single_connection();
+                ep.shrink_idle_peer_connection();
             }
 
             shrink_deque(&mut bundle.srtp_handler_context.read_outs);
@@ -209,6 +238,34 @@ impl PipelineContext {
                 && bundle.srtp_handler_context.send_slab.capacity() > 0
             {
                 bundle.srtp_handler_context.send_slab = bytes::BytesMut::new();
+            }
+        }
+
+        // On single-transport connections, deduplicate certificate stats DER buffers against the
+        // live local/remote chains already held by `DtlsTransport`, re-hydrating on `get_stats()`.
+        if self.transports.len() == 1 {
+            let dtls_transport = &self.transports.active().dtls_handler_context.dtls_transport;
+            let local_chain = dtls_transport
+                .certificates
+                .first()
+                .map(|c| c.dtls_certificate.certificate.as_slice())
+                .unwrap_or(&[]);
+            let remote_chain = dtls_transport.remote_certificates.as_slice();
+            for cert in self.stats.certificates.values_mut() {
+                let Some(der) = cert.der.as_deref() else {
+                    continue;
+                };
+                if let Some(idx) = local_chain.iter().position(|c| c.as_ref() == der)
+                    && let Ok(idx) = u16::try_from(idx)
+                {
+                    cert.der = None;
+                    cert.der_source = Some((false, idx));
+                } else if let Some(idx) = remote_chain.iter().position(|c| c.as_slice() == der)
+                    && let Ok(idx) = u16::try_from(idx)
+                {
+                    cert.der = None;
+                    cert.der_source = Some((true, idx));
+                }
             }
         }
 
@@ -2851,17 +2908,33 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         }
         // RFC 8837 section 5: the association's congestion control starts over when its
         // codepoint changed (a channel of another priority came or went).
-        self.restart_sctp_congestion_control_on_dscp_change(now);
+        if !self
+            .pipeline_context
+            .sctp_handler_context
+            .sctp_transport
+            .sctp_associations
+            .is_empty()
+        {
+            self.restart_sctp_congestion_control_on_dscp_change(now);
+        }
         // RFC 8835 section 4.2: a marked media flow the network blocks goes back to DSCP 0.
-        self.detect_blocked_dscp(now);
+        if !self.rtp_transceivers.is_empty() {
+            self.detect_blocked_dscp(now);
+        }
         // RFC 8836 section 2, requirement 6a: the data channels share the media's estimate.
         if !self.data_channels.is_empty() && !self.rtp_transceivers.is_empty() {
             self.couple_data_channels(now);
         }
-        // Per-transport ICE & DTLS timers (ICE guards mDNS/restart internally; DTLS is gated
-        // when no session group is attached and no timeout is due).
+        // Per-transport ICE & DTLS timers (ICE updates its clock directly without wrapper
+        // construction; DTLS is gated when no session group is attached and no timeout is due).
         if self.pipeline_context.transports.len() == 1 {
-            self.get_ice_handler().handle_timeout(now)?;
+            self.pipeline_context
+                .transports
+                .active_mut()
+                .ice_handler_context
+                .ice_transport
+                .agent
+                .handle_timeout(now)?;
             let has_group = self
                 .pipeline_context
                 .transports

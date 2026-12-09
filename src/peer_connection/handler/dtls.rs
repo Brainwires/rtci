@@ -433,8 +433,24 @@ impl<'a> DtlsHandler<'a> {
             .transport
             .on_dtls_state_changed(RTCDtlsTransportState::Connected);
 
-        // Retain the peer's chain for `DtlsTransport::get_remote_certificates()`. The stats
-        // registration below keeps only a fingerprint-derived id, which is not reversible.
+        // Retain the peer's chain for `DtlsTransport::get_remote_certificates()`. Before
+        // replacing any prior chain, re-materialize any certificate stats entry that was
+        // borrowing its DER bytes from `remote_certificates`.
+        if !self.ctx.dtls_transport.remote_certificates.is_empty() {
+            for cert in self.stats.certificates.values_mut() {
+                if cert.der.is_none()
+                    && let Some((true, idx)) = cert.der_source
+                    && let Some(raw) = self
+                        .ctx
+                        .dtls_transport
+                        .remote_certificates
+                        .get(idx as usize)
+                {
+                    cert.der = Some(std::sync::Arc::from(raw.as_slice()));
+                    cert.der_source = None;
+                }
+            }
+        }
         self.ctx.dtls_transport.remote_certificates = peer_certificates.to_vec();
 
         // Update DTLS role from transport
@@ -496,6 +512,7 @@ impl<'a> DtlsHandler<'a> {
                             fingerprint_algorithm: fp.algorithm.clone(),
                             base64_certificate: String::new(),
                             der: Some(std::sync::Arc::from(der.as_ref())),
+                            der_source: None,
                             issuer_certificate_id,
                         },
                     );
@@ -525,6 +542,7 @@ impl<'a> DtlsHandler<'a> {
                     fingerprint_algorithm: "sha-256".to_string(),
                     base64_certificate: String::new(),
                     der: Some(std::sync::Arc::from(peer_cert_der.as_slice())),
+                    der_source: None,
                     issuer_certificate_id,
                 },
             );
@@ -575,6 +593,7 @@ impl<'a> DtlsHandler<'a> {
                     fingerprint_algorithm: "sha-256".to_string(),
                     base64_certificate: String::new(),
                     der: Some(std::sync::Arc::from(der)),
+                    der_source: None,
                     issuer_certificate_id,
                 },
             );

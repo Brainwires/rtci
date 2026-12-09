@@ -139,7 +139,7 @@ pub(crate) fn client_offer(state: &mut State, cfg: &HandshakeConfig) -> Result<(
         } else {
             state.session_id.clone_from(&session.session_id);
         }
-        state.dtls12_offer = Some(session);
+        state.dtls12_offer = Some(Box::new(session));
         break;
     }
     Ok(())
@@ -337,7 +337,7 @@ fn resume(
     state.session_id.clone_from(&client_hello.session_id);
     state.resumed = true;
     init_keys(state, cfg)?;
-    state.resuming = Some(session);
+    state.resuming = Some(Box::new(session));
     Ok(())
 }
 
@@ -389,7 +389,7 @@ pub(crate) fn init_keys(state: &mut State, cfg: &HandshakeConfig) -> Result<(), 
 /// chain unless that is switched off, and the configured peer-certificate check); then the
 /// keys are made from the session's master secret.
 pub(crate) fn client_resume(state: &mut State, cfg: &HandshakeConfig) -> Result<(), FlightError> {
-    let Some(session) = state.dtls12_offer.clone() else {
+    let Some(session) = state.dtls12_offer.as_deref().cloned() else {
         return Err(fatal(
             AlertDescription::InternalError,
             Error::Other("no session was offered".to_owned()),
@@ -452,7 +452,7 @@ pub(crate) fn client_resume(state: &mut State, cfg: &HandshakeConfig) -> Result<
             .peer_certificates
             .clone_from(&session.peer_certificates);
         state.resumed = true;
-        state.resuming = Some(session);
+        state.resuming = Some(Box::new(session));
     }
     init_keys(state, cfg)
 }
@@ -481,7 +481,7 @@ pub(crate) fn new_session_ticket(
     state: &mut State,
     cfg: &HandshakeConfig,
 ) -> Result<HandshakeMessageNewSessionTicket, FlightError> {
-    if let Some(ticket) = &state.pending_ticket {
+    if let Some(ticket) = state.pending_ticket.as_deref() {
         return Ok(ticket.clone());
     }
     // A ServerHello that announced a ticket is followed by one; an empty ticket says there
@@ -512,7 +512,7 @@ pub(crate) fn new_session_ticket(
         ticket_lifetime_hint: issuer.lifetime.as_secs() as u32,
         ticket,
     };
-    state.pending_ticket = Some(message.clone());
+    state.pending_ticket = Some(Box::new(message.clone()));
     Ok(message)
 }
 
@@ -600,7 +600,10 @@ pub(crate) fn on_completed(state: &mut State, cfg: &HandshakeConfig) {
     let Some(store) = &cfg.session_store else {
         return;
     };
-    let session = match (state.received_ticket.take(), state.resuming.take()) {
+    let session = match (
+        state.received_ticket.take(),
+        state.resuming.take().map(|b| *b),
+    ) {
         // A new ticket, for a new session or the one resumed. RFC 5077 section 3.4: with a
         // ticket the ServerHello's session id is discarded (the session is kept under a name of
         // this client's own). Section 3.3: kept no longer than the server's lifetime hint (0:

@@ -130,8 +130,10 @@ pub struct Endpoint {
     /// completes; then this one takes its place.
     pending: BTreeMap<SocketAddr, DTLSConn>,
     server_config: Option<Arc<HandshakeConfig>>,
-    /// What the server's cookies are made with.
-    cookie_secrets: CookieSecrets,
+    /// What the server's cookies are made with (lazily boxed so client endpoints and
+    /// established single-connection endpoints hold zero bytes; `CookieSecrets::Drop`
+    /// zeroizes in place inside the box).
+    cookie_secrets: Option<Box<CookieSecrets>>,
     /// The handshake fragment bytes every association here holds (see
     /// [`MAX_ENDPOINT_REASSEMBLY_BYTES`]).
     reassembly_total: Arc<AtomicUsize>,
@@ -153,7 +155,7 @@ impl Endpoint {
             connections: BTreeMap::new(),
             pending: BTreeMap::new(),
             server_config,
-            cookie_secrets: CookieSecrets::default(),
+            cookie_secrets: None,
             reassembly_total: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -523,6 +525,7 @@ impl Endpoint {
         let verified = !config.cookie_exchange
             || self
                 .cookie_secrets
+                .get_or_insert_with(Default::default)
                 .verify(now, provider.as_ref(), remote, &hello)?;
         if !verified {
             // RFC 6347 4.2.1: a ClientHello without the cookie, or with an invalid one, is
@@ -530,6 +533,7 @@ impl Endpoint {
             // than what it answers. An established association is not touched (4.2.8).
             let cookie = self
                 .cookie_secrets
+                .get_or_insert_with(Default::default)
                 .issue(now, provider.as_ref(), remote, &hello)?;
             self.transmits.push_back(TransportMessage {
                 now,
@@ -608,7 +612,10 @@ impl Endpoint {
                 conn.start_reassembly_at(prefix.message_sequence);
                 let provider = config.provider().clone();
                 conn.retry_keys = Some(Box::new(crate::dtls13::hello::RetryKeys {
-                    secrets: self.cookie_secrets.secrets(now, provider.as_ref())?,
+                    secrets: self
+                        .cookie_secrets
+                        .get_or_insert_with(Default::default)
+                        .secrets(now, provider.as_ref())?,
                     remote,
                 }));
                 conn.unverified_until = Some(now + UNVERIFIED_ASSOCIATION_LIFETIME);
@@ -662,7 +669,10 @@ impl Endpoint {
         }
 
         let provider = config.provider().clone();
-        let secrets = self.cookie_secrets.secrets(now, provider.as_ref())?;
+        let secrets = self
+            .cookie_secrets
+            .get_or_insert_with(Default::default)
+            .secrets(now, provider.as_ref())?;
         let verified_retry = match hello.extension(messages::EXT_COOKIE) {
             Some(extension) => {
                 let secrets: Vec<&[u8]> = secrets.iter().map(|secret| secret.as_ref()).collect();
@@ -1260,6 +1270,18 @@ impl Endpoint {
     /// `RTCDtlsTransport`, which constructs a new `Endpoint` on renegotiation) releases
     /// `server_config` once the lone association is established and no handshakes are pending.
     pub fn shrink_idle_single_connection(&mut self) {
+        self.shrink_idle_single_connection_inner(false);
+    }
+
+    /// Like [`Self::shrink_idle_single_connection`], and also drops `State::peer_certificates`
+    /// once the caller (`RTCPeerConnection`) has copied the peer's certificate chain into its
+    /// own `DtlsTransport::remote_certificates`.
+    #[doc(hidden)]
+    pub fn shrink_idle_peer_connection(&mut self) {
+        self.shrink_idle_single_connection_inner(true);
+    }
+
+    fn shrink_idle_single_connection_inner(&mut self, clear_peer_certificates: bool) {
         if self.transmits.is_empty() && self.transmits.capacity() > 0 {
             self.transmits = VecDeque::new();
         }
@@ -1271,13 +1293,14 @@ impl Endpoint {
                 .all(DTLSConn::is_handshake_completed);
         for conn in self.connections.values_mut() {
             if drop_cfg {
-                conn.shrink_idle_drop_config();
+                conn.shrink_idle_drop_config(clear_peer_certificates);
             } else {
                 conn.shrink_idle();
             }
         }
         if drop_cfg {
             self.server_config = None;
+            self.cookie_secrets = None;
         }
     }
 

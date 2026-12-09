@@ -1970,8 +1970,7 @@ impl RTCPeerConnection {
             .clear();
         self.pipeline_context
             .endpoint_handler_context
-            .ssrc_owners
-            .clear();
+            .clear_ssrc_owners();
     }
 
     /// The part of the connection a description changes that is not a transport, copied so
@@ -2048,8 +2047,7 @@ impl RTCPeerConnection {
             .clear();
         self.pipeline_context
             .endpoint_handler_context
-            .ssrc_owners
-            .clear();
+            .clear_ssrc_owners();
         self.update_cryptex();
         self.update_encrypted_header_extensions();
     }
@@ -2181,8 +2179,7 @@ impl RTCPeerConnection {
             .clear();
         self.pipeline_context
             .endpoint_handler_context
-            .ssrc_owners
-            .clear();
+            .clear_ssrc_owners();
     }
 
     /// Whether the m= section with `mid` is rejected (port 0) in the current local or the

@@ -243,14 +243,12 @@ impl RTCPeerConnection {
         }
         for ssrc in gone {
             self.pipeline_context.stats.remove_inbound_rtp_stream(ssrc);
-            let ctx = &mut self.pipeline_context.interceptor_handler_context;
-            ctx.placed_ssrcs.remove(&ssrc);
-            ctx.sdes_mids.remove(&ssrc);
-            ctx.sdes_rids.remove(&ssrc);
+            self.pipeline_context
+                .interceptor_handler_context
+                .forget_ssrc_demux(ssrc);
             self.pipeline_context
                 .endpoint_handler_context
-                .delivered
-                .remove(&ssrc);
+                .remove_delivered(ssrc);
         }
         for track_id in muted {
             self.pipeline_context
@@ -272,7 +270,6 @@ impl RTCPeerConnection {
             .clear();
         self.pipeline_context
             .endpoint_handler_context
-            .ssrc_owners
-            .clear();
+            .clear_ssrc_owners();
     }
 }

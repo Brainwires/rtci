@@ -39,7 +39,7 @@ pub(crate) use peer_connection::PeerConnectionStatsAccumulator;
 pub(crate) use rtp_stream::inbound::InboundRtpStreamAccumulator;
 pub(crate) use rtp_stream::outbound::OutboundRtpStreamAccumulator;
 pub(crate) use seal::Seal;
-pub(crate) use small_str_map::SmallStrMap;
+pub(crate) use small_str_map::{SmallStrMap, SmallUsizeMap};
 pub(crate) use transport::TransportStatsAccumulator;
 
 use crate::data_channel::RTCDataChannelId;
@@ -84,7 +84,6 @@ impl Hasher for FastSsrcHasher {
 }
 
 pub(crate) type FastSsrcMap<V> = HashMap<SSRC, V, BuildHasherDefault<FastSsrcHasher>>;
-pub(crate) type FastUsizeMap<V> = HashMap<usize, V, BuildHasherDefault<FastSsrcHasher>>;
 
 /// Master statistics accumulator for a peer connection.
 ///
@@ -135,7 +134,7 @@ pub(crate) struct RTCStatsAccumulator {
     pub(crate) codecs: SmallStrMap<CodecStatsAccumulator>,
 
     /// Data channel stats keyed by channel ID.
-    pub(crate) data_channels: FastUsizeMap<DataChannelStatsAccumulator>,
+    pub(crate) data_channels: SmallUsizeMap<DataChannelStatsAccumulator>,
 
     /// The closed channels whose stats objects are kept, oldest first (at most
     /// [`MAX_CLOSED_DATA_CHANNEL_STATS`]).
@@ -852,8 +851,7 @@ impl RTCStatsAccumulator {
         protocol: &str,
     ) -> &mut DataChannelStatsAccumulator {
         self.data_channels
-            .entry(id)
-            .or_insert_with(|| DataChannelStatsAccumulator {
+            .get_or_insert_with(id, || DataChannelStatsAccumulator {
                 // The wire value is filled in by `set_data_channel_stream_id` once the SCTP
                 // connected procedure assigns one; the map itself is keyed by handle, so an
                 // accumulator can exist before then.

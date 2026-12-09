@@ -90,6 +90,6 @@ fn test_fixed_big_int_lsh_keeps_bits_below_n() {
         }
         // One more shift moves the bit out of the window, and out of the storage too.
         bi.lsh(1);
-        assert!(bi.bits.iter().all(|w| *w == 0), "n = {n}: {bi}");
+        assert!(bi.bits.is_zero(), "n = {n}: {bi}");
     }
 }

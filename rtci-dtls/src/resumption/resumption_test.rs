@@ -1246,7 +1246,7 @@ fn the_client_applies_the_extended_master_secret_rules_to_a_resumption() {
     let mut state = State::new(provider(), true);
     let mut legacy = session;
     legacy.extended_master_secret = false;
-    state.dtls12_offer = Some(legacy.clone());
+    state.dtls12_offer = Some(Box::new(legacy.clone()));
     state.cipher_suite = Some(cipher_suite_for_id(legacy.cipher_suite).unwrap());
     state.extended_master_secret = true;
     match client_resume(&mut state, &cfg) {

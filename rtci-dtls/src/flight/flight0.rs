@@ -358,7 +358,7 @@ pub(crate) fn ensure_local_keypair(
             .named_curve
             .generate_keypair_with_crypto(cfg.provider().crypto())
         {
-            Ok(local_keypar) => Some(local_keypar),
+            Ok(local_keypar) => Some(Box::new(local_keypar)),
             Err(err) => {
                 return Err((
                     Some(Alert {

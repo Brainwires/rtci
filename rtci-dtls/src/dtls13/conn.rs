@@ -439,7 +439,7 @@ pub(crate) struct Conn13 {
 
     // What was negotiated.
     pub(crate) suite: Option<Suite13>,
-    pub(crate) schedule: Option<KeySchedule>,
+    pub(crate) schedule: Option<Box<KeySchedule>>,
     pub(crate) transcript: Transcript,
     pub(crate) srtp_profile: SrtpProtectionProfile,
     /// The application protocol ALPN selected (RFC 7301), if either side used it.
@@ -802,9 +802,14 @@ impl Conn13 {
     // ------------------------------------------------------------------------------------
 
     fn record_keys(&self, secret: &[u8]) -> Result<RecordKeys> {
-        let schedule = self.schedule.as_ref().ok_or(Error::ErrCipherSuiteUnset)?;
-        let keys = schedule.traffic_keys(self.provider.crypto(), secret)?;
-        RecordKeys::new(self.provider.crypto(), self.suite()?, &keys)
+        let suite = self.suite()?;
+        let keys = KeySchedule::traffic_keys_for(
+            suite,
+            super::key_schedule::DTLS13_LABEL_PREFIX,
+            self.provider.crypto(),
+            secret,
+        )?;
+        RecordKeys::new(self.provider.crypto(), suite, &keys)
     }
 
     /// Starts protecting records of `epoch` with the keys of `secret`.
@@ -986,7 +991,7 @@ impl Conn13 {
         {
             const SEND_SLAB_MIN: usize = 1024;
             const SEND_SLAB_MAX: usize = 64 * 1024;
-            if self.send_slab.capacity() < wire_len {
+            if self.send_slab.capacity() < wire_len && !self.send_slab.try_reclaim(wire_len) {
                 let target = if self.send_slab_target == 0 {
                     self.send_slab_target = SEND_SLAB_MIN * 2;
                     SEND_SLAB_MIN
@@ -2842,6 +2847,9 @@ impl Conn13 {
                 self.post_handshake_peer_certificates = None;
             }
             self.cookie_secret = None;
+            if !self.post_handshake_auth && !self.has_ticket_issuer {
+                self.schedule = None;
+            }
         }
         if self.incoming.is_empty() && self.incoming.capacity() > 0 {
             self.incoming = VecDeque::new();
@@ -2941,13 +2949,17 @@ impl Conn13 {
 
     /// The peer acknowledged this side's KeyUpdate: the next sending keys take over.
     fn advance_write_keys(&mut self) -> Result<()> {
-        let schedule = self.schedule.as_ref().ok_or(Error::ErrCipherSuiteUnset)?;
+        let suite = self.suite()?;
         let current = self
             .local_traffic_secret
             .as_ref()
             .ok_or(Error::ErrCipherSuiteUnset)?;
-        let next =
-            schedule.next_application_traffic_secret(self.provider.crypto(), current.as_ref())?;
+        let next = KeySchedule::next_application_traffic_secret_for(
+            suite,
+            super::key_schedule::DTLS13_LABEL_PREFIX,
+            self.provider.crypto(),
+            current.as_ref(),
+        )?;
         let epoch = self.send_epoch() + 1;
         self.install_write_epoch(epoch, next.as_ref())?;
         self.local_traffic_secret = Some(next);
@@ -2956,13 +2968,17 @@ impl Conn13 {
 
     /// The peer sent a KeyUpdate: its next records are under its next keys.
     fn advance_read_keys(&mut self) -> Result<()> {
-        let schedule = self.schedule.as_ref().ok_or(Error::ErrCipherSuiteUnset)?;
+        let suite = self.suite()?;
         let current = self
             .remote_traffic_secret
             .as_ref()
             .ok_or(Error::ErrCipherSuiteUnset)?;
-        let next =
-            schedule.next_application_traffic_secret(self.provider.crypto(), current.as_ref())?;
+        let next = KeySchedule::next_application_traffic_secret_for(
+            suite,
+            super::key_schedule::DTLS13_LABEL_PREFIX,
+            self.provider.crypto(),
+            current.as_ref(),
+        )?;
         let epoch = self
             .read
             .iter()

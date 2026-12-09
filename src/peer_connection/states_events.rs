@@ -197,10 +197,11 @@ impl RTCPeerConnection {
         let pair = self.ice_transport().get_selected_candidate_pair();
         self.active_announced_mut().selected_pair_source = source;
         self.active_announced_mut().selected_pair_version = version;
-        if pair.as_ref() == self.active_announced().selected_pair.as_deref() {
+        let pair_fp = pair.as_ref().map(candidate_pair_fingerprint);
+        if pair_fp == self.active_announced().selected_pair_fingerprint {
             return;
         }
-        self.active_announced_mut().selected_pair = pair.clone().map(Box::new);
+        self.active_announced_mut().selected_pair_fingerprint = pair_fp;
         if let Some(pair) = pair {
             self.fire_transport_event(
                 RTCPeerConnectionEvent::OnSelectedCandidatePairChange(pair.clone()),
@@ -276,7 +277,7 @@ impl RTCPeerConnection {
         }
         if self.active_announced().ice != RTCIceTransportState::Closed {
             self.active_announced_mut().ice = RTCIceTransportState::Closed;
-            self.active_announced_mut().selected_pair = None;
+            self.active_announced_mut().selected_pair_fingerprint = None;
             self.active_announced_mut().selected_pair_source = None;
             self.active_announced_mut().selected_pair_version = u64::MAX;
             self.fire_transport_event(
@@ -292,7 +293,7 @@ impl RTCPeerConnection {
         for bundle in self.pipeline_context.transports.iter_mut() {
             bundle.announced.ice = RTCIceTransportState::Closed;
             bundle.announced.dtls = bundle.dtls_handler_context.dtls_transport.state();
-            bundle.announced.selected_pair = None;
+            bundle.announced.selected_pair_fingerprint = None;
             bundle.announced.selected_pair_source = None;
             bundle.announced.selected_pair_version = u64::MAX;
         }
@@ -625,6 +626,47 @@ impl RTCPeerConnection {
             .push_back(RTCPeerConnectionEvent::OnIceCandidateErrorEvent(error));
         Ok(())
     }
+}
+
+/// 128-bit fingerprint of an `RTCIceCandidatePair` for duplicate `OnSelectedCandidatePairChange`
+/// suppression without retaining a cloned `Box<RTCIceCandidatePair>` (~544 B/peer).
+fn candidate_pair_fingerprint(
+    pair: &crate::peer_connection::transport::RTCIceCandidatePair,
+) -> (u64, u64) {
+    use std::hash::{Hash, Hasher};
+    fn hash_candidate<H: Hasher>(
+        c: &crate::peer_connection::transport::RTCIceCandidate,
+        h: &mut H,
+    ) {
+        c.id.hash(h);
+        c.foundation.hash(h);
+        c.priority.hash(h);
+        c.address.hash(h);
+        (c.protocol as u8).hash(h);
+        c.port.hash(h);
+        c.component.hash(h);
+        (c.typ as u8).hash(h);
+        (c.tcp_type as u8).hash(h);
+        c.related_address.hash(h);
+        c.related_port.hash(h);
+        (c.relay_protocol as u8).hash(h);
+        c.url.hash(h);
+        c.username_fragment.hash(h);
+        c.sdp_mid.hash(h);
+        c.sdp_mline_index.hash(h);
+        c.end_of_candidates.hash(h);
+    }
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    hash_candidate(pair.local(), &mut h1);
+    0xA5A5_5A5A_u64.hash(&mut h1);
+    hash_candidate(pair.remote(), &mut h1);
+
+    let mut h2 = rustc_hash::FxHasher::default();
+    hash_candidate(pair.local(), &mut h2);
+    0x5A5A_A5A5_u64.hash(&mut h2);
+    hash_candidate(pair.remote(), &mut h2);
+
+    (h1.finish(), h2.finish())
 }
 
 /// The ICE username fragments a description carries, at session level or in its sections.

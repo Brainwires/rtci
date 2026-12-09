@@ -21,7 +21,7 @@ use log::{debug, trace, warn};
 use rustc_hash::FxHashMap;
 use shared::TransportContext;
 use shared::error::{Error, Result};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::time::Instant;
 
 /// Returns `true` if the given MIME type identifies a repair codec (RTX or FEC)
@@ -122,15 +122,12 @@ fn receiver_track_has_ssrc(transceiver: &RTCRtpTransceiverInternal, ssrc: SSRC) 
 }
 
 #[derive(Default)]
-pub(crate) struct EndpointHandlerContext {
+pub(crate) struct EndpointMediaState {
     pub(crate) ssrc_owners: SsrcOwners,
     /// The sequence numbers each inbound stream delivered lately: a packet that arrives a
     /// second time (an RTX or NACK retransmission of one that arrived after all, a datagram
     /// the network duplicated) reaches the application once.
-    pub(crate) delivered: HashMap<SSRC, DeliveredWindow>,
-    pub(crate) read_outs: VecDeque<TaggedRTCMessageInternal>,
-    pub(crate) write_outs: VecDeque<TaggedRTCMessageInternal>,
-    pub(crate) event_outs: VecDeque<TaggedRTCEventInternal>,
+    pub(crate) delivered: FxHashMap<SSRC, DeliveredWindow>,
     /// RTP packets discarded because no receiver could take them (RFC 8830 section 3.1).
     pub(crate) discarded_rtp_packets: u64,
     /// RTP packets of a bound stream ignored for a payload type its m= section did not
@@ -139,6 +136,49 @@ pub(crate) struct EndpointHandlerContext {
     /// The SSRCs `OnUnassociatedRtpDiscarded` was fired for, at most
     /// [`MAX_DISCARD_REPORTED_SSRCS`].
     pub(crate) discard_reported_ssrcs: Vec<SSRC>,
+}
+
+#[derive(Default)]
+pub(crate) struct EndpointHandlerContext {
+    pub(crate) read_outs: VecDeque<TaggedRTCMessageInternal>,
+    pub(crate) write_outs: VecDeque<TaggedRTCMessageInternal>,
+    pub(crate) event_outs: VecDeque<TaggedRTCEventInternal>,
+    /// Media-only SSRC ownership, duplicate-delivery windows, and discard counters; allocated
+    /// lazily on first inbound RTP packet so DataChannel-only peers pay 0 bytes.
+    pub(crate) media: Option<Box<EndpointMediaState>>,
+}
+
+impl EndpointHandlerContext {
+    #[inline]
+    pub(crate) fn media_mut(&mut self) -> &mut EndpointMediaState {
+        self.media.get_or_insert_with(Default::default)
+    }
+
+    #[inline]
+    pub(crate) fn discarded_rtp_packets(&self) -> u64 {
+        self.media.as_ref().map_or(0, |m| m.discarded_rtp_packets)
+    }
+
+    #[inline]
+    pub(crate) fn unnegotiated_payload_type_rtp_packets(&self) -> u64 {
+        self.media
+            .as_ref()
+            .map_or(0, |m| m.unnegotiated_payload_type_rtp_packets)
+    }
+
+    #[inline]
+    pub(crate) fn clear_ssrc_owners(&mut self) {
+        if let Some(m) = self.media.as_mut() {
+            m.ssrc_owners.clear();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn remove_delivered(&mut self, ssrc: SSRC) {
+        if let Some(m) = self.media.as_mut() {
+            m.delivered.remove(&ssrc);
+        }
+    }
 }
 
 /// How many SSRCs get an `OnUnassociatedRtpDiscarded` event: a peer cannot make the
@@ -333,6 +373,7 @@ impl<'a> EndpointHandler<'a> {
         // (using the RTX SSRC), so they are not touched here.
         let is_primary = self
             .ctx
+            .media_mut()
             .ssrc_owners
             .cached(
                 rtp_packet.header.ssrc,
@@ -367,7 +408,7 @@ impl<'a> EndpointHandler<'a> {
                 "drop rtp packet ssrc = {} with payload type {} not negotiated for it",
                 ssrc, rtp_packet.header.payload_type
             );
-            self.ctx.unnegotiated_payload_type_rtp_packets += 1;
+            self.ctx.media_mut().unnegotiated_payload_type_rtp_packets += 1;
             return Ok(());
         }
 
@@ -376,9 +417,9 @@ impl<'a> EndpointHandler<'a> {
         // retransmission whose original arrived too, or an original after its retransmission,
         // is a duplicate past SRTP's replay window (they were different SRTP packets); it
         // went through the chain, so the congestion feedback still saw it arrive.
-        if self.ctx.delivered.len() < MAX_DELIVERY_WINDOWS || self.ctx.delivered.contains_key(&ssrc)
-        {
-            let window = self.ctx.delivered.entry(ssrc).or_default();
+        let delivered = &mut self.ctx.media_mut().delivered;
+        if delivered.len() < MAX_DELIVERY_WINDOWS || delivered.contains_key(&ssrc) {
+            let window = delivered.entry(ssrc).or_default();
             if !window.first_delivery(rtp_packet.header.sequence_number) {
                 debug!(
                     "drop rtp packet ssrc = {} seq = {}: delivered already",
@@ -412,11 +453,12 @@ impl<'a> EndpointHandler<'a> {
             // RFC 8830 section 3.1: media that cannot be associated is not buffered; the
             // application is told that it was discarded.
             debug!("drop rtp packet ssrc = {}", ssrc);
-            self.ctx.discarded_rtp_packets += 1;
-            if !self.ctx.discard_reported_ssrcs.contains(&ssrc)
-                && self.ctx.discard_reported_ssrcs.len() < MAX_DISCARD_REPORTED_SSRCS
-            {
-                self.ctx.discard_reported_ssrcs.push(ssrc);
+            let media = self.ctx.media_mut();
+            media.discarded_rtp_packets += 1;
+            let report = !media.discard_reported_ssrcs.contains(&ssrc)
+                && media.discard_reported_ssrcs.len() < MAX_DISCARD_REPORTED_SSRCS;
+            if report {
+                media.discard_reported_ssrcs.push(ssrc);
                 self.ctx.event_outs.push_back(TaggedRTCEventInternal {
                     now,
                     event: RTCEventInternal::RTCPeerConnectionEvent(
@@ -570,11 +612,11 @@ impl<'a> EndpointHandler<'a> {
     /// endpoint has the answer; `RTCRtpReceiverInternal::receivable_codecs`). An SSRC no
     /// receiver owns, or a receiver with no codecs yet, is left to [`Self::find_track_id`].
     fn payload_type_negotiated(&mut self, ssrc: SSRC, payload_type: PayloadType) -> bool {
-        let Some(id) =
-            self.ctx
-                .ssrc_owners
-                .find(ssrc, self.rtp_transceivers, receiver_track_has_ssrc)
-        else {
+        let Some(id) = self.ctx.media_mut().ssrc_owners.find(
+            ssrc,
+            self.rtp_transceivers,
+            receiver_track_has_ssrc,
+        ) else {
             return true;
         };
         let Some(receiver) = self.rtp_transceivers[id].receiver() else {
@@ -608,11 +650,11 @@ impl<'a> EndpointHandler<'a> {
         ssrc: SSRC,
         rtp_header: Option<&rtp::Header>,
     ) -> Option<MediaStreamTrackId> {
-        if let Some(id) =
-            self.ctx
-                .ssrc_owners
-                .find(ssrc, self.rtp_transceivers, receiver_track_has_ssrc)
-            && let Some(receiver) = self.rtp_transceivers[id].receiver()
+        if let Some(id) = self.ctx.media_mut().ssrc_owners.find(
+            ssrc,
+            self.rtp_transceivers,
+            receiver_track_has_ssrc,
+        ) && let Some(receiver) = self.rtp_transceivers[id].receiver()
         {
             // W3C webrtc 5.4 "stop sending and receiving": a stopping or stopped
             // transceiver's receiver receives no more media.
@@ -1070,17 +1112,17 @@ mod rtx_test {
         let mut ctx = EndpointHandlerContext::default();
 
         assert!(dispatch(&mut ctx, &mut transceivers, 1000, 96, b"media").is_some());
-        assert_eq!(ctx.unnegotiated_payload_type_rtp_packets, 0);
+        assert_eq!(ctx.unnegotiated_payload_type_rtp_packets(), 0);
         for _ in 0..3 {
             assert!(dispatch(&mut ctx, &mut transceivers, 1000, 98, b"vp9").is_none());
         }
-        assert_eq!(ctx.unnegotiated_payload_type_rtp_packets, 3);
-        assert_eq!(ctx.discarded_rtp_packets, 0, "the stream is associated");
+        assert_eq!(ctx.unnegotiated_payload_type_rtp_packets(), 3);
+        assert_eq!(ctx.discarded_rtp_packets(), 0, "the stream is associated");
 
         assert!(dispatch(&mut ctx, &mut transceivers, 1000, 96, b"media").is_some());
         assert!(dispatch(&mut ctx, &mut transceivers, 3000, 96, b"stray").is_none());
-        assert_eq!(ctx.unnegotiated_payload_type_rtp_packets, 3);
-        assert_eq!(ctx.discarded_rtp_packets, 1);
+        assert_eq!(ctx.unnegotiated_payload_type_rtp_packets(), 3);
+        assert_eq!(ctx.discarded_rtp_packets(), 1);
     }
 
     /// RFC 3264 sections 6.1 and 7, RFC 9429 section 5.3.1: a format this endpoint's answer
@@ -1093,19 +1135,19 @@ mod rtx_test {
         let mut ctx = EndpointHandlerContext::default();
         assert!(dispatch(&mut ctx, &mut transceivers, 1000, 96, b"vp8").is_some());
         assert!(dispatch(&mut ctx, &mut transceivers, 1000, 98, b"vp9").is_none());
-        assert_eq!(ctx.unnegotiated_payload_type_rtp_packets, 1);
+        assert_eq!(ctx.unnegotiated_payload_type_rtp_packets(), 1);
 
         let receiver = transceivers[0].receiver_mut().as_mut().unwrap();
         receiver.set_answered_formats(vec![codec(98, "video/VP9", "profile-id=0")]);
         assert!(dispatch(&mut ctx, &mut transceivers, 1000, 98, b"vp9").is_some());
         assert!(dispatch(&mut ctx, &mut transceivers, 1000, 96, b"vp8").is_some());
         assert!(dispatch(&mut ctx, &mut transceivers, 1000, 111, b"other").is_none());
-        assert_eq!(ctx.unnegotiated_payload_type_rtp_packets, 2);
+        assert_eq!(ctx.unnegotiated_payload_type_rtp_packets(), 2);
 
         let receiver = transceivers[0].receiver_mut().as_mut().unwrap();
         receiver.set_answered_formats(vec![]);
         assert!(dispatch(&mut ctx, &mut transceivers, 1000, 98, b"vp9").is_none());
-        assert_eq!(ctx.unnegotiated_payload_type_rtp_packets, 3);
+        assert_eq!(ctx.unnegotiated_payload_type_rtp_packets(), 3);
     }
 
     /// RFC 3264 section 5.1: while this endpoint's renegotiating offer is pending, a payload
@@ -1216,14 +1258,14 @@ mod rtx_test {
         };
 
         assert!(dispatch(&mut ctx, &mut transceivers, 1000, 96, &[0xDE]).is_some());
-        assert_eq!(ctx.discarded_rtp_packets, 0);
+        assert_eq!(ctx.discarded_rtp_packets(), 0);
         assert!(discarded_events(&ctx).is_empty());
 
         for _ in 0..3 {
             assert!(dispatch(&mut ctx, &mut transceivers, 3000, 96, &[0xDE]).is_none());
         }
         assert!(dispatch(&mut ctx, &mut transceivers, 3001, 96, &[0xDE]).is_none());
-        assert_eq!(ctx.discarded_rtp_packets, 4);
+        assert_eq!(ctx.discarded_rtp_packets(), 4);
         assert_eq!(discarded_events(&ctx), vec![3000, 3001]);
     }
 
@@ -1236,7 +1278,7 @@ mod rtx_test {
         let mut transceivers = vec![rtx_receiver_transceiver(1000, 2000, 96, 97)];
         let mut ctx = EndpointHandlerContext::default();
         assert!(dispatch(&mut ctx, &mut transceivers, 3000, 97, &[0, 7, 0xDE]).is_none());
-        assert_eq!(ctx.discarded_rtp_packets, 1, "no offer is pending");
+        assert_eq!(ctx.discarded_rtp_packets(), 1, "no offer is pending");
 
         let receiver = transceivers[0].receiver_mut().as_mut().unwrap();
         receiver.set_offered(
@@ -1244,10 +1286,11 @@ mod rtx_test {
             true,
         );
         assert!(dispatch(&mut ctx, &mut transceivers, 3001, 97, &[0, 7, 0xDE]).is_none());
-        assert_eq!(ctx.discarded_rtp_packets, 1);
+        assert_eq!(ctx.discarded_rtp_packets(), 1);
         assert!(dispatch(&mut ctx, &mut transceivers, 3002, 96, &[0xDE]).is_none());
         assert_eq!(
-            ctx.discarded_rtp_packets, 2,
+            ctx.discarded_rtp_packets(),
+            2,
             "media that matches no stream is"
         );
     }
@@ -1272,7 +1315,7 @@ mod rtx_test {
         for _ in 0..3 {
             assert!(dispatch(&mut ctx, &mut transceivers, 2000, 97, &[0, 7, 0xDE]).is_none());
         }
-        assert_eq!(ctx.discarded_rtp_packets, 0);
+        assert_eq!(ctx.discarded_rtp_packets(), 0);
         assert!(!ctx.event_outs.iter().any(|e| matches!(
             e.event,
             RTCEventInternal::RTCPeerConnectionEvent(
@@ -1280,7 +1323,7 @@ mod rtx_test {
             )
         )));
         assert!(dispatch(&mut ctx, &mut transceivers, 3000, 96, &[0xDE]).is_none());
-        assert_eq!(ctx.discarded_rtp_packets, 1, "media no stream took is");
+        assert_eq!(ctx.discarded_rtp_packets(), 1, "media no stream took is");
     }
 
     #[test]

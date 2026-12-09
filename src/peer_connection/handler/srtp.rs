@@ -337,7 +337,12 @@ impl SrtpHandlerContext {
         if elapsed.is_zero() || elapsed < needed {
             return false;
         }
-        let share = needed.as_secs_f64() / elapsed.as_secs_f64();
+        // Fast integer pre-check: since `elapsed >= needed`, `share <= 1.0`, so
+        // `needed_packets <= used`. Thus `limit - used <= needed_packets` is impossible
+        // while `used < limit / 2` (and `needed_packets > (limit / 16).max(1)` requires
+        // `used > (limit / 16).max(1)`). Skipping the float division and `libm::floor`
+        // keeps steady-state `poll_event` completely free of floating-point math.
+        let mut share: Option<f64> = None;
         [
             self.local_srtp_context.as_ref(),
             self.remote_srtp_context.as_ref(),
@@ -352,10 +357,15 @@ impl SrtpHandlerContext {
             ]
         })
         .any(|(used, limit)| {
+            let sixteenth = (limit / 16).max(1);
+            if used <= sixteenth || used < limit / 2 {
+                return false;
+            }
+            let s = *share.get_or_insert_with(|| needed.as_secs_f64() / elapsed.as_secs_f64());
             // Rounded down: at the very rate that makes it equal to the sixteenth, the
             // lifetime warning alone keeps its timing.
-            let needed_packets = (used as f64 * share).floor() as u64;
-            needed_packets > (limit / 16).max(1) && limit.saturating_sub(used) <= needed_packets
+            let needed_packets = (used as f64 * s).floor() as u64;
+            needed_packets > sixteenth && limit.saturating_sub(used) <= needed_packets
         })
     }
 
@@ -657,18 +667,20 @@ impl<'a>
                         } else {
                             let wire_len = buf.len();
                             let total = wire_len + overhead;
+                            self.ctx.send_slab.clear();
                             if self.ctx.send_slab.capacity() < total
                                 && !self.ctx.send_slab.try_reclaim(total)
                             {
                                 self.ctx.send_slab =
                                     bytes::BytesMut::with_capacity(total.max(65_536));
                             }
-                            self.ctx.send_slab.resize(total, 0);
-                            let mut slab = self.ctx.send_slab.split_to(total);
-                            slab[..wire_len].copy_from_slice(&buf);
-                            slab.truncate(wire_len);
-                            context.encrypt_rtcp_in_place(&mut slab)?;
-                            slab
+                            self.ctx.send_slab.extend_from_slice(&buf);
+                            if let Err(err) = context.encrypt_rtcp_in_place(&mut self.ctx.send_slab)
+                            {
+                                self.ctx.send_slab.clear();
+                                return Err(err);
+                            }
+                            self.ctx.send_slab.split()
                         }
                     } else {
                         return Err(Error::Other(format!(
@@ -710,35 +722,61 @@ impl<'a>
                 }
                 RTPMessage::Packet(Packet::Rtp(rtp_message)) => {
                     if let Some(context) = self.ctx.local_srtp_context.as_mut() {
-                        let wire_len = rtp_message.marshal_size();
+                        let hdr_len = rtp_message.header.marshal_size();
+                        let wire_len = if rtp_message.header.padding {
+                            rtp_message.marshal_size()
+                        } else {
+                            hdr_len + rtp_message.payload.len()
+                        };
                         let total = wire_len + context.rtp_protection_overhead();
+                        self.ctx.send_slab.clear();
                         if self.ctx.send_slab.capacity() < total
                             && !self.ctx.send_slab.try_reclaim(total)
                         {
                             self.ctx.send_slab = bytes::BytesMut::with_capacity(total.max(65_536));
                         }
-                        self.ctx.send_slab.resize(total, 0);
-                        let mut buf = self.ctx.send_slab.split_to(total);
-                        buf.truncate(wire_len);
-                        let written = rtp_message.marshal_to(&mut buf)?;
-                        if written != wire_len {
-                            return Err(Error::Other(format!(
-                                "marshal_to output size {written}, but expect {wire_len}"
-                            )));
+                        if !rtp_message.header.padding {
+                            self.ctx.send_slab.resize(hdr_len, 0);
+                            let written = rtp_message
+                                .header
+                                .marshal_to(&mut self.ctx.send_slab[..hdr_len])?;
+                            if written != hdr_len {
+                                self.ctx.send_slab.clear();
+                                return Err(Error::Other(format!(
+                                    "marshal_to output size {written}, but expect {hdr_len}"
+                                )));
+                            }
+                            self.ctx.send_slab.extend_from_slice(&rtp_message.payload);
+                        } else {
+                            self.ctx.send_slab.resize(wire_len, 0);
+                            let written =
+                                rtp_message.marshal_to(&mut self.ctx.send_slab[..wire_len])?;
+                            if written != wire_len {
+                                self.ctx.send_slab.clear();
+                                return Err(Error::Other(format!(
+                                    "marshal_to output size {written}, but expect {wire_len}"
+                                )));
+                            }
                         }
-                        match context.encrypt_rtp_in_place(&mut buf, &rtp_message.header) {
-                            Ok(()) => buf,
+                        match context
+                            .encrypt_rtp_in_place(&mut self.ctx.send_slab, &rtp_message.header)
+                        {
+                            Ok(()) => self.ctx.send_slab.split(),
                             // A packet index protects one packet only: a retransmission of
                             // the same packet is protected again, but a different packet with an
                             // already sent sequence number is dropped.
                             Err(Error::SrtpIndexReused(ssrc, seq)) => {
+                                self.ctx.send_slab.clear();
                                 self.ctx.unsent_index_reused += 1;
                                 debug!(
                                     "srtp write: dropped ssrc={ssrc} seq={seq}, index already used"
                                 );
                                 return Ok(());
                             }
-                            Err(err) => return Err(err),
+                            Err(err) => {
+                                self.ctx.send_slab.clear();
+                                return Err(err);
+                            }
                         }
                     } else {
                         return Err(Error::Other(format!(

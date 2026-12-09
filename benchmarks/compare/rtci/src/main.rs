@@ -106,8 +106,8 @@ enum Role {
     BulkSender(Bytes),
     Sink(Arc<Counters>),
     Echo,
-    Pinger(Ping),
-    MediaSender(MediaSender),
+    Pinger(Box<Ping>),
+    MediaSender(Box<MediaSender>),
     Forwarder(Vec<ForwardOut>),
 }
 
@@ -605,7 +605,8 @@ fn rtt(args: &Args, pool: &ShardPool) -> Outcome {
     })
     .map_err(Failure::from)?;
     let (_, statuses) =
-        start_pair(pool, built, 0, 1, Role::Pinger(ping), Role::Echo).map_err(Failure::from)?;
+        start_pair(pool, built, 0, 1, Role::Pinger(Box::new(ping)), Role::Echo)
+            .map_err(Failure::from)?;
     wait_up(&statuses, true, args.connect_timeout())?;
     let mut samples = rx
         .recv_timeout(Duration::from_secs(5) + Duration::from_millis(5 * args.count as u64))
@@ -645,7 +646,7 @@ fn media(args: &Args, pool: &ShardPool) -> Outcome {
             built,
             2 * i,
             2 * i + 1,
-            Role::MediaSender(sender),
+            Role::MediaSender(Box::new(sender)),
             Role::Sink(Arc::clone(&counters)),
         )
         .map_err(Failure::from)?;
@@ -712,7 +713,7 @@ fn forward(args: &Args, pool: &ShardPool) -> Outcome {
         pub_built,
         pub_shard,
         0,
-        Role::MediaSender(pub_sender),
+        Role::MediaSender(Box::new(pub_sender)),
         Role::Forwarder(forward_outs),
     )
     .map_err(Failure::from)?;

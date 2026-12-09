@@ -767,6 +767,32 @@ impl RtcpSessionBuilder {
 
     /// Turns this builder into a reusable per-session factory sharing one CNAME (and sharing
     /// the RNG only when a custom RNG was installed; the default `ThreadRandom` needs no mutex).
+    pub(crate) fn clone_template(&self) -> Self {
+        Self {
+            profile: self.profile,
+            t_rr_interval: self.t_rr_interval,
+            bandwidth: self.bandwidth,
+            rtcp_fraction: self.rtcp_fraction,
+            reduced_minimum: self.reduced_minimum,
+            reduced_size: self.reduced_size,
+            mtu: self.mtu,
+            cname: self.cname.clone(),
+            point_to_point: self.point_to_point,
+            report_from_every_ssrc: self.report_from_every_ssrc,
+            report_aggregation_limit: self.report_aggregation_limit,
+            immediate_congestion_feedback: self.immediate_congestion_feedback,
+            congestion_feedback_in_budget: self.congestion_feedback_in_budget,
+            minimum_session_bandwidth: self.minimum_session_bandwidth,
+            share_follows_send_rate: self.share_follows_send_rate,
+            max_feedback_delay: self.max_feedback_delay,
+            joins_on_start: self.joins_on_start,
+            first_report_at_join: self.first_report_at_join,
+            random: Box::new(ThreadRandom),
+            custom_random: false,
+            wall_clock: self.wall_clock,
+        }
+    }
+
     pub(crate) fn into_factory(
         mut self,
     ) -> Box<dyn FnMut() -> RtcpSessionInterceptor + Send + Sync> {
@@ -2036,6 +2062,18 @@ impl RtcpSessionInterceptor {
     /// RFC 3550 6.3.5 with RFC 8108 7.1.4: a member not heard for five deterministic
     /// intervals (computed for a receiver, with a minimum of five seconds) is timed out.
     fn time_out_members(&mut self, now: Instant) {
+        // RFC 3550 6.3.5: member timeout is always at least `TIMEOUT_MULTIPLIER * RTCP_MIN_TIME`
+        // (25 s). Skip interval / RateWindow recomputation on 5 ms ticks when no member has been
+        // silent that long and no BYE is lingering.
+        let min_timeout = Duration::from_secs_f64(TIMEOUT_MULTIPLIER * RTCP_MIN_TIME);
+        if self.said_bye.is_empty()
+            && !self
+                .members
+                .values()
+                .any(|m| now.saturating_duration_since(m.last_heard) >= min_timeout)
+        {
+            return;
+        }
         let mut input = self.interval_input(now, false, false, self.sender_count(now), false);
         input.t_min = RTCP_MIN_TIME;
         let timeout = TIMEOUT_MULTIPLIER * deterministic_interval(&input);
@@ -3146,22 +3184,33 @@ impl RtcpSessionInterceptor {
             }
         }
 
-        // Generate reception report blocks on the stack (in the same round-robin order as
-        // `report_blocks` when all candidates fit).
-        let mut blocks: [ReceptionReport; MAX_REPORT_BLOCKS] =
-            std::array::from_fn(|_| ReceptionReport::default());
-        let mut blocks_len = 0usize;
-        if candidate_len > 0 {
+        // Generate reception report blocks without zeroing a 744 B `[ReceptionReport; 31]` array
+        // in the common 0- or 1-stream case.
+        let mut one_block = [ReceptionReport::default(); 1];
+        let mut many_blocks: Vec<ReceptionReport> = Vec::new();
+        let blocks: &[ReceptionReport] = if candidate_len == 0 {
+            &[]
+        } else if candidate_len == 1 {
+            self.report_cursor = 0;
+            if let Some(remote) = self.remotes.get_mut(&candidate_ssrcs[0]) {
+                one_block[0] = remote.stream.generate_reception_report(now);
+                &one_block[..1]
+            } else {
+                &[]
+            }
+        } else {
+            many_blocks.reserve(candidate_len);
             let start = self.report_cursor % candidate_len;
             self.report_cursor = (start + candidate_len) % candidate_len;
             for offset in 0..candidate_len {
                 let ssrc = candidate_ssrcs[(start + offset) % candidate_len];
                 if let Some(remote) = self.remotes.get_mut(&ssrc) {
-                    blocks[blocks_len] = remote.stream.generate_reception_report(now);
-                    blocks_len += 1;
+                    many_blocks.push(remote.stream.generate_reception_report(now));
                 }
             }
-        }
+            &many_blocks[..]
+        };
+        let blocks_len = blocks.len();
 
         let carries_blocks = |index: usize| Some(index) == reporter || reporter.is_none();
 
@@ -4315,7 +4364,9 @@ impl RtcpSessionInterceptor {
         wire_len: usize,
         ecn: Option<shared::EcnCodepoint>,
     ) -> bool {
-        self.sync(now);
+        if !self.started {
+            self.sync(now);
+        }
         let header = &packet.header;
         let ssrc = header.ssrc;
         if self.local_index(ssrc).is_some() {

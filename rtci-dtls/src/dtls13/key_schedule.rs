@@ -333,7 +333,27 @@ impl KeySchedule {
         crypto: &dyn RTCCrypto,
         secret: &[u8],
     ) -> Result<SecretVec> {
-        self.expand_label(crypto, secret, "traffic upd", &[], self.suite.hash_len())
+        Self::next_application_traffic_secret_for(self.suite, self.prefix, crypto, secret)
+    }
+
+    pub(crate) fn next_application_traffic_secret_for(
+        suite: Suite13,
+        prefix: &str,
+        crypto: &dyn RTCCrypto,
+        secret: &[u8],
+    ) -> Result<SecretVec> {
+        crypto::on_erased_stack(|| {
+            hkdf_expand_label(
+                crypto,
+                suite.hmac(),
+                secret,
+                prefix,
+                "traffic upd",
+                &[],
+                suite.hash_len(),
+            )
+        })
+        .map_err(crypto_error)
     }
 
     /// The key, IV and record-number key of a traffic secret (RFC 8446 section 7.3, RFC 9147
@@ -343,16 +363,25 @@ impl KeySchedule {
         crypto: &dyn RTCCrypto,
         secret: &[u8],
     ) -> Result<TrafficKeys> {
+        Self::traffic_keys_for(self.suite, self.prefix, crypto, secret)
+    }
+
+    pub(crate) fn traffic_keys_for(
+        suite: Suite13,
+        prefix: &str,
+        crypto: &dyn RTCCrypto,
+        secret: &[u8],
+    ) -> Result<TrafficKeys> {
+        let expand = |label: &str, len: usize| {
+            crypto::on_erased_stack(|| {
+                hkdf_expand_label(crypto, suite.hmac(), secret, prefix, label, &[], len)
+            })
+            .map_err(crypto_error)
+        };
         Ok(TrafficKeys {
-            key: self.expand_label(crypto, secret, "key", &[], self.suite.key_len())?,
-            iv: self.expand_label(crypto, secret, "iv", &[], 12)?,
-            sequence_number_key: self.expand_label(
-                crypto,
-                secret,
-                "sn",
-                &[],
-                self.suite.header_mask().key_len(),
-            )?,
+            key: expand("key", suite.key_len())?,
+            iv: expand("iv", 12)?,
+            sequence_number_key: expand("sn", suite.header_mask().key_len())?,
         })
     }
 
