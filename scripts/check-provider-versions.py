@@ -34,9 +34,10 @@ CITED = {
     "ctr": ("0.9.2", "0.10.1"),
     "ccm": ("0.5.0", "0.6.1"),
     "sha1": "0.11.0",
-    # The ring provider's ML-KEM-768 (X25519MLKEM768): its decapsulation key erases itself.
-    "ml-kem": "0.3.4",
-    "module-lattice": "0.2.4",
+    # The ring provider's ML-KEM-768 and ML-KEM-1024 (X25519MLKEM768, SecP384r1MLKEM1024): its
+    # decapsulation key erases itself.
+    "ml-kem": "0.3.7",
+    "module-lattice": "0.2.6",
     "openssl-sys": "0.9.118",
     "openssl-src": "300.6.1+3.6.3",
 }

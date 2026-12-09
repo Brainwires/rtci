@@ -48,6 +48,13 @@ merged"; the first definition of a label is the one that counts. -->
 
 ## [Unreleased]
 
+### Changed
+
+- The key-erasure evidence (`docs/key-erasure.md`, "Inside the providers") cites `ml-kem`
+  0.3.7 and `module-lattice` 0.2.6, re-read from 0.3.4 / 0.2.4: the decapsulation key's
+  erasure is unchanged and the new NTT code allocates no secret on the heap
+  (`scripts/check-provider-versions.py` now expects those versions).
+
 ## [0.6.13] - 2026-12-08
 
 ### Added
