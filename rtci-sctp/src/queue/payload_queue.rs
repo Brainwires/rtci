@@ -318,7 +318,7 @@ impl PayloadQueue {
         self.n_bytes += p.user_data.len();
         self.n_wire_bytes += counted_wire_size(&p);
         self.tsns.insert(p.tsn);
-        if self.send_index.is_some() {
+        if self.indexed {
             self.note(p.tsn, None, Some(ChunkState::of(&p)));
         }
         self.chunk_map.insert(p.tsn, p);

@@ -2091,13 +2091,25 @@ impl Interceptor for DefaultMediaChain {
             self.nack_generator.on_rtt_direct(rtt);
         }
 
+        // Stage 8 (4_000): NackResponder CCFB repair tracking (only when pending RTX repairs exist)
+        if self.nack_responder.on_read_raw_ccfb_direct(now, raw) {
+            need_collect_writes = true;
+        }
+
         // Stage 13 (10_450): RedAudio (only when on_loss senders exist)
         if let Some(red) = &mut self.red_audio {
             red.on_read_raw_rtcp_direct(raw);
         }
 
-        // If CongestionControl published a bitrate change, walk that carrier through stages 2..17.
-        if let Some(carrier) = cc_carrier {
+        // If CongestionControl published a bitrate change, tag it with session 0 (just as
+        // `step_per_session` at stage 1 would) and walk that carrier through stages 2..17.
+        if let Some(mut carrier) = cc_carrier {
+            carrier.message.attributes.push(
+                self.tags
+                    .entry(0)
+                    .or_insert_with(|| RtpSession(0).attribute())
+                    .clone(),
+            );
             self.belt.push_back(carrier);
             self.walk_read_from(2);
             if !self.all_stages_read_quiescent() {

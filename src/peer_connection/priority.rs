@@ -376,7 +376,7 @@ pub(crate) struct DataChannelCoupling {
     /// What the associations had sent in all, sampled at each timeout: (when, octets).
     samples: std::collections::VecDeque<(std::time::Instant, usize)>,
     /// Whether a bound is set on the associations.
-    bounded: bool,
+    pub(crate) bounded: bool,
 }
 
 impl DataChannelCoupling {

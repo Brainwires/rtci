@@ -179,11 +179,18 @@ fn run(handler: &mut InterceptorHandler<'_>, until: Instant) -> Vec<Vec<Box<dyn 
     let mut out = vec![];
     let mut drain = |handler: &mut InterceptorHandler<'_>| {
         while let Some(message) = handler.poll_write() {
-            if let RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtcp(packets))) =
-                message.message
-            {
-                assert!(!packets.is_empty(), "an empty RTCP packet left the handler");
-                out.push(packets);
+            match message.message {
+                RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtcp(packets))) => {
+                    assert!(!packets.is_empty(), "an empty RTCP packet left the handler");
+                    out.push(packets);
+                }
+                RTCMessageInternal::Rtp(RTPMessage::RawRtcp(bytes)) => {
+                    let packets =
+                        rtcp::packet::unmarshal(&mut bytes.as_ref()).expect("valid raw RTCP");
+                    assert!(!packets.is_empty(), "an empty RTCP packet left the handler");
+                    out.push(packets);
+                }
+                _ => {}
             }
         }
     };
@@ -372,9 +379,15 @@ fn closing_says_bye() {
     handler.request_goodbye(base + Duration::from_secs(1));
     let mut farewell = vec![];
     while let Some(message) = handler.poll_write() {
-        if let RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtcp(packets))) = message.message
-        {
-            farewell.push(packets);
+        match message.message {
+            RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtcp(packets))) => {
+                farewell.push(packets);
+            }
+            RTCMessageInternal::Rtp(RTPMessage::RawRtcp(bytes)) => {
+                let packets = rtcp::packet::unmarshal(&mut bytes.as_ref()).expect("valid raw RTCP");
+                farewell.push(packets);
+            }
+            _ => {}
         }
     }
     assert_eq!(1, farewell.len());

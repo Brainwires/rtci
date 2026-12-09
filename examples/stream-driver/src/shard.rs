@@ -1123,18 +1123,18 @@ impl ShardInner {
         }
 
         // 5. Update the timer heap from `next`.
-        if let Some(slot) = self.peers.get_mut(id.0).and_then(|s| s.as_mut()) {
-            if next != slot.next_timeout {
-                slot.timeout_gen = slot.timeout_gen.wrapping_add(1);
-                slot.next_timeout = next;
-                if let Some(at) = next {
-                    self.timers.push(Reverse(TimerEntry {
-                        at,
-                        kind: TimerKind::Engine,
-                        generation: slot.timeout_gen,
-                        peer: id,
-                    }));
-                }
+        if let Some(slot) = self.peers.get_mut(id.0).and_then(|s| s.as_mut())
+            && next != slot.next_timeout
+        {
+            slot.timeout_gen = slot.timeout_gen.wrapping_add(1);
+            slot.next_timeout = next;
+            if let Some(at) = next {
+                self.timers.push(Reverse(TimerEntry {
+                    at,
+                    kind: TimerKind::Engine,
+                    generation: slot.timeout_gen,
+                    peer: id,
+                }));
             }
         }
     }

@@ -1454,12 +1454,16 @@ mod tests {
             "the peer's three and the transport's own"
         );
         let mut id = stats.transport.remote_certificate_id.clone();
+        let now = Instant::now();
         for der in &peer_chain {
             let certificate = stats
                 .certificates
                 .get(&id)
                 .unwrap_or_else(|| panic!("no certificate object {id}"));
-            assert_eq!(certificate.base64_certificate, base64_encode(der));
+            assert_eq!(
+                certificate.snapshot(now, &id).base64_certificate,
+                base64_encode(der)
+            );
             assert_eq!(certificate.fingerprint_algorithm, "sha-256");
             id = certificate.issuer_certificate_id.clone();
         }

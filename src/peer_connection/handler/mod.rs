@@ -2901,8 +2901,9 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
             .sctp_associations
             .is_empty()
         {
+            let bounded = self.data_channel_coupling.bounded;
             let mut handler = self.get_sctp_handler();
-            if handler.poll_timeout().is_some_and(|at| at <= now) {
+            if bounded || handler.poll_timeout().is_some_and(|at| at <= now) {
                 handler.handle_timeout(now)?;
             }
             self.apply_sctp_buffer_releases();
