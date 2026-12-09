@@ -1738,6 +1738,9 @@ fn hybrid_key_share_works(
     crypto: &dyn crypto::RTCCrypto,
     algorithm: crypto::KeyExchangeAlgorithm,
 ) -> bool {
+    if crypto.verified_hybrid_key_exchange(algorithm) {
+        return true;
+    }
     if !crypto.supports(crypto::CryptoAlgorithm::KeyExchange(algorithm)) {
         return false;
     }

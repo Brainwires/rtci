@@ -78,6 +78,10 @@ impl RTCRandom for RingRandom {
 }
 
 impl RTCCrypto for RingCrypto {
+    fn verified_hybrid_key_exchange(&self, algorithm: KeyExchangeAlgorithm) -> bool {
+        self.supports(CryptoAlgorithm::KeyExchange(algorithm))
+    }
+
     fn supports(&self, algorithm: CryptoAlgorithm) -> bool {
         matches!(
             algorithm,

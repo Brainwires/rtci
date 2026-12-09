@@ -202,6 +202,8 @@ pub struct BatchIoState {
     send_names: Vec<libc::sockaddr_storage>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     gso_buf: BytesMut,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    last_recv_count: usize,
 }
 
 impl Default for BatchIoState {
@@ -231,6 +233,7 @@ impl BatchIoState {
                 send_iovs: vec![zero_iov; MAX_BATCH],
                 send_names: vec![zero_name; MAX_BATCH],
                 gso_buf: BytesMut::new(),
+                last_recv_count: 8,
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -290,94 +293,111 @@ where
     use std::os::fd::AsRawFd;
 
     const LINUX_UDP_GRO: libc::c_int = 104;
-    let ready = slab.ensure_slots(1).min(limit);
-    let slot_size = slab.slot_size();
-    let buf = slab.slots_mut(ready);
-    let base_ptr = buf.as_mut_ptr();
-
-    for i in 0..ready {
-        // SAFETY: `i < ready` and `buf.len() == ready * slot_size`, so each slot offset lies
-        // within the single live `buf` allocation and does not overlap any other slot.
-        let slot_ptr = unsafe { base_ptr.add(i * slot_size) };
-        state.recv_iovs[i] = libc::iovec {
-            iov_base: slot_ptr.cast(),
-            iov_len: slot_size,
-        };
-        let hdr = &mut state.recv_msgs[i].msg_hdr;
-        hdr.msg_name = (&mut state.recv_names[i] as *mut libc::sockaddr_storage).cast();
-        hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-        hdr.msg_iov = &mut state.recv_iovs[i];
-        hdr.msg_iovlen = 1;
-        hdr.msg_control = state.recv_controls[i].as_mut_ptr().cast();
-        hdr.msg_controllen = std::mem::size_of_val(&state.recv_controls[i]);
-        hdr.msg_flags = 0;
-        state.recv_msgs[i].msg_len = 0;
-    }
-
-    // SAFETY: every `mmsghdr` in `state.recv_msgs[..ready]` points into live, disjoint slots of
-    // `slab` and live `state` arrays for the duration of `recvmmsg`.
-    let n = unsafe {
-        libc::recvmmsg(
-            socket.as_raw_fd(),
-            state.recv_msgs.as_mut_ptr(),
-            ready as libc::c_uint,
-            libc::MSG_DONTWAIT,
-            std::ptr::null_mut(),
-        )
-    };
-    if n < 0 {
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::WouldBlock {
-            return Ok(0);
-        }
-        return Err(err);
-    }
-
-    let count = n as usize;
     let mut delivered = 0usize;
-    for i in 0..count {
-        let len = (state.recv_msgs[i].msg_len as usize).min(slot_size);
-        let mut slot = slab.take_slot(len);
-        let Some(from) = sockaddr_to_std(&state.recv_names[i]) else {
-            continue;
-        };
+    let mut cap = (state.last_recv_count.saturating_mul(2)).clamp(16, limit);
+    let slot_size = slab.slot_size();
+    while delivered < limit {
+        let remaining = limit - delivered;
+        let ready = slab.ensure_slots(1).min(cap).min(remaining);
+        let buf = slab.slots_mut(ready);
+        let base_ptr = buf.as_mut_ptr();
 
-        let mut ecn = None;
-        let mut stride: usize = 0;
-        let hdr = &state.recv_msgs[i].msg_hdr;
-        // SAFETY: control messages were written into `state.recv_controls[i]` by `recvmmsg` and
-        // are walked with the system `CMSG_*` macros; values are read unaligned.
-        unsafe {
-            let mut cmsg = libc::CMSG_FIRSTHDR(hdr);
-            while !cmsg.is_null() {
-                let header = &*cmsg;
-                let data = libc::CMSG_DATA(cmsg);
-                if header.cmsg_level == libc::IPPROTO_IP
-                    && (header.cmsg_type == libc::IP_TOS || header.cmsg_type == libc::IP_RECVTOS)
-                {
-                    ecn = Some(std::ptr::read_unaligned(data) & 0b11);
-                } else if header.cmsg_level == libc::IPPROTO_IPV6
-                    && header.cmsg_type == libc::IPV6_TCLASS
-                {
-                    ecn = Some((std::ptr::read_unaligned(data.cast::<libc::c_int>()) as u8) & 0b11);
-                } else if header.cmsg_level == libc::SOL_UDP && header.cmsg_type == LINUX_UDP_GRO {
-                    stride = usize::from(std::ptr::read_unaligned(data.cast::<u16>()));
-                }
-                cmsg = libc::CMSG_NXTHDR(hdr, cmsg);
-            }
+        for i in 0..ready {
+            // SAFETY: `i < ready` and `buf.len() == ready * slot_size`, so each slot offset lies
+            // within the single live `buf` allocation and does not overlap any other slot.
+            let slot_ptr = unsafe { base_ptr.add(i * slot_size) };
+            state.recv_iovs[i] = libc::iovec {
+                iov_base: slot_ptr.cast(),
+                iov_len: slot_size,
+            };
+            let hdr = &mut state.recv_msgs[i].msg_hdr;
+            hdr.msg_name = (&mut state.recv_names[i] as *mut libc::sockaddr_storage).cast();
+            hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            hdr.msg_iov = &mut state.recv_iovs[i];
+            hdr.msg_iovlen = 1;
+            hdr.msg_control = state.recv_controls[i].as_mut_ptr().cast();
+            hdr.msg_controllen = std::mem::size_of_val(&state.recv_controls[i]);
+            hdr.msg_flags = 0;
+            state.recv_msgs[i].msg_len = 0;
         }
 
-        if stride > 0 && stride < slot.len() {
-            while !slot.is_empty() {
-                let take = stride.min(slot.len());
-                let chunk = slot.split_to(take);
-                on_datagram(chunk, from, ecn);
+        // SAFETY: every `mmsghdr` in `state.recv_msgs[..ready]` points into live, disjoint slots of
+        // `slab` and live `state` arrays for the duration of `recvmmsg`.
+        let n = unsafe {
+            libc::recvmmsg(
+                socket.as_raw_fd(),
+                state.recv_msgs.as_mut_ptr(),
+                ready as libc::c_uint,
+                libc::MSG_DONTWAIT,
+                std::ptr::null_mut(),
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                break;
+            }
+            if delivered > 0 {
+                break;
+            }
+            return Err(err);
+        }
+
+        let count = n as usize;
+        state.last_recv_count = count;
+        for i in 0..count {
+            let len = (state.recv_msgs[i].msg_len as usize).min(slot_size);
+            let mut slot = slab.take_slot(len);
+            let Some(from) = sockaddr_to_std(&state.recv_names[i]) else {
+                continue;
+            };
+
+            let mut ecn = None;
+            let mut stride: usize = 0;
+            let hdr = &state.recv_msgs[i].msg_hdr;
+            // SAFETY: control messages were written into `state.recv_controls[i]` by `recvmmsg` and
+            // are walked with the system `CMSG_*` macros; values are read unaligned.
+            unsafe {
+                let mut cmsg = libc::CMSG_FIRSTHDR(hdr);
+                while !cmsg.is_null() {
+                    let header = &*cmsg;
+                    let data = libc::CMSG_DATA(cmsg);
+                    if header.cmsg_level == libc::IPPROTO_IP
+                        && (header.cmsg_type == libc::IP_TOS
+                            || header.cmsg_type == libc::IP_RECVTOS)
+                    {
+                        ecn = Some(std::ptr::read_unaligned(data) & 0b11);
+                    } else if header.cmsg_level == libc::IPPROTO_IPV6
+                        && header.cmsg_type == libc::IPV6_TCLASS
+                    {
+                        ecn = Some(
+                            (std::ptr::read_unaligned(data.cast::<libc::c_int>()) as u8) & 0b11,
+                        );
+                    } else if header.cmsg_level == libc::SOL_UDP
+                        && header.cmsg_type == LINUX_UDP_GRO
+                    {
+                        stride = usize::from(std::ptr::read_unaligned(data.cast::<u16>()));
+                    }
+                    cmsg = libc::CMSG_NXTHDR(hdr, cmsg);
+                }
+            }
+
+            if stride > 0 && stride < slot.len() {
+                while !slot.is_empty() {
+                    let take = stride.min(slot.len());
+                    let chunk = slot.split_to(take);
+                    on_datagram(chunk, from, ecn);
+                    delivered += 1;
+                }
+            } else {
+                on_datagram(slot, from, ecn);
                 delivered += 1;
             }
-        } else {
-            on_datagram(slot, from, ecn);
-            delivered += 1;
         }
+        if count < ready {
+            break;
+        }
+        cap = (cap * 2).min(limit);
     }
     Ok(delivered)
 }
@@ -609,6 +629,32 @@ where
             }
 
             let count = (run_end - cursor).min(MAX_BATCH);
+            if count == 1 {
+                let d = &datagrams[cursor];
+                let namelen = write_sockaddr(&mut state.send_names[0], d.destination);
+                // SAFETY: `d.data` and `state.send_names[0]` are valid for the duration of `sendto`.
+                let rc = unsafe {
+                    libc::sendto(
+                        socket.as_raw_fd(),
+                        d.data.as_ptr().cast(),
+                        d.data.len(),
+                        libc::MSG_DONTWAIT,
+                        (&state.send_names[0] as *const libc::sockaddr_storage).cast(),
+                        namelen,
+                    )
+                };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        return SendBatchStop::WouldBlock(cursor);
+                    }
+                    on_error(cursor, err);
+                } else {
+                    on_sent(cursor);
+                }
+                cursor += 1;
+                continue;
+            }
             for j in 0..count {
                 let d = &datagrams[cursor + j];
                 let namelen = write_sockaddr(&mut state.send_names[j], d.destination);

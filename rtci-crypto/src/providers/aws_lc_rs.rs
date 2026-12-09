@@ -72,6 +72,10 @@ impl RTCRandom for AwsLcRsRandom {
 }
 
 impl RTCCrypto for AwsLcRsCrypto {
+    fn verified_hybrid_key_exchange(&self, algorithm: KeyExchangeAlgorithm) -> bool {
+        self.supports(CryptoAlgorithm::KeyExchange(algorithm))
+    }
+
     fn supports(&self, algorithm: CryptoAlgorithm) -> bool {
         matches!(
             algorithm,

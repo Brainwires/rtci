@@ -1246,6 +1246,16 @@ impl Endpoint {
         }
     }
 
+    /// Releases idle scratch capacity held by this endpoint and its associations.
+    pub fn shrink_idle(&mut self) {
+        if self.transmits.is_empty() && self.transmits.capacity() > 0 {
+            self.transmits = VecDeque::new();
+        }
+        for conn in self.connections.values_mut() {
+            conn.shrink_idle();
+        }
+    }
+
     /// Advances `remote`'s association to `now`: retransmits its handshake flight when the
     /// retransmission timer has expired (RFC 6347 4.2.4), and gives the handshake up at its
     /// deadline ([`ConfigBuilder::with_handshake_timeout`](crate::config::ConfigBuilder::with_handshake_timeout)).

@@ -637,6 +637,17 @@ impl Interceptor for BuiltChain {
         }
     }
 
+    fn handle_read_session(
+        &mut self,
+        session: Option<usize>,
+        msg: crate::TaggedPacket,
+    ) -> Result<(), shared::error::Error> {
+        match self {
+            Self::Generic(c) => c.handle_read_session(session, msg),
+            Self::Default(c) => c.handle_read_session(session, msg),
+        }
+    }
+
     fn bind_local_stream(&mut self, info: &crate::stream_info::StreamInfo) {
         match self {
             Self::Generic(c) => c.bind_local_stream(info),

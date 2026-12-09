@@ -3159,14 +3159,14 @@ impl<'a>
                     sequence_number,
                 });
             }
-            if let Some(session) = self.rtp_session {
-                message.add(interceptor::RtpSession(session).attribute());
-            }
-            self.interceptor.handle_read(TaggedPacket {
-                now: msg.now,
-                transport: msg.transport,
-                message,
-            })?;
+            self.interceptor.handle_read_session(
+                self.rtp_session,
+                TaggedPacket {
+                    now: msg.now,
+                    transport: msg.transport,
+                    message,
+                },
+            )?;
         } else {
             debug!("interceptor read bypass {:?}", msg.transport.peer_addr);
             self.ctx.read_outs.push_back(msg);

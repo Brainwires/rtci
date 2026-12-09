@@ -382,6 +382,42 @@ impl Cipher for CipherAeadAesGcm {
         Ok(writer)
     }
 
+    fn encrypt_rtp_cryptex_in_place(
+        &mut self,
+        buf: &mut BytesMut,
+        header: RtpHeaderMeta,
+        roc: u32,
+        layout: CryptexLayout,
+        options: PacketOptions<'_>,
+    ) -> Result<()> {
+        if buf.len() < layout.ext_data_start() {
+            return Err(Error::ErrTooShortRtp);
+        }
+        let keys = self.srtp_keys(header, roc)?;
+        let nonce = keys.iv(header, roc);
+        let aad = layout.associated_data(buf);
+        let mut tag = [0; CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN];
+        let csrc_len = layout.csrc_len();
+        if csrc_len == 0 {
+            keys.aead
+                .seal_in_place(&nonce, &aad, &mut buf[16..], &mut tag)
+                .map_err(crypto_error)?;
+        } else {
+            let ext_hdr: [u8; 4] = buf[layout.csrc_end..layout.csrc_end + 4]
+                .try_into()
+                .expect("4-byte extension header");
+            buf.copy_within(12..layout.csrc_end, 16);
+            keys.aead
+                .seal_in_place(&nonce, &aad, &mut buf[16..], &mut tag)
+                .map_err(crypto_error)?;
+            buf.copy_within(16..16 + csrc_len, 12);
+            buf[layout.csrc_end..layout.csrc_end + 4].copy_from_slice(&ext_hdr);
+        }
+        buf.extend_from_slice(&tag);
+        buf.extend_from_slice(options.mki);
+        Ok(())
+    }
+
     fn decrypt_rtp_cryptex(
         &mut self,
         ciphertext: &[u8],
@@ -410,6 +446,45 @@ impl Cipher for CipherAeadAesGcm {
         writer.extend_from_slice(body);
         layout.scatter(&mut writer, &region);
         Ok(writer)
+    }
+
+    fn decrypt_rtp_cryptex_in_place(
+        &mut self,
+        buf: &mut BytesMut,
+        header: RtpHeaderMeta,
+        roc: u32,
+        layout: CryptexLayout,
+        options: PacketOptions<'_>,
+    ) -> Result<()> {
+        let trailer_len = CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN + options.mki.len();
+        if buf.len() < layout.ext_data_start() + trailer_len {
+            return Err(Error::ErrFailedToVerifyAuthTag);
+        }
+        let keys = self.srtp_keys(header, roc)?;
+        let nonce = keys.iv(header, roc);
+        let tag_offset = buf.len() - trailer_len;
+        let mut tag = [0u8; CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN];
+        tag.copy_from_slice(&buf[tag_offset..tag_offset + CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN]);
+        let aad = layout.associated_data(&buf[..tag_offset]);
+        let csrc_len = layout.csrc_len();
+        if csrc_len == 0 {
+            keys.aead
+                .open_in_place(&nonce, &aad, &mut buf[16..tag_offset], &tag)
+                .map_err(|_| Error::ErrFailedToVerifyAuthTag)?;
+        } else {
+            let ext_hdr: [u8; 4] = buf[layout.csrc_end..layout.csrc_end + 4]
+                .try_into()
+                .expect("4-byte extension header");
+            buf.copy_within(12..layout.csrc_end, 16);
+            let res = keys
+                .aead
+                .open_in_place(&nonce, &aad, &mut buf[16..tag_offset], &tag);
+            buf.copy_within(16..16 + csrc_len, 12);
+            buf[layout.csrc_end..layout.csrc_end + 4].copy_from_slice(&ext_hdr);
+            res.map_err(|_| Error::ErrFailedToVerifyAuthTag)?;
+        }
+        buf.truncate(tag_offset);
+        Ok(())
     }
 
     fn encrypt_rtcp(

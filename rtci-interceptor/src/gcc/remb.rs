@@ -288,6 +288,41 @@ impl RembGeneratorInterceptor {
         self.streams.is_empty()
     }
 
+    /// Direct in-place inbound RTP path for non-retransmitted packets.
+    pub(crate) fn on_read_rtp_direct(
+        &mut self,
+        now: Instant,
+        packet: &rtp::Packet,
+        wire_len: usize,
+    ) {
+        let Some(stream) = self.streams.get(&packet.header.ssrc).copied() else {
+            return;
+        };
+        let abs_send_time = stream.abs_send_time_id.and_then(|id| {
+            let mut data = packet.header.get_extension(id)?;
+            rtp::extension::abs_send_time_extension::AbsSendTimeExtension::unmarshal(&mut data).ok()
+        });
+        let (key, raw, clock) = match abs_send_time {
+            Some(extension) => (
+                EstimateKey::AbsSendTime,
+                extension.timestamp,
+                SendClock::new(ABS_SEND_TIME_HZ, ABS_SEND_TIME_MODULUS),
+            ),
+            None if stream.clock_rate > 0 => (
+                EstimateKey::Stream(packet.header.ssrc),
+                u64::from(packet.header.timestamp),
+                SendClock::new(f64::from(stream.clock_rate), RTP_TIMESTAMP_MODULUS),
+            ),
+            None => return,
+        };
+        let epoch = *self.epoch.get_or_insert(now);
+        self.next_update.get_or_insert(now + self.interval);
+        self.estimates
+            .entry(key)
+            .or_insert_with(|| Box::new(Estimate::new(clock, now)))
+            .record(now, epoch, packet.header.ssrc, raw, wire_len);
+    }
+
     fn record(&mut self, msg: &TaggedPacket) {
         let Packet::Rtp(packet) = &msg.message.packet else {
             return;

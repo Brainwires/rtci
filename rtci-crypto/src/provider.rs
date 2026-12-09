@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::{CryptoError, RTCCryptoProvider};
 
@@ -9,12 +9,18 @@ use crate::{CryptoError, RTCCryptoProvider};
 pub fn default_provider() -> Result<Arc<dyn RTCCryptoProvider>, CryptoError> {
     #[cfg(feature = "crypto-ring")]
     {
-        Ok(Arc::new(crate::providers::RingProvider::new()))
+        static PROVIDER: OnceLock<Arc<dyn RTCCryptoProvider>> = OnceLock::new();
+        Ok(Arc::clone(PROVIDER.get_or_init(|| {
+            Arc::new(crate::providers::RingProvider::new())
+        })))
     }
 
     #[cfg(all(not(feature = "crypto-ring"), feature = "crypto-aws-lc-rs"))]
     {
-        Ok(Arc::new(crate::providers::AwsLcRsProvider::new()))
+        static PROVIDER: OnceLock<Arc<dyn RTCCryptoProvider>> = OnceLock::new();
+        Ok(Arc::clone(PROVIDER.get_or_init(|| {
+            Arc::new(crate::providers::AwsLcRsProvider::new())
+        })))
     }
 
     #[cfg(not(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]

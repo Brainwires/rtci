@@ -232,6 +232,16 @@ impl TmmbrRequester {
     /// The TMMBR entries to send at `now`, owed ones and repetitions of unacknowledged ones,
     /// each with the overhead as it is now.
     pub(crate) fn poll_request(&mut self, now: Instant, own_ssrc: u32) -> Vec<TmmbEntry> {
+        let any_due = self.remotes.values().any(|remote| {
+            remote.negotiated
+                && (remote.owed
+                    || remote.unacknowledged.is_some_and(|(_, at)| {
+                        now.saturating_duration_since(at) >= TMMBR_REPEAT_INTERVAL
+                    }))
+        });
+        if !any_due {
+            return Vec::new();
+        }
         let ssrcs: Vec<u32> = self.remotes.keys().copied().collect();
         let mut entries = Vec::new();
         let mut first_transmission = false;

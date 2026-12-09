@@ -488,20 +488,22 @@ fn start_pair(
     let status_a = Arc::new(Status::default());
     let status_b = Arc::new(Status::default());
     let cfg = ShardPeerConfig::on(vec![LOOPBACK]).with_gso(true);
-    let id_a = pool.shard(shard_a).add_peer(
+    let rx_a = pool.shard(shard_a).start_add_peer(
         built.pc_a,
         cfg.clone(),
         vec![built.sock_a],
         false,
         Box::new(PeerHandler::new(Arc::clone(&status_a), role_a)),
     )?;
-    let id_b = pool.shard(shard_b).add_peer(
+    let rx_b = pool.shard(shard_b).start_add_peer(
         built.pc_b,
         cfg,
         vec![built.sock_b],
         false,
         Box::new(PeerHandler::new(Arc::clone(&status_b), role_b)),
     )?;
+    let id_a = rx_a.recv().map_err(|_| "shard stopped")??;
+    let id_b = rx_b.recv().map_err(|_| "shard stopped")??;
     Ok(([id_a, id_b], [status_a, status_b]))
 }
 

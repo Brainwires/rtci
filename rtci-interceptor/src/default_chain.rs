@@ -1054,7 +1054,27 @@ impl DefaultMediaChain {
         write: bool,
     ) -> bool {
         let mut moved = false;
+        let single_session = self.extra_sessions.is_empty();
         while let Some(msg) = self.belt.pop_front() {
+            if single_session
+                && !matches!(&msg.message.packet, Packet::Rtcp(packets) if packets.is_empty())
+            {
+                let sess = self.ensure_session(0);
+                if let Some(stage) = get(sess) {
+                    let res = if write {
+                        stage.handle_write(msg)
+                    } else {
+                        stage.handle_read(msg)
+                    };
+                    if let Err(err) = res {
+                        log::warn!("interceptor handle failed: {err}");
+                    }
+                } else {
+                    self.stage_out.push_back(msg);
+                    moved = true;
+                }
+                continue;
+            }
             let mut tag = None;
             let mut assignment = None;
             for attribute in &msg.message.attributes {
@@ -1170,7 +1190,13 @@ impl DefaultMediaChain {
                 match polled {
                     Some(pkt) => {
                         moved = true;
-                        Self::emit_per_session(0, pkt, &mut self.stage_out, &mut self.tags);
+                        if single_session
+                            && !matches!(&pkt.message.packet, Packet::Rtcp(p) if p.is_empty())
+                        {
+                            self.stage_out.push_back(pkt);
+                        } else {
+                            Self::emit_per_session(0, pkt, &mut self.stage_out, &mut self.tags);
+                        }
                     }
                     None => break,
                 }
@@ -1301,12 +1327,70 @@ impl DefaultMediaChain {
     }
 
     fn drain_write(&mut self) {
+        // Fast path: when only session 0's `RtcpSession` (stage 0, closest to the wire) has
+        // pending outbound packets, drain it directly without walking empty stages 17..1.
+        if self.extra_sessions.is_empty()
+            && self.belt.is_empty()
+            && self.stages_above_rtcp_write_quiescent()
+        {
+            if let Some(s0) = self.session0.as_deref_mut() {
+                let mut any = false;
+                while let Some(pkt) = s0.rtcp_session.poll_write() {
+                    any = true;
+                    if self.write_out.is_none() && self.write_spill.is_empty() {
+                        self.write_out = Some(pkt);
+                    } else {
+                        self.write_spill.push_back(pkt);
+                    }
+                }
+                if any {
+                    self.read_dirty = true;
+                }
+            }
+            self.write_dirty = false;
+            return;
+        }
         if self.walk_write_from(17) {
             self.read_dirty = true;
             self.write_dirty = true;
         } else {
             self.write_dirty = false;
         }
+    }
+
+    fn stages_above_rtcp_write_quiescent(&self) -> bool {
+        let s0_above_ok = self.session0.as_deref().is_none_or(|s| {
+            s.cc.write_quiescent()
+                && s.twcc_sender
+                    .as_ref()
+                    .is_none_or(Interceptor::write_quiescent)
+                && s.remote_bitrate_limit.write_quiescent()
+                && s.circuit_breaker
+                    .as_ref()
+                    .is_none_or(Interceptor::write_quiescent)
+                && s.pacer.write_quiescent()
+                && s.twcc_receiver
+                    .as_ref()
+                    .is_none_or(Interceptor::write_quiescent)
+                && s.rfc8888.as_ref().is_none_or(Interceptor::write_quiescent)
+        });
+        s0_above_ok
+            && self
+                .ntp_timestamp
+                .as_ref()
+                .is_none_or(Interceptor::write_quiescent)
+            && self.abs_send_time.write_quiescent()
+            && self.nack_responder.write_quiescent()
+            && self.remb_generator.write_quiescent()
+            && self.xr_report.write_quiescent()
+            && self
+                .red_audio
+                .as_ref()
+                .is_none_or(Interceptor::write_quiescent)
+            && self.nack_generator.write_quiescent()
+            && self.key_frame_requests.write_quiescent()
+            && self.tstn_responder.write_quiescent()
+            && self.noop.write_quiescent()
     }
 
     /// Direct in-place outbound RTP fast path for bundled single-session steady state.
@@ -1491,17 +1575,29 @@ impl DefaultMediaChain {
             need_collect_writes = true;
         }
 
-        // Stages 11..=13 (RembGenerator, XrReport, RedAudio): skip if none have bound streams.
+        // Stage 11 (9_500): RembGenerator
         if !self.remb_generator.streams_is_empty()
-            || !self.xr_report.streams_is_empty()
-            || self
-                .red_audio
-                .as_ref()
-                .is_some_and(|r| !r.receivers_is_empty())
+            && let Packet::Rtp(rtp) = &msg.message.packet
+        {
+            self.remb_generator.on_read_rtp_direct(now, rtp, wire_len);
+        }
+
+        // Stage 12 (9_600): XrReport
+        if !self.xr_report.streams_is_empty()
+            && let Packet::Rtp(rtp) = &msg.message.packet
+        {
+            self.xr_report.on_read_rtp_direct(now, rtp);
+        }
+
+        // Stage 13 (10_000): RedAudio — only bail out if active RED receivers exist.
+        if self
+            .red_audio
+            .as_ref()
+            .is_some_and(|r| !r.receivers_is_empty())
         {
             self.read_dirty = true;
             self.belt.push_back(msg);
-            self.walk_read_from(11);
+            self.walk_read_from(13);
             self.collect_read_writes();
             return Ok(());
         }
@@ -1628,8 +1724,6 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for DefaultMediaChain {
     }
 
     fn handle_timeout(&mut self, now: Self::Time) -> Result<(), Self::Error> {
-        self.read_dirty = true;
-        self.write_dirty = true;
         if let Some(s0) = self.session0.as_deref_mut() {
             s0.handle_timeout(now)?;
         }
@@ -1650,6 +1744,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for DefaultMediaChain {
         self.key_frame_requests.handle_timeout(now)?;
         self.tstn_responder.handle_timeout(now)?;
         self.noop.handle_timeout(now)?;
+        self.read_dirty = true;
+        if !self.all_stages_write_quiescent() {
+            self.write_dirty = true;
+        }
         Ok(())
     }
 
@@ -1843,6 +1941,30 @@ impl Interceptor for DefaultMediaChain {
     fn write_quiescent(&self) -> bool {
         self.write_out.is_none() && self.write_spill.is_empty() && !self.write_dirty
     }
+
+    fn handle_read_session(
+        &mut self,
+        session: Option<usize>,
+        mut msg: TaggedPacket,
+    ) -> Result<(), Error> {
+        if matches!(session, None | Some(0))
+            && self.extra_sessions.is_empty()
+            && msg.message.attributes.is_empty()
+            && let Packet::Rtp(rtp) = &msg.message.packet
+        {
+            if session == Some(0) {
+                let ssrc = rtp.header.ssrc;
+                if self.ssrc_sessions.get(&ssrc) != Some(&0) {
+                    self.reassign(0, &[ssrc]);
+                }
+            }
+            return self.handle_read_rtp_fast(msg);
+        }
+        if let Some(session) = session {
+            msg.message.add(RtpSession(session).attribute());
+        }
+        self.handle_read(msg)
+    }
 }
 
 /// Pending state of [`LazyDefaultChain`] before any media stream or packet arrives.
@@ -1976,6 +2098,14 @@ impl Interceptor for LazyDefaultChain {
             Self::Built(chain) => chain.write_quiescent(),
             Self::Pending(_) => true,
         }
+    }
+
+    fn handle_read_session(
+        &mut self,
+        session: Option<usize>,
+        msg: TaggedPacket,
+    ) -> Result<(), Error> {
+        self.ensure().handle_read_session(session, msg)
     }
 
     fn bind_local_stream(&mut self, info: &StreamInfo) {

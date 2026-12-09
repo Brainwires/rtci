@@ -864,6 +864,27 @@ impl XrReportInterceptor {
     pub(crate) fn streams_is_empty(&self) -> bool {
         self.streams.is_empty()
     }
+
+    /// Direct in-place inbound RTP path.
+    pub(crate) fn on_read_rtp_direct(&mut self, now: Instant, packet: &rtp::Packet) {
+        if let Some(stream) = self.streams.get_mut(&packet.header.ssrc) {
+            if let Some(level) = stream
+                .audio_level_id
+                .and_then(|id| packet.header.get_extension(id))
+                .and_then(|value| {
+                    use shared::marshal::Unmarshal;
+                    rtp::extension::audio_level_extension::AudioLevelExtension::unmarshal(
+                        &mut value.as_ref(),
+                    )
+                    .ok()
+                })
+            {
+                stream.on_audio_level(level.level, level.voice);
+            }
+            stream.on_packet(now, packet.header.sequence_number, packet.header.timestamp);
+            self.arm(now);
+        }
+    }
 }
 
 impl Protocol<TaggedPacket, TaggedPacket, ()> for XrReportInterceptor {
@@ -879,28 +900,8 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for XrReportInterceptor {
         {
             self.round_trip = Some(*rtt);
         }
-        if let Packet::Rtp(packet) = &msg.message.packet
-            && let Some(stream) = self.streams.get_mut(&packet.header.ssrc)
-        {
-            if let Some(level) = stream
-                .audio_level_id
-                .and_then(|id| packet.header.get_extension(id))
-                .and_then(|value| {
-                    use shared::marshal::Unmarshal;
-                    rtp::extension::audio_level_extension::AudioLevelExtension::unmarshal(
-                        &mut value.as_ref(),
-                    )
-                    .ok()
-                })
-            {
-                stream.on_audio_level(level.level, level.voice);
-            }
-            stream.on_packet(
-                msg.now,
-                packet.header.sequence_number,
-                packet.header.timestamp,
-            );
-            self.arm(msg.now);
+        if let Packet::Rtp(packet) = &msg.message.packet {
+            self.on_read_rtp_direct(msg.now, packet);
         }
         crate::enqueue(&mut self.read_queue, msg);
         Ok(())

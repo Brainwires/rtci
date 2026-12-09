@@ -605,6 +605,20 @@ pub trait Interceptor:
     fn write_quiescent(&self) -> bool {
         false
     }
+
+    /// Like [`Protocol::handle_read`](sansio::Protocol::handle_read), carrying the RTP session
+    /// index out of band so chains that route sessions natively avoid allocating a per-packet
+    /// [`RtpSession`] attribute.
+    fn handle_read_session(
+        &mut self,
+        session: Option<usize>,
+        mut msg: TaggedPacket,
+    ) -> Result<(), shared::error::Error> {
+        if let Some(session) = session {
+            msg.message.add(RtpSession(session).attribute());
+        }
+        self.handle_read(msg)
+    }
 }
 
 /// An interceptor whose concrete type has been erased.
@@ -644,6 +658,14 @@ impl<P: Interceptor + ?Sized> Interceptor for Box<P> {
 
     fn write_quiescent(&self) -> bool {
         (**self).write_quiescent()
+    }
+
+    fn handle_read_session(
+        &mut self,
+        session: Option<usize>,
+        msg: TaggedPacket,
+    ) -> Result<(), shared::error::Error> {
+        (**self).handle_read_session(session, msg)
     }
 }
 
@@ -688,6 +710,14 @@ impl<P: Interceptor + ?Sized> Interceptor for &mut P {
 
     fn write_quiescent(&self) -> bool {
         (**self).write_quiescent()
+    }
+
+    fn handle_read_session(
+        &mut self,
+        session: Option<usize>,
+        msg: TaggedPacket,
+    ) -> Result<(), shared::error::Error> {
+        (**self).handle_read_session(session, msg)
     }
 }
 

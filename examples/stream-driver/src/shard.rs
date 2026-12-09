@@ -260,6 +260,36 @@ pub struct ShardHandle {
 }
 
 impl ShardHandle {
+    /// Registers a new [`RTCPeerConnection`] on this shard and returns a receiver for its
+    /// [`ShardPeerId`] without blocking the caller, so multiple shards can register peers in
+    /// parallel.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the shard thread has exited.
+    pub fn start_add_peer(
+        &self,
+        pc: RTCPeerConnection,
+        config: ShardPeerConfig,
+        prebound: Vec<PreboundSocket>,
+        gather: bool,
+        handler: Box<dyn ShardHandler>,
+    ) -> Result<mpsc::Receiver<Result<ShardPeerId>>> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(ShardCmd::AddPeer {
+                pc: Box::new(pc),
+                config,
+                prebound,
+                gather,
+                handler,
+                reply: reply_tx,
+            })
+            .map_err(|_| Error::Other("shard stopped".into()))?;
+        let _ = self.waker.wake();
+        Ok(reply_rx)
+    }
+
     /// Registers a new [`RTCPeerConnection`] on this shard and returns its [`ShardPeerId`].
     ///
     /// If `gather` is `true`, the shard immediately gathers host UDP candidates for any transport
@@ -276,18 +306,7 @@ impl ShardHandle {
         gather: bool,
         handler: Box<dyn ShardHandler>,
     ) -> Result<ShardPeerId> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(ShardCmd::AddPeer {
-                pc: Box::new(pc),
-                config,
-                prebound,
-                gather,
-                handler,
-                reply: reply_tx,
-            })
-            .map_err(|_| Error::Other("shard stopped".into()))?;
-        let _ = self.waker.wake();
+        let reply_rx = self.start_add_peer(pc, config, prebound, gather, handler)?;
         reply_rx
             .recv()
             .map_err(|_| Error::Other("shard stopped".into()))?
@@ -657,6 +676,12 @@ impl ShardInner {
             return Err(e);
         }
 
+        if let Some(slot) = self.peers.get_mut(id.0).and_then(|s| s.as_mut())
+            && slot.pc.poll_timeout().is_some_and(|at| at <= now)
+        {
+            let _ = slot.pc.handle_timeout(now);
+        }
+
         self.mark_dirty(id);
         self.flush_dirty(now);
         Ok(id)
@@ -983,10 +1008,7 @@ impl ShardInner {
     }
 
     fn flush_peer(&mut self, id: ShardPeerId, now: Instant) {
-        // 1. Drain outbound UDP datagrams and transmit in batches (`sendmmsg` / optional GSO).
-        self.flush_peer_writes(id, now);
-
-        // 2. Drain connection events (handling internal gathering/socket lifecycle first).
+        // 1. Drain connection events (handling internal gathering/socket lifecycle first).
         loop {
             let event = {
                 let Some(slot) = self.peers.get_mut(id.0).and_then(|s| s.as_mut()) else {
@@ -1016,7 +1038,9 @@ impl ShardInner {
             }
         }
 
-        // 3. Drain inbound application messages (RTP, RTCP, DataChannel).
+        // 2. Drain inbound application messages (RTP, RTCP, DataChannel) before flushing writes so
+        //    handlers that echo or reply immediately (e.g., DataChannel ping-pong) let SCTP bundle
+        //    SACK + outbound DATA into one datagram and one syscall.
         loop {
             let message = {
                 let Some(slot) = self.peers.get_mut(id.0).and_then(|s| s.as_mut()) else {
@@ -1045,8 +1069,22 @@ impl ShardInner {
             }
         }
 
-        // 4. Flush any writes queued by the handler callbacks during steps 2-3.
+        // 3. Drain outbound UDP datagrams and transmit in batches (`sendmmsg` / optional GSO).
         self.flush_peer_writes(id, now);
+
+        // 4. Drive an immediate zero-delay engine timeout (such as a newly armed DTLS first
+        //    flight once ICE selects a pair) inline to avoid an extra epoll round-trip.
+        let due_now = self
+            .peers
+            .get_mut(id.0)
+            .and_then(|s| s.as_mut())
+            .is_some_and(|slot| slot.pc.poll_timeout().is_some_and(|at| at <= now));
+        if due_now {
+            if let Some(slot) = self.peers.get_mut(id.0).and_then(|s| s.as_mut()) {
+                let _ = slot.pc.handle_timeout(now);
+            }
+            self.flush_peer_writes(id, now);
+        }
 
         // 5. Update the timer heap from `pc.poll_timeout()`.
         if let Some(slot) = self.peers.get_mut(id.0).and_then(|s| s.as_mut()) {
