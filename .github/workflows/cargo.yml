@@ -369,6 +369,8 @@ jobs:
       - name: The comparison harness's shared code, unit tests (benchmarks/compare/common)
         if: needs.changes.outputs.bench_common == 'true'
         run: cargo test --manifest-path benchmarks/compare/common/Cargo.toml
+      - name: The same-job A/B harness's unit tests (benchmarks/compare/ab.py)
+        run: python3 benchmarks/compare/test_ab.py
 
   # The `chrome-defaults` feature makes `BehaviourProfile::default()` Chrome, and with it every
   # default of the setting engine, media engine and interceptor options. One job, not a test

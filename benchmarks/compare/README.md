@@ -134,11 +134,31 @@ for rtci unprofiled and the engine's own benchmarks without the driver
 engine benchmark next to the harness's figure for the same unit says how much of the cost is
 the driver's (tasks, channels, sockets) and how much the engine's. With its `heap` input (on by
 default) it also runs `idle --conns 100` under heaptrack and lists the allocation sites of the
-peak heap (`idle-heap.txt`, `idle-heap.svg`): what an idle connection holds, by owner.
+peak heap (`idle-heap.txt`, `idle-heap.svg`): what an idle connection holds, by owner. With
+its `media_heap` input (on by default) it runs `media` under heaptrack (`profile.sh --heap`)
+and lists the allocation sites by number of calls, each with its calls per packet sent
+(`media-heap/media-heap.md`, `media-heap-allocations.svg`): where each media packet's
+allocations are made (the 0.7 packet-path work, issue #123). The symbols are demangled with
+rustfilt, and `heap_sites.py` adds the measured window's calls per packet by the deepest rtci
+frame of each stack: the full run less a run of the same scenario with a window of zero seconds.
 
 ```console
 $ benchmarks/compare/run.sh build rtci     # RUSTFLAGS="-C force-frame-pointers=yes" for --call-graph fp
 $ benchmarks/compare/profile.sh --scenarios media,idle --seconds 10 --out /tmp/prof
+```
+
+## A/B comparison (same-job base vs head)
+
+`ab.sh` and `ab.py` compare a base git revision (default `v0.6.13`) against the checked-out head
+in one job, in alternating rounds (even rounds run base before head; odd rounds run head before
+base), alongside pinned reference stacks (`str0m`, `webrtc-rs`). It writes `ab-results.json` and
+`ab-report.md` (medians, ranges, `head/base`, `head/str0m`, target rows, and gate verdicts), and
+with `--micro` appends same-job `rtci:peer_connection` criterion micro-benchmarks. On GitHub:
+the `ab` workflow (`workflow_dispatch`).
+
+```console
+$ benchmarks/compare/ab.sh --base v0.6.13 --profile ab --micro
+$ python3 benchmarks/compare/test_ab.py
 ```
 
 ## Adding a stack or moving a pin
