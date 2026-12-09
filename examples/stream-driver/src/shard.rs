@@ -432,6 +432,22 @@ struct TimerEntry {
     peer: ShardPeerId,
 }
 
+fn is_timer_live_in(peers: &[Option<PeerSlot>], entry: TimerEntry) -> bool {
+    let Some(slot) = peers.get(entry.peer.0).and_then(|s| s.as_ref()) else {
+        return false;
+    };
+    match entry.kind {
+        TimerKind::Engine => {
+            slot.timeout_gen == entry.generation && slot.next_timeout == Some(entry.at)
+        }
+        TimerKind::Tick => slot.tick_gen == entry.generation && slot.next_tick == Some(entry.at),
+        TimerKind::SocketClose => slot
+            .sockets
+            .iter()
+            .any(|s| s.close_at.is_some_and(|at| at <= entry.at)),
+    }
+}
+
 struct ShardInner {
     poll: Poll,
     events: Events,
@@ -501,16 +517,20 @@ impl<'a> ShardContext<'a> {
     /// Schedules [`ShardHandler::on_tick`] for `id` to fire at `at` (replacing any earlier
     /// scheduled tick for `id`).
     pub fn schedule_tick(&mut self, id: ShardPeerId, at: Instant) {
-        if let Some(slot) = self.inner.peers.get_mut(id.0).and_then(|s| s.as_mut()) {
+        let generation = {
+            let Some(slot) = self.inner.peers.get_mut(id.0).and_then(|s| s.as_mut()) else {
+                return;
+            };
             slot.tick_gen = slot.tick_gen.wrapping_add(1);
             slot.next_tick = Some(at);
-            self.inner.timers.push(Reverse(TimerEntry {
-                at,
-                kind: TimerKind::Tick,
-                generation: slot.tick_gen,
-                peer: id,
-            }));
-        }
+            slot.tick_gen
+        };
+        self.inner.push_timer(TimerEntry {
+            at,
+            kind: TimerKind::Tick,
+            generation,
+            peer: id,
+        });
     }
 
     /// Cancels any scheduled tick for `id`.
@@ -595,7 +615,79 @@ impl ShardInner {
         self.events = events;
     }
 
+    /// Small shards (≤ 8 peer slots) scan peer timers inline in O(peers), avoiding BinaryHeap
+    /// stale-entry buildup and reallocations on high-rate ping-pong / media workloads.
+    const INLINE_TIMER_PEER_LIMIT: usize = 8;
+
+    #[inline]
+    fn use_inline_timers(&self) -> bool {
+        self.peers.len() <= Self::INLINE_TIMER_PEER_LIMIT
+    }
+
+    fn push_timer(&mut self, entry: TimerEntry) {
+        if self.use_inline_timers() {
+            return;
+        }
+        let max_entries = self.peers.len().saturating_mul(4).saturating_add(64);
+        if self.timers.len() > max_entries {
+            let peers = &self.peers;
+            self.timers.retain(|Reverse(e)| is_timer_live_in(peers, *e));
+        }
+        self.timers.push(Reverse(entry));
+    }
+
+    fn rebuild_timer_heap(&mut self) {
+        self.timers.clear();
+        for (idx, slot) in self.peers.iter().enumerate() {
+            let Some(slot) = slot.as_ref() else {
+                continue;
+            };
+            let peer = ShardPeerId(idx);
+            if let Some(at) = slot.next_timeout {
+                self.timers.push(Reverse(TimerEntry {
+                    at,
+                    kind: TimerKind::Engine,
+                    generation: slot.timeout_gen,
+                    peer,
+                }));
+            }
+            if let Some(at) = slot.next_tick {
+                self.timers.push(Reverse(TimerEntry {
+                    at,
+                    kind: TimerKind::Tick,
+                    generation: slot.tick_gen,
+                    peer,
+                }));
+            }
+            if let Some(at) = slot.sockets.iter().filter_map(|s| s.close_at).min() {
+                self.timers.push(Reverse(TimerEntry {
+                    at,
+                    kind: TimerKind::SocketClose,
+                    generation: 0,
+                    peer,
+                }));
+            }
+        }
+    }
+
     fn next_poll_timeout(&mut self, now: Instant) -> Option<Duration> {
+        if self.use_inline_timers() {
+            let mut earliest: Option<Instant> = None;
+            for slot in self.peers.iter().flatten() {
+                if let Some(at) = slot.next_timeout {
+                    earliest = Some(earliest.map_or(at, |cur| cur.min(at)));
+                }
+                if let Some(at) = slot.next_tick {
+                    earliest = Some(earliest.map_or(at, |cur| cur.min(at)));
+                }
+                for s in &slot.sockets {
+                    if let Some(at) = s.close_at {
+                        earliest = Some(earliest.map_or(at, |cur| cur.min(at)));
+                    }
+                }
+            }
+            return earliest.map(|at| at.saturating_duration_since(now));
+        }
         while let Some(&Reverse(top)) = self.timers.peek() {
             if !self.is_timer_live(top) {
                 self.timers.pop();
@@ -607,21 +699,7 @@ impl ShardInner {
     }
 
     fn is_timer_live(&self, entry: TimerEntry) -> bool {
-        let Some(slot) = self.peers.get(entry.peer.0).and_then(|s| s.as_ref()) else {
-            return false;
-        };
-        match entry.kind {
-            TimerKind::Engine => {
-                slot.timeout_gen == entry.generation && slot.next_timeout == Some(entry.at)
-            }
-            TimerKind::Tick => {
-                slot.tick_gen == entry.generation && slot.next_tick == Some(entry.at)
-            }
-            TimerKind::SocketClose => slot
-                .sockets
-                .iter()
-                .any(|s| s.close_at.is_some_and(|at| at <= entry.at)),
-        }
+        is_timer_live_in(&self.peers, entry)
     }
 
     fn drain_commands(&mut self, now: Instant) {
@@ -660,6 +738,7 @@ impl ShardInner {
         handler: Box<dyn ShardHandler>,
         now: Instant,
     ) -> Result<ShardPeerId> {
+        let was_inline = self.use_inline_timers();
         let idx = if let Some(free) = self.free_peers.pop() {
             free
         } else {
@@ -667,6 +746,9 @@ impl ShardInner {
             self.peers.push(None);
             idx
         };
+        if was_inline && !self.use_inline_timers() {
+            self.rebuild_timer_heap();
+        }
         let id = ShardPeerId(idx);
         self.peers[idx] = Some(PeerSlot {
             pc,
@@ -969,6 +1051,53 @@ impl ShardInner {
     }
 
     fn fire_due_timers(&mut self, now: Instant) {
+        if self.use_inline_timers() {
+            let mut idx = 0;
+            while idx < self.peers.len() {
+                let id = ShardPeerId(idx);
+                let (engine_due, tick_due, close_due) = match self.peers[idx].as_ref() {
+                    Some(slot) => (
+                        slot.next_timeout.is_some_and(|at| at <= now),
+                        slot.next_tick.is_some_and(|at| at <= now),
+                        slot.sockets
+                            .iter()
+                            .any(|s| s.close_at.is_some_and(|at| at <= now)),
+                    ),
+                    None => (false, false, false),
+                };
+                if engine_due {
+                    if let Some(slot) = self.peers.get_mut(idx).and_then(|s| s.as_mut()) {
+                        slot.next_timeout = None;
+                        let _ = slot.pc.handle_timeout(now);
+                    }
+                    self.mark_dirty(id);
+                }
+                if tick_due {
+                    let handler =
+                        self.peers
+                            .get_mut(idx)
+                            .and_then(|s| s.as_mut())
+                            .and_then(|slot| {
+                                slot.next_tick = None;
+                                slot.handler.take()
+                            });
+                    if let Some(mut handler) = handler {
+                        {
+                            let mut ctx = ShardContext { inner: self, now };
+                            handler.on_tick(&mut ctx, id);
+                        }
+                        if let Some(slot) = self.peers.get_mut(idx).and_then(|s| s.as_mut()) {
+                            slot.handler = Some(handler);
+                        }
+                    }
+                }
+                if close_due {
+                    self.close_due_sockets(id, now);
+                }
+                idx += 1;
+            }
+            return;
+        }
         while let Some(&Reverse(top)) = self.timers.peek() {
             if top.at > now {
                 break;
@@ -1160,19 +1289,22 @@ impl ShardInner {
         }
 
         // 5. Update the timer heap from `next`.
-        if let Some(slot) = self.peers.get_mut(id.0).and_then(|s| s.as_mut())
+        let push = if let Some(slot) = self.peers.get_mut(id.0).and_then(|s| s.as_mut())
             && next != slot.next_timeout
         {
             slot.timeout_gen = slot.timeout_gen.wrapping_add(1);
             slot.next_timeout = next;
-            if let Some(at) = next {
-                self.timers.push(Reverse(TimerEntry {
-                    at,
-                    kind: TimerKind::Engine,
-                    generation: slot.timeout_gen,
-                    peer: id,
-                }));
-            }
+            next.map(|at| (at, slot.timeout_gen))
+        } else {
+            None
+        };
+        if let Some((at, generation)) = push {
+            self.push_timer(TimerEntry {
+                at,
+                kind: TimerKind::Engine,
+                generation,
+                peer: id,
+            });
         }
     }
 
@@ -1329,12 +1461,12 @@ impl ShardInner {
                     }
                 }
                 if scheduled {
-                    self.timers.push(Reverse(TimerEntry {
+                    self.push_timer(TimerEntry {
                         at: close_at,
                         kind: TimerKind::SocketClose,
                         generation: 0,
                         peer: id,
-                    }));
+                    });
                 }
             }
             _ => {}

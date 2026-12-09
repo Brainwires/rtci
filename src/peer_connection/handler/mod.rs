@@ -119,11 +119,6 @@ pub(crate) struct PipelineContext {
     /// `shrink_empty_queues()` runs once outbound transmits have fully drained.
     pub(crate) shrink_on_idle: bool,
 
-    /// Set once the full idle shrink (DTLS/ICE/SCTP/SRTP/cert-stats/SDP eviction) has run;
-    /// cleared on application traffic, non-STUN packet reads, or DTLS/SCTP timer activity so
-    /// periodic ICE consent ticks do not repeatedly rescan every subsystem.
-    pub(crate) idle_shrunk: bool,
-
     /// Most recent instant of application data/media read or write; used to avoid shrinking
     /// queues during active traffic while shrinking both peers promptly once idle.
     pub(crate) last_app_activity: Option<Instant>,
@@ -438,7 +433,6 @@ impl RTCPeerConnection {
                 )
         ) {
             self.pipeline_context.shrink_on_idle = true;
-            self.pipeline_context.idle_shrunk = false;
             self.pipeline_context.shrink_empty_queues();
             self.evict_idle_descriptions();
         }
@@ -2901,14 +2895,8 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
             .route(&msg.transport, &msg.message)
         {
             let now = msg.now;
-            // Non-STUN packets (DTLS 20..=63, RTP/RTCP 128..=191) can grow DTLS/SCTP/SRTP
-            // queues, so allow the next idle pass to shrink them again.
-            if msg.message.first().copied().is_some_and(|b| b >= 20) {
-                self.pipeline_context.idle_shrunk = false;
-            }
             self.read_on_transport(transport, msg);
-            if !self.pipeline_context.idle_shrunk
-                && self.connection_state() == RTCPeerConnectionState::Connected
+            if self.connection_state() == RTCPeerConnectionState::Connected
                 && self.pipeline_context.data_read_outs.is_empty()
                 && self.pipeline_context.media_read_outs.is_empty()
                 && self
@@ -2946,7 +2934,6 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         };
         if let Some(ref msg) = out {
             self.pipeline_context.last_app_activity = Some(msg.now);
-            self.pipeline_context.idle_shrunk = false;
         }
         out
     }
@@ -2956,7 +2943,6 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         let now = msg.now;
         self.pipeline_context.observe(now);
         self.pipeline_context.last_app_activity = Some(now);
-        self.pipeline_context.idle_shrunk = false;
         match msg.message {
             RTCMessage::DataChannelMessage(data_channel_id, data_channel_message) => {
                 // Route data-channel writes straight to DataChannelHandler, bypassing Endpoint,
@@ -3027,11 +3013,6 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
                     self.pipeline_context.shrink_on_idle = false;
                     self.pipeline_context.shrink_empty_queues();
                     self.evict_idle_descriptions();
-                    self.pipeline_context.idle_shrunk = true;
-                } else if self.pipeline_context.idle_shrunk
-                    && self.pipeline_context.write_outs.capacity() > 0
-                {
-                    self.pipeline_context.write_outs = VecDeque::new();
                 }
                 return None;
             }
@@ -3195,7 +3176,6 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
             let dtls_due = dtls_ctx.dtls_transport.session_group().is_some()
                 || dtls_ctx.poll_timeout_direct().is_some_and(|at| at <= now);
             if dtls_due {
-                self.pipeline_context.idle_shrunk = false;
                 self.get_dtls_handler().handle_timeout(now)?;
             }
         } else {
@@ -3206,7 +3186,6 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
                     let dtls_due = dtls_ctx.dtls_transport.session_group().is_some()
                         || dtls_ctx.poll_timeout_direct().is_some_and(|at| at <= now);
                     if dtls_due {
-                        pc.pipeline_context.idle_shrunk = false;
                         pc.get_dtls_handler().handle_timeout(now)?;
                     }
                     Ok(())
@@ -3235,7 +3214,6 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
                 }
             };
             if sctp_due {
-                self.pipeline_context.idle_shrunk = false;
                 self.get_sctp_handler().handle_timeout(now)?;
             }
             self.apply_sctp_buffer_releases();
@@ -3262,8 +3240,7 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
             self.srflx_handle_timeout(now);
         }
         self.end_srtp_rekeying_waits(now);
-        if !self.pipeline_context.idle_shrunk
-            && self.connection_state() == RTCPeerConnectionState::Connected
+        if self.connection_state() == RTCPeerConnectionState::Connected
             && self.pipeline_context.last_app_activity.is_none_or(|at| {
                 now.saturating_duration_since(at) >= std::time::Duration::from_millis(500)
             })
