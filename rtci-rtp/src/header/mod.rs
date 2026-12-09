@@ -485,16 +485,17 @@ impl Unmarshal for Header {
 
             // The whole extension block is consumed here, whatever its items say, so the
             // payload starts where the header says it does and `marshal_size()` matches the
-            // wire: each item is bounded by the block, not by the rest of the packet.
-            // Use `take` instead of slicing an intermediate `Bytes` block to avoid an extra
-            // refcount increment/decrement on every packet with extensions.
-            let mut block = raw_packet.take(extension_length);
+            // wire: each item is bounded by `rem` (the bytes left in the extension block),
+            // reading directly from `raw_packet` so `B::copy_to_bytes` keeps its zero-copy
+            // specialization without an intermediate `Bytes` slice.
+            let mut rem = extension_length;
             let mut extensions = Extensions::new();
             match ExtensionForm::of_profile(extension_profile) {
                 // RFC 8285 RTP One Byte Header Extension
                 ExtensionForm::OneByte => {
-                    while block.has_remaining() {
-                        let b = block.get_u8();
+                    while rem > 0 {
+                        let b = raw_packet.get_u8();
+                        rem -= 1;
                         if b == 0x00 {
                             // padding
                             extensions_padding += 1;
@@ -502,33 +503,34 @@ impl Unmarshal for Header {
                         }
 
                         let extid = b >> 4;
-                        let len = ((b & (0xFF ^ 0xF0)) + 1) as usize;
+                        let len = ((b & 0x0F) + 1) as usize;
 
                         if extid == EXTENSION_ID_RESERVED || extid == 0 {
                             // RFC 8285 section 4.2: processing stops at ID 15 and the rest of
                             // the block is ignored. Section 4.1.2: the same for ID 0 with a
                             // non-zero length, whose length is ignored. The elements before it
                             // are kept, and the rest is still part of the header.
-                            let rem = block.limit();
                             extensions_padding += 1 + rem;
-                            block.advance(rem);
+                            raw_packet.advance(rem);
                             break;
                         }
 
-                        if len > block.remaining() {
+                        if len > rem {
                             return Err(Error::ErrHeaderSizeInsufficientForExtension);
                         }
 
+                        rem -= len;
                         extensions.push(Extension {
                             id: extid,
-                            payload: block.copy_to_bytes(len),
+                            payload: raw_packet.copy_to_bytes(len),
                         });
                     }
                 }
                 // RFC 8285 RTP Two Byte Header Extension, whatever its appbits (section 4.3)
                 ExtensionForm::TwoByte => {
-                    while block.has_remaining() {
-                        let b = block.get_u8();
+                    while rem > 0 {
+                        let b = raw_packet.get_u8();
+                        rem -= 1;
                         if b == 0x00 {
                             // padding
                             extensions_padding += 1;
@@ -537,28 +539,29 @@ impl Unmarshal for Header {
 
                         let extid = b;
 
-                        if !block.has_remaining() {
+                        if rem == 0 {
                             return Err(Error::ErrHeaderSizeInsufficientForExtension);
                         }
 
-                        let len = block.get_u8() as usize;
+                        let len = raw_packet.get_u8() as usize;
+                        rem -= 1;
 
-                        if len > block.remaining() {
+                        if len > rem {
                             return Err(Error::ErrHeaderSizeInsufficientForExtension);
                         }
 
+                        rem -= len;
                         extensions.push(Extension {
                             id: extid,
-                            payload: block.copy_to_bytes(len),
+                            payload: raw_packet.copy_to_bytes(len),
                         });
                     }
                 }
                 // RFC3550 Extension
                 ExtensionForm::Rfc3550 => {
-                    let rem = block.limit();
                     extensions.push(Extension {
                         id: 0,
-                        payload: block.copy_to_bytes(rem),
+                        payload: raw_packet.copy_to_bytes(rem),
                     });
                 }
             };
