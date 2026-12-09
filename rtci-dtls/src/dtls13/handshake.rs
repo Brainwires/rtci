@@ -764,7 +764,7 @@ impl Conn13 {
                     let protocols = crate::extension::parse_alpn(data).map_err(decode_error)?;
                     match protocols.as_slice() {
                         [protocol] if self.cfg().alpn_protocols.contains(protocol) => {
-                            self.cold_mut().application_protocol = Some(protocol.clone());
+                            self.application_protocol = crate::state::Alpn::from_str(protocol);
                         }
                         _ => return Err(illegal(Error::ErrInvalidExtensionType)),
                     }
@@ -1135,11 +1135,12 @@ impl Conn13 {
                     .to_vec();
             }
         }
-        if negotiated.application_protocol.is_some() || !negotiated.server_name.is_empty() {
-            let cold = self.cold_mut();
-            cold.application_protocol
-                .clone_from(&negotiated.application_protocol);
-            cold.server_name.clone_from(&negotiated.server_name);
+        self.application_protocol =
+            crate::state::Alpn::from_option(negotiated.application_protocol.as_deref());
+        if !negotiated.server_name.is_empty() {
+            self.cold_mut()
+                .server_name
+                .clone_from(&negotiated.server_name);
         }
         let selected_index = selected.as_ref().map(|selected| selected.index);
         // RFC 8446 section 4.2.10: 0-RTT data taken where the PSK allows it, keyed from

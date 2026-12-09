@@ -57,13 +57,6 @@ pub(crate) struct SrtpActiveState {
     pub(crate) read_outs: VecDeque<TaggedRTCMessageInternal>,
     pub(crate) write_outs: VecDeque<TaggedRTCMessageInternal>,
     pub(crate) event_outs: VecDeque<TaggedRTCEventInternal>,
-    /// When the current keys were installed (the handshake that exported them completed):
-    /// with their usage, the packet rate the re-keying margin is measured against.
-    pub(crate) keys_since: Option<Instant>,
-    /// The time a re-keying needs, measured on the handshake that keyed the current
-    /// contexts (`DtlsTransport::rekeying_handshake_time`), set by the peer connection when
-    /// a handshake completes.
-    pub(crate) rekeying_time: Option<Duration>,
     /// When the current keys first protected or unprotected a packet: the start of the span
     /// the re-keying margin's packet rate is measured over (media may begin well after the
     /// handshake).
@@ -109,6 +102,14 @@ pub(crate) struct SrtpHandlerContext {
     /// RTP packets not sent because their SRTP index was already used for another packet
     /// (`RTCPeerConnection::unsent_media_packets`).
     pub(crate) unsent_index_reused: u64,
+    /// When the current keys were installed (the handshake that exported them completed):
+    /// kept inline so DTLS handshake completion on DataChannel-only peers never allocates
+    /// [`SrtpActiveState`].
+    pub(crate) keys_since: Option<Instant>,
+    /// The time a re-keying needs, measured on the handshake that keyed the current
+    /// contexts (`DtlsTransport::rekeying_handshake_time`), set by the peer connection when
+    /// a handshake completes.
+    pub(crate) rekeying_time: Option<Duration>,
     /// Lazily allocated active SRTP queues, slab, and rekeying state.
     pub(crate) active: Option<Box<SrtpActiveState>>,
 }
@@ -178,13 +179,7 @@ impl SrtpHandlerContext {
     }
 
     pub(crate) fn set_rekeying_time(&mut self, time: Option<Duration>) {
-        if let Some(time) = time {
-            if self.has_srtp_keys() || self.active.is_some() {
-                self.active_mut().rekeying_time = Some(time);
-            }
-        } else if let Some(active) = self.active.as_mut() {
-            active.rekeying_time = None;
-        }
+        self.rekeying_time = time;
     }
 
     pub(crate) fn read_outs_is_empty(&self) -> bool {
@@ -200,7 +195,7 @@ impl SrtpHandlerContext {
     }
 
     pub(crate) fn keys_since(&self) -> Option<Instant> {
-        self.active.as_deref().and_then(|a| a.keys_since)
+        self.keys_since
     }
 
     pub(crate) fn encrypted_header_extensions(&self) -> Option<EncryptedHeaderExtensions> {
@@ -210,7 +205,8 @@ impl SrtpHandlerContext {
     }
 
     pub(crate) fn shrink_idle(&mut self) {
-        let has_keys = self.has_srtp_keys();
+        let has_materialized =
+            self.local_srtp_context.is_some() || self.remote_srtp_context.is_some();
         if let Some(active) = self.active.as_mut() {
             if active.read_outs.is_empty() && active.read_outs.capacity() > 0 {
                 active.read_outs = VecDeque::new();
@@ -224,7 +220,7 @@ impl SrtpHandlerContext {
             if active.send_slab.is_empty() && active.send_slab.capacity() > 0 {
                 active.send_slab = bytes::BytesMut::new();
             }
-            if !has_keys
+            if !has_materialized
                 && active.previous_remote_srtp_context.is_none()
                 && active.ssrcs_under_current_keys.is_empty()
                 && active.encrypted_header_extensions == EncryptedHeaderExtensions::default()
@@ -234,6 +230,7 @@ impl SrtpHandlerContext {
                 && active.held_inbound.is_empty()
                 && active.deferred_context_events.is_empty()
                 && active.send_slab.is_empty()
+                && active.keys_first_used.is_none()
             {
                 self.active = None;
             }
@@ -330,7 +327,7 @@ impl SrtpHandlerContext {
     /// packets came since the keys were installed. `None` before any packet or without keys.
     pub(crate) fn key_time_left(&self, now: Instant) -> Option<Duration> {
         let elapsed = now
-            .saturating_duration_since(self.active.as_ref()?.keys_since?)
+            .saturating_duration_since(self.keys_since?)
             .as_secs_f64();
         if elapsed <= 0.0 {
             return None;
@@ -435,7 +432,7 @@ impl SrtpHandlerContext {
         let Some(active) = self.active.as_ref() else {
             return false;
         };
-        let (Some(needed), Some(since)) = (active.rekeying_time, active.keys_first_used) else {
+        let (Some(needed), Some(since)) = (self.rekeying_time, active.keys_first_used) else {
             return false;
         };
         let elapsed = now.saturating_duration_since(since);
@@ -742,47 +739,13 @@ impl<'a> SrtpHandler<'a> {
             }
         }
     }
-}
 
-impl<'a>
-    sansio::Protocol<TaggedRTCMessageInternal, TaggedRTCMessageInternal, TaggedRTCEventInternal>
-    for SrtpHandler<'a>
-{
-    type Rout = TaggedRTCMessageInternal;
-    type Wout = TaggedRTCMessageInternal;
-    type Eout = TaggedRTCEventInternal;
-    type Error = Error;
-    type Time = Instant;
-
-    fn handle_read(&mut self, msg: TaggedRTCMessageInternal) -> Result<()> {
-        self.ctx.now = Some(self.ctx.now.map_or(msg.now, |now| now.max(msg.now)));
-        if let RTCMessageInternal::Rtp(RTPMessage::Raw(message)) = msg.message {
-            debug!("srtp read {:?}", msg.transport.peer_addr);
-            self.ctx.ensure_materialized()?;
-            let rtcp = is_rtcp(&message);
-            if self.ctx.remote_srtp_context.is_none() {
-                return Err(Error::Other(format!(
-                    "remote_srtp_context is not set yet for {} {:?}",
-                    if rtcp { "rtcp_packet" } else { "rtp_packet" },
-                    msg.transport.peer_addr
-                )));
-            }
-            self.read_protected(msg.now, msg.transport, message, rtcp, true)
-        } else {
-            debug!("bypass srtp read {:?}", msg.transport.peer_addr);
-            self.ctx.active_mut().read_outs.push_back(msg);
-            Ok(())
-        }
-    }
-
-    fn poll_read(&mut self) -> Option<Self::Rout> {
-        self.ctx
-            .active
-            .as_mut()
-            .and_then(|a| a.read_outs.pop_front())
-    }
-
-    fn handle_write(&mut self, msg: TaggedRTCMessageInternal) -> Result<()> {
+    /// Protects an outbound RTP/RTCP message and returns it directly without queueing into
+    /// `self.ctx.active.write_outs`, avoiding a VecDeque round-trip on the fused write path.
+    pub(crate) fn protect_write_direct(
+        &mut self,
+        msg: TaggedRTCMessageInternal,
+    ) -> Result<Option<TaggedRTCMessageInternal>> {
         self.ctx.now = Some(self.ctx.now.map_or(msg.now, |now| now.max(msg.now)));
         if let RTCMessageInternal::Rtp(message) = msg.message {
             debug!("srtp write {:?}", msg.transport.peer_addr);
@@ -896,7 +859,7 @@ impl<'a>
                                 debug!(
                                     "srtp write: dropped ssrc={ssrc} seq={seq}, index already used"
                                 );
-                                return Ok(());
+                                return Ok(None);
                             }
                             Err(err) => {
                                 send_slab.clear();
@@ -930,18 +893,60 @@ impl<'a>
                 }
             };
 
-            self.ctx
-                .active_mut()
-                .write_outs
-                .push_back(TaggedRTCMessageInternal {
-                    now: msg.now,
-                    transport: msg.transport,
-                    message: RTCMessageInternal::Rtp(RTPMessage::Raw(encrypted)),
-                });
+            Ok(Some(TaggedRTCMessageInternal {
+                now: msg.now,
+                transport: msg.transport,
+                message: RTCMessageInternal::Rtp(RTPMessage::Raw(encrypted)),
+            }))
         } else {
             // Bypass
             debug!("Bypass srtp write {:?}", msg.transport.peer_addr);
-            self.ctx.active_mut().write_outs.push_back(msg);
+            Ok(Some(msg))
+        }
+    }
+}
+
+impl<'a>
+    sansio::Protocol<TaggedRTCMessageInternal, TaggedRTCMessageInternal, TaggedRTCEventInternal>
+    for SrtpHandler<'a>
+{
+    type Rout = TaggedRTCMessageInternal;
+    type Wout = TaggedRTCMessageInternal;
+    type Eout = TaggedRTCEventInternal;
+    type Error = Error;
+    type Time = Instant;
+
+    fn handle_read(&mut self, msg: TaggedRTCMessageInternal) -> Result<()> {
+        self.ctx.now = Some(self.ctx.now.map_or(msg.now, |now| now.max(msg.now)));
+        if let RTCMessageInternal::Rtp(RTPMessage::Raw(message)) = msg.message {
+            debug!("srtp read {:?}", msg.transport.peer_addr);
+            self.ctx.ensure_materialized()?;
+            let rtcp = is_rtcp(&message);
+            if self.ctx.remote_srtp_context.is_none() {
+                return Err(Error::Other(format!(
+                    "remote_srtp_context is not set yet for {} {:?}",
+                    if rtcp { "rtcp_packet" } else { "rtp_packet" },
+                    msg.transport.peer_addr
+                )));
+            }
+            self.read_protected(msg.now, msg.transport, message, rtcp, true)
+        } else {
+            debug!("bypass srtp read {:?}", msg.transport.peer_addr);
+            self.ctx.active_mut().read_outs.push_back(msg);
+            Ok(())
+        }
+    }
+
+    fn poll_read(&mut self) -> Option<Self::Rout> {
+        self.ctx
+            .active
+            .as_mut()
+            .and_then(|a| a.read_outs.pop_front())
+    }
+
+    fn handle_write(&mut self, msg: TaggedRTCMessageInternal) -> Result<()> {
+        if let Some(out) = self.protect_write_direct(msg)? {
+            self.ctx.active_mut().write_outs.push_back(out);
         }
         Ok(())
     }
@@ -1008,14 +1013,15 @@ impl<'a>
             self.ctx.local_srtp_context = new_local;
             let previous = std::mem::replace(&mut self.ctx.remote_srtp_context, new_remote);
             if self.ctx.has_srtp_keys() || previous.is_some() || self.ctx.active.is_some() {
-                let has_remote = self.ctx.remote_srtp_context.is_some();
-                let active = self.ctx.active_mut();
-                active.keys_since = Some(evt.now);
+                self.ctx.keys_since = Some(evt.now);
+            }
+            if let Some(prev_ctx) = previous.filter(|_| self.ctx.remote_srtp_context.is_some()) {
                 // RFC 5764 section 4.3: the keys of the association before are kept a while for
                 // its packets still on their way.
-                active.previous_remote_srtp_context = previous
-                    .filter(|_| has_remote)
-                    .map(|context| (context, evt.now + PREVIOUS_SRTP_KEYS_LINGER));
+                self.ctx.active_mut().previous_remote_srtp_context =
+                    Some((prev_ctx, evt.now + PREVIOUS_SRTP_KEYS_LINGER));
+            } else if let Some(active) = self.ctx.active.as_mut() {
+                active.previous_remote_srtp_context = None;
             }
             if self.ctx.local_srtp_context.is_some() {
                 let cryptex = self.ctx.cryptex;

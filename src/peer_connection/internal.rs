@@ -104,9 +104,9 @@ pub(super) struct PendingRemoteTransport {
 pub(super) struct DescriptionSnapshot {
     signaling_state: RTCSignalingState,
     current_local_description: Option<RTCSessionDescription>,
-    pending_local_description: Option<RTCSessionDescription>,
+    pending_local_description: Option<Box<RTCSessionDescription>>,
     current_remote_description: Option<RTCSessionDescription>,
-    pending_remote_description: Option<RTCSessionDescription>,
+    pending_remote_description: Option<Box<RTCSessionDescription>>,
     media_engine: MediaEngine,
     rtp_transceivers: Vec<RTCRtpTransceiverInternal>,
     removed_transceivers: usize,
@@ -134,14 +134,7 @@ pub(super) struct DescriptionSnapshot {
 /// candidate the agent answers and checks (RFC 8445 section 7.3.1.3). It is not learned, so
 /// nothing is sent to it.
 fn without_bad_port_sources(policy: ice::IceAddressPolicy) -> ice::IceAddressPolicy {
-    ice::IceAddressPolicy::new(move |addr, _direction, purpose| {
-        if purpose == ice::AddressPurpose::PeerReflexiveSource
-            && super::prohibited::BAD_PORTS.contains(&addr.port())
-        {
-            return false;
-        }
-        policy.allows(addr, purpose)
-    })
+    policy.with_blocked_peer_reflexive_ports(&super::prohibited::BAD_PORTS)
 }
 
 /// The ICE agent configuration the connection's settings make, for each of its transports.
@@ -273,16 +266,16 @@ pub(super) fn new_dtls_transport(
         replay_protection: setting_engine.replay_protection,
         crypto_provider,
     })?;
-    dtls_transport.srtp_key_lifetime = setting_engine.srtp_key_lifetime;
+    dtls_transport.set_srtp_key_lifetime(setting_engine.srtp_key_lifetime);
     dtls_transport.flight_interval_rule = setting_engine.dtls_flight_interval;
     dtls_transport.cookie_exchange = setting_engine.dtls_cookie_exchange;
     dtls_transport.prefer_post_quantum_1024 = setting_engine.prefer_post_quantum_1024;
     dtls_transport.require_post_quantum_key_exchange =
         setting_engine.require_post_quantum_key_exchange;
-    dtls_transport.connection_id_length = setting_engine.dtls_connection_id_length;
+    dtls_transport.set_connection_id_length(setting_engine.dtls_connection_id_length);
     dtls_transport.alpn = !setting_engine.dtls_alpn_off;
     dtls_transport.srtp_server_preference = !setting_engine.dtls_srtp_client_preference;
-    dtls_transport.resumption = resumption;
+    dtls_transport.set_resumption(resumption);
     if setting_engine.deterministic_ecdsa {
         dtls_transport.sign_ecdsa_deterministically()?;
     }
@@ -486,6 +479,7 @@ impl RTCPeerConnection {
             fragmentable_datagrams: VecDeque::new(),
             scratch: Default::default(),
             shrink_on_idle: false,
+            idle_shrunk: false,
             last_app_activity: None,
             observability: crate::observability::ObservabilityState::new(ice_transport_id.value()),
         };
@@ -1793,18 +1787,19 @@ impl RTCPeerConnection {
 
         match (op, sd.sdp_type) {
             (StateChangeOp::SetLocal, RTCSdpType::Offer | RTCSdpType::Pranswer) => {
-                self.pending_local_description = Some(sd.clone());
+                self.pending_local_description = Some(Box::new(sd.clone()));
             }
             (StateChangeOp::SetRemote, RTCSdpType::Offer | RTCSdpType::Pranswer) => {
-                self.pending_remote_description = Some(sd.clone());
+                self.pending_remote_description = Some(Box::new(sd.clone()));
             }
             (StateChangeOp::SetLocal, RTCSdpType::Answer) => {
-                self.current_remote_description = self.pending_remote_description.take();
+                self.current_remote_description =
+                    self.pending_remote_description.take().map(|d| *d);
                 self.pending_local_description = None;
                 self.current_local_description = Some(sd.clone());
             }
             (StateChangeOp::SetRemote, RTCSdpType::Answer) => {
-                self.current_local_description = self.pending_local_description.take();
+                self.current_local_description = self.pending_local_description.take().map(|d| *d);
                 self.pending_remote_description = None;
                 self.current_remote_description = Some(sd.clone());
             }
@@ -2963,7 +2958,7 @@ impl RTCPeerConnection {
     pub(super) fn assign_missing_mids(&self, parsed: &mut SessionDescription, answers: bool) {
         let local: Vec<Option<String>> = if answers {
             self.pending_local_description
-                .as_ref()
+                .as_deref()
                 .or(self.current_local_description.as_ref())
                 .and_then(|d| d.parsed_cow())
                 .map(|d| {
@@ -3016,10 +3011,10 @@ impl RTCPeerConnection {
     /// media section with `mid`: the transceiver's [[Mid]] is set then (W3C webrtc-pc 4.4.1.6).
     pub(crate) fn applied_description_has_mid(&self, mid: &str) -> bool {
         [
-            &self.pending_local_description,
-            &self.current_local_description,
-            &self.pending_remote_description,
-            &self.current_remote_description,
+            self.pending_local_description.as_deref(),
+            self.current_local_description.as_ref(),
+            self.pending_remote_description.as_deref(),
+            self.current_remote_description.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -3035,7 +3030,7 @@ impl RTCPeerConnection {
     pub(super) fn local_description_mids(&self) -> HashSet<String> {
         let mut mids = HashSet::new();
         for desc in [
-            self.pending_local_description.as_ref(),
+            self.pending_local_description.as_deref(),
             self.current_local_description.as_ref(),
         ]
         .into_iter()
@@ -4156,10 +4151,13 @@ impl RTCPeerConnection {
             }
         }
         for description in [
-            &self.current_remote_description,
-            &self.pending_remote_description,
-        ] {
-            if let Some(parsed) = description.as_ref().and_then(|d| d.parsed_cow()) {
+            self.current_remote_description.as_ref(),
+            self.pending_remote_description.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(parsed) = description.parsed_cow() {
                 taken.extend(described_ssrcs(&parsed));
             }
         }
@@ -4457,7 +4455,7 @@ impl RTCPeerConnection {
         let dtls = self.dtls_transport_of(id);
         // The `tls-id` of the new association: staged by the offer that asks for one
         // (`offer_tls_id`) or by the answer to an offer that does (`defer_remote_transport`).
-        if dtls.staged_local_tls_id.is_some() {
+        if dtls.staged_local_tls_id().is_some() {
             return true;
         }
         if !local_offer {

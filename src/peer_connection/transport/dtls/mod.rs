@@ -125,6 +125,90 @@ pub(crate) fn default_srtp_protection_profiles() -> Vec<SrtpProtectionProfile> {
     ]
 }
 
+/// Compact ALPN selection avoiding a heap `String` allocation for the standard
+/// RFC 8833 WebRTC identifiers (`webrtc` and `c-webrtc`).
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DtlsAlpn {
+    #[default]
+    None,
+    Webrtc,
+    CWebrtc,
+    Other(Box<str>),
+}
+
+impl DtlsAlpn {
+    pub(crate) fn from_option(proto: Option<&str>) -> Self {
+        match proto {
+            None => Self::None,
+            Some(ALPN_WEBRTC) => Self::Webrtc,
+            Some(ALPN_C_WEBRTC) => Self::CWebrtc,
+            Some(other) => Self::Other(other.into()),
+        }
+    }
+
+    pub(crate) fn as_deref(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::Webrtc => Some(ALPN_WEBRTC),
+            Self::CWebrtc => Some(ALPN_C_WEBRTC),
+            Self::Other(s) => Some(s),
+        }
+    }
+}
+
+/// Cold DTLS transport fields (failure, key lifetime, CID length, renewal/previous
+/// association, session resumption, custom cipher/SRTP lists, and handshake start instant).
+/// Boxed lazily so idle WebRTC transports pay 8 bytes instead of ~224 bytes inline.
+#[derive(Default)]
+pub(crate) struct DtlsTransportCold {
+    /// The error the transport failed with (W3C `RTCDtlsTransport` `error` event), until the
+    /// peer connection has announced it.
+    pub(crate) failure: Option<Box<crate::peer_connection::rtc_error::RTCError>>,
+    /// The SRTP key lifetime the setting engine sets, if any (`DtlsHandler::key_lifetime`).
+    pub(crate) srtp_key_lifetime: Option<srtp::keying::KeyLifetime>,
+    /// `SettingEngineBuilder::with_dtls_connection_id`: the length of the connection id this
+    /// side asks the peer to send (RFC 9146, RFC 9147 section 9); `None` keeps the DTLS
+    /// crate's default (the extension, asking for none).
+    pub(crate) connection_id_length: Option<usize>,
+    /// The association a new one replaced, kept while the new one's handshake runs (RFC 8842
+    /// section 5.5).
+    pub(crate) previous_association: PreviousAssociation,
+    /// The `tls-id` an offer that asks for a new association carries (`create_offer` has no
+    /// side effects): it becomes `local_tls_id` when the answer starts that association.
+    pub(crate) staged_local_tls_id: Option<String>,
+    /// The `tls-id` an offer of this side had staged (created, not applied) when a remote
+    /// offer staged its answer's in its place (`stage_answer_tls_id`): back in place if that
+    /// remote offer is rolled back (`restore_offer_tls_id`), gone once it is answered.
+    pub(crate) replaced_offer_tls_id: Option<String>,
+    /// Until when a [`SrtpRekeying::Deferred`] server waits for the client's re-keying offer.
+    pub(crate) srtp_rekeying_deferred_until: Option<std::time::Instant>,
+    /// When the current association's handshake began on this side: the client's first
+    /// flight, or the first handshake datagram the server read. `None` once it completed.
+    pub(crate) handshake_began: Option<std::time::Instant>,
+    /// The peer connection's DTLS session (RFC 5764 section 3), shared by its transports;
+    /// `None` unless `SettingEngineBuilder::with_dtls_session_resumption` turns it on.
+    pub(crate) resumption: Option<Arc<resumption::DtlsSessionGroup>>,
+    pub(crate) srtp_protection_profiles: Vec<SrtpProtectionProfile>,
+    /// Empty means "use the WebRTC default set", [`webrtc_default_cipher_suites`].
+    pub(crate) dtls_cipher_suites: Vec<CipherSuiteId>,
+}
+
+impl DtlsTransportCold {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.failure.is_none()
+            && self.srtp_key_lifetime.is_none()
+            && self.connection_id_length.is_none()
+            && matches!(self.previous_association, PreviousAssociation::None)
+            && self.staged_local_tls_id.is_none()
+            && self.replaced_offer_tls_id.is_none()
+            && self.srtp_rekeying_deferred_until.is_none()
+            && self.handshake_began.is_none()
+            && self.resumption.is_none()
+            && self.srtp_protection_profiles.is_empty()
+            && self.dtls_cipher_suites.is_empty()
+    }
+}
+
 /// DTLSTransport allows an application access to information about the DTLS
 /// transport over which RTP and RTCP packets are sent and received by
 /// RTPSender and RTPReceiver, as well other data such as SCTP packets sent
@@ -145,25 +229,13 @@ pub(crate) struct DtlsTransport {
     /// description's fingerprints: the transport's failure is then `fingerprint-failure`
     /// rather than `dtls-failure` (W3C webrtc-pc section 5.5).
     pub(crate) fingerprint_mismatch: Arc<std::sync::atomic::AtomicBool>,
-    /// The error the transport failed with (W3C `RTCDtlsTransport` `error` event), until the
-    /// peer connection has announced it.
-    pub(crate) failure: Option<Box<crate::peer_connection::rtc_error::RTCError>>,
-    /// The SRTP key lifetime the setting engine sets, if any (`DtlsHandler::key_lifetime`).
-    pub(crate) srtp_key_lifetime: Option<srtp::keying::KeyLifetime>,
-    /// `SettingEngineBuilder::with_dtls_connection_id`: the length of the connection id this
-    /// side asks the peer to send (RFC 9146, RFC 9147 section 9); `None` keeps the DTLS
-    /// crate's default (the extension, asking for none).
-    pub(crate) connection_id_length: Option<usize>,
     /// ALPN with the RFC 8833 identifiers (`SettingEngineBuilder::with_dtls_alpn`).
     pub(crate) alpn: bool,
     /// The application protocol the association's handshake selected (RFC 7301).
-    pub(crate) application_protocol: Option<String>,
+    pub(crate) application_protocol: DtlsAlpn,
     /// Hash of the ICE selected pair the association last sent on, to tell a new path (RFC 9147
     /// section 9) from the first selection without retaining a duplicate pair-id String.
     pub(crate) selected_pair_hash: Option<u64>,
-    /// The association a new one replaced, kept while the new one's handshake runs (RFC 8842
-    /// section 5.5).
-    pub(crate) previous_association: PreviousAssociation,
 
     // The peer's certificate chain in DER form, retained at handshake completion so
     // `get_remote_certificates()` has something to return. Previously the bytes reached
@@ -182,16 +254,9 @@ pub(crate) struct DtlsTransport {
     /// This endpoint's `a=tls-id` for the current association: the same in every offer and
     /// answer while the association is kept, replaced when a new one is decided.
     pub(crate) local_tls_id: String,
-    /// The `tls-id` an offer that asks for a new association carries (`create_offer` has no
-    /// side effects): it becomes `local_tls_id` when the answer starts that association.
-    pub(crate) staged_local_tls_id: Option<String>,
     /// `staged_local_tls_id` was staged by an offer of this side (`offer_tls_id`), not by the
     /// answer to a remote offer (`stage_answer_tls_id`).
     pub(crate) staged_tls_id_offered: bool,
-    /// The `tls-id` an offer of this side had staged (created, not applied) when a remote
-    /// offer staged its answer's in its place (`stage_answer_tls_id`): back in place if that
-    /// remote offer is rolled back (`restore_offer_tls_id`), gone once it is answered.
-    pub(crate) replaced_offer_tls_id: Option<String>,
     /// The application asked for a new association (`RTCPeerConnection::renew_dtls_association`):
     /// the next offer carries a new `tls-id` (RFC 8842 section 5.5).
     pub(crate) renewal_requested: bool,
@@ -201,8 +266,6 @@ pub(crate) struct DtlsTransport {
     /// Where the automatic SRTP re-keying of the current association stands
     /// (`RTCPeerConnection::renew_before_the_key_lifetime_ends`).
     pub(crate) srtp_rekeying: SrtpRekeying,
-    /// Until when a [`SrtpRekeying::Deferred`] server waits for the client's re-keying offer.
-    pub(crate) srtp_rekeying_deferred_until: Option<std::time::Instant>,
 
     /// Whether the session has an RTP media section, which needs SRTP keys from the
     /// association (RFC 5764; RFC 8827 section 6.5: no media without SRTP).
@@ -228,9 +291,6 @@ pub(crate) struct DtlsTransport {
     /// Whether a handshake that negotiates no hybrid post-quantum group fails
     /// (`SettingEngineBuilder::with_require_post_quantum_key_exchange`). Off by default.
     pub(crate) require_post_quantum_key_exchange: bool,
-    /// When the current association's handshake began on this side: the client's first
-    /// flight, or the first handshake datagram the server read. `None` once it completed.
-    pub(crate) handshake_began: Option<std::time::Instant>,
     /// The time a re-keying of this transport needs, measured on the handshake of the
     /// current association: its duration (its round trips and flights, and any
     /// retransmission it took), as much again for the ICE checks of the restart a new
@@ -241,7 +301,6 @@ pub(crate) struct DtlsTransport {
 
     // From SettingEngine
     pub(crate) answering_dtls_role: RTCDtlsRole,
-    pub(crate) srtp_protection_profiles: Vec<SrtpProtectionProfile>,
     /// Offer `use_srtp` on every association, as browsers do, and not only on one that carries
     /// SRTP media (`SettingEngineBuilder::with_dtls_use_srtp_on_every_association`).
     pub(crate) use_srtp_always: bool,
@@ -251,16 +310,10 @@ pub(crate) struct DtlsTransport {
     /// As the server, answer `use_srtp` with the first of this transport's profiles the client
     /// offered (`SettingEngineBuilder::with_dtls_srtp_server_preference`).
     pub(crate) srtp_server_preference: bool,
-    /// Empty means "use the WebRTC default set", [`webrtc_default_cipher_suites`] (see
-    /// [`SettingEngineBuilder::with_dtls_cipher_suites`](crate::peer_connection::configuration::setting_engine::SettingEngineBuilder::with_dtls_cipher_suites)).
-    pub(crate) dtls_cipher_suites: Vec<CipherSuiteId>,
     pub(crate) allow_insecure_verification_algorithm: bool,
     pub(crate) disable_certificate_fingerprint_verification: bool,
     pub(crate) replay_protection: ReplayProtection,
 
-    /// The peer connection's DTLS session (RFC 5764 section 3), shared by its transports;
-    /// `None` unless `SettingEngineBuilder::with_dtls_session_resumption` turns it on.
-    pub(crate) resumption: Option<Arc<resumption::DtlsSessionGroup>>,
     /// The current association was admitted to the connection's session: it is the
     /// transport's first, set up by the negotiation that set up the transports, can run DTLS
     /// 1.3, for the same remote fingerprints as the session's (`DtlsSessionGroup::admit`). It
@@ -272,6 +325,8 @@ pub(crate) struct DtlsTransport {
     pub(crate) resumption_member: bool,
     /// Names this transport to its session group.
     pub(crate) resumption_token: Arc<()>,
+    /// Lazily allocated cold state; `None` on idle WebRTC transports with default settings.
+    pub(crate) cold: Option<Box<DtlsTransportCold>>,
 }
 
 /// The ALPN identifier of WebRTC (RFC 8833 section 2): DTLS-SRTP keys and data channels.
@@ -359,6 +414,127 @@ impl DtlsTransport {
         self.application_protocol.as_deref()
     }
 
+    pub(crate) fn cold_mut(&mut self) -> &mut DtlsTransportCold {
+        self.cold.get_or_insert_with(Box::default)
+    }
+
+    pub(crate) fn maybe_drop_cold(&mut self) {
+        if self
+            .cold
+            .as_deref()
+            .is_some_and(DtlsTransportCold::is_empty)
+        {
+            self.cold = None;
+        }
+    }
+
+    pub(crate) fn previous_association(&self) -> &PreviousAssociation {
+        const NONE: PreviousAssociation = PreviousAssociation::None;
+        self.cold
+            .as_deref()
+            .map_or(&NONE, |c| &c.previous_association)
+    }
+
+    pub(crate) fn set_previous_association(&mut self, value: PreviousAssociation) {
+        if matches!(value, PreviousAssociation::None) {
+            if let Some(c) = self.cold.as_deref_mut() {
+                c.previous_association = PreviousAssociation::None;
+            }
+            self.maybe_drop_cold();
+        } else {
+            self.cold_mut().previous_association = value;
+        }
+    }
+
+    pub(crate) fn resumption(&self) -> Option<&Arc<resumption::DtlsSessionGroup>> {
+        self.cold.as_deref().and_then(|c| c.resumption.as_ref())
+    }
+
+    pub(crate) fn set_resumption(&mut self, group: Option<Arc<resumption::DtlsSessionGroup>>) {
+        if let Some(group) = group {
+            self.cold_mut().resumption = Some(group);
+        } else if let Some(c) = self.cold.as_deref_mut() {
+            c.resumption = None;
+            self.maybe_drop_cold();
+        }
+    }
+
+    pub(crate) fn staged_local_tls_id(&self) -> Option<&str> {
+        self.cold
+            .as_deref()
+            .and_then(|c| c.staged_local_tls_id.as_deref())
+    }
+
+    pub(crate) fn take_failure(
+        &mut self,
+    ) -> Option<Box<crate::peer_connection::rtc_error::RTCError>> {
+        let err = self.cold.as_deref_mut().and_then(|c| c.failure.take());
+        if err.is_some() {
+            self.maybe_drop_cold();
+        }
+        err
+    }
+
+    pub(crate) fn set_failure(&mut self, error: crate::peer_connection::rtc_error::RTCError) {
+        self.cold_mut().failure = Some(Box::new(error));
+    }
+
+    pub(crate) fn handshake_began(&self) -> Option<std::time::Instant> {
+        self.cold.as_deref().and_then(|c| c.handshake_began)
+    }
+
+    pub(crate) fn set_handshake_began(&mut self, at: std::time::Instant) {
+        self.cold_mut().handshake_began = Some(at);
+    }
+
+    pub(crate) fn take_handshake_began(&mut self) -> Option<std::time::Instant> {
+        let began = self
+            .cold
+            .as_deref_mut()
+            .and_then(|c| c.handshake_began.take());
+        if began.is_some() {
+            self.maybe_drop_cold();
+        }
+        began
+    }
+
+    pub(crate) fn srtp_key_lifetime(&self) -> Option<srtp::keying::KeyLifetime> {
+        self.cold.as_deref().and_then(|c| c.srtp_key_lifetime)
+    }
+
+    pub(crate) fn set_srtp_key_lifetime(&mut self, lifetime: Option<srtp::keying::KeyLifetime>) {
+        if let Some(lifetime) = lifetime {
+            self.cold_mut().srtp_key_lifetime = Some(lifetime);
+        } else if let Some(c) = self.cold.as_deref_mut() {
+            c.srtp_key_lifetime = None;
+            self.maybe_drop_cold();
+        }
+    }
+
+    pub(crate) fn set_connection_id_length(&mut self, len: Option<usize>) {
+        if let Some(len) = len {
+            self.cold_mut().connection_id_length = Some(len);
+        } else if let Some(c) = self.cold.as_deref_mut() {
+            c.connection_id_length = None;
+            self.maybe_drop_cold();
+        }
+    }
+
+    pub(crate) fn srtp_rekeying_deferred_until(&self) -> Option<std::time::Instant> {
+        self.cold
+            .as_deref()
+            .and_then(|c| c.srtp_rekeying_deferred_until)
+    }
+
+    pub(crate) fn set_srtp_rekeying_deferred_until(&mut self, at: Option<std::time::Instant>) {
+        if let Some(at) = at {
+            self.cold_mut().srtp_rekeying_deferred_until = Some(at);
+        } else if let Some(c) = self.cold.as_deref_mut() {
+            c.srtp_rekeying_deferred_until = None;
+            self.maybe_drop_cold();
+        }
+    }
+
     pub(crate) fn new(config: RTCDtlsTransportConfig) -> Result<Self> {
         let RTCDtlsTransportConfig {
             id,
@@ -395,6 +571,16 @@ impl DtlsTransport {
             certificates = vec![cert];
         };
 
+        let cold = if srtp_protection_profiles.is_empty() && dtls_cipher_suites.is_empty() {
+            None
+        } else {
+            Some(Box::new(DtlsTransportCold {
+                srtp_protection_profiles,
+                dtls_cipher_suites,
+                ..Default::default()
+            }))
+        };
+
         Ok(Self {
             id,
             ice_transport_id,
@@ -404,24 +590,17 @@ impl DtlsTransport {
             state: RTCDtlsTransportState::New,
             certificates,
             fingerprint_mismatch: Arc::default(),
-            failure: None,
-            srtp_key_lifetime: None,
-            connection_id_length: None,
             alpn: true,
-            application_protocol: None,
+            application_protocol: DtlsAlpn::None,
             selected_pair_hash: None,
-            previous_association: PreviousAssociation::None,
             remote_certificates: vec![],
             remote_dtls_parameters: None,
             remote_tls_id: None,
             local_tls_id: generate_tls_id(&crypto_provider)?,
-            staged_local_tls_id: None,
             staged_tls_id_offered: false,
-            replaced_offer_tls_id: None,
             renewal_requested: false,
             renewal_for_srtp_rekeying: false,
             srtp_rekeying: SrtpRekeying::Idle,
-            srtp_rekeying_deferred_until: None,
             srtp_required: false,
             srtp_negotiated: None,
             flight_interval: None,
@@ -429,23 +608,20 @@ impl DtlsTransport {
             cookie_exchange: false,
             prefer_post_quantum_1024: false,
             require_post_quantum_key_exchange: false,
-            handshake_began: None,
             rekeying_handshake_time: None,
 
             answering_dtls_role,
-            srtp_protection_profiles,
             use_srtp_always,
             srtp_configured: false,
             srtp_server_preference: true,
-            dtls_cipher_suites,
             allow_insecure_verification_algorithm,
             disable_certificate_fingerprint_verification,
             replay_protection,
             crypto_provider,
-            resumption: None,
             resumption_candidate: false,
             resumption_member: false,
             resumption_token: Arc::new(()),
+            cold,
         })
     }
 
@@ -470,7 +646,7 @@ impl DtlsTransport {
 
     /// The session group, when the current association takes part in it.
     pub(crate) fn session_group(&self) -> Option<&Arc<resumption::DtlsSessionGroup>> {
-        self.resumption.as_ref().filter(|_| self.resumption_member)
+        self.resumption().filter(|_| self.resumption_member)
     }
 
     /// The `RTCError` of the association's failure (W3C webrtc-pc section 11.2):
@@ -515,8 +691,11 @@ impl DtlsTransport {
             // A new association: what the last one failed with is not this one's.
             self.fingerprint_mismatch
                 .store(false, std::sync::atomic::Ordering::Relaxed);
-            self.failure = None;
-            self.handshake_began = None;
+            if let Some(c) = self.cold.as_deref_mut() {
+                c.failure = None;
+                c.handshake_began = None;
+                self.maybe_drop_cold();
+            }
         }
         if matches!(
             state,
@@ -664,10 +843,9 @@ impl DtlsTransport {
             // section, for which that is not acceptable.
             .with_use_srtp_required(self.srtp_required)
             // Empty means the WebRTC default set (AEAD only); a non-empty list replaces it.
-            .with_cipher_suites(if self.dtls_cipher_suites.is_empty() {
-                webrtc_default_cipher_suites()
-            } else {
-                self.dtls_cipher_suites.clone()
+            .with_cipher_suites(match self.cold.as_deref() {
+                Some(c) if !c.dtls_cipher_suites.is_empty() => c.dtls_cipher_suites.clone(),
+                _ => webrtc_default_cipher_suites(),
             })
             .with_client_auth(ClientAuthType::RequireAnyClientCert)
             // RFC 8122 section 6.2: no client certificate ends the handshake with
@@ -694,7 +872,12 @@ impl DtlsTransport {
             .with_cookie_exchange(self.cookie_exchange)
             .with_prefer_post_quantum_1024(self.prefer_post_quantum_1024)
             .with_require_post_quantum_key_exchange(self.require_post_quantum_key_exchange)
-            .with_connection_id(self.connection_id_length.or(Some(0)))
+            .with_connection_id(
+                self.cold
+                    .as_deref()
+                    .and_then(|c| c.connection_id_length)
+                    .or(Some(0)),
+            )
             // RFC 8835 section 3.5 (RFC 8833 section 2): a client offers both WebRTC
             // identifiers, a server selects `webrtc`; it never promises the media
             // confidentiality of `c-webrtc`.
@@ -720,7 +903,7 @@ impl DtlsTransport {
             .with_dtls12_resumption(false)
             .with_external_psks(vec![])
             .with_psk_without_key_exchange(false);
-        let builder = match self.resumption.as_ref() {
+        let builder = match self.resumption() {
             Some(group) if resume => group.configure(builder, self.dtls_role),
             _ => builder,
         };
@@ -746,7 +929,7 @@ impl DtlsTransport {
         // connection's session, when it is for the same remote certificates and can run DTLS
         // 1.3 (the only version the peer connection resumes).
         self.resumption_candidate = dtls_handshake_config.supports_dtls13()
-            && self.resumption.as_ref().is_some_and(|group| {
+            && self.resumption().is_some_and(|group| {
                 group.admit(
                     &self.resumption_token,
                     self.dtls_role,
@@ -875,9 +1058,13 @@ impl DtlsTransport {
         };
         // The offerer's `tls-id` is the one its offer carried; the answerer's is new (RFC 8842
         // section 5.3), the one its answer carried when `create_answer` staged it.
+        let staged_taken = self
+            .cold
+            .as_deref_mut()
+            .and_then(|c| c.staged_local_tls_id.take());
         let local_tls_id = if update.we_offer {
-            self.staged_local_tls_id.take()
-        } else if let Some(staged) = self.staged_local_tls_id.take() {
+            staged_taken
+        } else if let Some(staged) = staged_taken {
             Some(staged)
         } else {
             match generate_tls_id(&self.crypto_provider) {
@@ -892,7 +1079,9 @@ impl DtlsTransport {
             self.local_tls_id = local_tls_id;
         }
         self.staged_tls_id_offered = false;
-        self.replaced_offer_tls_id = None;
+        if let Some(c) = self.cold.as_deref_mut() {
+            c.replaced_offer_tls_id = None;
+        }
 
         if let Some(group) = self.session_group() {
             group.ended(&self.resumption_token, None);
@@ -913,7 +1102,7 @@ impl DtlsTransport {
         self.renewal_for_srtp_rekeying = false;
         // The new association brings new keys.
         self.srtp_rekeying = SrtpRekeying::Idle;
-        self.srtp_rekeying_deferred_until = None;
+        self.set_srtp_rekeying_deferred_until(None);
         Ok(DtlsAssociationUpdate::New)
     }
 
@@ -929,16 +1118,17 @@ impl DtlsTransport {
         replaced_established: bool,
         keep_until: Option<std::time::Instant>,
     ) {
-        self.previous_association = match (replaced, keep_until) {
+        let next = match (replaced, keep_until) {
             (Some(endpoint), Some(until)) if replaced_established => PreviousAssociation::Open {
                 endpoint: Box::new(endpoint),
                 until,
             },
-            (_, Some(_)) if self.previous_association.is_open() => {
-                std::mem::take(&mut self.previous_association)
+            (_, Some(_)) if self.previous_association().is_open() => {
+                std::mem::take(&mut self.cold_mut().previous_association)
             }
             _ => PreviousAssociation::None,
         };
+        self.set_previous_association(next);
     }
 
     /// What [`Self::update_remote`] decides for these parameters, without doing it: `None`
@@ -1018,15 +1208,19 @@ impl DtlsTransport {
     /// perhaps sent, then rolled back) is another transaction's (RFC 9429 section 5.7). It is
     /// put aside (`replaced_offer_tls_id`) and a new one staged.
     pub(crate) fn stage_answer_tls_id(&mut self) -> Result<bool> {
-        if self.staged_local_tls_id.is_some() && !self.staged_tls_id_offered {
+        if self.staged_local_tls_id().is_some() && !self.staged_tls_id_offered {
             return Ok(false);
         }
         let fresh = generate_tls_id(&self.crypto_provider)?;
-        if self.staged_tls_id_offered {
-            self.replaced_offer_tls_id = self.staged_local_tls_id.take();
+        let was_offered = self.staged_tls_id_offered;
+        if was_offered {
             self.staged_tls_id_offered = false;
         }
-        self.staged_local_tls_id = Some(fresh);
+        let cold = self.cold_mut();
+        if was_offered {
+            cold.replaced_offer_tls_id = cold.staged_local_tls_id.take();
+        }
+        cold.staged_local_tls_id = Some(fresh);
         Ok(true)
     }
 
@@ -1034,8 +1228,13 @@ impl DtlsTransport {
     /// replaced): the staged value goes, and the one of this side's own offer it replaced, if
     /// any, is back in place.
     pub(crate) fn drop_answer_tls_id(&mut self) {
-        self.staged_local_tls_id = self.replaced_offer_tls_id.take();
-        self.staged_tls_id_offered = self.staged_local_tls_id.is_some();
+        if let Some(c) = self.cold.as_deref_mut() {
+            c.staged_local_tls_id = c.replaced_offer_tls_id.take();
+            self.staged_tls_id_offered = c.staged_local_tls_id.is_some();
+            self.maybe_drop_cold();
+        } else {
+            self.staged_tls_id_offered = false;
+        }
     }
 
     /// This side's offer is rolled back (RFC 9429 section 5.7: "Any resources or candidates
@@ -1046,7 +1245,10 @@ impl DtlsTransport {
     /// was made for stays asked for (`renewal_requested`): the next offer stages a new one.
     pub(crate) fn discard_offer_tls_id(&mut self) {
         if self.staged_tls_id_offered {
-            self.staged_local_tls_id = None;
+            if let Some(c) = self.cold.as_deref_mut() {
+                c.staged_local_tls_id = None;
+                self.maybe_drop_cold();
+            }
             self.staged_tls_id_offered = false;
         }
     }
@@ -1060,11 +1262,12 @@ impl DtlsTransport {
         if !new_association || self.state == RTCDtlsTransportState::New {
             return Ok(self.local_tls_id.clone());
         }
-        if self.staged_local_tls_id.is_none() {
-            self.staged_local_tls_id = Some(generate_tls_id(&self.crypto_provider)?);
+        if self.staged_local_tls_id().is_none() {
+            let fresh = generate_tls_id(&self.crypto_provider)?;
+            self.cold_mut().staged_local_tls_id = Some(fresh);
             self.staged_tls_id_offered = true;
         }
-        Ok(self.staged_local_tls_id.clone().unwrap_or_default())
+        Ok(self.staged_local_tls_id().unwrap_or_default().to_owned())
     }
 
     /// Installs a fresh endpoint for `self.dtls_role`: a client keeps the config until the
@@ -1105,10 +1308,9 @@ impl DtlsTransport {
     }
 
     fn supported_srtp_protection_profiles(&self) -> Result<Vec<SrtpProtectionProfile>> {
-        let configured = if self.srtp_protection_profiles.is_empty() {
-            default_srtp_protection_profiles()
-        } else {
-            self.srtp_protection_profiles.clone()
+        let configured = match self.cold.as_deref() {
+            Some(c) if !c.srtp_protection_profiles.is_empty() => c.srtp_protection_profiles.clone(),
+            _ => default_srtp_protection_profiles(),
         };
         let supported: Vec<_> = configured
             .into_iter()
@@ -1153,7 +1355,7 @@ impl DtlsTransport {
         {
             return Ok(());
         }
-        let Some(group) = self.resumption.clone() else {
+        let Some(group) = self.resumption().cloned() else {
             return Ok(());
         };
         if !group.engages(self.dtls_role) {
@@ -1211,8 +1413,8 @@ impl DtlsTransport {
     pub(crate) fn stop(&mut self) -> Result<()> {
         // A replaced association still kept goes with the transport (its `close_notify` was
         // queued with the transport's, `DtlsHandler::queue_close_notify`), with its keys.
-        if self.previous_association.is_open() {
-            self.previous_association = PreviousAssociation::Closed;
+        if self.previous_association().is_open() {
+            self.set_previous_association(PreviousAssociation::Closed);
         }
         self.state_change(RTCDtlsTransportState::Closed);
         Ok(())
@@ -1293,7 +1495,7 @@ mod tests {
         assert!(!offered.contains(&SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_32));
         assert!(offered.contains(&SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80));
         let mut configured = transport(vec![]);
-        configured.srtp_protection_profiles = vec![
+        configured.cold_mut().srtp_protection_profiles = vec![
             SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80,
             SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_32,
         ];
@@ -2126,7 +2328,7 @@ mod tests {
             DtlsAssociationUpdate::New
         );
         assert_eq!(t.local_tls_id, staged);
-        assert_eq!(t.staged_local_tls_id, None);
+        assert_eq!(t.staged_local_tls_id(), None);
 
         // As the offerer whose answer changes the association: the offer's value stays.
         t.state_change(RTCDtlsTransportState::Connected);
@@ -2156,16 +2358,16 @@ mod tests {
 
         // The offer is rolled back: nothing of it stays staged.
         t.discard_offer_tls_id();
-        assert_eq!(t.staged_local_tls_id, None);
+        assert_eq!(t.staged_local_tls_id(), None);
         assert_eq!(t.local_tls_id, current, "the association's value is kept");
 
         // The peer's offer asks for a new association: its answer has a value of its own.
         assert!(t.stage_answer_tls_id().unwrap());
-        let answered = t.staged_local_tls_id.clone().unwrap();
+        let answered = t.staged_local_tls_id().unwrap().to_owned();
         assert_ne!(answered, rolled_back);
         assert_ne!(answered, current);
         t.drop_answer_tls_id();
-        assert_eq!(t.staged_local_tls_id, None);
+        assert_eq!(t.staged_local_tls_id(), None);
 
         // The renewal is still wanted: the next offer has a new value too.
         let next = t.offer_tls_id(false).unwrap();
@@ -2176,10 +2378,10 @@ mod tests {
         // An offer created and not applied when the peer's offer arrives: the answer does not
         // take its value, and it is back once the peer's offer is rolled back.
         assert!(t.stage_answer_tls_id().unwrap());
-        let answered = t.staged_local_tls_id.clone().unwrap();
+        let answered = t.staged_local_tls_id().unwrap().to_owned();
         assert_ne!(answered, next);
         t.drop_answer_tls_id();
-        assert_eq!(t.staged_local_tls_id.as_deref(), Some(next.as_str()));
+        assert_eq!(t.staged_local_tls_id(), Some(next.as_str()));
         assert_eq!(t.offer_tls_id(false).unwrap(), next);
     }
 
@@ -2402,8 +2604,8 @@ mod tests {
         let provider = crypto::default_provider().map_err(|e| Error::Other(e.to_string()))?;
         let group = Arc::new(resumption::DtlsSessionGroup::new(provider.as_ref())?);
         let mut sibling = super::tests::transport(vec![]);
-        sibling.resumption = Some(group.clone());
-        transport.resumption = Some(group.clone());
+        sibling.set_resumption(Some(group.clone()));
+        transport.set_resumption(Some(group.clone()));
         sibling.start(ice_role, params.clone())?;
         transport.start(ice_role, params.clone())?;
         group.close_admission();

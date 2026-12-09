@@ -330,6 +330,71 @@ enum PendingEntry {
 /// What a stream with a message at its head is scheduled by: the lowest key goes next.
 type Key = (u128, u64);
 
+/// Sorted set of `(Key, stream)` scheduler heads with inline storage for the common
+/// single-stream case, avoiding `BTreeSet` heap allocations on 1-stream traffic.
+#[derive(Debug, Default)]
+enum HeadSet {
+    #[default]
+    Empty,
+    One(u128, u64, u16),
+    #[allow(clippy::box_collection)]
+    Many(Box<BTreeSet<(Key, u16)>>),
+}
+
+impl HeadSet {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(..) => false,
+            Self::Many(set) => set.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn first(&self) -> Option<(Key, u16)> {
+        match self {
+            Self::Empty => None,
+            &Self::One(a, b, s) => Some(((a, b), s)),
+            Self::Many(set) => set.first().copied(),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, item: (Key, u16)) {
+        match self {
+            Self::Empty => *self = Self::One(item.0.0, item.0.1, item.1),
+            &mut Self::One(a, b, s) => {
+                let existing = ((a, b), s);
+                if existing != item {
+                    let mut set = Box::new(BTreeSet::new());
+                    set.insert(existing);
+                    set.insert(item);
+                    *self = Self::Many(set);
+                }
+            }
+            Self::Many(set) => {
+                set.insert(item);
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, item: &(Key, u16)) {
+        match self {
+            Self::Empty => {}
+            &mut Self::One(a, b, s) => {
+                if ((a, b), s) == *item {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(set) => {
+                set.remove(item);
+            }
+        }
+    }
+}
+
 /// One outgoing stream's queue: its messages and resets in the order they were written,
 /// each with its arrival number.
 #[derive(Debug, Default)]
@@ -441,7 +506,10 @@ pub(crate) struct PendingQueue {
     interleaving: bool,
     streams: FxHashMap<u16, StreamQueue>,
     /// The streams with a message at their head, by key.
-    heads: BTreeSet<(Key, u16)>,
+    heads: HeadSet,
+    /// Recycled `StreamQueue::entries` buffer so 1-message-at-a-time traffic does not
+    /// allocate and free a `VecDeque` on every push/pop cycle. Released in `shrink_idle`.
+    spare_entries: VecDeque<(u64, PendingEntry)>,
     /// Without interleaving: the stream whose message is part sent.
     locked: Option<u16>,
     /// Inline slot for the single stream whose head message is numbered (overflows to
@@ -637,7 +705,10 @@ impl PendingQueue {
                 self.streams = FxHashMap::default();
             }
             if self.heads.is_empty() {
-                self.heads = BTreeSet::new();
+                self.heads = HeadSet::Empty;
+            }
+            if self.spare_entries.capacity() > 0 {
+                self.spare_entries = VecDeque::new();
             }
             if let Some(cold) = self.cold.as_mut() {
                 if cold.is_empty() {
@@ -680,13 +751,20 @@ impl PendingQueue {
     /// times the weight gets n times the capacity) and its rank under the priority scheduler
     /// (the higher value goes first). Zero counts as one.
     pub(crate) fn set_weight(&mut self, stream: u16, weight: u16) {
-        self.cold_mut().priorities.insert(stream, weight.max(1));
+        let w = weight.max(1);
+        if w == DEFAULT_STREAM_WEIGHT {
+            if let Some(cold) = self.cold.as_mut() {
+                cold.priorities.remove(&stream);
+            }
+        } else {
+            self.cold_mut().priorities.insert(stream, w);
+        }
         if self.scheduler == StreamScheduler::Priority
             && let Some(q) = self.streams.get_mut(&stream)
             && let Some(key) = q.key
         {
             self.heads.remove(&(key, stream));
-            let key = (u128::from(u16::MAX - weight.max(1)), key.1);
+            let key = (u128::from(u16::MAX - w), key.1);
             q.key = Some(key);
             self.heads.insert((key, stream));
         }
@@ -700,9 +778,6 @@ impl PendingQueue {
             .is_some_and(|c| c.priorities.remove(&stream).is_some())
         {
             self.set_weight(stream, DEFAULT_STREAM_WEIGHT);
-            if let Some(cold) = self.cold.as_mut() {
-                cold.priorities.remove(&stream);
-            }
         }
     }
 
@@ -749,7 +824,13 @@ impl PendingQueue {
         let (arrival, unit) = match q.entries.front() {
             None => {
                 let last_pushed = q.last_pushed;
-                self.streams.remove(&stream);
+                if let Some(sq) = self.streams.remove(&stream)
+                    && self.spare_entries.capacity() == 0
+                    && sq.entries.capacity() > 0
+                    && sq.entries.capacity() <= 16
+                {
+                    self.spare_entries = sq.entries;
+                }
                 if self.alive.contains_key(&stream) {
                     self.alive_queued -= 1;
                 }
@@ -887,8 +968,15 @@ impl PendingQueue {
     }
 
     fn push_at(&mut self, stream: u16, arrival: u64, entry: PendingEntry) {
-        let created = !self.streams.contains_key(&stream);
-        let q = self.streams.entry(stream).or_default();
+        let mut created = false;
+        let spare = &mut self.spare_entries;
+        let q = self.streams.entry(stream).or_insert_with(|| {
+            created = true;
+            StreamQueue {
+                entries: std::mem::take(spare),
+                ..StreamQueue::default()
+            }
+        });
         let was_empty = q.entries.is_empty();
         q.entries.push_back((arrival, entry));
         q.last_pushed = arrival;
@@ -1167,7 +1255,7 @@ impl PendingQueue {
         {
             return Some(stream);
         }
-        self.heads.first().map(|(_, stream)| *stream)
+        self.heads.first().map(|(_, stream)| stream)
     }
 
     fn head_message(&self, stream: u16) -> Option<&QueuedMessage> {

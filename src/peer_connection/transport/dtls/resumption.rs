@@ -593,7 +593,7 @@ mod tests {
             crypto_provider: provider(),
         })
         .expect("a transport");
-        transport.resumption = Some(group.clone());
+        transport.set_resumption(Some(group.clone()));
         transport
     }
 

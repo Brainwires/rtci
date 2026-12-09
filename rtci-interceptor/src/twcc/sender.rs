@@ -214,31 +214,39 @@ impl TwccSenderInterceptor {
     }
 
     /// Direct fast path for a steady-state outbound RTP packet (not a retransmission).
+    ///
+    /// Returns the transport-wide sequence number stamped onto the packet, if this stream is
+    /// numbered, so downstream `CongestionControlInterceptor` does not have to re-scan the RTP
+    /// header extensions.
     pub(crate) fn on_write_rtp_direct(
         &mut self,
         now: Instant,
         rtp_packet: &mut rtp::Packet,
         wire_len: &mut usize,
-    ) {
-        self.forget_old_retransmissions(now);
-        if let Some(stream) = self.streams.get_mut(&rtp_packet.header.ssrc) {
-            let seq = match stream.get(rtp_packet.header.sequence_number) {
-                Some(seq) => seq,
-                None => {
-                    let seq = self.next_sequence_number;
-                    self.next_sequence_number = self.next_sequence_number.wrapping_add(1);
-                    stream.remember(rtp_packet.header.sequence_number, seq);
-                    self.retransmissions.remove(&seq);
-                    seq
-                }
-            };
-            let before_hdr = rtp_packet.header.marshal_size();
-            let _ = rtp_packet
-                .header
-                .set_extension_upgrading_slice(stream.hdr_ext_id, &seq.to_be_bytes());
-            let after_hdr = rtp_packet.header.marshal_size();
-            *wire_len = (*wire_len + after_hdr).saturating_sub(before_hdr);
+    ) -> Option<u16> {
+        if !self.retransmission_order.is_empty() {
+            self.forget_old_retransmissions(now);
         }
+        let stream = self.streams.get_mut(&rtp_packet.header.ssrc)?;
+        let seq = match stream.get(rtp_packet.header.sequence_number) {
+            Some(seq) => seq,
+            None => {
+                let seq = self.next_sequence_number;
+                self.next_sequence_number = self.next_sequence_number.wrapping_add(1);
+                stream.remember(rtp_packet.header.sequence_number, seq);
+                if !self.retransmissions.is_empty() {
+                    self.retransmissions.remove(&seq);
+                }
+                seq
+            }
+        };
+        let before_hdr = rtp_packet.header.marshal_size();
+        let _ = rtp_packet
+            .header
+            .set_extension_upgrading_slice(stream.hdr_ext_id, &seq.to_be_bytes());
+        let after_hdr = rtp_packet.header.marshal_size();
+        *wire_len = (*wire_len + after_hdr).saturating_sub(before_hdr);
+        Some(seq)
     }
 
     /// How many retransmissions are remembered for the feedback.

@@ -247,7 +247,7 @@ impl RTCPeerConnection {
         }
         self.active_announced_mut().dtls = dtls;
         if dtls == RTCDtlsTransportState::Failed
-            && let Some(error) = self.dtls_transport_mut().failure.take()
+            && let Some(error) = self.dtls_transport_mut().take_failure()
         {
             let error = *error;
             self.fire_transport_event(
@@ -428,7 +428,7 @@ impl RTCPeerConnection {
         let active = self.pipeline_context.transports.active_id();
         let mids: Vec<String> = self
             .pending_local_description
-            .as_ref()
+            .as_deref()
             .or(self.current_local_description.as_ref())
             .and_then(|description| description.parsed_cow())
             .map(|description| {

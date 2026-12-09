@@ -168,7 +168,7 @@ impl RTCPeerConnection {
             self.setting_engine.ice_lite_keeps_unselected_candidates,
         );
         let certificates = self.dtls_transport().certificates.clone();
-        let resumption = self.dtls_transport().resumption.clone();
+        let resumption = self.dtls_transport().resumption().cloned();
         let dtls_transport = internal::new_dtls_transport(
             &self.setting_engine,
             certificates,
@@ -623,7 +623,7 @@ impl RTCPeerConnection {
         if default.state == RTCDtlsTransportState::New {
             return;
         }
-        let Some(group) = default.resumption.clone() else {
+        let Some(group) = default.resumption().cloned() else {
             return;
         };
         group.close_admission();
@@ -866,9 +866,8 @@ impl RTCPeerConnection {
             };
             let dtls = &bundle.dtls_handler_context.dtls_transport;
             let tls_id = dtls
-                .staged_local_tls_id
-                .clone()
-                .unwrap_or_else(|| dtls.local_tls_id.clone());
+                .staged_local_tls_id()
+                .map_or_else(|| dtls.local_tls_id.clone(), str::to_owned);
             let ice = &bundle.ice_handler_context.ice_transport;
             let (ufrag, pwd) = ice.get_local_user_credentials();
             let staged = match offer {
@@ -1153,9 +1152,9 @@ impl RTCPeerConnection {
     pub fn ice_transport_sections(&self) -> Vec<(String, u16)> {
         let desc = self
             .pending_local_description
-            .as_ref()
+            .as_deref()
             .or(self.current_local_description.as_ref())
-            .or(self.pending_remote_description.as_ref())
+            .or(self.pending_remote_description.as_deref())
             .or(self.current_remote_description.as_ref())
             .and_then(|d| d.parsed_cow());
         let Some(desc) = desc else {

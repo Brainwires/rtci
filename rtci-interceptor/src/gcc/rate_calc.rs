@@ -48,6 +48,14 @@ impl RateCalculator {
         self.expire(now);
     }
 
+    /// Record `size` bytes acknowledged at `now` without expiring yet (used when a batch of
+    /// samples is pushed and `rate_bits_per_second` immediately expires at the batch's max time).
+    #[inline]
+    pub(crate) fn add_unexpired(&mut self, now: Instant, size: usize) {
+        self.samples.push_back((now, size));
+        self.bytes_in_window += size;
+    }
+
     /// The received rate in bits per second, or `None` when the window holds too little to say.
     ///
     /// `None` rather than zero: a controller that reads an empty window as "the path is delivering

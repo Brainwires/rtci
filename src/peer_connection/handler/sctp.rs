@@ -205,6 +205,24 @@ impl SctpHandlerContext {
         self.cold.get_or_insert_with(Box::default)
     }
 
+    /// Fast-path `poll_timeout` without constructing [`SctpHandler`]. Returns `None` only when
+    /// `cold` state requires checking `SctpHandler::resumable()` with the pipeline budget.
+    pub(crate) fn poll_timeout_fast(&self) -> Option<Option<Instant>> {
+        if self.window_update_due {
+            return Some(Some(self.now));
+        }
+        if self.cold.is_some() {
+            return None;
+        }
+        let mut eto: Option<Instant> = None;
+        for conn in self.sctp_transport.sctp_associations.values() {
+            if let Some(t) = conn.poll_timeout() {
+                eto = Some(eto.map_or(t, |curr| curr.min(t)));
+            }
+        }
+        Some(eto)
+    }
+
     pub(crate) fn shrink_idle(&mut self) {
         if self.cold.as_deref().is_some_and(SctpHandlerCold::is_empty) {
             self.cold = None;

@@ -577,6 +577,190 @@ impl RecoveryIndices {
     }
 }
 
+/// Sorted set of [`StreamId`]s storing a single stream inline with zero heap allocation,
+/// spilling to a boxed `BTreeSet<StreamId>` only when 2 or more streams are present.
+#[derive(Debug, Default)]
+pub(crate) enum SmallStreamSet {
+    #[default]
+    Empty,
+    One(StreamId),
+    #[allow(clippy::box_collection)]
+    Many(Box<BTreeSet<StreamId>>),
+}
+
+pub(crate) enum SmallStreamSetIter<'a> {
+    Empty,
+    One(Option<&'a StreamId>),
+    Many(std::collections::btree_set::Iter<'a, StreamId>),
+}
+
+impl<'a> Iterator for SmallStreamSetIter<'a> {
+    type Item = &'a StreamId;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(slot) => slot.take(),
+            Self::Many(it) => it.next(),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a SmallStreamSet {
+    type Item = &'a StreamId;
+    type IntoIter = SmallStreamSetIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl SmallStreamSet {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(_) => false,
+            Self::Many(set) => set.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(set) => set.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, id: &StreamId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(existing) => existing == id,
+            Self::Many(set) => set.contains(id),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, id: StreamId) -> bool {
+        match self {
+            Self::Empty => {
+                *self = Self::One(id);
+                true
+            }
+            &mut Self::One(existing) => {
+                if existing == id {
+                    false
+                } else {
+                    let mut set = Box::new(BTreeSet::new());
+                    set.insert(existing);
+                    set.insert(id);
+                    *self = Self::Many(set);
+                    true
+                }
+            }
+            Self::Many(set) => set.insert(id),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, id: &StreamId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(existing) => {
+                if existing == id {
+                    *self = Self::Empty;
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Many(set) => set.remove(id),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> SmallStreamSetIter<'_> {
+        match self {
+            Self::Empty => SmallStreamSetIter::Empty,
+            Self::One(id) => SmallStreamSetIter::One(Some(id)),
+            Self::Many(set) => SmallStreamSetIter::Many(set.iter()),
+        }
+    }
+
+    pub(crate) fn take_all(&mut self) -> Vec<StreamId> {
+        match std::mem::take(self) {
+            Self::Empty => Vec::new(),
+            Self::One(id) => vec![id],
+            Self::Many(set) => set.into_iter().collect(),
+        }
+    }
+
+    pub(crate) fn shrink_idle(&mut self) {
+        if let Self::Many(set) = self {
+            if set.is_empty() {
+                *self = Self::Empty;
+            } else if set.len() == 1
+                && let Some(&id) = set.first()
+            {
+                *self = Self::One(id);
+            }
+        }
+    }
+}
+
+/// Snapshot of a stream's post-update reassembly and drain state captured while holding a
+/// single `&mut StreamState` borrow, avoiding redundant `Association::streams` lookups in
+/// [`Association::reindex_stream_with`].
+pub(crate) struct StreamReindexSnapshot {
+    pub(crate) bytes_after: usize,
+    pub(crate) readable: bool,
+    pub(crate) holds_data: bool,
+    pub(crate) aborted: Option<crate::queue::reassembly_queue::PartialAbort>,
+    pub(crate) draining: bool,
+    pub(crate) held: Option<u32>,
+    pub(crate) orphan: Option<u32>,
+    pub(crate) forward: Option<u32>,
+}
+
+impl StreamReindexSnapshot {
+    #[inline]
+    pub(crate) fn from_stream(s: &mut StreamState) -> Self {
+        let bytes_after = s.get_num_bytes_in_reassembly_queue();
+        let readable = s.reassembly_queue.is_readable();
+        let holds_data = !s.reassembly_queue.is_empty();
+        let aborted = s.reassembly_queue.take_partial_abort();
+        let still_read = matches!(
+            s.state,
+            RecvSendState::Readable | RecvSendState::ReadWritable
+        );
+        let draining = still_read && readable;
+        let (held, orphan, forward) = if holds_data {
+            (
+                s.reassembly_queue.max_held_tsn(),
+                s.reassembly_queue.orphan_candidate_tsn(),
+                s.reassembly_queue.unordered_forward_tsn(),
+            )
+        } else {
+            (None, None, None)
+        };
+        Self {
+            bytes_after,
+            readable,
+            holds_data,
+            aborted,
+            draining,
+            held,
+            orphan,
+            forward,
+        }
+    }
+}
+
 ///Association represents an SCTP association
 //13.2.  Parameters Necessary per Association (i.e., the TCB)
 //Peer : Tag value to be sent in every packet and is received
@@ -651,7 +835,7 @@ pub struct Association {
     /// The streams whose sequence numbers (either way) or reassembly queue may have changed
     /// since the last SSN/TSN reset: every other stream's numbers are 0 (a superset; see
     /// `reset_all_sequence_numbers`).
-    numbering_dirty: FxHashSet<StreamId>,
+    numbering_dirty: SmallStreamSet,
     /// The request sequence numbers accepted from the peer: the lowest still acceptable and
     /// the next one expected. `None` until the peer's initial TSN is known.
     peer_rsn_window: Option<(u32, u32)>,
@@ -663,9 +847,9 @@ pub struct Association {
     held_reset_data: held_reset::HeldResetData,
     /// The streams holding a complete message the application still reads: a peer's reset
     /// of one waits until it is read (`Association::awaits_drain`).
-    draining_streams: BTreeSet<StreamId>,
+    draining_streams: SmallStreamSet,
     /// The other streams this side holds.
-    undrained_streams: BTreeSet<StreamId>,
+    undrained_streams: SmallStreamSet,
     /// The peer's latest Incoming SSN Reset Request for every stream that this side performs
     /// (RFC 6525 5.2.3): the stream generation it came before (the streams held then have
     /// lower ones) and `reset_flag_clock` then. It sets each such stream's outgoing reset
@@ -676,7 +860,7 @@ pub struct Association {
     reset_flag_clock: u64,
     /// The streams that may have a Stream Sequence Number past 0 or an outgoing reset
     /// pending set on their own (a superset; see `Association::no_stream_touched`).
-    maybe_touched: BTreeSet<StreamId>,
+    maybe_touched: SmallStreamSet,
     /// Lazily allocated RFC 6525 RE-CONFIG state (`None` until first stream reset / reconfig).
     pub(super) reconfig: Option<Box<reconfig::ReconfigState>>,
     /// DATA fragments dropped because they could never be part of a complete message
@@ -880,13 +1064,13 @@ pub struct Association {
     /// window is not recomputed by walking every stream on each DATA chunk.
     reassembly_bytes: usize,
     /// Streams whose reassembly queue holds a readable message.
-    readable_streams: FxHashSet<StreamId>,
+    readable_streams: SmallStreamSet,
     /// Streams with no readable message whose reassembly queue has part of a message to give
     /// [`Stream::read_part`] (RFC 9260 6.9), each announced once with `StreamEvent::Readable`.
-    part_readable_streams: FxHashSet<StreamId>,
+    part_readable_streams: SmallStreamSet,
     /// Streams whose reassembly queue holds anything at all; the only ones a FORWARD TSN can
     /// change.
-    streams_with_data: FxHashSet<StreamId>,
+    streams_with_data: SmallStreamSet,
 
     events: VecDeque<Event>,
     endpoint_events: VecDeque<EndpointEventInner>,
@@ -989,15 +1173,15 @@ impl Default for Association {
             // Reconfig
             my_next_rsn: 0,
             reconfig_in_progress: false,
-            numbering_dirty: FxHashSet::default(),
+            numbering_dirty: SmallStreamSet::Empty,
             peer_rsn_window: None,
             peer_supports_reconfig: true,
             held_reset_data: held_reset::HeldResetData::default(),
-            draining_streams: BTreeSet::new(),
-            undrained_streams: BTreeSet::new(),
+            draining_streams: SmallStreamSet::Empty,
+            undrained_streams: SmallStreamSet::Empty,
             all_streams_reset: None,
             reset_flag_clock: 0,
-            maybe_touched: BTreeSet::new(),
+            maybe_touched: SmallStreamSet::Empty,
             reconfig: None,
             orphans_dropped: 0,
             last_orphan_tsn: None,
@@ -1103,9 +1287,9 @@ impl Default for Association {
             next_message_id: 0,
             streams: FxHashMap::default(),
             reassembly_bytes: 0,
-            readable_streams: FxHashSet::default(),
-            part_readable_streams: FxHashSet::default(),
-            streams_with_data: FxHashSet::default(),
+            readable_streams: SmallStreamSet::Empty,
+            part_readable_streams: SmallStreamSet::Empty,
+            streams_with_data: SmallStreamSet::Empty,
 
             events: VecDeque::default(),
             endpoint_events: VecDeque::default(),
@@ -1567,24 +1751,28 @@ impl Association {
     /// - a call was made to `handle_transmit`
     /// - a call to `poll_transmit` returned `Some`
     /// - a call was made to `handle_timeout`
+    #[inline]
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Instant> {
+        let mut min = self.timers.next_timeout();
         // The discovery runs while the association is established only.
-        let pmtud = self
-            .pmtud
-            .as_ref()
-            .filter(|_| self.state() == AssociationState::Established)
-            .and_then(|p| p.deadline());
+        if let Some(pmtud) = self.pmtud.as_ref()
+            && self.state() == AssociationState::Established
+            && let Some(t) = pmtud.deadline()
+        {
+            min = Some(min.map_or(t, |m| m.min(t)));
+        }
         // The first zero window probe's time, while there is DATA to probe with.
-        let probe = self.zero_window_probe_at;
+        if let Some(t) = self.zero_window_probe_at {
+            min = Some(min.map_or(t, |m| m.min(t)));
+        }
         // A FORWARD TSN held back for DATA goes at the end of its delay.
-        let forward_tsn = self
-            .forward_tsn_due_at
-            .filter(|_| self.will_send_forward_tsn);
-        [self.timers.next_timeout(), pmtud, probe, forward_tsn]
-            .into_iter()
-            .flatten()
-            .min()
+        if self.will_send_forward_tsn
+            && let Some(t) = self.forward_tsn_due_at
+        {
+            min = Some(min.map_or(t, |m| m.min(t)));
+        }
+        min
     }
 
     /// Returns packets to transmit
@@ -4449,6 +4637,16 @@ impl Association {
                 s.reassembly_queue.unordered_forward_tsn(),
             )
         });
+        self.note_stream_index_with(id, held, orphan, forward);
+    }
+
+    fn note_stream_index_with(
+        &mut self,
+        id: StreamId,
+        held: Option<u32>,
+        orphan: Option<u32>,
+        forward: Option<u32>,
+    ) {
         // Fast path: complete in-order messages leave all three TSN indexes empty.
         if held.is_none()
             && orphan.is_none()
@@ -4520,20 +4718,7 @@ impl Association {
     /// Hands a DATA chunk that was accepted to its stream.
     fn deliver_to_stream(&mut self, d: &ChunkPayloadData) {
         let cumulative_tsn = self.peer_last_tsn;
-        // A fragment that does not begin a message, for a stream that holds nothing, when the
-        // TSN before it has been received: the start of its message went to a stream that is
-        // gone (see `ReassemblyQueue::discard_orphans`). It makes no stream.
-        if !self.streams.contains_key(&d.stream_identifier)
-            && !d.beginning_fragment
-            && sna32lte(d.tsn.wrapping_sub(1), cumulative_tsn)
-        {
-            self.note_orphan(d);
-            return;
-        }
-        if self.get_or_create_stream(d.stream_identifier).is_none() {
-            return;
-        }
-        if let Some(s) = self.streams.get_mut(&d.stream_identifier) {
+        let delivered = if let Some(s) = self.streams.get_mut(&d.stream_identifier) {
             if s.reads_stopped {
                 // The application closed the stream: nothing will read this. Its TSN stays
                 // acknowledged.
@@ -4552,24 +4737,72 @@ impl Association {
                 }));
             }
             let dropped = s.reassembly_queue.orphans_dropped() - orphans_before;
-            self.reindex_stream(d.stream_identifier, bytes_before);
-            if dropped == 0 {
-                // Nothing dropped.
-            } else if !d.beginning_fragment {
-                // The chunk itself: the rest of a message whose start went elsewhere.
-                self.note_orphan(d);
-            } else {
-                // Held fragments the message this chunk begins supersedes.
-                self.orphans_dropped += dropped;
-                self.last_orphan_tsn = None;
-                warn!(
-                    "[{}] dropped {dropped} DATA fragments of stream {} held ahead of the \
-                     message starting at tsn={}: sent before it with later numbers, they are \
-                     from before a reset of the stream (a peer that sent data queued on the \
-                     stream after its Sender's Last Assigned TSN, RFC 6525 5.1.2 A3)",
-                    self.side, d.stream_identifier, d.tsn
-                );
+            Some((bytes_before, dropped, StreamReindexSnapshot::from_stream(s)))
+        } else {
+            None
+        };
+
+        let (bytes_before, dropped, snapshot) = match delivered {
+            Some(v) => v,
+            None => {
+                // A fragment that does not begin a message, for a stream that holds nothing,
+                // when the TSN before it has been received: the start of its message went to
+                // a stream that is gone (see `ReassemblyQueue::discard_orphans`). It makes
+                // no stream.
+                if !d.beginning_fragment && sna32lte(d.tsn.wrapping_sub(1), cumulative_tsn) {
+                    self.note_orphan(d);
+                    return;
+                }
+                if self
+                    .create_stream(
+                        d.stream_identifier,
+                        true,
+                        PayloadProtocolIdentifier::default(),
+                    )
+                    .is_none()
+                {
+                    return;
+                }
+                let Some(s) = self.streams.get_mut(&d.stream_identifier) else {
+                    return;
+                };
+                if s.reads_stopped {
+                    trace!(
+                        "[{}] dropping DATA tsn={} of stream {}, which is no longer read",
+                        self.side, d.tsn, d.stream_identifier
+                    );
+                    return;
+                }
+                self.events.push_back(Event::DatagramReceived);
+                let bytes_before = s.get_num_bytes_in_reassembly_queue();
+                let orphans_before = s.reassembly_queue.orphans_dropped();
+                if s.handle_received(d, cumulative_tsn) && s.reassembly_queue.is_readable() {
+                    self.events.push_back(Event::Stream(StreamEvent::Readable {
+                        id: s.stream_identifier,
+                    }));
+                }
+                let dropped = s.reassembly_queue.orphans_dropped() - orphans_before;
+                (bytes_before, dropped, StreamReindexSnapshot::from_stream(s))
             }
+        };
+
+        self.reindex_stream_with(d.stream_identifier, bytes_before, Some(snapshot));
+        if dropped == 0 {
+            // Nothing dropped.
+        } else if !d.beginning_fragment {
+            // The chunk itself: the rest of a message whose start went elsewhere.
+            self.note_orphan(d);
+        } else {
+            // Held fragments the message this chunk begins supersedes.
+            self.orphans_dropped += dropped;
+            self.last_orphan_tsn = None;
+            warn!(
+                "[{}] dropped {dropped} DATA fragments of stream {} held ahead of the \
+                 message starting at tsn={}: sent before it with later numbers, they are \
+                 from before a reset of the stream (a peer that sent data queued on the \
+                 stream after its Sender's Last Assigned TSN, RFC 6525 5.1.2 A3)",
+                self.side, d.stream_identifier, d.tsn
+            );
         }
     }
 
@@ -5746,6 +5979,7 @@ impl Association {
         self.inflight_queue.shrink_idle();
         self.pending_queue.shrink_idle();
         self.recently_acknowledged.shrink_idle();
+        self.t3_retransmitted.shrink_idle();
         for stream in self.streams.values_mut() {
             stream.reassembly_queue.shrink_idle();
             if stream.held_writes.is_empty() && stream.held_writes.capacity() > 0 {
@@ -5773,12 +6007,13 @@ impl Association {
                 reconfig.shrink_idle();
             }
         }
-        if self.draining_streams.is_empty() {
-            self.draining_streams = BTreeSet::new();
-        }
-        if self.undrained_streams.is_empty() {
-            self.undrained_streams = BTreeSet::new();
-        }
+        self.draining_streams.shrink_idle();
+        self.undrained_streams.shrink_idle();
+        self.maybe_touched.shrink_idle();
+        self.numbering_dirty.shrink_idle();
+        self.readable_streams.shrink_idle();
+        self.part_readable_streams.shrink_idle();
+        self.streams_with_data.shrink_idle();
     }
 
     /// create_packet wraps chunks in a packet.
@@ -5947,15 +6182,43 @@ impl Association {
     /// Every change to a reassembly queue goes through here, so the receive window and
     /// "is anything readable" cost the same however many streams the peer opened.
     pub(crate) fn reindex_stream(&mut self, id: StreamId, bytes_before: usize) {
+        let snapshot = self
+            .streams
+            .get_mut(&id)
+            .map(|s| StreamReindexSnapshot::from_stream(s));
+        self.reindex_stream_with(id, bytes_before, snapshot);
+    }
+
+    pub(crate) fn reindex_stream_with(
+        &mut self,
+        id: StreamId,
+        bytes_before: usize,
+        snapshot: Option<StreamReindexSnapshot>,
+    ) {
         self.numbering_dirty.insert(id);
-        let (bytes_after, readable, holds_data, aborted) = match self.streams.get_mut(&id) {
+        let (
+            stream_exists,
+            bytes_after,
+            readable,
+            holds_data,
+            aborted,
+            draining,
+            held,
+            orphan,
+            forward,
+        ) = match snapshot {
             Some(s) => (
-                s.get_num_bytes_in_reassembly_queue(),
-                s.reassembly_queue.is_readable(),
-                !s.reassembly_queue.is_empty(),
-                s.reassembly_queue.take_partial_abort(),
+                true,
+                s.bytes_after,
+                s.readable,
+                s.holds_data,
+                s.aborted,
+                s.draining,
+                s.held,
+                s.orphan,
+                s.forward,
             ),
-            None => (0, false, false, None),
+            None => (false, 0, false, false, None, false, None, None, None),
         };
         // RFC 6458 6.1.7, SCTP_PARTIAL_DELIVERY_ABORTED: "the user message gets abandoned
         // using PR-SCTP while the partial delivery of this message is going on".
@@ -5985,9 +6248,9 @@ impl Association {
         } else {
             self.streams_with_data.remove(&id);
         }
-        self.reindex_parts(id, readable);
-        self.note_stream_index(id);
-        self.note_drain_state(id);
+        self.reindex_parts_with(id, readable, holds_data);
+        self.note_stream_index_with(id, held, orphan, forward);
+        self.note_drain_state_with(id, stream_exists, draining);
     }
 
     /// Checks each stream readable in parts again at the current partial delivery threshold.
@@ -6004,11 +6267,16 @@ impl Association {
     /// that has just come to hold part of a message to read (and nothing readable whole,
     /// which `StreamEvent::Readable` is raised for where the message completes).
     fn reindex_parts(&mut self, id: StreamId, readable: bool) {
+        self.reindex_parts_with(id, readable, true);
+    }
+
+    fn reindex_parts_with(&mut self, id: StreamId, readable: bool, holds_data: bool) {
         let threshold = self.partial_delivery_threshold();
         if threshold != 1 {
             self.parts_offered_at_one = false;
         }
         let parts = !readable
+            && holds_data
             && self
                 .streams
                 .get_mut(&id)

@@ -490,12 +490,10 @@ impl Conn13Handshake {
     }
 }
 
-/// Cold CID, 0-RTT, SNI/ALPN and post-handshake state of [`Conn13`], lazily allocated only
+/// Cold CID, 0-RTT, SNI and post-handshake state of [`Conn13`], lazily allocated only
 /// when one of these features is used.
 #[derive(Default)]
 pub(crate) struct Conn13Cold {
-    /// The application protocol ALPN selected (RFC 7301), if either side used it.
-    pub(crate) application_protocol: Option<String>,
     pub(crate) server_name: String,
     /// The connection id the peer puts in records to this side (empty: none).
     pub(crate) local_connection_id: Vec<u8>,
@@ -523,8 +521,7 @@ pub(crate) struct Conn13Cold {
 
 impl Conn13Cold {
     fn is_empty(&self) -> bool {
-        self.application_protocol.is_none()
-            && self.server_name.is_empty()
+        self.server_name.is_empty()
             && self.local_connection_id.is_empty()
             && self.remote_connection_id.is_empty()
             && self.accepted_connection_ids.is_empty()
@@ -562,6 +559,9 @@ pub(crate) struct Conn13 {
     pub(crate) cold: Option<Box<Conn13Cold>>,
 
     // What was negotiated.
+    /// The application protocol ALPN selected (RFC 7301), stored inline for `"webrtc"` / `"c-webrtc"`
+    /// so negotiating ALPN never allocates [`Conn13Cold`].
+    pub(crate) application_protocol: crate::state::Alpn,
     pub(crate) suite: Option<Suite13>,
     pub(crate) schedule: Option<Box<KeySchedule>>,
     pub(crate) srtp_profile: SrtpProtectionProfile,
@@ -740,6 +740,7 @@ impl Conn13 {
             has_session_store,
             hs: Some(Box::new(Conn13Handshake::new(replay_protection_window))),
             cold: None,
+            application_protocol: crate::state::Alpn::None,
             suite: None,
             schedule: None,
             srtp_profile: SrtpProtectionProfile::Unsupported,
@@ -840,9 +841,7 @@ impl Conn13 {
 
     #[inline]
     pub(crate) fn application_protocol(&self) -> Option<&str> {
-        self.cold
-            .as_deref()
-            .and_then(|c| c.application_protocol.as_deref())
+        self.application_protocol.as_str()
     }
 
     #[inline]
@@ -1912,6 +1911,7 @@ impl Conn13 {
             .map_or(0, |flight| flight.retransmissions)
     }
 
+    #[inline]
     pub(crate) fn next_timeout(&self) -> Option<Instant> {
         if self.failed {
             return None;
@@ -1919,12 +1919,21 @@ impl Conn13 {
         // Steady-state fast path: after handshake completion with no active flight, post-handshake
         // message, or pending ACK timer, only the server's handshake-keys grace deadline can exist.
         if self.established
+            && !self.closed
             && self.flight.is_none()
-            && self.post_handshake_flights().is_empty()
             && self.ack_timer.is_none()
+            && self
+                .cold
+                .as_deref()
+                .is_none_or(|c| c.post_handshake.is_empty())
         {
             return self.handshake_keys_deadline;
         }
+        self.next_timeout_slow()
+    }
+
+    #[cold]
+    fn next_timeout_slow(&self) -> Option<Instant> {
         self.flight
             .as_deref()
             .into_iter()
@@ -1951,6 +1960,7 @@ impl Conn13 {
             self.fail();
             return Err(Error::ErrHandshakeTimeout);
         }
+        let mut handshake_keys_expired = false;
         if self.handshake_keys_deadline.is_some_and(|at| now >= at) {
             self.handshake_keys_deadline = None;
             self.drop_read_epoch(EPOCH_HANDSHAKE);
@@ -1959,6 +1969,7 @@ impl Conn13 {
             {
                 hs.received_records.clear();
             }
+            handshake_keys_expired = true;
         }
         if self.ack_timer.is_some_and(|at| now >= at) {
             self.send_ack();
@@ -2019,7 +2030,11 @@ impl Conn13 {
             // RFC 9147 section 5.8.2: the timer doubles at each retransmission.
             self.retransmit_interval = (self.retransmit_interval * 2).min(maximum).max(floor);
         }
-        self.drive(now)
+        self.drive(now)?;
+        if handshake_keys_expired {
+            self.shrink_idle();
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------------------------

@@ -82,9 +82,9 @@ impl RTCPeerConnection {
             .collect();
         for description in [
             self.current_local_description.as_ref(),
-            self.pending_local_description.as_ref(),
+            self.pending_local_description.as_deref(),
             self.current_remote_description.as_ref(),
-            self.pending_remote_description.as_ref(),
+            self.pending_remote_description.as_deref(),
         ]
         .into_iter()
         .flatten()

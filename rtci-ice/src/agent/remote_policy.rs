@@ -116,40 +116,71 @@ pub type AddressPolicyFn =
 /// embedder carries out the address handling of RFC 8828 (which modes of address exposure and
 /// which routes are allowed) beyond what the candidate types alone can say.
 #[derive(Clone, Default)]
-pub struct IceAddressPolicy(Option<Arc<AddressPolicyFn>>);
+pub struct IceAddressPolicy {
+    predicate: Option<Arc<AddressPolicyFn>>,
+    blocked_peer_reflexive_ports: Option<&'static [u16]>,
+}
 
 impl IceAddressPolicy {
     /// A policy asking `predicate` about every address; `false` refuses it.
     pub fn new(
         predicate: impl Fn(SocketAddr, AddressDirection, AddressPurpose) -> bool + Send + Sync + 'static,
     ) -> Self {
-        Self(Some(Arc::new(predicate)))
+        Self {
+            predicate: Some(Arc::new(predicate)),
+            blocked_peer_reflexive_ports: None,
+        }
     }
 
     /// The default: every address is allowed and the predicate is never asked.
     pub fn allow_all() -> Self {
-        Self(None)
+        Self {
+            predicate: None,
+            blocked_peer_reflexive_ports: None,
+        }
+    }
+
+    /// Refuses the given port list specifically for [`AddressPurpose::PeerReflexiveSource`]
+    /// without wrapping `self` in a dynamic closure, keeping the per-packet
+    /// [`AddressPurpose::InboundDatagramSource`] check branch-minimal when no embedder
+    /// predicate is configured.
+    pub fn with_blocked_peer_reflexive_ports(mut self, ports: &'static [u16]) -> Self {
+        self.blocked_peer_reflexive_ports = Some(ports);
+        self
     }
 
     /// Whether this is the allow-everything default.
+    #[inline]
     pub fn is_allow_all(&self) -> bool {
-        self.0.is_none()
+        self.predicate.is_none() && self.blocked_peer_reflexive_ports.is_none()
     }
 
     /// Whether `addr` may be used for `purpose` (in that purpose's direction).
+    #[inline]
     pub fn allows(&self, addr: SocketAddr, purpose: AddressPurpose) -> bool {
-        let Some(predicate) = &self.0 else {
+        if matches!(purpose, AddressPurpose::PeerReflexiveSource)
+            && let Some(ports) = self.blocked_peer_reflexive_ports
+            && ports.contains(&addr.port())
+        {
+            return false;
+        }
+        let Some(predicate) = &self.predicate else {
             return true;
         };
-        let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+        let addr = match addr {
+            SocketAddr::V4(_) => addr,
+            SocketAddr::V6(v6) => SocketAddr::new(IpAddr::V6(*v6.ip()).to_canonical(), v6.port()),
+        };
         predicate(addr, purpose.direction(), purpose)
     }
 }
 
 impl std::fmt::Debug for IceAddressPolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.is_some() {
+        f.write_str(if self.predicate.is_some() {
             "IceAddressPolicy(predicate)"
+        } else if self.blocked_peer_reflexive_ports.is_some() {
+            "IceAddressPolicy(blocked_peer_reflexive_ports)"
         } else {
             "IceAddressPolicy(allow all)"
         })
@@ -226,6 +257,7 @@ impl RemotePolicy {
     }
 
     /// Whether traffic from `source` may reach the agent at all.
+    #[inline]
     pub(crate) fn allows_source(&self, source: SocketAddr) -> bool {
         self.address
             .allows(source, AddressPurpose::InboundDatagramSource)

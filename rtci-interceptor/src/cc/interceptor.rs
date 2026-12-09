@@ -25,9 +25,36 @@ use sansio::Protocol;
 use shared::error::Error;
 use shared::marshal::{MarshalSize, Unmarshal};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// Target bitrate announcement produced by [`CongestionControlInterceptor::on_read_raw_rtcp_direct`]
+/// for zero-allocation direct delivery across `DefaultMediaChain` stages.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TargetBitrateUpdate {
+    pub(crate) target_bps: f64,
+    pub(crate) send_estimate_bps: f64,
+    pub(crate) minimum_bps: Option<f64>,
+}
+
+/// Converts RFC 8888 arrival time offset (`ato`, 1/1024 second ticks) to `Duration` without
+/// calling `Duration::try_from_secs_f64` (bit-for-bit identical round-to-nearest-even nanos).
+#[inline]
+fn ato_to_duration(ato: u16) -> Duration {
+    // 1_000_000_000 / 1024 = 15_625_000 / 16
+    let num = u64::from(ato) * 15_625_000;
+    let q = num >> 4;
+    let rem = num & 15;
+    let nanos = q + u64::from(rem > 8 || (rem == 8 && (q & 1) != 0));
+    Duration::from_nanos(nanos)
+}
+
+#[inline]
+fn smooth_80_20(previous: Duration, sample: Duration) -> Duration {
+    let ns = (previous.as_nanos() * 4 + sample.as_nanos()) / 5;
+    Duration::new((ns / 1_000_000_000) as u64, (ns % 1_000_000_000) as u32)
+}
 
 /// How long an unacknowledged packet is kept before it is written off.
 ///
@@ -340,6 +367,8 @@ impl<E: BandwidthEstimator> CongestionControlBuilder<E> {
             probe_senders: std::collections::BTreeSet::new(),
             last_prune: None,
             reports_scratch: Vec::new(),
+            last_local_stream: None,
+            last_probe_sender: None,
             sent: SentWindow::default(),
             last_target: None,
             last_published_stats: None,
@@ -376,9 +405,6 @@ impl<E: BandwidthEstimator> CongestionControlBuilder<E> {
 struct Shared {
     target: f64,
     stats: EstimatorStats,
-    /// Feedback batches handed to the estimator: per-packet congestion control feedback
-    /// (transport-wide or RFC 8888), and before any of it the loss of receiver reports.
-    feedback: u64,
     session_max: Option<f64>,
     min: Option<f64>,
     remb: Option<f64>,
@@ -387,12 +413,16 @@ struct Shared {
     inputs_changed: bool,
 }
 
-/// Shared state with a lock-free dirty flag set by handle mutators (`set_session_bitrate_limit`,
-/// `set_min_bitrate`, `notify_path_change`). Lets steady-state RTP `handle_read` skip locking
-/// `inner` when no handle input or limit changed.
+/// Shared state with lock-free atomics for the hot path.
+///
+/// `dirty` lets steady-state RTP `handle_read` skip locking `inner` when no handle input or limit
+/// changed; `feedback` lets feedback ingestion increment the counter without locking `inner`.
 #[derive(Default)]
 struct SharedHandle {
     dirty: AtomicBool,
+    /// Feedback batches handed to the estimator: per-packet congestion control feedback
+    /// (transport-wide or RFC 8888), and before any of it the loss of receiver reports.
+    feedback: AtomicU64,
     inner: Mutex<Shared>,
 }
 
@@ -456,6 +486,7 @@ impl CongestionControlHandle {
         Self {
             shared: Arc::new(SharedHandle {
                 dirty: AtomicBool::new(false),
+                feedback: AtomicU64::new(0),
                 inner: Mutex::new(Shared {
                     target: target_bitrate,
                     stats,
@@ -490,7 +521,7 @@ impl CongestionControlHandle {
     /// feedback ([`feedback_reports`](Self::feedback_reports) above zero), `false` while
     /// [`target_bitrate`](Self::target_bitrate) is still the start value it was built with.
     pub fn has_feedback(&self) -> bool {
-        lock(&self.shared).feedback > 0
+        self.shared.feedback.load(Ordering::Acquire) > 0
     }
 
     /// How many feedback batches the estimator has been given: each RTCP packet carrying
@@ -499,7 +530,7 @@ impl CongestionControlHandle {
     /// each receiver report block whose fraction lost was used instead (draft-ietf-rmcat-gcc-02
     /// section 7). Counts from the controller's start; a path change does not reset it.
     pub fn feedback_reports(&self) -> u64 {
-        lock(&self.shared).feedback
+        self.shared.feedback.load(Ordering::Acquire)
     }
 
     /// The bit rate the remote description allows this endpoint to send (`b=AS`, `b=TIAS`), in
@@ -666,6 +697,11 @@ pub struct CongestionControlInterceptor<E: BandwidthEstimator> {
     last_prune: Option<Instant>,
     /// Reusable scratch buffer for `history.take_reports_into` (zero per-feedback allocation).
     reports_scratch: Vec<crate::PacketReport>,
+    /// Single-entry cache for the most recently seen local SSRC on outbound RTP:
+    /// `(ssrc, has_feedback)`. Invalidated on `bind_local_stream` / `unbind_local_stream`.
+    last_local_stream: Option<(u32, bool)>,
+    /// Single-entry cache of the most recent SSRC already inserted into `probe_senders`.
+    last_probe_sender: Option<u32>,
 }
 
 /// The most departures [`SentWindow`] keeps.
@@ -697,8 +733,11 @@ impl SentWindow {
 
     /// Forgets the departures more than a second before `now`.
     fn expire(&mut self, now: Instant) {
-        while let Some((at, _)) = self.sent.front() {
-            if now.saturating_duration_since(*at) <= Duration::from_secs(1) {
+        let Some(cutoff) = now.checked_sub(Duration::from_secs(1)) else {
+            return;
+        };
+        while let Some(&(at, _)) = self.sent.front() {
+            if at >= cutoff {
                 break;
             }
             self.pop_front();
@@ -804,7 +843,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
 
     fn note_round_trip_time(&mut self, now: Instant, sample: Duration) {
         let smoothed = match self.round_trip_time {
-            Some(previous) => previous.mul_f64(0.8) + sample.mul_f64(0.2),
+            Some(previous) => smooth_80_20(previous, sample),
             None => sample,
         };
         self.round_trip_time = Some(smoothed);
@@ -1144,7 +1183,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
                         fraction_lost = interval.fraction_lost();
                     }
                     self.estimator.on_receiver_report(now, fraction_lost);
-                    lock(&self.shared).feedback += 1;
+                    self.shared.feedback.fetch_add(1, Ordering::Release);
                 }
             }
         }
@@ -1293,7 +1332,9 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
     /// Sorts the reports of probe packets into their clusters, and gives the estimator the
     /// result of every cluster that has been reported in full.
     fn collect_probe_reports(&mut self, now: Instant, reports: &[PacketReport]) {
-        if self.probing.is_none() {
+        if self.probing.is_none()
+            || (self.probe_packets.is_empty() && self.probe_clusters.is_empty())
+        {
             return;
         }
         for report in reports {
@@ -1472,21 +1513,39 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
 
     /// Direct fast path for a steady-state outbound RTP packet with empty attributes.
     ///
+    /// `twcc_seq` is `Some(opt_seq)` when `TwccSender` already ran in `DefaultMediaChain`
+    /// (avoiding a redundant RTP header extension scan), or `None` to fall back to scanning.
+    ///
     /// Returns `true` if any side-output was queued into `self.read_queue` (e.g. a probe request).
     pub(crate) fn on_write_rtp_direct(
         &mut self,
         now: Instant,
         rtp_packet: &rtp::Packet,
         wire_len: usize,
+        twcc_seq: Option<Option<u16>>,
     ) -> bool {
-        let twcc_sequence_number = self.twcc_sequence_number(rtp_packet);
-        if let Some(has_feedback) = self
-            .streams
-            .get(&rtp_packet.header.ssrc)
-            .map(|stream| stream.feedback.is_some())
+        let ssrc = rtp_packet.header.ssrc;
+        let has_feedback = if let Some((cached_ssrc, cached_fb)) = self.last_local_stream
+            && cached_ssrc == ssrc
         {
+            Some(cached_fb)
+        } else {
+            let found = self
+                .streams
+                .get(&ssrc)
+                .map(|stream| stream.feedback.is_some());
+            if let Some(fb) = found {
+                self.last_local_stream = Some((ssrc, fb));
+            }
+            found
+        };
+        if let Some(has_feedback) = has_feedback {
+            let twcc_sequence_number = match twcc_seq {
+                Some(known) => known,
+                None => self.twcc_sequence_number(rtp_packet),
+            };
             self.history.add_outgoing(
-                rtp_packet.header.ssrc,
+                ssrc,
                 rtp_packet.header.sequence_number,
                 twcc_sequence_number.is_some(),
                 twcc_sequence_number.unwrap_or_default(),
@@ -1495,7 +1554,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
             );
             if !self.per_packet_feedback {
                 self.never_sent
-                    .entry(rtp_packet.header.ssrc)
+                    .entry(ssrc)
                     .or_default()
                     .on_sent(rtp_packet.header.sequence_number);
             }
@@ -1509,20 +1568,29 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
                 self.estimator.on_unreported_packet_sent(now, wire_len);
             }
             if self.probing.is_some() {
-                if self.probe_senders.insert(rtp_packet.header.ssrc) {
-                    self.probe_unanswered = false;
-                    self.probe_chain_changed = true;
-                    if self.local_ssrcs.contains(&rtp_packet.header.ssrc) {
-                        let target = self.estimator.target_bitrate();
-                        if let Some(probing) = self.probing.as_mut() {
-                            probing.on_new_flow(target);
+                if self.last_probe_sender != Some(ssrc) {
+                    if self.probe_senders.insert(ssrc) {
+                        self.probe_unanswered = false;
+                        self.probe_chain_changed = true;
+                        if self.local_ssrcs.contains(&ssrc) {
+                            let target = self.estimator.target_bitrate();
+                            if let Some(probing) = self.probing.as_mut() {
+                                probing.on_new_flow(target);
+                            }
                         }
                     }
+                    self.last_probe_sender = Some(ssrc);
                 }
                 self.sent.push(now, wire_len);
             }
         }
-        if self.probing.is_some() {
+        if let Some(probing) = self.probing.as_ref()
+            && !self.probe_unanswered
+            && !(self
+                .probe_asked
+                .is_none_or(|(_, asked)| now < asked + PROBE_RESULT_TIMEOUT)
+                && probing.can_skip_rtp_poll(now, self.estimator.target_bitrate()))
+        {
             self.poll_probe(now);
         }
         !self.read_queue.is_empty()
@@ -1557,9 +1625,14 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
         if self.tmmbr_requests.has_active_request() {
             self.send_tmmbr(now);
         }
+        let breaker_active = self.last_breaker.is_some()
+            || self
+                .circuit_breaker
+                .as_ref()
+                .is_some_and(CircuitBreakerHandle::has_rate_limit);
         let bounds_active = self.remb.is_some()
             || !self.tmmbr.is_empty()
-            || self.circuit_breaker.is_some()
+            || breaker_active
             || self.shared.dirty.load(Ordering::Acquire);
         if bounds_active {
             self.apply_bounds(now);
@@ -1581,13 +1654,14 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
     /// Direct fast path for a validated inbound compound RTCP packet containing
     /// `SR | RR | SDES | XR(RRTR/DLRR) | RTPFB(CCFB)`.
     ///
-    /// Returns `Some(carrier)` if a target bitrate announcement must walk stages 2..17.
+    /// Returns `Some(TargetBitrateUpdate)` when the target bitrate moved so `DefaultMediaChain`
+    /// can deliver it directly to interested stages without walking all 16 stages.
     pub(crate) fn on_read_raw_rtcp_direct(
         &mut self,
         now: Instant,
         transport: &shared::TransportContext,
         wire: &[u8],
-    ) -> Option<TaggedPacket> {
+    ) -> Option<TargetBitrateUpdate> {
         let mut reported = false;
         if !wire.is_empty() {
             self.observe_path(now, transport);
@@ -1614,7 +1688,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
                                     fraction_lost = interval.fraction_lost();
                                 }
                                 self.estimator.on_receiver_report(now, fraction_lost);
-                                lock(&self.shared).feedback += 1;
+                                self.shared.feedback.fetch_add(1, Ordering::Release);
                             }
                         });
                     }
@@ -1659,8 +1733,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
                                     let arrival = if ato == 0x1FFF || ato == 0x1FFE {
                                         None
                                     } else {
-                                        let offset =
-                                            Duration::from_secs_f64(f64::from(ato) / 1024.0);
+                                        let offset = ato_to_duration(ato);
                                         newest_arrival = Some(match newest_arrival {
                                             Some(newest) => newest.min(offset),
                                             None => offset,
@@ -1697,30 +1770,27 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
             self.tmmbn_owed = false;
             self.send_tmmbn(now, named);
         }
-        self.send_tmmbr(now);
+        if self.tmmbr_requests.has_active_request() {
+            self.send_tmmbr(now);
+        }
         if reported {
             self.per_packet_feedback = true;
             let mut reports = std::mem::take(&mut self.reports_scratch);
             self.history.take_reports_into(&mut reports);
             self.estimator.on_reports(now, &reports);
             if !reports.is_empty() {
-                lock(&self.shared).feedback += 1;
+                self.shared.feedback.fetch_add(1, Ordering::Release);
             }
             self.collect_probe_reports(now, &reports);
             self.reports_scratch = reports;
         }
         self.apply_bounds(now);
         self.tell_rtcp(now);
-        if let Some(attribute) = self.publish() {
-            let mut message = AttributedPacket::new(Packet::Rtcp(Vec::new())).with(attribute);
-            message.add(self.estimate_attribute());
-            if let Some(minimum) = self.minimum_attribute() {
-                message.add(minimum);
-            }
-            return Some(TaggedPacket {
-                now,
-                transport: *transport,
-                message,
+        if let Some(Attribute::TargetBitrateChanged { bits_per_second }) = self.publish() {
+            return Some(TargetBitrateUpdate {
+                target_bps: bits_per_second,
+                send_estimate_bps: self.estimator.target_bitrate(),
+                minimum_bps: self.estimator.min_bitrate(),
             });
         }
         None
@@ -1803,7 +1873,7 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
             let reports = self.history.take_reports();
             self.estimator.on_reports(msg.now, &reports);
             if !reports.is_empty() {
-                lock(&self.shared).feedback += 1;
+                self.shared.feedback.fetch_add(1, Ordering::Release);
             }
             self.collect_probe_reports(msg.now, &reports);
         }
@@ -2040,6 +2110,7 @@ impl<E: BandwidthEstimator> Interceptor for CongestionControlInterceptor<E> {
         // Another stream may bring what a probe cluster needs (an RTX stream to pad on).
         self.probe_unanswered = false;
         self.probe_chain_changed = true;
+        self.last_local_stream = None;
         for ssrc in flow_ssrcs(info) {
             self.streams.insert(
                 ssrc,
@@ -2056,6 +2127,7 @@ impl<E: BandwidthEstimator> Interceptor for CongestionControlInterceptor<E> {
     }
 
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
+        self.last_local_stream = None;
         for ssrc in flow_ssrcs(info) {
             self.streams.remove(&ssrc);
             self.ecn_counters.remove(&ssrc);

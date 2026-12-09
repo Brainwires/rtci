@@ -275,9 +275,13 @@ impl crate::conn::DTLSConnInner {
 
     /// When this association next needs [`Self::handle_timeout`]: its retransmission timer or,
     /// if sooner, the handshake deadline.
+    #[inline]
     pub(crate) fn next_timeout(&self) -> Option<Instant> {
         if let Some(v13) = &self.v13 {
             return v13.next_timeout();
+        }
+        if self.is_handshake_completed() && self.current_retransmit_timer.is_none() {
+            return None;
         }
         match (self.current_retransmit_timer, self.handshake_deadline()) {
             (Some(timer), Some(deadline)) => Some(timer.min(deadline)),

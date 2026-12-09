@@ -232,8 +232,11 @@ struct PendingRetransmission {
 
 impl RateWindow {
     fn expire(&mut self, now: Instant) {
+        let Some(cutoff) = now.checked_sub(RETRANSMISSION_RATE_WINDOW) else {
+            return;
+        };
         while let Some(&(at, octets)) = self.sent.front() {
-            if now.saturating_duration_since(at) < RETRANSMISSION_RATE_WINDOW {
+            if at > cutoff {
                 break;
             }
             self.sent.pop_front();
@@ -693,6 +696,9 @@ impl Repairs {
     /// The send buffer's place of `seq`, which held the packet `serial`, is written again: an
     /// entry of that packet is no longer of a packet held.
     fn written_over(&mut self, seq: u16, serial: u64) {
+        if self.entries.is_empty() {
+            return;
+        }
         if let Some(repair) = self.entries.get(&seq)
             && repair.packet == serial
         {
@@ -2893,6 +2899,40 @@ impl NackResponderInterceptor {
         }
         self.release_at = None;
         true
+    }
+
+    /// Direct fast path for a `TargetBitrateChanged` update from `CongestionControl` in
+    /// `DefaultMediaChain`, returning `(effective_target_bps, wrote_any)`.
+    pub(crate) fn on_target_bitrate_direct(
+        &mut self,
+        now: Instant,
+        mut bits_per_second: f64,
+        minimum_bps: Option<f64>,
+        pause: Option<crate::PacerPause>,
+    ) -> (f64, bool) {
+        if bits_per_second.is_finite() && bits_per_second >= 0.0 {
+            self.target_bps = Some(bits_per_second);
+            self.minimum_bps = minimum_bps.filter(|m| m.is_finite());
+            self.release_at = None;
+        }
+        self.paused = pause.is_some();
+        if let Some(pause) = pause
+            && pause.target_bits_per_second.is_finite()
+            && pause.target_bits_per_second >= 0.0
+        {
+            self.target_bps = Some(pause.target_bits_per_second);
+        }
+        if let Some(target) = self.target_bps {
+            self.note_target(now, target);
+            self.give_up_a_backlog(now);
+        }
+        self.release(now);
+        self.announce_reserve(now, false);
+        if self.announced_reserve > 0.0 {
+            let (reserve, minimum) = (self.announced_reserve, self.minimum_bps.unwrap_or(0.0));
+            bits_per_second = media_target(bits_per_second, reserve, minimum);
+        }
+        (bits_per_second, !self.write_queue.is_empty())
     }
 }
 

@@ -648,6 +648,49 @@ impl ProbeController {
         self.max_bitrate = max_bitrate;
     }
 
+    /// Returns `true` when `poll(now, target, _, true)` is guaranteed to return `None` without
+    /// changing any probe decision, letting the caller skip `SentWindow::expire` on steady-state
+    /// outbound RTP packets.
+    #[inline]
+    pub(crate) fn can_skip_rtp_poll(&self, now: Instant, target: f64) -> bool {
+        if !self.started
+            || self.after_drop == AfterDropProbe::Libwebrtc
+            || self.last_target != Some(target)
+        {
+            return false;
+        }
+        if let Some((_, _, asked)) = self.outstanding {
+            return now < asked + PROBE_RESULT_TIMEOUT;
+        }
+        if !self.initial.is_empty() || self.further.is_some() {
+            return self
+                .last_probe
+                .is_some_and(|last| now < last + PROBE_SPACING);
+        }
+        let Some(last) = self.last_probe else {
+            return false;
+        };
+        if now >= last + PROBE_APPLICATION_LIMITED_INTERVAL {
+            return false;
+        }
+        if let Some((_, at)) = self.drop
+            && self.after_drop == AfterDropProbe::Repeated
+            && !self.unpaced
+            && now >= (at + PROBE_AFTER_DROP_DELAY).max(last + PROBE_AFTER_DROP_INTERVAL)
+        {
+            return false;
+        }
+        if let Some(at) = self.recovery_deadline()
+            && now >= at.max(last + PROBE_SPACING)
+        {
+            return false;
+        }
+        self.peak.is_some_and(|(p, at)| {
+            p == target && now.saturating_duration_since(at) <= LARGE_DROP_WINDOW
+        }) && self.drop.is_none()
+            && self.remembered.is_none()
+    }
+
     /// The cluster to send now, if one is due.
     ///
     /// `target` is the current target bit rate and `sending` the rate the application is

@@ -796,6 +796,11 @@ pub struct Agent {
     /// [`AgentConfig::candidate_pair_proposals`].
     pub(crate) candidate_pair_proposals: bool,
     pub(crate) selected_pair: Option<usize>,
+    /// Cached [`MediaPath`] for the currently selected (or preselected) pair so per-packet
+    /// `media_path()` / `data_path()` avoid indexing `candidate_pairs`, `local_candidates`,
+    /// and `remote_candidates`. Updated whenever `selected_pair`, `preselected_pair`, or
+    /// candidate addresses mutate.
+    pub(crate) cached_selected_media_path: Option<MediaPath>,
     /// Monotonic counter bumped whenever `selected_pair`, `preselected_pair`, or any candidate
     /// display/exposure input to `get_selected_candidate_pair` mutates.
     pub(crate) selected_pair_version: u64,
@@ -1109,6 +1114,7 @@ impl Agent {
             nominated_pair: None,
             candidate_pair_proposals: config.candidate_pair_proposals,
             selected_pair: None,
+            cached_selected_media_path: None,
             selected_pair_version: 0,
             selection_produced: false,
             previous_generation: None,
@@ -3555,9 +3561,21 @@ impl Agent {
     ///
     /// With [`AgentConfig::send_data_before_nomination`], and before the first pair is
     /// selected, it is the best valid pair's (Section 12.1).
+    #[inline]
     pub fn media_path(&self) -> Option<MediaPath> {
-        self.selected_media_path()
-            .or_else(|| self.previous_media_path())
+        debug_assert_eq!(
+            self.cached_selected_media_path,
+            self.compute_selected_media_path()
+        );
+        if let Some(path) = self.cached_selected_media_path {
+            return Some(path);
+        }
+        self.media_path_fallback()
+    }
+
+    #[cold]
+    fn media_path_fallback(&self) -> Option<MediaPath> {
+        self.previous_media_path()
             .or_else(|| self.nominating_media_path())
             .or_else(|| self.valid_media_path())
     }
@@ -3750,12 +3768,14 @@ impl Agent {
     ///
     /// With [`AgentConfig::data_from_selected_pair_only`] only the remote address of the path
     /// data is sent on is accepted.
+    #[inline]
     pub fn accepts_data(&self, transport: TransportContext) -> bool {
         self.data_path(transport).is_some()
     }
 
     /// As [`Agent::accepts_data`], saying which pair the data arrived on: the one in use, or
     /// another valid pair (its local and remote candidates).
+    #[inline]
     pub fn data_path(&self, transport: TransportContext) -> Option<DataPath<'_>> {
         // Nothing from a source the embedder's address policy refuses.
         if !self.remote_policy.allows_source(transport.peer_addr) {
@@ -3772,6 +3792,11 @@ impl Agent {
         {
             return Some(DataPath::InUse);
         }
+        self.data_path_slow(transport, path)
+    }
+
+    #[cold]
+    fn data_path_slow(&self, transport: TransportContext, path: MediaPath) -> Option<DataPath<'_>> {
         // The path an ICE restart replaced, for a while after the new pair was selected: the
         // peer's packets sent before its own selection switched.
         if self
@@ -3815,16 +3840,26 @@ impl Agent {
             .then_some(DataPath::InUse)
     }
 
-    fn selected_media_path(&self) -> Option<MediaPath> {
-        self.get_selected_candidate_pair()
-            .map(|(local, remote)| MediaPath {
-                // The local candidate's base: for a (server/peer-)reflexive candidate the
-                // candidate address is the NAT mapping, not a bound local socket
-                // (RFC 8445 Section 5.1.1).
-                local_addr: local.base_addr(),
-                peer_addr: remote.addr(),
-                transport_protocol: local.network_type().to_protocol(),
-            })
+    fn compute_selected_media_path(&self) -> Option<MediaPath> {
+        let pair_index = self
+            .get_selected_pair()
+            .or_else(|| self.preselected_pair())?;
+        let candidate_pair = self.candidate_pairs.get(pair_index)?;
+        let local = self.local_candidates.get(candidate_pair.local_index)?;
+        let remote = self.remote_candidates.get(candidate_pair.remote_index)?;
+        Some(MediaPath {
+            // The local candidate's base: for a (server/peer-)reflexive candidate the
+            // candidate address is the NAT mapping, not a bound local socket
+            // (RFC 8445 Section 5.1.1).
+            local_addr: local.base_addr(),
+            peer_addr: remote.addr(),
+            transport_protocol: local.network_type().to_protocol(),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn refresh_cached_media_path(&mut self) {
+        self.cached_selected_media_path = self.compute_selected_media_path();
     }
 
     /// Whether a `poll_write` may hand out a datagram: one is queued, in the agent or in its
@@ -3937,6 +3972,7 @@ impl Agent {
     #[inline]
     pub(crate) fn bump_selected_pair_version(&mut self) {
         self.selected_pair_version = self.selected_pair_version.wrapping_add(1);
+        self.refresh_cached_media_path();
     }
 
     /// Returns the currently selected (or preselected) candidate pair, if any.
@@ -4548,7 +4584,6 @@ impl Agent {
         } else {
             None
         };
-        self.bump_selected_pair_version();
         if let Some(pair_index) = selected_pair {
             // The nomination selected the pair data already went on: the pair in use is the
             // same, announced already (`update_preselection`); it is now nominated.
@@ -4585,6 +4620,7 @@ impl Agent {
                 self.cold_mut().lite_free_at = Some(at);
             }
             self.selected_pair = Some(pair_index);
+            self.bump_selected_pair_version();
             // The restart (if any) has its pair: the previous generation's path is retired. The
             // peer may still send on it until its own selection switches: data on it is taken
             // a little longer (`RETIRED_MEDIA_PATH_GRACE`).
@@ -4623,6 +4659,7 @@ impl Agent {
             }
         } else {
             self.selected_pair = None;
+            self.bump_selected_pair_version();
             self.next_consent_at = None;
             self.consent_unanswered_since = None;
             if let Some(cold) = self.cold.as_deref_mut() {
@@ -5386,27 +5423,41 @@ impl Agent {
         }
         previous.next_consent_at = now + interval;
 
-        let username = previous.remote_credentials.ufrag.clone()
-            + ":"
-            + previous.local_credentials.ufrag.as_str();
-        let role: Box<dyn Setter> = if controlling {
-            Box::new(crate::attributes::control::AttrControlling(tie_breaker))
-        } else {
-            Box::new(crate::attributes::control::AttrControlled(tie_breaker))
-        };
         let mut msg = Message::new();
-        if let Err(err) = msg.build(&[
-            Box::new(BINDING_REQUEST),
-            Box::new(TransactionId::new()),
-            Box::new(Username::new(ATTR_USERNAME, username)),
-            role,
-            Box::new(crate::attributes::priority::PriorityAttr(previous.priority)),
-            Box::new(MessageIntegrity::new_short_term_integrity_with_provider(
+        let built = (|| -> Result<()> {
+            msg.reset();
+            msg.write_header();
+            apply_setter(&mut msg, &BINDING_REQUEST)?;
+            apply_setter(&mut msg, &TransactionId::new())?;
+            add_username_parts(
+                &mut msg,
+                &previous.remote_credentials.ufrag,
+                &previous.local_credentials.ufrag,
+            )?;
+            if controlling {
+                apply_setter(
+                    &mut msg,
+                    &crate::attributes::control::AttrControlling(tie_breaker),
+                )?;
+            } else {
+                apply_setter(
+                    &mut msg,
+                    &crate::attributes::control::AttrControlled(tie_breaker),
+                )?;
+            }
+            apply_setter(
+                &mut msg,
+                &crate::attributes::priority::PriorityAttr(previous.priority),
+            )?;
+            let integrity = MessageIntegrity::new_short_term_integrity_with_provider(
                 previous.remote_credentials.pwd.clone(),
                 self.crypto_provider.crypto(),
-            )),
-            Box::new(FINGERPRINT),
-        ]) {
+            );
+            apply_setter(&mut msg, &integrity)?;
+            apply_setter(&mut msg, &FINGERPRINT)?;
+            Ok(())
+        })();
+        if let Err(err) = built {
             error!("{}", err);
             return;
         }
@@ -5478,19 +5529,27 @@ impl Agent {
                 return false;
             }
             let mut out = Message::new();
-            if let Err(err) = out.build(&[
-                Box::new(m.clone()),
-                Box::new(BINDING_SUCCESS),
-                Box::new(XorMappedAddress {
-                    ip: path.peer_addr.ip(),
-                    port: path.peer_addr.port(),
-                }),
-                Box::new(MessageIntegrity::new_short_term_integrity_with_provider(
+            let built = (|| -> Result<()> {
+                out.reset();
+                out.write_header();
+                apply_setter(&mut out, &m.transaction_id)?;
+                apply_setter(&mut out, &BINDING_SUCCESS)?;
+                apply_setter(
+                    &mut out,
+                    &XorMappedAddress {
+                        ip: path.peer_addr.ip(),
+                        port: path.peer_addr.port(),
+                    },
+                )?;
+                let integrity = MessageIntegrity::new_short_term_integrity_with_provider(
                     previous.local_credentials.pwd.clone(),
                     self.crypto_provider.crypto(),
-                )),
-                Box::new(FINGERPRINT),
-            ]) {
+                );
+                apply_setter(&mut out, &integrity)?;
+                apply_setter(&mut out, &FINGERPRINT)?;
+                Ok(())
+            })();
+            if let Err(err) = built {
                 error!("{}", err);
                 return true;
             }
@@ -5600,7 +5659,6 @@ impl Agent {
         self.announce_all_pairs_removed();
         self.candidate_pairs = Vec::new();
         self.selected_pair = None;
-        self.bump_selected_pair_version();
         self.nominated_pair = None;
         if let Some(cold) = self.cold.as_deref_mut() {
             cold.preselected_pair = None;
@@ -5608,6 +5666,7 @@ impl Agent {
             cold.nomination_proposal = None;
             cold.declined_nominations.clear();
         }
+        self.bump_selected_pair_version();
     }
 
     pub(crate) fn find_remote_candidate(&self, addr: SocketAddr) -> Option<usize> {
@@ -5680,24 +5739,21 @@ impl Agent {
     ) {
         let (ip, port) = (remote_addr.ip(), remote_addr.port());
 
-        let (out, result) = {
-            let mut out = Message::new();
-            let result = self.answer_integrity_setter().and_then(|integrity| {
-                let mut setters: Vec<Box<dyn Setter + '_>> = vec![
-                    Box::new(m.clone()),
-                    Box::new(BINDING_SUCCESS),
-                    Box::new(XorMappedAddress { ip, port }),
-                ];
-                // RFC 8489 Section 6.3.1.1: a success response SHOULD carry SOFTWARE.
-                if let Some(software) = self.software() {
-                    setters.push(Box::new(Software::new(ATTR_SOFTWARE, software.to_owned())));
-                }
-                setters.push(integrity);
-                setters.push(Box::new(FINGERPRINT));
-                out.build(&setters)
-            });
-            (out, result)
-        };
+        let mut out = Message::new();
+        let result = (|| -> Result<()> {
+            out.reset();
+            out.write_header();
+            apply_setter(&mut out, &m.transaction_id)?;
+            apply_setter(&mut out, &BINDING_SUCCESS)?;
+            apply_setter(&mut out, &XorMappedAddress { ip, port })?;
+            // RFC 8489 Section 6.3.1.1: a success response SHOULD carry SOFTWARE.
+            if let Some(software) = self.software() {
+                add_software(&mut out, software)?;
+            }
+            self.add_answer_integrity(&mut out)?;
+            apply_setter(&mut out, &FINGERPRINT)?;
+            Ok(())
+        })();
 
         if let Err(err) = result {
             warn!(
@@ -5715,6 +5771,25 @@ impl Agent {
                 self.candidate_pairs[pair_index].on_response_sent();
             }
             self.send_stun_to(now, &out, local_index, remote_addr);
+        }
+    }
+
+    /// Appends the response integrity attribute directly onto `out` without boxing a `Setter`.
+    fn add_answer_integrity(&self, out: &mut Message) -> Result<()> {
+        let local_pwd = &self.ufrag_pwd.local_credentials.pwd;
+        let crypto = self.crypto_provider.crypto();
+        match self.answer_integrity {
+            IntegrityAlgorithm::Sha1 => {
+                let integrity = MessageIntegrity::new_short_term_integrity_with_provider(
+                    local_pwd.clone(),
+                    crypto,
+                );
+                apply_setter(out, &integrity)
+            }
+            IntegrityAlgorithm::Sha256 => {
+                let integrity = MessageIntegritySha256::short_term(local_pwd, crypto)?;
+                apply_setter(out, &integrity)
+            }
         }
     }
 
@@ -5747,19 +5822,17 @@ impl Agent {
     ) {
         use stun::error_code::*;
 
-        let (out, result) = {
-            let mut out = Message::new();
-            let result = self.answer_integrity_setter().and_then(|integrity| {
-                out.build(&[
-                    Box::new(m.clone()),
-                    Box::new(stun::message::BINDING_ERROR),
-                    Box::new(CODE_ROLE_CONFLICT),
-                    integrity,
-                    Box::new(FINGERPRINT),
-                ])
-            });
-            (out, result)
-        };
+        let mut out = Message::new();
+        let result = (|| -> Result<()> {
+            out.reset();
+            out.write_header();
+            apply_setter(&mut out, &m.transaction_id)?;
+            apply_setter(&mut out, &stun::message::BINDING_ERROR)?;
+            apply_setter(&mut out, &CODE_ROLE_CONFLICT)?;
+            self.add_answer_integrity(&mut out)?;
+            apply_setter(&mut out, &FINGERPRINT)?;
+            Ok(())
+        })();
 
         if let Err(err) = result {
             warn!(
@@ -6187,15 +6260,24 @@ impl Agent {
         }
 
         let mut out = Message::new();
-        let built = out.build(&[
-            Box::new(MessageType::new(METHOD_BINDING, CLASS_ERROR_RESPONSE)),
-            Box::new(m.transaction_id),
-            Box::new(stun::error_code::ErrorCodeAttribute {
-                code,
-                reason: vec![],
-            }),
-            Box::new(FINGERPRINT),
-        ]);
+        let built = (|| -> Result<()> {
+            out.reset();
+            out.write_header();
+            apply_setter(
+                &mut out,
+                &MessageType::new(METHOD_BINDING, CLASS_ERROR_RESPONSE),
+            )?;
+            apply_setter(&mut out, &m.transaction_id)?;
+            apply_setter(
+                &mut out,
+                &stun::error_code::ErrorCodeAttribute {
+                    code,
+                    reason: vec![],
+                },
+            )?;
+            apply_setter(&mut out, &FINGERPRINT)?;
+            Ok(())
+        })();
         if let Err(err) = built {
             warn!(
                 "[{}]: cannot build the {} response for {}: {}",
@@ -6688,4 +6770,57 @@ pub(crate) fn rfc6724_precedence(ip: IpAddr) -> u8 {
     } else {
         40
     }
+}
+
+/// Applies a STUN [`Setter`] directly onto `msg` without heap-allocating `Box<dyn Setter>`,
+/// enforcing RFC 8489 §5's 16-bit attribute length limit identically to [`Message::build`].
+#[inline]
+pub(crate) fn apply_setter<S: Setter>(msg: &mut Message, setter: &S) -> Result<()> {
+    setter.add_to(msg)?;
+    if msg.length > u32::from(u16::MAX) {
+        return Err(Error::ErrPacketTooBig);
+    }
+    Ok(())
+}
+
+/// Encodes `USERNAME = "<remote_ufrag>:<local_ufrag>"` onto `msg` using a stack buffer,
+/// matching [`stun::textattrs::Username::add_to`]'s RFC 8489 §14.3 length check with zero
+/// heap allocation.
+#[inline]
+pub(crate) fn add_username_parts(
+    msg: &mut Message,
+    remote_ufrag: &str,
+    local_ufrag: &str,
+) -> Result<()> {
+    let total_len = remote_ufrag.len() + 1 + local_ufrag.len();
+    if total_len > stun::textattrs::MAX_USERNAME_B {
+        return Err(Error::ErrAttributeSizeOverflow);
+    }
+    let mut buf = [0u8; stun::textattrs::MAX_USERNAME_B];
+    buf[..remote_ufrag.len()].copy_from_slice(remote_ufrag.as_bytes());
+    buf[remote_ufrag.len()] = b':';
+    buf[remote_ufrag.len() + 1..total_len].copy_from_slice(local_ufrag.as_bytes());
+    msg.add(stun::attributes::ATTR_USERNAME, &buf[..total_len]);
+    if msg.length > u32::from(u16::MAX) {
+        return Err(Error::ErrPacketTooBig);
+    }
+    Ok(())
+}
+
+/// Encodes a `SOFTWARE` text attribute onto `msg` directly from `&str`, matching
+/// [`stun::textattrs::Software::add_to`]'s RFC 8489 §14.14 byte and character limits with
+/// zero `String` allocation.
+#[inline]
+pub(crate) fn add_software(msg: &mut Message, software: &str) -> Result<()> {
+    let bytes = software.as_bytes();
+    if bytes.len() > stun::textattrs::MAX_TEXT_B
+        || software.chars().count() >= stun::textattrs::MAX_TEXT_CHARS
+    {
+        return Err(Error::ErrAttributeSizeOverflow);
+    }
+    msg.add(stun::attributes::ATTR_SOFTWARE, bytes);
+    if msg.length > u32::from(u16::MAX) {
+        return Err(Error::ErrPacketTooBig);
+    }
+    Ok(())
 }

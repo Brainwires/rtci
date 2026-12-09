@@ -149,7 +149,7 @@ pub(crate) fn negotiate_client_hello(
     }
     state.cipher_suite = None;
     state.srtp_protection_profile = SrtpProtectionProfile::Unsupported;
-    state.application_protocol = None;
+    state.application_protocol = crate::state::Alpn::None;
     state.extended_master_secret = false;
     state.secure_renegotiation = false;
     state.remote_offered_point_formats = false;
@@ -213,7 +213,9 @@ pub(crate) fn negotiate_client_hello(
             // ignores the extension.
             extension if extension.as_alpn().is_some() => match extension.as_alpn() {
                 Some(Ok(offered)) => match cfg.select_alpn(&offered) {
-                    Some(Ok(protocol)) => state.application_protocol = Some(protocol),
+                    Some(Ok(protocol)) => {
+                        state.application_protocol = crate::state::Alpn::from_string(protocol)
+                    }
                     Some(Err(error)) => {
                         return Err(fatal(AlertDescription::NoApplicationProtocol, error));
                     }

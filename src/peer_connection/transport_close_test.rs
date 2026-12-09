@@ -293,11 +293,11 @@ fn closing_the_connection_wipes_its_dtls_session() -> Result<()> {
     for pc in [&mut offerer, &mut answerer] {
         let group = pc
             .dtls_transport()
-            .resumption
-            .clone()
+            .resumption()
+            .cloned()
             .expect("the connection has a session");
         for id in pc.pipeline_context.transports.ids() {
-            let shared = pc.with_transport(id, |pc| pc.dtls_transport().resumption.clone());
+            let shared = pc.with_transport(id, |pc| pc.dtls_transport().resumption().cloned());
             assert!(
                 shared.is_some_and(|shared| std::sync::Arc::ptr_eq(&shared, &group)),
                 "every transport has the connection's session"
@@ -321,7 +321,7 @@ fn closing_the_connection_wipes_its_dtls_session() -> Result<()> {
 fn a_connection_without_the_dtls_session_setting_has_none() -> Result<()> {
     use sansio::Protocol;
     let mut pc = peer(RTCBundlePolicy::MaxCompat, false)?;
-    assert!(pc.dtls_transport().resumption.is_none());
+    assert!(pc.dtls_transport().resumption().is_none());
     pc.close()?;
     Ok(())
 }

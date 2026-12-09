@@ -2010,6 +2010,33 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
 }
 
 impl PacerInterceptor {
+    /// Direct fast path for a `TargetBitrateChanged` update from `CongestionControl` in
+    /// `DefaultMediaChain`, returning `(effective_target_bps, optional_pause)`.
+    pub(crate) fn on_target_bitrate_direct(
+        &mut self,
+        now: Instant,
+        bits_per_second: f64,
+        minimum_bps: Option<f64>,
+    ) -> (f64, Option<PacerPause>) {
+        match self.raised_from.as_mut() {
+            Some(target) => *target = bits_per_second,
+            None => self.pacer.set_target_bitrate(bits_per_second),
+        }
+        self.minimum = minimum_bps.map(|bits_per_second| crate::MinimumTarget { bits_per_second });
+        self.note_target(now, bits_per_second);
+        self.update_pause(now);
+        if self.paused {
+            (
+                0.0,
+                Some(PacerPause {
+                    target_bits_per_second: bits_per_second,
+                }),
+            )
+        } else {
+            (bits_per_second, None)
+        }
+    }
+
     /// Direct fast path for a steady-state outbound non-padding RTP packet with empty attributes.
     ///
     /// Returns `true` if the packet was immediately released within budget (skipping all queue
@@ -2033,7 +2060,7 @@ impl PacerInterceptor {
             || !self.retransmissions_dropped.is_empty()
             || self.raised_from.is_some()
             || (rtp.header.padding && rtp.payload.is_empty())
-            || self.audio.contains(&rtp.header.ssrc)
+            || (!self.audio.is_empty() && self.audio.contains(&rtp.header.ssrc))
         {
             return false;
         }

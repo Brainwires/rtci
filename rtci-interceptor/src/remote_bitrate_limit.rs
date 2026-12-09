@@ -75,6 +75,13 @@ impl RemoteBitrateLimitInterceptor {
         self.limit
             .map_or(self.estimate, |limit| self.estimate.min(limit))
     }
+
+    /// Direct fast path for a `TargetBitrateChanged` update in `DefaultMediaChain`.
+    #[inline]
+    pub(crate) fn on_target_bitrate_direct(&mut self, bits_per_second: f64) -> f64 {
+        self.estimate = bits_per_second;
+        self.bounded()
+    }
 }
 
 impl Protocol<TaggedPacket, TaggedPacket, ()> for RemoteBitrateLimitInterceptor {

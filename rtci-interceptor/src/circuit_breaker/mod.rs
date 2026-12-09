@@ -53,9 +53,24 @@ use sansio::Protocol;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// Integer 80/20 EWMA smoothing equivalent to `previous.mul_f64(0.8) + sample.mul_f64(0.2)`
+/// without calling `Duration::try_from_secs_f64`.
+#[inline]
+fn smooth_80_20(previous: Duration, sample: Duration) -> Duration {
+    let ns = (previous.as_nanos() * 4 + sample.as_nanos()) / 5;
+    Duration::new((ns / 1_000_000_000) as u64, (ns % 1_000_000_000) as u32)
+}
+
+/// Converts RFC 3550 DLSR (1/65536 second ticks) to `Duration` without float conversion.
+#[inline]
+fn dlsr_to_duration(delay: u32) -> Duration {
+    let ns = (u128::from(delay) * 1_000_000_000 + 32_768) >> 16;
+    Duration::new((ns / 1_000_000_000) as u64, (ns % 1_000_000_000) as u32)
+}
 
 /// The fixed minimum RTCP interval the RTCP timeout is computed with (Tmin, RFC 8083
 /// section 4.1).
@@ -348,6 +363,7 @@ impl CircuitBreakerBuilder {
             codepoints: BTreeMap::new(),
             awaiting_rtcp_since: None,
             calculated_interval: None,
+            ceased_count: 0,
             shared: handle.shared.clone(),
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
@@ -360,20 +376,31 @@ struct Shared {
     states: BTreeMap<u32, CircuitBreakerState>,
     restarts: Vec<u32>,
     dropped: u64,
-    /// The round trip time measured elsewhere in the chain, smoothed as section 3 says.
-    round_trip_time: Option<Duration>,
 }
 
-/// Shared state with lock-free flags for the hot path.
+/// Shared state with lock-free atomics for the hot path.
 ///
-/// `CircuitBreakerInterceptor::handle_read`/`handle_write` check `has_restarts` and
-/// `CircuitBreakerHandle::rate_limit` checks `has_rate_limit` before acquiring `inner`,
-/// avoiding mutex operations on steady-state RTP packets.
-#[derive(Default)]
+/// `CircuitBreakerInterceptor::handle_read`/`handle_write` check `has_restarts`,
+/// `CircuitBreakerHandle::rate_limit` reads `rate_limit_bits`, and RTT updates use
+/// `round_trip_time_nanos` without acquiring `inner` on steady-state packets or RTCP reports.
 struct SharedHandle {
     has_restarts: AtomicBool,
-    has_rate_limit: AtomicBool,
+    /// Lowest active `Reduced` limit bits (`f64::NAN.to_bits()` when none).
+    rate_limit_bits: AtomicU64,
+    /// Smoothed RTT in nanoseconds (`u64::MAX` when none).
+    round_trip_time_nanos: AtomicU64,
     inner: Mutex<Shared>,
+}
+
+impl Default for SharedHandle {
+    fn default() -> Self {
+        Self {
+            has_restarts: AtomicBool::new(false),
+            rate_limit_bits: AtomicU64::new(f64::NAN.to_bits()),
+            round_trip_time_nanos: AtomicU64::new(u64::MAX),
+            inner: Mutex::new(Shared::default()),
+        }
+    }
 }
 
 fn lock(shared: &SharedHandle) -> MutexGuard<'_, Shared> {
@@ -449,20 +476,16 @@ impl CircuitBreakerHandle {
 
     /// The lowest rate any flow has been asked to stay under after the congestion breaker
     /// tripped, in bits per second. A congestion controller takes it as an upper bound.
+    #[inline]
     pub fn rate_limit(&self) -> Option<f64> {
-        if !self.shared.has_rate_limit.load(Ordering::Acquire) {
-            return None;
-        }
-        lock(&self.shared)
-            .states
-            .values()
-            .filter_map(|state| match state {
-                CircuitBreakerState::Reduced {
-                    limit_bits_per_second,
-                } => Some(*limit_bits_per_second),
-                _ => None,
-            })
-            .reduce(f64::min)
+        let val = f64::from_bits(self.shared.rate_limit_bits.load(Ordering::Acquire));
+        (!val.is_nan()).then_some(val)
+    }
+
+    /// Lock-free check for whether any flow currently has a `Reduced` rate limit.
+    #[inline]
+    pub(crate) fn has_rate_limit(&self) -> bool {
+        !f64::from_bits(self.shared.rate_limit_bits.load(Ordering::Acquire)).is_nan()
     }
 
     /// One round trip time measurement from congestion-control feedback, for the breaker to
@@ -479,11 +502,24 @@ impl CircuitBreakerHandle {
     /// Tr) + (0.2 * Tr_new) where Tr_new is the latest RTT estimate"), once. A value that is
     /// already an average makes Tr trail the path by that average's memory on top of its own.
     pub fn report_round_trip_time(&self, round_trip_time: Duration) {
-        let mut shared = lock(&self.shared);
-        shared.round_trip_time = Some(match shared.round_trip_time {
-            Some(previous) => previous.mul_f64(0.8) + round_trip_time.mul_f64(0.2),
-            None => round_trip_time,
-        });
+        let sample_ns = round_trip_time.as_nanos().min((u64::MAX - 1) as u128) as u64;
+        let mut prev = self.shared.round_trip_time_nanos.load(Ordering::Relaxed);
+        loop {
+            let next = if prev == u64::MAX {
+                sample_ns
+            } else {
+                ((u128::from(prev) * 4 + u128::from(sample_ns)) / 5) as u64
+            };
+            match self.shared.round_trip_time_nanos.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
     }
 
     /// How many RTP packets of ceased flows were dropped.
@@ -789,11 +825,13 @@ impl Flow {
                 }
             }
         }
-        while let Some(at) = self.frame_intervals.oldest_end() {
-            if now.saturating_duration_since(at) <= FRAME_INTERVAL_WINDOW {
-                break;
+        if let Some(cutoff) = now.checked_sub(FRAME_INTERVAL_WINDOW) {
+            while let Some(at) = self.frame_intervals.oldest_end() {
+                if at >= cutoff {
+                    break;
+                }
+                self.frame_intervals.pop_front();
             }
-            self.frame_intervals.pop_front();
         }
         if let Some(frame) = self.frames.back_mut() {
             frame.bytes += size as u64;
@@ -846,6 +884,8 @@ pub struct CircuitBreakerInterceptor {
     /// What the chain's RTCP session last calculated as the deterministic reporting interval
     /// (RFC 3550 section 6.3.1), `None` when no RTCP session says.
     calculated_interval: Option<crate::RtcpReportingInterval>,
+    /// Number of flows currently in `CircuitBreakerState::Ceased`.
+    ceased_count: usize,
     shared: Arc<SharedHandle>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
@@ -896,47 +936,48 @@ fn recent_rate(samples: &VecDeque<LossSample>, span: Duration) -> f64 {
     }
 }
 
-/// s over the reporting intervals the sending rate is measured over: the bytes sent in them
-/// divided by the packets sent in them, `None` when none were sent.
-fn window_packet_size(samples: &VecDeque<LossSample>) -> Option<f64> {
-    let (bytes, packets) = samples
-        .iter()
-        .fold((0u64, 0u64), |(bytes, packets), sample| {
-            (bytes + sample.bytes_sent, packets + sample.packets_sent)
-        });
-    (packets > 0).then(|| bytes as f64 / packets as f64)
+/// Single-pass summary of `flow.losses` replacing separate `window`, `window_packet_size`,
+/// `average`, `net_loss`, and `bytes` iterations.
+struct LossWindowSummary {
+    window: Duration,
+    bytes: u64,
+    packets: u64,
+    weighted_loss: f64,
+    net_lost: i64,
+    net_expected: i64,
 }
 
-/// The share of the packets expected over `samples` that the cumulative count says were lost
-/// (RFC 3550 6.4.1: expected less received, late packets counted as received), `None` when
-/// the window expected none.
-///
-/// The fraction lost of each report cannot be negative (RFC 3550 A.3), so a packet that is
-/// only reordered across a report's boundary counts as lost in the interval that should have
-/// had it and is not given back in the next: on a path that reorders, the average of the
-/// fractions shows loss that never happened. RFC 8083 section 4.3 approximates the loss event
-/// rate by that average, a figure meant to err on the side of more loss; it cannot be more
-/// than the share actually lost, so the breaker takes the smaller of the two.
-///
-/// The newest report's own count is taken only where it gives packets back: a packet missing
-/// at that report may still be on its way (overtaken a moment before the report went), and
-/// the next report says whether it was lost. A packet really lost counts from then on, one
-/// reporting interval later.
-fn net_loss(samples: &VecDeque<LossSample>) -> Option<f64> {
+fn summarize_losses(samples: &VecDeque<LossSample>) -> LossWindowSummary {
     let newest = samples.len().saturating_sub(1);
-    let (lost, expected) =
-        samples
-            .iter()
-            .enumerate()
-            .fold((0i64, 0i64), |(lost, expected), (index, sample)| {
-                let net_lost = if index == newest {
-                    sample.net_lost.min(0)
-                } else {
-                    sample.net_lost
-                };
-                (lost + net_lost, expected + sample.net_expected)
-            });
-    (expected > 0).then(|| lost.max(0) as f64 / expected as f64)
+    let mut window = Duration::ZERO;
+    let mut bytes = 0u64;
+    let mut packets = 0u64;
+    let mut weighted_loss = 0.0f64;
+    let mut net_lost = 0i64;
+    let mut net_expected = 0i64;
+    for (index, sample) in samples.iter().enumerate() {
+        window += sample.duration;
+        bytes += sample.bytes_sent;
+        packets += sample.packets_sent;
+        if sample.fraction_lost > 0.0 {
+            weighted_loss += sample.fraction_lost * sample.duration.as_secs_f64();
+        }
+        let sample_net_lost = if index == newest {
+            sample.net_lost.min(0)
+        } else {
+            sample.net_lost
+        };
+        net_lost += sample_net_lost;
+        net_expected += sample.net_expected;
+    }
+    LossWindowSummary {
+        window,
+        bytes,
+        packets,
+        weighted_loss,
+        net_lost,
+        net_expected,
+    }
 }
 
 /// The throughput, in bytes per second, a TCP connection would achieve with packets of `s`
@@ -956,17 +997,27 @@ fn tcp_throughput(s: f64, tr: Duration, p: f64, full: bool) -> f64 {
 }
 
 impl CircuitBreakerInterceptor {
+    fn sync_rate_limit(&self, shared: &Shared) {
+        let limit = shared
+            .states
+            .values()
+            .filter_map(|s| match s {
+                CircuitBreakerState::Reduced {
+                    limit_bits_per_second,
+                } => Some(*limit_bits_per_second),
+                _ => None,
+            })
+            .reduce(f64::min);
+        self.shared
+            .rate_limit_bits
+            .store(limit.unwrap_or(f64::NAN).to_bits(), Ordering::Release);
+    }
+
     fn publish(&self, ssrc: u32) {
         if let Some(flow) = self.flows.get(&ssrc) {
             let mut shared = lock(&self.shared);
             shared.states.insert(ssrc, flow.state);
-            let has_reduced = shared
-                .states
-                .values()
-                .any(|s| matches!(s, CircuitBreakerState::Reduced { .. }));
-            self.shared
-                .has_rate_limit
-                .store(has_reduced, Ordering::Release);
+            self.sync_rate_limit(&shared);
         }
     }
 
@@ -990,6 +1041,9 @@ impl CircuitBreakerInterceptor {
         let Some(flow) = self.flows.get_mut(&ssrc) else {
             return;
         };
+        if flow.is_ceased() {
+            self.ceased_count = self.ceased_count.saturating_sub(1);
+        }
         // A restarted flow starts from nothing: what was measured before describes the path
         // that tripped the breaker. What it keeps is how often it tripped, which the next
         // hold is measured by.
@@ -1065,6 +1119,7 @@ impl CircuitBreakerInterceptor {
                     at: now,
                     restart_after,
                 };
+                self.ceased_count += 1;
                 flow.halt = Some(Halt {
                     reason: trip.reason,
                     hold,
@@ -1207,6 +1262,7 @@ impl CircuitBreakerInterceptor {
         if flow.is_ceased() {
             return;
         }
+        let state_before = flow.state;
         if let Some((followed, at)) = flow.reporter
             && followed != reporter
             && now.saturating_duration_since(at) < rtcp_timeout
@@ -1217,16 +1273,17 @@ impl CircuitBreakerInterceptor {
 
         // Tr: RFC 3550 section 6.4.1, smoothed as RFC 8083 section 3 says.
         if report.last_sender_report != 0
+            && !flow.sender_reports.is_empty()
             && let Some((_, sent)) = flow
                 .sender_reports
                 .iter()
                 .rev()
                 .find(|(lsr, _)| *lsr == report.last_sender_report)
         {
-            let delay = Duration::from_secs_f64(f64::from(report.delay) / 65_536.0);
+            let delay = dlsr_to_duration(report.delay);
             let sample = now.saturating_duration_since(*sent).saturating_sub(delay);
             flow.round_trip_time = Some(match flow.round_trip_time {
-                Some(previous) => previous.mul_f64(0.8) + sample.mul_f64(0.2),
+                Some(previous) => smooth_80_20(previous, sample),
                 None => sample,
             });
         }
@@ -1234,9 +1291,13 @@ impl CircuitBreakerInterceptor {
         // No sender report of this flow was seen leaving (the report generator is wire-ward of
         // here): Tr is the round trip time the congestion controller measured, smoothed where
         // its measurements are handed in (`CircuitBreakerHandle::report_round_trip_time`).
-        if flow.sender_reports.is_empty()
-            && let Some(reported) = lock(&self.shared).round_trip_time
-        {
+        let shared_rtt = if flow.sender_reports.is_empty() {
+            let ns = self.shared.round_trip_time_nanos.load(Ordering::Acquire);
+            (ns != u64::MAX).then(|| Duration::from_nanos(ns))
+        } else {
+            None
+        };
+        if let Some(reported) = shared_rtt {
             flow.round_trip_time = Some(reported);
         }
 
@@ -1246,7 +1307,7 @@ impl CircuitBreakerInterceptor {
             .map(|last| now.saturating_duration_since(last));
         if let Some(interval) = since_last {
             flow.receiver_interval = Some(match flow.receiver_interval {
-                Some(previous) => previous.mul_f64(0.8) + interval.mul_f64(0.2),
+                Some(previous) => smooth_80_20(previous, interval),
                 None => interval,
             });
         }
@@ -1279,7 +1340,7 @@ impl CircuitBreakerInterceptor {
             report.last_sender_report,
             report.delay,
             flow.round_trip_time,
-            lock(&self.shared).round_trip_time,
+            shared_rtt,
             tdr,
             calculated,
             flow.receiver_interval,
@@ -1412,65 +1473,78 @@ impl CircuitBreakerInterceptor {
         if matches!(flow.state, CircuitBreakerState::Reduced { .. }) {
             flow.reports_since_reduction += 1;
         }
-        let window: Duration = flow.losses.iter().map(|sample| sample.duration).sum();
         if trip.is_none()
             && flow.reports_received > u64::from(interval)
             && flow.losses.len() >= interval as usize
-            && !window.is_zero()
             && let Some(tr) = flow.round_trip_time
-            && let Some(packet_size) = match config.packet_size {
-                PacketSize::SendingWindow => window_packet_size(&flow.losses),
-                PacketSize::LastFrames => flow.packet_size(),
-            }
         {
-            let average = flow
-                .losses
-                .iter()
-                .map(|sample| sample.fraction_lost * sample.duration.as_secs_f64())
-                .sum::<f64>()
-                / window.as_secs_f64();
-            let loss = average.min(net_loss(&flow.losses).unwrap_or(average));
-            let bytes: u64 = flow.losses.iter().map(|sample| sample.bytes_sent).sum();
-            let sending_rate = bytes as f64 / window.as_secs_f64();
-            // "The actual sending rate of the RTP stream": what it sends now, over a round
-            // trip (and a group of frames at least). CB_INTERVAL is there "to give the
-            // congestion control algorithm time to react", so a flow whose rate came down
-            // inside it is judged at the rate it came down to. The breaker trips on a flow
-            // that was above ten times X over the intervals the loss is averaged over and
-            // still is.
-            let actual_rate = recent_rate(&flow.losses, tr.max(tf * config.frame_group_size));
-            let bound = 10.0 * tcp_throughput(packet_size, tr, loss, config.full_tcp_equation);
-            log::debug!(
-                "circuit breaker: {:#x}: CB_INTERVAL {interval}, loss {loss:.4} over {window:?}, \
-                 sending {sending_rate:.0} B/s (now {actual_rate:.0} B/s), s {packet_size:.0} B, \
-                 Tr {tr:?}, 10 x TCP {bound:.0} B/s",
-                report.ssrc,
-            );
-            if loss > 0.0 && sending_rate > bound && actual_rate > bound {
-                match flow.state {
-                    CircuitBreakerState::Running if config.reduce_before_ceasing => {
-                        flow.state = CircuitBreakerState::Reduced {
-                            limit_bits_per_second: sending_rate * 8.0 / 10.0,
-                        };
-                        flow.reports_since_reduction = 0;
-                        // The next verdict is on what is sent from here on.
-                        flow.losses.clear();
-                        flow.reports_received = 0;
+            let summary = summarize_losses(&flow.losses);
+            let window = summary.window;
+            let packet_size = if !window.is_zero() {
+                match config.packet_size {
+                    PacketSize::SendingWindow => {
+                        (summary.packets > 0).then(|| summary.bytes as f64 / summary.packets as f64)
                     }
-                    _ => {
-                        trip = Some(Trip {
-                            reason: CircuitBreakerReason::Congestion,
-                            interval: window,
-                            rate: sending_rate,
-                            packet_size,
-                        })
-                    }
+                    PacketSize::LastFrames => flow.packet_size(),
                 }
-            } else if matches!(flow.state, CircuitBreakerState::Reduced { .. })
-                && flow.reports_since_reduction >= u64::from(interval)
-            {
-                // The reduction resolved it.
-                flow.state = CircuitBreakerState::Running;
+            } else {
+                None
+            };
+            if let Some(packet_size) = packet_size {
+                let window_secs = window.as_secs_f64();
+                let average = summary.weighted_loss / window_secs;
+                let net = (summary.net_expected > 0)
+                    .then(|| summary.net_lost.max(0) as f64 / summary.net_expected as f64);
+                let loss = average.min(net.unwrap_or(average));
+                let tripped = if loss > 0.0 || log::log_enabled!(log::Level::Debug) {
+                    let sending_rate = summary.bytes as f64 / window_secs;
+                    // "The actual sending rate of the RTP stream": what it sends now, over a round
+                    // trip (and a group of frames at least). CB_INTERVAL is there "to give the
+                    // congestion control algorithm time to react", so a flow whose rate came down
+                    // inside it is judged at the rate it came down to. The breaker trips on a flow
+                    // that was above ten times X over the intervals the loss is averaged over and
+                    // still is.
+                    let actual_rate =
+                        recent_rate(&flow.losses, tr.max(tf * config.frame_group_size));
+                    let bound =
+                        10.0 * tcp_throughput(packet_size, tr, loss, config.full_tcp_equation);
+                    log::debug!(
+                        "circuit breaker: {:#x}: CB_INTERVAL {interval}, loss {loss:.4} over {window:?}, \
+                         sending {sending_rate:.0} B/s (now {actual_rate:.0} B/s), s {packet_size:.0} B, \
+                         Tr {tr:?}, 10 x TCP {bound:.0} B/s",
+                        report.ssrc,
+                    );
+                    (loss > 0.0 && sending_rate > bound && actual_rate > bound)
+                        .then_some(sending_rate)
+                } else {
+                    None
+                };
+                if let Some(sending_rate) = tripped {
+                    match flow.state {
+                        CircuitBreakerState::Running if config.reduce_before_ceasing => {
+                            flow.state = CircuitBreakerState::Reduced {
+                                limit_bits_per_second: sending_rate * 8.0 / 10.0,
+                            };
+                            flow.reports_since_reduction = 0;
+                            // The next verdict is on what is sent from here on.
+                            flow.losses.clear();
+                            flow.reports_received = 0;
+                        }
+                        _ => {
+                            trip = Some(Trip {
+                                reason: CircuitBreakerReason::Congestion,
+                                interval: window,
+                                rate: sending_rate,
+                                packet_size,
+                            })
+                        }
+                    }
+                } else if matches!(flow.state, CircuitBreakerState::Reduced { .. })
+                    && flow.reports_since_reduction >= u64::from(interval)
+                {
+                    // The reduction resolved it.
+                    flow.state = CircuitBreakerState::Running;
+                }
             }
         }
 
@@ -1493,6 +1567,7 @@ impl CircuitBreakerInterceptor {
             }
         }
 
+        let state_changed = flow.state != state_before;
         let witness = Witness {
             ssrc: report.ssrc,
             progressed,
@@ -1503,8 +1578,12 @@ impl CircuitBreakerInterceptor {
         match trip {
             Some(trip) => self.cease(witness.ssrc, trip, now),
             None => {
-                self.publish(witness.ssrc);
-                self.on_witness(now, witness);
+                if state_changed {
+                    self.publish(witness.ssrc);
+                }
+                if self.ceased_count > 0 {
+                    self.on_witness(now, witness);
+                }
             }
         }
     }
@@ -1617,18 +1696,31 @@ impl CircuitBreakerInterceptor {
             return;
         }
 
-        // Pass 1: determine whether any SR/RR is present and whether any report block names one
-        // of our local flows. Zero heap allocations.
+        // Single pass: determine whether any SR/RR is present and collect up to 8 report blocks
+        // naming our local flows on the stack (zero heap allocations, no second wire scan).
         let mut has_report_packet = false;
         let mut reports_on_us = false;
+        let mut stack_blocks: [(u32, rtcp::reception_report::ReceptionReport, bool); 8] =
+            std::array::from_fn(|_| (0, rtcp::reception_report::ReceptionReport::default(), false));
+        let mut stack_len = 0usize;
+        let mut overflowed = false;
         crate::rtcp_wire::for_each_subpacket(wire, |sub| {
             if matches!(sub.pt, 200 | 201) {
                 has_report_packet = true;
-                crate::rtcp_wire::for_each_report_block(sub, |report| {
-                    if self.flows.contains_key(&report.ssrc) {
-                        reports_on_us = true;
-                    }
-                });
+                if let Some(reporter) = crate::rtcp_wire::parse_ssrc(sub.body) {
+                    let in_sr = sub.pt == 200;
+                    crate::rtcp_wire::for_each_report_block(sub, |report| {
+                        if self.flows.contains_key(&report.ssrc) {
+                            reports_on_us = true;
+                            if stack_len < stack_blocks.len() {
+                                stack_blocks[stack_len] = (reporter, report, in_sr);
+                                stack_len += 1;
+                            } else {
+                                overflowed = true;
+                            }
+                        }
+                    });
+                }
             }
         });
 
@@ -1636,7 +1728,7 @@ impl CircuitBreakerInterceptor {
             self.awaiting_rtcp_since = None;
         }
 
-        if self.config.automatic_restart && reports_on_us {
+        if self.config.automatic_restart && reports_on_us && self.ceased_count > 0 {
             let mut due_stack = [0u32; 8];
             let mut due_len = 0usize;
             for (&ssrc, flow) in &self.flows {
@@ -1654,18 +1746,23 @@ impl CircuitBreakerInterceptor {
             }
         }
 
-        // Pass 2: process each report block on the stack.
         if reports_on_us {
-            crate::rtcp_wire::for_each_subpacket(wire, |sub| {
-                if matches!(sub.pt, 200 | 201)
-                    && let Some(reporter) = crate::rtcp_wire::parse_ssrc(sub.body)
-                {
-                    let in_sr = sub.pt == 200;
-                    crate::rtcp_wire::for_each_report_block(sub, |report| {
-                        self.on_report_block(now, reporter, &report, in_sr);
-                    });
+            if !overflowed {
+                for (reporter, report, in_sr) in &stack_blocks[..stack_len] {
+                    self.on_report_block(now, *reporter, report, *in_sr);
                 }
-            });
+            } else {
+                crate::rtcp_wire::for_each_subpacket(wire, |sub| {
+                    if matches!(sub.pt, 200 | 201)
+                        && let Some(reporter) = crate::rtcp_wire::parse_ssrc(sub.body)
+                    {
+                        let in_sr = sub.pt == 200;
+                        crate::rtcp_wire::for_each_report_block(sub, |report| {
+                            self.on_report_block(now, reporter, &report, in_sr);
+                        });
+                    }
+                });
+            }
         }
     }
 
@@ -1810,16 +1907,14 @@ impl Interceptor for CircuitBreakerInterceptor {
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
         let mut shared = lock(&self.shared);
         for ssrc in flow_ssrcs(info) {
-            self.flows.remove(&ssrc);
+            if let Some(removed) = self.flows.remove(&ssrc)
+                && removed.is_ceased()
+            {
+                self.ceased_count = self.ceased_count.saturating_sub(1);
+            }
             shared.states.remove(&ssrc);
         }
-        let has_reduced = shared
-            .states
-            .values()
-            .any(|s| matches!(s, CircuitBreakerState::Reduced { .. }));
-        self.shared
-            .has_rate_limit
-            .store(has_reduced, Ordering::Release);
+        self.sync_rate_limit(&shared);
         drop(shared);
         if self.flows.values().all(|flow| flow.current_frame.is_none()) {
             self.awaiting_rtcp_since = None;

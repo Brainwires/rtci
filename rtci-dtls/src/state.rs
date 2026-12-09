@@ -103,7 +103,7 @@ pub struct State {
     pub(crate) remote_offered_point_formats: bool,
     /// The application protocol ALPN selected (RFC 7301), once the server's hello (DTLS
     /// 1.2) or EncryptedExtensions (DTLS 1.3) has said: `None` without ALPN.
-    pub(crate) application_protocol: Option<String>,
+    pub(crate) application_protocol: Alpn,
     /// The connection id the peer puts in the records it sends here, once the extension
     /// is negotiated (both hellos carried it). Empty: its records come without one.
     pub(crate) local_connection_id: Option<Vec<u8>>,
@@ -155,6 +155,56 @@ pub struct State {
     /// Boxed DTLS 1.2 handshake / ticket / 0-RTT staging fields.
     pub(crate) v12_hs: Option<Box<Dtls12HandshakeState>>,
     //pub(crate) replay_detector: Vec<Box<dyn ReplayDetector>>,
+}
+
+/// Negotiated ALPN protocol (RFC 7301), stored inline without heap allocation
+/// for standard WebRTC protocols (`"webrtc"`, `"c-webrtc"`).
+///
+/// The cold `Other` variant double-boxes `str` so `Alpn` stays 16 bytes inline
+/// (smaller than `Option<String>`'s 24 bytes) while keeping zero heap allocations
+/// for `None`, `"webrtc"`, and `"c-webrtc"`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Alpn {
+    #[default]
+    None,
+    Webrtc,
+    CWebrtc,
+    Other(Box<Box<str>>),
+}
+
+impl Alpn {
+    pub(crate) fn from_str(protocol: &str) -> Self {
+        match protocol {
+            "webrtc" => Self::Webrtc,
+            "c-webrtc" => Self::CWebrtc,
+            other => Self::Other(Box::new(other.into())),
+        }
+    }
+
+    pub(crate) fn from_string(protocol: String) -> Self {
+        match protocol.as_str() {
+            "webrtc" => Self::Webrtc,
+            "c-webrtc" => Self::CWebrtc,
+            _ => Self::Other(Box::new(protocol.into_boxed_str())),
+        }
+    }
+
+    pub(crate) fn from_option(protocol: Option<&str>) -> Self {
+        match protocol {
+            Some(p) => Self::from_str(p),
+            None => Self::None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::Webrtc => Some("webrtc"),
+            Self::CWebrtc => Some("c-webrtc"),
+            Self::Other(s) => Some(s),
+        }
+    }
 }
 
 /// What [`State::marshal_binary`] writes. It holds the master secret, so it is zeroized when
@@ -263,7 +313,7 @@ impl State {
             peer_certificates_verified: false,
             secure_renegotiation: false,
             remote_offered_point_formats: false,
-            application_protocol: None,
+            application_protocol: Alpn::None,
             local_connection_id: None,
             remote_connection_id: None,
             local_signature_scheme: None,
@@ -515,7 +565,7 @@ impl State {
     /// once the handshake has settled it: `None` when either side used no ALPN. Not kept by
     /// [`marshal_binary`](Self::marshal_binary).
     pub fn application_protocol(&self) -> Option<&str> {
-        self.application_protocol.as_deref()
+        self.application_protocol.as_str()
     }
 
     /// The DTLS version the handshake negotiated, once it has: `None` before the ServerHello.

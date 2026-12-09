@@ -815,8 +815,9 @@ pub(crate) fn server_hello_extensions(state: &mut State, cfg: &HandshakeConfig) 
         }
     }
     // RFC 7301 section 3.1: the protocol selected from the client's list (flight 0).
-    if let Some(protocol) = &state.application_protocol {
-        extensions.push(Extension::alpn(std::slice::from_ref(protocol)));
+    if let Some(protocol) = state.application_protocol.as_str() {
+        let protocol = protocol.to_owned();
+        extensions.push(Extension::alpn(std::slice::from_ref(&protocol)));
     }
     if state.secure_renegotiation {
         extensions.push(Extension::RenegotiationInfo(

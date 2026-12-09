@@ -359,6 +359,11 @@ impl FeedbackCadence {
         self.rtcp_share = Some(share.bits_per_second);
     }
 
+    /// Direct fast path for a `SendEstimate` update from `CongestionControl`.
+    pub(crate) fn on_send_estimate_direct(&mut self, bits_per_second: f64) {
+        self.send_estimate = Some(bits_per_second);
+    }
+
     /// Direct fast path for an inbound RTP packet with empty attributes and precomputed `wire_len`.
     pub(crate) fn on_rtp_direct(
         &mut self,

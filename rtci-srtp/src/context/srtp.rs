@@ -313,13 +313,21 @@ impl Context {
         } else {
             0
         };
-        if !self.srtp_ssrc_states.contains_key(&header.ssrc) {
-            self.get_srtp_ssrc_state(header.ssrc)?;
-        }
-        let state = self
-            .srtp_ssrc_states
-            .get_mut(&header.ssrc)
-            .expect("inserted above");
+        let ssrc_count = self.srtp_ssrc_states.len();
+        let new_srtp_replay_detector = &self.new_srtp_replay_detector;
+        let state = match self.srtp_ssrc_states.entry(header.ssrc) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                if ssrc_count >= MAX_SSRC_STATES {
+                    return Err(Error::SrtpTooManySsrcs(header.ssrc, MAX_SSRC_STATES));
+                }
+                e.insert(SrtpSsrcState {
+                    ssrc: header.ssrc,
+                    replay_detector: Some(new_srtp_replay_detector()),
+                    ..Default::default()
+                })
+            }
+        };
         let (roc, diff, ovf) = state.next_rollover_count(header.sequence_number);
         if ovf {
             return Err(Error::ErrExceededMaxPackets);

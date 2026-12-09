@@ -172,14 +172,14 @@ impl RTCPeerConnection {
             }
             // The new association the offer asks for has the `tls-id` staged for it
             // (`defer_remote_transport`).
-            match &self.dtls_transport().staged_local_tls_id {
+            match self.dtls_transport().staged_local_tls_id() {
                 Some(staged)
                     if self
                         .pending_remote_transport
                         .as_ref()
                         .is_some_and(|pending| pending.new_dtls_role.is_some()) =>
                 {
-                    staged.clone()
+                    staged.to_owned()
                 }
                 _ => self.dtls_transport().local_tls_id.clone(),
             }

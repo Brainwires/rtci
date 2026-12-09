@@ -489,35 +489,88 @@ impl BandwidthEstimator for Gcc {
         }
 
         // Delay: group, filter, detect (each codepoint on its own), control.
-        for report in reports {
-            // The received rate is what arrived per unit of the *receiver's* time
-            // (draft-ietf-rmcat-gcc-02 5.5). Counting acknowledged bytes at the instant their
-            // feedback was read instead measures one more feedback interval of bytes than of
-            // time, which reads 20 to 25% high at a 100 ms cadence — enough that backing off to
-            // 0.85 of it lands above the link.
-            if report.arrived
-                && let Some(arrival) = report.arrival
-            {
-                let at = self.place_arrival(now, arrival);
-                self.rate.add(at, report.size);
-                self.newest_arrival = Some(self.newest_arrival.map_or(at, |newest| newest.max(at)));
-            }
-            let codepoint = self.codepoints.get(&report.ssrc).copied().unwrap_or(0);
+        // Also count losses in the same pass.
+        let mut lost = 0usize;
+        if self.codepoints.is_empty() {
+            // Fast path (default DSCP 0 for all flows): look up path 0 once outside the loop.
             let time_base = self.threshold_time_base;
+            let arrival_anchor = &mut self.arrival_anchor;
+            let newest_arrival = &mut self.newest_arrival;
+            let rate = &mut self.rate;
             let path = self
                 .paths
-                .entry(codepoint)
+                .entry(0)
                 .or_insert_with(|| Box::new(DelayPath::new(time_base)));
-            if let Some(trend) = path.slope.accumulate(report) {
-                path.deltas = (path.deltas + 1).min(MAX_SCALED_DELTAS);
-                path.detector.update_with_arrival(
-                    trend.at,
-                    trend.arrival,
-                    trend.estimate_ms * f64::from(path.deltas),
-                );
+            for report in reports {
+                if !report.arrived || report.ecn == Ecn::Ce {
+                    lost += 1;
+                }
+                if report.arrived
+                    && let Some(arrival) = report.arrival
+                {
+                    let (anchor_arrival, anchor_instant) =
+                        *arrival_anchor.get_or_insert((arrival, now));
+                    let at = if arrival >= anchor_arrival {
+                        anchor_instant + (arrival - anchor_arrival)
+                    } else {
+                        anchor_instant
+                            .checked_sub(anchor_arrival - arrival)
+                            .unwrap_or(anchor_instant)
+                    };
+                    rate.add_unexpired(at, report.size);
+                    *newest_arrival = Some(newest_arrival.map_or(at, |newest| newest.max(at)));
+                }
+                if let Some(trend) = path.slope.accumulate(report) {
+                    path.deltas = (path.deltas + 1).min(MAX_SCALED_DELTAS);
+                    path.detector.update_with_arrival(
+                        trend.at,
+                        trend.arrival,
+                        trend.estimate_ms * f64::from(path.deltas),
+                    );
+                }
+            }
+        } else {
+            for report in reports {
+                if !report.arrived || report.ecn == Ecn::Ce {
+                    lost += 1;
+                }
+                // The received rate is what arrived per unit of the *receiver's* time
+                // (draft-ietf-rmcat-gcc-02 5.5). Counting acknowledged bytes at the instant their
+                // feedback was read instead measures one more feedback interval of bytes than of
+                // time, which reads 20 to 25% high at a 100 ms cadence — enough that backing off to
+                // 0.85 of it lands above the link.
+                if report.arrived
+                    && let Some(arrival) = report.arrival
+                {
+                    let at = self.place_arrival(now, arrival);
+                    self.rate.add_unexpired(at, report.size);
+                    self.newest_arrival =
+                        Some(self.newest_arrival.map_or(at, |newest| newest.max(at)));
+                }
+                let codepoint = self.codepoints.get(&report.ssrc).copied().unwrap_or(0);
+                let time_base = self.threshold_time_base;
+                let path = self
+                    .paths
+                    .entry(codepoint)
+                    .or_insert_with(|| Box::new(DelayPath::new(time_base)));
+                if let Some(trend) = path.slope.accumulate(report) {
+                    path.deltas = (path.deltas + 1).min(MAX_SCALED_DELTAS);
+                    path.detector.update_with_arrival(
+                        trend.at,
+                        trend.arrival,
+                        trend.estimate_ms * f64::from(path.deltas),
+                    );
+                }
             }
         }
-        let mut usage = combine_usage(self.paths.values().map(|path| path.detector.usage()));
+        let mut usage = if self.paths.len() == 1 {
+            self.paths
+                .values()
+                .next()
+                .map_or(Usage::Normal, |path| path.detector.usage())
+        } else {
+            combine_usage(self.paths.values().map(|path| path.detector.usage()))
+        };
 
         let received = self
             .newest_arrival
@@ -532,10 +585,6 @@ impl BandwidthEstimator for Gcc {
         // Loss: a fraction over this batch. A packet that arrived marked ECN-CE counts as one
         // that did not: "a CE mark is a congestion signal" (RFC 8888 section 7 with RFC 6679
         // section 7.3.3: the sender reacts to it as to a lost packet, without retransmitting).
-        let lost = reports
-            .iter()
-            .filter(|report| !report.arrived || report.ecn == Ecn::Ce)
-            .count();
         self.loss_control.update(now, lost, reports.len());
         if self.loss_capped_by_delay {
             self.loss_control.cap(delay_target);
@@ -576,7 +625,10 @@ impl BandwidthEstimator for Gcc {
         if let Some(last) = self.last_feedback {
             let interval = now.saturating_duration_since(last);
             self.feedback_interval = Some(match self.feedback_interval {
-                Some(previous) => previous.mul_f64(0.8) + interval.mul_f64(0.2),
+                Some(previous) => {
+                    let ns = (previous.as_nanos() * 4 + interval.as_nanos()) / 5;
+                    Duration::new((ns / 1_000_000_000) as u64, (ns % 1_000_000_000) as u32)
+                }
                 None => interval,
             });
         }
@@ -587,7 +639,9 @@ impl BandwidthEstimator for Gcc {
     /// A packet that no per-packet feedback will report: the flow is not paused, and its
     /// feedback is not awaited.
     fn on_unreported_packet_sent(&mut self, now: Instant, size: usize) {
-        self.sent_rate.add(now, size);
+        if self.loss_v2.is_some() {
+            self.sent_rate.add(now, size);
+        }
         if let Some(last) = self.last_sent {
             self.resume_after(now.saturating_duration_since(last));
         }

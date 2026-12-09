@@ -470,6 +470,9 @@ impl MediaSession {
         }
         if self.cc.needs_timeout(now) {
             self.cc.handle_timeout(now)?;
+            while let Some(pkt) = self.cc.poll_write() {
+                self.rtcp_session.handle_write(pkt)?;
+            }
         }
         if let Some(s) = &mut self.circuit_breaker
             && s.needs_timeout(now)
@@ -482,7 +485,17 @@ impl MediaSession {
         if let Some(s) = &mut self.twcc_receiver
             && s.poll_timeout().is_some_and(|t| t <= now)
         {
-            s.handle_timeout(now)?;
+            if self.rtcp_session.can_send_raw_congestion_feedback() {
+                let rtcp_session = &mut self.rtcp_session;
+                s.on_timeout_raw(now, |wire| {
+                    rtcp_session.send_raw_congestion_feedback(now, wire);
+                });
+            } else {
+                s.handle_timeout(now)?;
+                while let Some(pkt) = s.poll_write() {
+                    self.rtcp_session.handle_write(pkt)?;
+                }
+            }
         }
         if let Some(s) = &mut self.rfc8888
             && s.poll_timeout().is_some_and(|t| t <= now)
@@ -494,6 +507,9 @@ impl MediaSession {
                 });
             } else {
                 s.handle_timeout(now)?;
+                while let Some(pkt) = s.poll_write() {
+                    self.rtcp_session.handle_write(pkt)?;
+                }
             }
         }
         Ok(())
@@ -1357,6 +1373,21 @@ impl DefaultMediaChain {
         if self.all_stages_write_quiescent() {
             return;
         }
+        // Fast path: when only session 0's `RtcpSession` has pending writes (e.g. pre-serialized
+        // `RawRtcp` congestion feedback), leave them in `rtcp_session.write_queue` so
+        // `poll_write_raw` can pop them zero-copy without walking 18 stages or unmarshaling.
+        if self.extra_sessions.is_empty()
+            && self.belt.is_empty()
+            && self.stages_above_rtcp_write_quiescent()
+        {
+            if let Some(s0) = self.session0.as_deref()
+                && let Some(made) = s0.rtcp_session.earliest_write_time()
+            {
+                self.read_made_due = Some(self.read_made_due.map_or(made, |due| due.min(made)));
+                self.write_dirty = true;
+            }
+            return;
+        }
         let mut moved = false;
         for idx in (0..18).rev() {
             moved |= self.run_stage(idx, true);
@@ -1517,12 +1548,17 @@ impl DefaultMediaChain {
         // Stage 5 (2_250): RemoteBitrateLimit — no-op on plain RTP write.
 
         // Stage 4 (2_000): TwccSender
-        if let Some(twcc) = &mut s0.twcc_sender
-            && !twcc.streams_is_empty()
-            && let Packet::Rtp(rtp) = &mut msg.message.packet
-        {
-            twcc.on_write_rtp_direct(now, rtp, &mut wire_len);
-        }
+        let twcc_seq = if let Some(twcc) = &mut s0.twcc_sender {
+            if !twcc.streams_is_empty()
+                && let Packet::Rtp(rtp) = &mut msg.message.packet
+            {
+                Some(twcc.on_write_rtp_direct(now, rtp, &mut wire_len))
+            } else {
+                Some(None)
+            }
+        } else {
+            None
+        };
 
         // Stage 3 (1_900): AbsSendTime
         if let Packet::Rtp(rtp) = &mut msg.message.packet {
@@ -1540,7 +1576,7 @@ impl DefaultMediaChain {
         // Stage 1 (1_000): CongestionControl
         let s0 = self.session0.as_deref_mut().expect("session0 exists");
         if let Packet::Rtp(rtp) = &msg.message.packet {
-            if s0.cc.on_write_rtp_direct(now, rtp, wire_len) {
+            if s0.cc.on_write_rtp_direct(now, rtp, wire_len, twcc_seq) {
                 self.read_dirty = true;
             }
             // Stage 0 (500): RtcpSession
@@ -1598,7 +1634,12 @@ impl DefaultMediaChain {
             _ => unreachable!(),
         };
         if s0.cc.has_pending_write() {
-            need_collect_writes = true;
+            while let Some(pkt) = s0.cc.poll_write() {
+                s0.rtcp_session.handle_write(pkt)?;
+            }
+            if s0.rtcp_session.has_pending_write() {
+                need_collect_writes = true;
+            }
         }
         if cc_added_attrs {
             self.read_dirty = true;
@@ -1614,9 +1655,22 @@ impl DefaultMediaChain {
         // Stage 9 (8_000): TwccReceiver
         if let Some(twcc_rx) = &mut s0.twcc_receiver
             && let Packet::Rtp(rtp) = &msg.message.packet
-            && twcc_rx.on_read_rtp_direct(now, rtp, wire_len)
         {
-            need_collect_writes = true;
+            if s0.rtcp_session.can_send_raw_congestion_feedback() {
+                let rtcp_session = &mut s0.rtcp_session;
+                if twcc_rx.on_read_rtp_direct_raw(now, rtp, wire_len, |wire| {
+                    rtcp_session.send_raw_congestion_feedback(now, wire);
+                }) {
+                    need_collect_writes = true;
+                }
+            } else if twcc_rx.on_read_rtp_direct(now, rtp, wire_len) {
+                while let Some(pkt) = twcc_rx.poll_write() {
+                    s0.rtcp_session.handle_write(pkt)?;
+                }
+                if s0.rtcp_session.has_pending_write() {
+                    need_collect_writes = true;
+                }
+            }
         }
 
         // Stage 10 (9_000): Rfc8888
@@ -1631,7 +1685,12 @@ impl DefaultMediaChain {
                     need_collect_writes = true;
                 }
             } else if rfc8888.on_read_rtp_direct(now, rtp, wire_len, ecn) {
-                need_collect_writes = true;
+                while let Some(pkt) = rfc8888.poll_write() {
+                    s0.rtcp_session.handle_write(pkt)?;
+                }
+                if s0.rtcp_session.has_pending_write() {
+                    need_collect_writes = true;
+                }
             }
         }
 
@@ -2053,9 +2112,14 @@ impl Interceptor for DefaultMediaChain {
         }
 
         // Stage 1 (1_000): CongestionControl
-        let cc_carrier = s0.cc.on_read_raw_rtcp_direct(now, &transport, raw);
+        let cc_update = s0.cc.on_read_raw_rtcp_direct(now, &transport, raw);
         if s0.cc.has_pending_write() {
-            need_collect_writes = true;
+            while let Some(pkt) = s0.cc.poll_write() {
+                s0.rtcp_session.handle_write(pkt)?;
+            }
+            if s0.rtcp_session.has_pending_write() {
+                need_collect_writes = true;
+            }
         }
 
         // Stage 6 (2_500): CircuitBreaker
@@ -2090,21 +2154,68 @@ impl Interceptor for DefaultMediaChain {
             red.on_read_raw_rtcp_direct(raw);
         }
 
-        // If CongestionControl published a bitrate change, tag it with session 0 (just as
-        // `step_per_session` at stage 1 would) and walk that carrier through stages 2..17.
-        if let Some(mut carrier) = cc_carrier {
-            carrier.message.attributes.push(
+        // If CongestionControl published a target bitrate change, deliver it directly across the
+        // stages that inspect `TargetBitrateChanged` / `SendEstimate` / `MinimumTarget` (5, 7, 8,
+        // 9, 10, 13) and push one carrier to `read_out` without walking all 16 stages.
+        if let Some(update) = cc_update {
+            // Stage 5 (2_250): RemoteBitrateLimit
+            let target = s0
+                .remote_bitrate_limit
+                .on_target_bitrate_direct(update.target_bps);
+            // Stage 7 (3_000): Pacer
+            let (target, pause) =
+                s0.pacer
+                    .on_target_bitrate_direct(now, target, update.minimum_bps);
+            // Stage 8 (4_000): NackResponder
+            let (target, nack_wrote) = self.nack_responder.on_target_bitrate_direct(
+                now,
+                target,
+                update.minimum_bps,
+                pause,
+            );
+            if nack_wrote {
+                need_collect_writes = true;
+            }
+            // Stage 9 (8_000): TwccReceiver
+            if let Some(twcc_rx) = &mut s0.twcc_receiver {
+                twcc_rx.on_send_estimate_direct(now, update.send_estimate_bps);
+            }
+            // Stage 10 (9_000): Rfc8888
+            if let Some(rfc8888) = &mut s0.rfc8888 {
+                rfc8888.on_send_estimate_direct(now, update.send_estimate_bps);
+            }
+            // Stage 13 (10_450): RedAudio
+            let target = if let Some(red) = &mut self.red_audio {
+                red.on_target_bitrate_direct(
+                    now,
+                    target,
+                    update.send_estimate_bps,
+                    update.minimum_bps,
+                )
+            } else {
+                target
+            };
+
+            let mut attrs = Vec::with_capacity(if pause.is_some() { 3 } else { 2 });
+            attrs.push(Attribute::TargetBitrateChanged {
+                bits_per_second: target,
+            });
+            if let Some(p) = pause {
+                attrs.push(Attribute::Custom(Arc::new(p)));
+            }
+            attrs.push(
                 self.tags
                     .entry(0)
                     .or_insert_with(|| RtpSession(0).attribute())
                     .clone(),
             );
-            self.belt.push_back(carrier);
-            self.walk_read_from(2);
-            if !self.all_stages_read_quiescent() {
-                self.read_dirty = true;
-            }
-            need_collect_writes = true;
+            let mut message = AttributedPacket::new(Packet::Rtcp(Vec::new()));
+            message.attributes = attrs;
+            self.push_read_out(TaggedPacket {
+                now,
+                transport,
+                message,
+            });
         }
 
         if need_collect_writes {

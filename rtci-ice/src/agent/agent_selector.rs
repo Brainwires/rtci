@@ -28,7 +28,6 @@ use stun::attributes::*;
 use stun::fingerprint::*;
 use stun::integrity::*;
 use stun::message::*;
-use stun::textattrs::*;
 use stun::xoraddr::XorMappedAddress;
 
 use crate::attributes::{control::*, nomination::nomination_of, priority::*, use_candidate::*};
@@ -706,41 +705,41 @@ impl Agent {
         let is_tcp = local.network_type().is_tcp();
 
         // Section 7.2.2: USERNAME is the peer's fragment, a colon, ours; the key is the peer's
-        // password.
-        let username = remote_credentials.ufrag.clone()
-            + ":"
-            + self.ufrag_pwd.local_credentials.ufrag.as_str();
+        // password. Build directly onto `msg` without allocating `Vec<Box<dyn Setter>>`.
         let mut msg = Message::new();
-        let built = {
-            let mut setters: Vec<Box<dyn Setter + '_>> = vec![
-                Box::new(BINDING_REQUEST),
-                Box::new(TransactionId::new()),
-                Box::new(Username::new(ATTR_USERNAME, username)),
-            ];
+        let built = (|| -> shared::error::Result<()> {
+            msg.reset();
+            msg.write_header();
+            super::apply_setter(&mut msg, &BINDING_REQUEST)?;
+            super::apply_setter(&mut msg, &TransactionId::new())?;
+            super::add_username_parts(
+                &mut msg,
+                &remote_credentials.ufrag,
+                &self.ufrag_pwd.local_credentials.ufrag,
+            )?;
             if use_candidate {
-                setters.push(Box::<UseCandidateAttr>::default());
+                super::apply_setter(&mut msg, &UseCandidateAttr)?;
             }
             // Section 7.1.3.
             if self.is_controlling {
-                setters.push(Box::new(AttrControlling(self.tie_breaker)));
+                super::apply_setter(&mut msg, &AttrControlling(self.tie_breaker))?;
             } else {
-                setters.push(Box::new(AttrControlled(self.tie_breaker)));
+                super::apply_setter(&mut msg, &AttrControlled(self.tie_breaker))?;
             }
-            setters.push(Box::new(PriorityAttr(priority)));
+            super::apply_setter(&mut msg, &PriorityAttr(priority))?;
             // RFC 8489 Section 6.1: a request SHOULD carry SOFTWARE.
             if let Some(software) = self.software() {
-                setters.push(Box::new(Software::new(ATTR_SOFTWARE, software.to_owned())));
+                super::add_software(&mut msg, software)?;
             }
-            setters.push(Box::new(
-                MessageIntegrity::new_short_term_integrity_with_provider(
-                    remote_credentials.pwd.clone(),
-                    self.crypto_provider.crypto(),
-                ),
-            ));
+            let integrity = MessageIntegrity::new_short_term_integrity_with_provider(
+                remote_credentials.pwd.clone(),
+                self.crypto_provider.crypto(),
+            );
+            super::apply_setter(&mut msg, &integrity)?;
             // Section 7.2.4.
-            setters.push(Box::new(FINGERPRINT));
-            msg.build(&setters)
-        };
+            super::apply_setter(&mut msg, &FINGERPRINT)?;
+            Ok(())
+        })();
         if let Err(err) = built {
             // (A USERNAME of 509 bytes or more, say: the check can never be sent.)
             error!("{}", err);
@@ -791,7 +790,11 @@ impl Agent {
             local_index: pair.local_index,
             remote_index: pair.remote_index,
             sent_as_controlling: self.is_controlling,
-            raw: BytesMut::from(&msg.raw[..]),
+            raw: if retransmit {
+                BytesMut::from(&msg.raw[..])
+            } else {
+                BytesMut::new()
+            },
             rto,
             interval: rto,
             transmissions: 1,
@@ -2287,11 +2290,18 @@ impl Agent {
             return;
         }
         let mut msg = Message::new();
-        if let Err(err) = msg.build(&[
-            Box::new(MessageType::new(METHOD_BINDING, CLASS_INDICATION)),
-            Box::new(TransactionId::new()),
-            Box::new(FINGERPRINT),
-        ]) {
+        let built = (|| -> shared::error::Result<()> {
+            msg.reset();
+            msg.write_header();
+            super::apply_setter(
+                &mut msg,
+                &MessageType::new(METHOD_BINDING, CLASS_INDICATION),
+            )?;
+            super::apply_setter(&mut msg, &TransactionId::new())?;
+            super::apply_setter(&mut msg, &FINGERPRINT)?;
+            Ok(())
+        })();
+        if let Err(err) = built {
             error!("{}", err);
             return;
         }

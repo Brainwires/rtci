@@ -375,12 +375,12 @@ fn process_server_hello(
     state.remote_connection_id = None;
     // RFC 7301 section 3.1: the ServerHello names exactly one protocol, one this client
     // offered (an ALPN extension the ClientHello did not carry was refused above).
-    state.application_protocol = None;
+    state.application_protocol = crate::state::Alpn::None;
     for extension in &h.extensions {
         match extension.as_alpn() {
             Some(Ok(protocols)) => match protocols.as_slice() {
                 [protocol] if cfg.alpn_protocols.contains(protocol) => {
-                    state.application_protocol = Some(protocol.clone());
+                    state.application_protocol = crate::state::Alpn::from_str(protocol);
                 }
                 _ => {
                     return Err((

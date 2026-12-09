@@ -5,6 +5,7 @@ use rtcp::transport_feedbacks::transport_layer_cc::{
     PacketStatusChunk, RecvDelta, RunLengthChunk, StatusChunkTypeTcc, StatusVectorChunk,
     SymbolSizeTypeTcc, SymbolTypeTcc, TransportLayerCc,
 };
+use shared::marshal::{Marshal, MarshalSize};
 
 /// Window for packet timestamps in microseconds (500ms).
 const PACKET_WINDOW_MICROSECONDS: i64 = 500_000;
@@ -173,6 +174,32 @@ impl Recorder {
         self.packets_held = 0;
 
         feedbacks
+    }
+
+    /// Build and serialize TWCC feedback packets directly into `scratch` without boxing.
+    pub(crate) fn for_each_feedback_wire(
+        &mut self,
+        scratch: &mut Vec<u8>,
+        mut on_wire: impl FnMut(&[u8]),
+    ) {
+        let Some(mut start_sn) = self.start_sequence_number else {
+            return;
+        };
+
+        let end_sn = self.arrival_time_map.end_sequence_number();
+        while start_sn < end_sn {
+            let Some(feedback) = self.maybe_build_feedback_packet(start_sn, end_sn) else {
+                break;
+            };
+            start_sn = self.start_sequence_number.unwrap_or(end_sn);
+            let rtcp_pkt = feedback.get_rtcp();
+            let size = rtcp_pkt.marshal_size();
+            scratch.resize(size, 0);
+            if let Ok(written) = rtcp_pkt.marshal_to(&mut scratch[..size]) {
+                on_wire(&scratch[..written]);
+            }
+        }
+        self.packets_held = 0;
     }
 
     fn maybe_build_feedback_packet(

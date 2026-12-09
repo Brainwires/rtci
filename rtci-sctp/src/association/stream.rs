@@ -1,5 +1,5 @@
-use crate::association::Association;
 use crate::association::state::AssociationState;
+use crate::association::{Association, StreamReindexSnapshot};
 use crate::chunk::chunk_payload_data::{
     ChunkPayloadData, MessageReliability, PayloadProtocolIdentifier,
 };
@@ -165,8 +165,12 @@ impl Stream<'_> {
             let bytes_before = s.get_num_bytes_in_reassembly_queue();
             let chunks = s.reassembly_queue.read();
             let drained = !s.reassembly_queue.is_readable();
-            self.association
-                .reindex_stream(self.stream_identifier, bytes_before);
+            let snapshot = StreamReindexSnapshot::from_stream(s);
+            self.association.reindex_stream_with(
+                self.stream_identifier,
+                bytes_before,
+                Some(snapshot),
+            );
             if chunks.is_some() {
                 self.association.on_receive_buffer_drained();
                 // What is left may be all incomplete, with the window still closed.
@@ -211,8 +215,12 @@ impl Stream<'_> {
             let bytes_before = s.get_num_bytes_in_reassembly_queue();
             let part = s.reassembly_queue.read_part(threshold);
             let drained = !s.reassembly_queue.holds_whole_message();
-            self.association
-                .reindex_stream(self.stream_identifier, bytes_before);
+            let snapshot = StreamReindexSnapshot::from_stream(s);
+            self.association.reindex_stream_with(
+                self.stream_identifier,
+                bytes_before,
+                Some(snapshot),
+            );
             if part.is_some() {
                 self.association.on_receive_buffer_drained();
                 self.association.offer_partial_delivery();
@@ -237,8 +245,12 @@ impl Stream<'_> {
             let bytes_before = s.get_num_bytes_in_reassembly_queue();
             let part = s.reassembly_queue.read_part_payload(threshold);
             let drained = !s.reassembly_queue.holds_whole_message();
-            self.association
-                .reindex_stream(self.stream_identifier, bytes_before);
+            let snapshot = StreamReindexSnapshot::from_stream(s);
+            self.association.reindex_stream_with(
+                self.stream_identifier,
+                bytes_before,
+                Some(snapshot),
+            );
             if part.is_some() {
                 self.association.on_receive_buffer_drained();
                 self.association.offer_partial_delivery();

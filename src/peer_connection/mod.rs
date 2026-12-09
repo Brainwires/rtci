@@ -984,9 +984,9 @@ pub struct RTCPeerConnection {
     pub(crate) interceptor: Box<dyn Interceptor>,
 
     current_local_description: Option<RTCSessionDescription>,
-    pending_local_description: Option<RTCSessionDescription>,
+    pending_local_description: Option<Box<RTCSessionDescription>>,
     current_remote_description: Option<RTCSessionDescription>,
-    pending_remote_description: Option<RTCSessionDescription>,
+    pending_remote_description: Option<Box<RTCSessionDescription>>,
 
     pub(crate) signaling_state: RTCSignalingState,
     pub(crate) peer_connection_state: RTCPeerConnectionState,
@@ -2044,7 +2044,7 @@ impl RTCPeerConnection {
     ///
     /// See [pendingLocalDescription](https://www.w3.org/TR/webrtc/#dom-peerconnection-pendinglocaldesc)
     pub fn pending_local_description(&self) -> Option<RTCSessionDescription> {
-        self.populate_local_candidates(self.pending_local_description.as_ref())
+        self.populate_local_candidates(self.pending_local_description.as_deref())
     }
 
     /// Returns whether the remote peer supports trickle ICE.
@@ -2547,7 +2547,7 @@ impl RTCPeerConnection {
                     // The path of the association just kept; none when nothing is kept. A
                     // replaced association that was not established leaves the kept one, and
                     // its path, as they were.
-                    let kept = self.dtls_transport().previous_association.is_open();
+                    let kept = self.dtls_transport().previous_association().is_open();
                     let ice = &mut self
                         .pipeline_context
                         .transports
@@ -2582,7 +2582,7 @@ impl RTCPeerConnection {
                             .connect_requested = Some(now);
                     }
                     self.update_connection_state(false);
-                } else if ice_restart && !self.dtls_transport().previous_association.is_open() {
+                } else if ice_restart && !self.dtls_transport().previous_association().is_open() {
                     // An ICE restart that keeps the association: the path of an association
                     // replaced before, closed by now, says nothing about the paths to come.
                     self.pipeline_context
@@ -3647,7 +3647,7 @@ impl RTCPeerConnection {
     /// See [remoteDescription](https://www.w3.org/TR/webrtc/#dom-peerconnection-remotedescription)
     pub fn remote_description(&self) -> Option<&RTCSessionDescription> {
         if self.pending_remote_description.is_some() {
-            self.pending_remote_description.as_ref()
+            self.pending_remote_description.as_deref()
         } else {
             self.current_remote_description.as_ref()
         }
@@ -3680,7 +3680,7 @@ impl RTCPeerConnection {
     ///
     /// See [pendingRemoteDescription](https://www.w3.org/TR/webrtc/#dom-peerconnection-pendingremotedesc)
     pub fn pending_remote_description(&self) -> Option<&RTCSessionDescription> {
-        self.pending_remote_description.as_ref()
+        self.pending_remote_description.as_deref()
     }
 
     /// Adds a remote ICE candidate to the peer connection.
@@ -3985,7 +3985,7 @@ impl RTCPeerConnection {
     ) -> Vec<transport::RTCIceCandidate> {
         let Some(parsed) = self
             .pending_remote_description
-            .as_ref()
+            .as_deref()
             .or(self.current_remote_description.as_ref())
             .and_then(|d| d.parsed_cow())
         else {
@@ -4033,7 +4033,7 @@ impl RTCPeerConnection {
     ) -> Option<transport::RTCIceParameters> {
         let parsed = self
             .pending_local_description
-            .as_ref()
+            .as_deref()
             .or(self.current_local_description.as_ref())?
             .parsed_cow()?;
         let transports = &self.pipeline_context.transports;
@@ -4064,7 +4064,7 @@ impl RTCPeerConnection {
         value: Option<&str>,
     ) {
         for description in [
-            self.pending_remote_description.as_mut(),
+            self.pending_remote_description.as_deref_mut(),
             self.current_remote_description.as_mut(),
         ]
         .into_iter()

@@ -483,6 +483,34 @@ impl RedAudioInterceptor {
         }
     }
 
+    /// Direct fast path for a `TargetBitrateChanged` update in `DefaultMediaChain`.
+    pub(crate) fn on_target_bitrate_direct(
+        &mut self,
+        now: Instant,
+        mut bits_per_second: f64,
+        send_estimate_bps: f64,
+        minimum_bps: Option<f64>,
+    ) -> f64 {
+        if self
+            .estimate
+            .is_some_and(|previous| send_estimate_bps < previous * (1.0 - ESTIMATE_DECREASE))
+        {
+            self.estimate_fell = Some(now);
+        }
+        self.estimate = Some(send_estimate_bps);
+        if let Some(minimum) = minimum_bps {
+            self.minimum = minimum;
+        }
+        self.target = Some(bits_per_second);
+        if !self.redundancy_sent.is_empty() {
+            let redundancy = self.redundancy_bits_per_second(now);
+            if redundancy > 0.0 {
+                bits_per_second = (bits_per_second - redundancy).max(bits_per_second / 2.0);
+            }
+        }
+        bits_per_second
+    }
+
     /// The RED payload type a local stream may be sent with, and whether only while the loss
     /// asks for it ([`RedAudioBuilder::with_redundancy_on_loss`]); `None` to send it as it is.
     fn red_mode(&self, info: &StreamInfo) -> Option<(u8, bool)> {

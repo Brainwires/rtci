@@ -101,6 +101,9 @@ pub(crate) struct TimerTable {
     /// RTO.Max in milliseconds when non-zero, bounding the backoff of the timers
     /// that double their own interval.
     rto_max: u32,
+    /// Bitmask of currently armed timers (`bit i` set iff `data[i].is_some()`), letting
+    /// `next_timeout` inspect only active slots instead of scanning all 9 timers.
+    active_mask: u16,
     /// T1-init and T1-cookie run on the path's RTO, which their expiries back off (RFC 9260
     /// 5.1 and 6.3.3 E2), instead of doubling an interval of their own.
     t1_follows_rto: bool,
@@ -154,16 +157,41 @@ impl TimerTable {
         calculate_next_timeout(interval, n_rtos, self.effective_rto_max())
     }
 
+    #[inline]
     pub fn set(&mut self, timer: Timer, time: Option<Instant>) {
-        self.data[timer as usize] = time;
+        let idx = timer as usize;
+        self.data[idx] = time;
+        if time.is_some() {
+            self.active_mask |= 1u16 << idx;
+        } else {
+            self.active_mask &= !(1u16 << idx);
+        }
     }
 
+    #[inline]
     pub fn get(&self, timer: Timer) -> Option<Instant> {
         self.data[timer as usize]
     }
 
+    #[inline]
     pub fn next_timeout(&self) -> Option<Instant> {
-        self.data.iter().filter_map(|&x| x).min()
+        let mut mask = self.active_mask;
+        if mask == 0 {
+            return None;
+        }
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let mut min = self.data[idx]?;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(t) = self.data[idx]
+                && t < min
+            {
+                min = t;
+            }
+        }
+        Some(min)
     }
 
     fn control_interval(&mut self, timer: Timer) -> Option<&mut u32> {
@@ -193,7 +221,7 @@ impl TimerTable {
         };
 
         let time = now + Duration::from_millis(interval);
-        self.data[timer as usize] = Some(time);
+        self.set(timer, Some(time));
     }
 
     /// Start an idle timer without hiding an unhandled expiration. A due
@@ -207,7 +235,7 @@ impl TimerTable {
     }
 
     pub fn stop(&mut self, timer: Timer) {
-        self.data[timer as usize] = None;
+        self.set(timer, None);
         self.reset_retrans(timer);
         if let Some(interval) = self.control_interval(timer) {
             *interval = 0;

@@ -60,23 +60,31 @@ impl Context {
         let index = self.keys[key].cipher.get_rtcp_index(buf, mki_len);
         let ssrc = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
 
-        if let Some(state) = self.srtcp_ssrc_states.get_mut(&ssrc)
-            && let Some(replay_detector) = &mut state.replay_detector
-            && !replay_detector.check(index as u64)
-        {
-            return Err(Error::SrtcpSsrcDuplicated(ssrc, index));
-        }
-        self.check_srtcp_ssrc_capacity(ssrc)?;
-
-        self.keys[key]
-            .cipher
-            .decrypt_rtcp_in_place(buf, index, ssrc, mki_len)?;
-
-        let is_new = !self.srtcp_ssrc_states.contains_key(&ssrc);
-        if let Some(replay_detector) = &mut self.get_srtcp_ssrc_state(ssrc)?.replay_detector
-            && (!is_new || replay_detector.check(index as u64))
-        {
-            replay_detector.accept();
+        if let Some(state) = self.srtcp_ssrc_states.get_mut(&ssrc) {
+            if let Some(replay_detector) = &mut state.replay_detector
+                && !replay_detector.check(index as u64)
+            {
+                return Err(Error::SrtcpSsrcDuplicated(ssrc, index));
+            }
+            self.keys[key]
+                .cipher
+                .decrypt_rtcp_in_place(buf, index, ssrc, mki_len)?;
+            if let Some(replay_detector) = &mut state.replay_detector {
+                replay_detector.accept();
+            }
+        } else {
+            if self.srtcp_ssrc_states.len() >= MAX_SSRC_STATES {
+                return Err(Error::SrtpTooManySsrcs(ssrc, MAX_SSRC_STATES));
+            }
+            self.keys[key]
+                .cipher
+                .decrypt_rtcp_in_place(buf, index, ssrc, mki_len)?;
+            let state = self.get_srtcp_ssrc_state(ssrc)?;
+            if let Some(replay_detector) = &mut state.replay_detector
+                && replay_detector.check(index as u64)
+            {
+                replay_detector.accept();
+            }
         }
         self.count_packet(key, PacketKind::Rtcp);
         Ok(())
@@ -103,14 +111,29 @@ impl Context {
         let key = self.sending_key;
         self.check_key_lifetime(key, PacketKind::Rtcp)?;
 
-        let index = self.get_srtcp_ssrc_state(ssrc)?.srtcp_index;
+        let ssrc_count = self.srtcp_ssrc_states.len();
+        let new_srtcp_replay_detector = &self.new_srtcp_replay_detector;
+        let state = match self.srtcp_ssrc_states.entry(ssrc) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                if ssrc_count >= MAX_SSRC_STATES {
+                    return Err(Error::SrtpTooManySsrcs(ssrc, MAX_SSRC_STATES));
+                }
+                e.insert(SrtcpSsrcState {
+                    ssrc,
+                    replay_detector: Some(new_srtcp_replay_detector()),
+                    ..Default::default()
+                })
+            }
+        };
+        let index = state.srtcp_index;
         let encrypt = self.srtcp_encryption;
         let master_key = &mut self.keys[key];
         master_key
             .cipher
             .encrypt_rtcp_in_place(buf, index, ssrc, encrypt, &master_key.mki)?;
 
-        self.get_srtcp_ssrc_state(ssrc)?.srtcp_index = (index + 1) & MAX_SRTCP_INDEX;
+        state.srtcp_index = (index + 1) & MAX_SRTCP_INDEX;
         self.count_packet(key, PacketKind::Rtcp);
         Ok(())
     }
@@ -175,26 +198,36 @@ impl Context {
 
         // Per-SSRC state is created only once a packet for that SSRC authenticates, so packets
         // under made-up SSRCs cannot grow the state map.
-        if let Some(state) = self.srtcp_ssrc_states.get_mut(&ssrc)
-            && let Some(replay_detector) = &mut state.replay_detector
-            && !replay_detector.check(index as u64)
-        {
-            return Err(Error::SrtcpSsrcDuplicated(ssrc, index));
-        }
-        // Refuse a further SSRC before spending a decryption on it.
-        self.check_srtcp_ssrc_capacity(ssrc)?;
-
-        let dst = self.keys[key]
-            .cipher
-            .decrypt_rtcp(encrypted, index, ssrc, mki_len)?;
-
-        let is_new = !self.srtcp_ssrc_states.contains_key(&ssrc);
-        if let Some(replay_detector) = &mut self.get_srtcp_ssrc_state(ssrc)?.replay_detector {
-            // A new SSRC's detector has not seen this index yet: check, then accept.
-            if !is_new || replay_detector.check(index as u64) {
+        let dst = if let Some(state) = self.srtcp_ssrc_states.get_mut(&ssrc) {
+            if let Some(replay_detector) = &mut state.replay_detector
+                && !replay_detector.check(index as u64)
+            {
+                return Err(Error::SrtcpSsrcDuplicated(ssrc, index));
+            }
+            let dst = self.keys[key]
+                .cipher
+                .decrypt_rtcp(encrypted, index, ssrc, mki_len)?;
+            if let Some(replay_detector) = &mut state.replay_detector {
                 replay_detector.accept();
             }
-        }
+            dst
+        } else {
+            // Refuse a further SSRC before spending a decryption on it.
+            if self.srtcp_ssrc_states.len() >= MAX_SSRC_STATES {
+                return Err(Error::SrtpTooManySsrcs(ssrc, MAX_SSRC_STATES));
+            }
+            let dst = self.keys[key]
+                .cipher
+                .decrypt_rtcp(encrypted, index, ssrc, mki_len)?;
+            let state = self.get_srtcp_ssrc_state(ssrc)?;
+            if let Some(replay_detector) = &mut state.replay_detector
+                && replay_detector.check(index as u64)
+            {
+                // A new SSRC's detector has not seen this index yet: check, then accept.
+                replay_detector.accept();
+            }
+            dst
+        };
         self.count_packet(key, PacketKind::Rtcp);
 
         Ok(dst)
@@ -229,7 +262,22 @@ impl Context {
         let key = self.sending_key;
         self.check_key_lifetime(key, PacketKind::Rtcp)?;
 
-        let index = self.get_srtcp_ssrc_state(ssrc)?.srtcp_index;
+        let ssrc_count = self.srtcp_ssrc_states.len();
+        let new_srtcp_replay_detector = &self.new_srtcp_replay_detector;
+        let state = match self.srtcp_ssrc_states.entry(ssrc) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                if ssrc_count >= MAX_SSRC_STATES {
+                    return Err(Error::SrtpTooManySsrcs(ssrc, MAX_SSRC_STATES));
+                }
+                e.insert(SrtcpSsrcState {
+                    ssrc,
+                    replay_detector: Some(new_srtcp_replay_detector()),
+                    ..Default::default()
+                })
+            }
+        };
+        let index = state.srtcp_index;
         let encrypt = self.srtcp_encryption;
         let master_key = &mut self.keys[key];
         let dst =
@@ -237,7 +285,7 @@ impl Context {
                 .cipher
                 .encrypt_rtcp(decrypted, index, ssrc, encrypt, &master_key.mki)?;
 
-        self.get_srtcp_ssrc_state(ssrc)?.srtcp_index = (index + 1) & MAX_SRTCP_INDEX;
+        state.srtcp_index = (index + 1) & MAX_SRTCP_INDEX;
         self.count_packet(key, PacketKind::Rtcp);
 
         Ok(dst)

@@ -1054,13 +1054,31 @@ impl Association {
     /// change of what makes a stream await draining: its reassembly queue (`reindex_stream`),
     /// its read direction, its existence.
     pub(crate) fn note_drain_state(&mut self, id: StreamId) {
-        let draining = self.awaits_drain(id);
+        let (stream_exists, draining) = match self.streams.get(&id) {
+            Some(s) => {
+                let still_read = matches!(
+                    s.state,
+                    RecvSendState::Readable | RecvSendState::ReadWritable
+                );
+                (true, still_read && s.reassembly_queue.is_readable())
+            }
+            None => (false, false),
+        };
+        self.note_drain_state_with(id, stream_exists, draining);
+    }
+
+    pub(crate) fn note_drain_state_with(
+        &mut self,
+        id: StreamId,
+        stream_exists: bool,
+        draining: bool,
+    ) {
         let changed = if draining {
             self.draining_streams.insert(id)
         } else {
             self.draining_streams.remove(&id)
         };
-        if !draining && self.streams.contains_key(&id) {
+        if !draining && stream_exists {
             self.undrained_streams.insert(id);
         } else {
             self.undrained_streams.remove(&id);
@@ -2173,7 +2191,7 @@ impl Association {
             r.skipped_on_absent_streams = FxHashMap::default();
         }
         let threshold_before = self.partial_delivery_threshold();
-        let ids: Vec<StreamId> = self.numbering_dirty.drain().collect();
+        let ids: Vec<StreamId> = self.numbering_dirty.take_all();
         for id in &ids {
             work(1);
             if let Some(s) = self.streams.get_mut(id) {

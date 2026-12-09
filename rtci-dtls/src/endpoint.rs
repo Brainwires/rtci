@@ -122,6 +122,15 @@ enum Admission {
 pub struct Endpoint {
     local_addr: SocketAddr,
     transport_protocol: TransportProtocol,
+    /// Whether `cached_next_timeout` reflects the current state of `connections` and `pending`.
+    timeout_cache_valid: bool,
+    /// Level of `shrink_idle*` already applied while quiescent:
+    /// 0 = dirty, 1 = `shrink_idle`, 2 = `shrink_idle_single_connection`,
+    /// 3 = `shrink_idle_peer_connection`.
+    idle_shrunk_level: u8,
+    /// Cached earliest timeout across `connections` and `pending` so `next_timeout()` avoids
+    /// walking `BTreeMap`s on steady-state media/forwarding hot paths.
+    cached_next_timeout: Option<Instant>,
     transmits: VecDeque<TransportMessage<BytesMut>>,
     connections: BTreeMap<SocketAddr, DTLSConn>,
     /// Server associations in the making for addresses that already have an established one:
@@ -151,6 +160,9 @@ impl Endpoint {
         Self {
             local_addr,
             transport_protocol: protocol,
+            timeout_cache_valid: true,
+            idle_shrunk_level: 0,
+            cached_next_timeout: None,
             transmits: VecDeque::new(),
             connections: BTreeMap::new(),
             pending: BTreeMap::new(),
@@ -196,6 +208,7 @@ impl Endpoint {
 
     /// Replace the server configuration, affecting new incoming associations only
     pub fn set_server_config(&mut self, server_config: Option<Arc<HandshakeConfig>>) {
+        self.idle_shrunk_level = 0;
         self.server_config = server_config;
     }
 
@@ -203,8 +216,11 @@ impl Endpoint {
     #[must_use]
     pub fn poll_transmit(&mut self) -> Option<TransportMessage<BytesMut>> {
         let out = self.transmits.pop_front();
-        if self.transmits.is_empty() && self.transmits.capacity() > 4 {
-            self.transmits = VecDeque::new();
+        if out.is_some() {
+            self.idle_shrunk_level = 0;
+            if self.transmits.is_empty() && self.transmits.capacity() > 4 {
+                self.transmits = VecDeque::new();
+            }
         }
         out
     }
@@ -259,6 +275,7 @@ impl Endpoint {
     pub fn forget_exporter_secret(&mut self, remote: SocketAddr) -> bool {
         match self.connections.get_mut(&remote) {
             Some(conn) => {
+                self.idle_shrunk_level = 0;
                 conn.forget_exporter_secret();
                 true
             }
@@ -275,6 +292,8 @@ impl Endpoint {
     /// The connection with `remote`, for the fuzz harness to reach its record state.
     #[cfg(any(fuzzing, test))]
     pub(crate) fn connection_mut(&mut self, remote: &SocketAddr) -> Option<&mut DTLSConn> {
+        self.timeout_cache_valid = false;
+        self.idle_shrunk_level = 0;
         self.connections.get_mut(remote)
     }
 
@@ -347,6 +366,8 @@ impl Endpoint {
                 self.transport_protocol,
             );
             e.insert(conn);
+            self.idle_shrunk_level = 0;
+            self.refresh_next_timeout();
         }
 
         Ok(())
@@ -358,6 +379,7 @@ impl Endpoint {
     /// parameter rather than something the endpoint samples: it owns no sockets and reads no
     /// clock.
     pub fn stop(&mut self, now: Instant, remote: SocketAddr) -> Option<DTLSConn> {
+        self.idle_shrunk_level = 0;
         self.pending.remove(&remote);
         if let Some(conn) = self.connections.get_mut(&remote) {
             conn.close();
@@ -371,7 +393,9 @@ impl Endpoint {
                 self.transport_protocol,
             );
         }
-        self.connections.remove(&remote)
+        let removed = self.connections.remove(&remote);
+        self.refresh_next_timeout();
+        removed
     }
 
     /// Process close
@@ -392,6 +416,9 @@ impl Endpoint {
         }
         self.connections.clear();
         self.pending.clear();
+        self.cached_next_timeout = None;
+        self.timeout_cache_valid = true;
+        self.idle_shrunk_level = 0;
 
         Ok(())
     }
@@ -937,13 +964,14 @@ impl Endpoint {
             None,
             self.transport_protocol,
         );
+        let max_datagram_out = conn.max_datagram();
+        let record_overhead = conn.record_overhead();
+        self.idle_shrunk_level = 0;
+        self.refresh_next_timeout();
         let lowered = result?;
-        let max_datagram = conn.max_datagram();
         Ok(Some(DatagramTooBig {
-            max_datagram,
-            max_write: conn
-                .record_overhead()
-                .map(|overhead| max_datagram.saturating_sub(overhead)),
+            max_datagram: max_datagram_out,
+            max_write: record_overhead.map(|overhead| max_datagram_out.saturating_sub(overhead)),
             validated,
             lowered,
         }))
@@ -957,21 +985,25 @@ impl Endpoint {
         remote: SocketAddr,
         action: impl FnOnce(&mut DTLSConn) -> Result<()>,
     ) -> Result<()> {
-        let Some(conn) = self.connections.get_mut(&remote) else {
-            return Err(Error::InvalidRemoteAddress(remote));
+        self.idle_shrunk_level = 0;
+        let result = {
+            let Some(conn) = self.connections.get_mut(&remote) else {
+                return Err(Error::InvalidRemoteAddress(remote));
+            };
+            let res = action(conn).and_then(|()| conn.handshake(now));
+            Self::queue_transmits(
+                &mut self.transmits,
+                conn,
+                now,
+                self.local_addr,
+                remote,
+                None,
+                self.transport_protocol,
+            );
+            res
         };
-        action(conn)?;
-        conn.handshake(now)?;
-        Self::queue_transmits(
-            &mut self.transmits,
-            conn,
-            now,
-            self.local_addr,
-            remote,
-            None,
-            self.transport_protocol,
-        );
-        Ok(())
+        self.refresh_next_timeout();
+        result
     }
 
     /// Asks the client at `remote` for its certificate after the handshake (RFC 8446 section
@@ -988,21 +1020,27 @@ impl Endpoint {
         remote: SocketAddr,
         request_peer: bool,
     ) -> Result<()> {
-        let Some(conn) = self.connections.get_mut(&remote) else {
-            return Err(Error::InvalidRemoteAddress(remote));
+        self.idle_shrunk_level = 0;
+        let result = {
+            let Some(conn) = self.connections.get_mut(&remote) else {
+                return Err(Error::InvalidRemoteAddress(remote));
+            };
+            let res = conn
+                .update_keys(request_peer)
+                .and_then(|()| conn.handshake(now));
+            Self::queue_transmits(
+                &mut self.transmits,
+                conn,
+                now,
+                self.local_addr,
+                remote,
+                None,
+                self.transport_protocol,
+            );
+            res
         };
-        conn.update_keys(request_peer)?;
-        conn.handshake(now)?;
-        Self::queue_transmits(
-            &mut self.transmits,
-            conn,
-            now,
-            self.local_addr,
-            remote,
-            None,
-            self.transport_protocol,
-        );
-        Ok(())
+        self.refresh_next_timeout();
+        result
     }
 
     /// Process an incoming UDP datagram
@@ -1028,8 +1066,10 @@ impl Endpoint {
         data: BytesMut,
         events: &mut Vec<EndpointEvent>,
     ) -> Result<()> {
+        self.idle_shrunk_level = 0;
         let result = self.read_datagram(now, remote, ecn, data, events);
         self.keep_reassembly_within_bound();
+        self.refresh_next_timeout();
         result
     }
 
@@ -1238,11 +1278,19 @@ impl Endpoint {
     /// `data` is longer than a record may carry
     /// ([`MAX_RECORD_PAYLOAD`](crate::conn::MAX_RECORD_PAYLOAD)).
     pub fn write(&mut self, now: Instant, remote: SocketAddr, data: &[u8]) -> Result<()> {
+        self.idle_shrunk_level = 0;
         if let Some(conn) = self.connections.get_mut(&remote) {
-            conn.write(data)?;
-            if conn.is_dtls13() && conn.needs_dtls13_handshake() {
-                conn.handshake(now)?;
+            if let Err(err) = conn.write(data) {
+                self.refresh_next_timeout();
+                return Err(err);
             }
+            let mut drove_handshake = false;
+            let handshake_res = if conn.is_dtls13() && conn.needs_dtls13_handshake() {
+                drove_handshake = true;
+                conn.handshake(now)
+            } else {
+                Ok(())
+            };
             Self::queue_transmits(
                 &mut self.transmits,
                 conn,
@@ -1252,7 +1300,10 @@ impl Endpoint {
                 None,
                 self.transport_protocol,
             );
-            Ok(())
+            if drove_handshake || handshake_res.is_err() {
+                self.refresh_next_timeout();
+            }
+            handshake_res
         } else {
             Err(Error::InvalidRemoteAddress(remote))
         }
@@ -1260,11 +1311,17 @@ impl Endpoint {
 
     /// Releases idle scratch capacity held by this endpoint and its associations.
     pub fn shrink_idle(&mut self) {
+        if self.idle_shrunk_level >= 1 {
+            return;
+        }
         if self.transmits.is_empty() && self.transmits.capacity() > 0 {
             self.transmits = VecDeque::new();
         }
         for conn in self.connections.values_mut() {
             conn.shrink_idle();
+        }
+        if self.transmits.is_empty() {
+            self.idle_shrunk_level = 1;
         }
     }
 
@@ -1284,6 +1341,10 @@ impl Endpoint {
     }
 
     fn shrink_idle_single_connection_inner(&mut self, clear_peer_certificates: bool) {
+        let target = if clear_peer_certificates { 3 } else { 2 };
+        if self.idle_shrunk_level >= target {
+            return;
+        }
         if self.transmits.is_empty() && self.transmits.capacity() > 0 {
             self.transmits = VecDeque::new();
         }
@@ -1304,6 +1365,11 @@ impl Endpoint {
             self.server_config = None;
             self.cookie_secrets = None;
         }
+        if self.transmits.is_empty()
+            && (drop_cfg || (self.connections.is_empty() && self.pending.is_empty()))
+        {
+            self.idle_shrunk_level = target;
+        }
     }
 
     /// Advances `remote`'s association to `now`: retransmits its handshake flight when the
@@ -1315,6 +1381,7 @@ impl Endpoint {
     /// `ErrHandshakeTimeout` when the handshake did not complete in time; the association has
     /// then failed.
     pub fn handle_timeout(&mut self, remote: SocketAddr, now: Instant) -> Result<()> {
+        self.idle_shrunk_level = 0;
         // An association for an address the client has not verified goes at the end of its
         // time, silently (`UNVERIFIED_ASSOCIATION_LIFETIME`).
         if self
@@ -1330,6 +1397,7 @@ impl Endpoint {
             .is_some_and(|conn| Self::unverified_expired(conn, now))
         {
             self.connections.remove(&remote);
+            self.refresh_next_timeout();
             return Ok(());
         }
         // An association in the making beside an established one has its own timers; when it
@@ -1353,7 +1421,7 @@ impl Endpoint {
                 self.pending.remove(&remote);
             }
         }
-        if let Some(conn) = self.connections.get_mut(&remote) {
+        let result = if let Some(conn) = self.connections.get_mut(&remote) {
             let result = if conn.next_timeout().is_some_and(|at| now >= at) {
                 conn.handle_timeout(now)
             } else {
@@ -1371,23 +1439,60 @@ impl Endpoint {
             result
         } else {
             Err(Error::InvalidRemoteAddress(remote))
+        };
+        self.refresh_next_timeout();
+        result
+    }
+
+    #[inline]
+    fn conn_timeout(conn: &DTLSConn) -> Option<Instant> {
+        let next = conn.next_timeout();
+        if conn.unverified_until.is_none() || conn.is_address_verified() {
+            return next;
         }
+        match (next, conn.unverified_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    #[inline]
+    fn refresh_next_timeout(&mut self) {
+        self.cached_next_timeout = self.compute_next_timeout();
+        self.timeout_cache_valid = true;
+    }
+
+    #[inline]
+    fn compute_next_timeout(&self) -> Option<Instant> {
+        if self.pending.is_empty() {
+            match self.connections.len() {
+                0 => return None,
+                1 => {
+                    let (_, conn) = self.connections.first_key_value()?;
+                    return Self::conn_timeout(conn);
+                }
+                _ => {}
+            }
+        }
+        self.compute_next_timeout_slow()
+    }
+
+    #[cold]
+    fn compute_next_timeout_slow(&self) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        for conn in self.connections.values().chain(self.pending.values()) {
+            if let Some(t) = Self::conn_timeout(conn) {
+                earliest = Some(earliest.map_or(t, |e| e.min(t)));
+            }
+        }
+        earliest
     }
 
     /// When `remote`'s association next needs [`Self::handle_timeout`]: the retransmission
     /// timer or the handshake deadline, whichever comes first.
     pub fn poll_timeout(&self, remote: &SocketAddr) -> Option<Instant> {
-        let next = |conn: &DTLSConn| {
-            let expiry = conn
-                .unverified_until
-                .filter(|_| !conn.is_address_verified());
-            match (conn.next_timeout(), expiry) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            }
-        };
-        let established = self.connections.get(remote).and_then(next);
-        let pending = self.pending.get(remote).and_then(next);
+        let established = self.connections.get(remote).and_then(Self::conn_timeout);
+        let pending = self.pending.get(remote).and_then(Self::conn_timeout);
         match (established, pending) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -1396,29 +1501,12 @@ impl Endpoint {
 
     /// Earliest timeout across every active or pending association on this endpoint without
     /// per-key `BTreeMap` lookups.
+    #[inline]
     pub fn next_timeout(&self) -> Option<Instant> {
-        let mut earliest: Option<Instant> = None;
-        let consider = |earliest: &mut Option<Instant>, conn: &DTLSConn| {
-            let expiry = conn
-                .unverified_until
-                .filter(|_| !conn.is_address_verified());
-            let next = match (conn.next_timeout(), expiry) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            if let Some(t) = next {
-                *earliest = Some(earliest.map_or(t, |e| e.min(t)));
-            }
-        };
-        for conn in self.connections.values() {
-            consider(&mut earliest, conn);
+        if self.timeout_cache_valid {
+            return self.cached_next_timeout;
         }
-        if !self.pending.is_empty() {
-            for conn in self.pending.values() {
-                consider(&mut earliest, conn);
-            }
-        }
-        earliest
+        self.compute_next_timeout()
     }
 }
 

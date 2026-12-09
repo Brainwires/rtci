@@ -574,6 +574,7 @@ impl DTLSConn {
         self.inner.handshake(now)
     }
 
+    #[inline]
     pub(crate) fn next_timeout(&self) -> Option<Instant> {
         self.inner.next_timeout()
     }
@@ -748,7 +749,7 @@ impl DTLSConnInner {
             self.state.peer_certificates = v13.peer_certificates().to_vec();
             self.state.srtp_protection_profile = v13.srtp_profile;
             self.state.key_exchange_group = v13.key_exchange_group;
-            self.state.application_protocol = v13.application_protocol().map(str::to_owned);
+            self.state.application_protocol = v13.application_protocol.clone();
             if !self.is_client && !v13.server_name().is_empty() {
                 self.state.v12_hs_mut().server_name = v13.server_name().to_owned();
             }
