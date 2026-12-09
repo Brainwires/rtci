@@ -170,6 +170,7 @@ enum ExtensionsInner {
     Heap(Box<Vec<Extension>>),
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Extensions>() == std::mem::size_of::<Vec<Extension>>());
 
 impl Default for Extensions {
