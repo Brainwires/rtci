@@ -23,9 +23,5 @@
 # AWS-LC provider had never been compared by the pull-request job before its aws-lc shard.)
 # fix/sack-instr removed the sctp-sack-layout-bench entry (`SCTP/sack-duplicate-tsns/*`): its base,
 # 0.6.1, has that change, and the rel/0.6.2 gate listed the entry as stale.
-
-[[accepted]]
-bench = "SCTP/part-candidate-messages/idata-*"
-max_ratio = 1.15
-ledger = "sctp-reassembly-constant"
-note = "fewer instructions (x0.89 at 4096 and 16384 against 0.6.1, callgrind run 47240621981) but about 8 % more simulated L1 data misses from the run index (reindex_set): wall time x1.07 on ubuntu-latest (rel/0.6.2 runs 47154260529, 47238718967); the other part-candidate benches are x0.11-0.59"
+# 0.7.0 (M5) removed the sctp-reassembly-constant entry (`SCTP/part-candidate-messages/idata-*`):
+# the 0.7 baseline moved past it and the bench gate listed it as stale. Zero entries remain.
