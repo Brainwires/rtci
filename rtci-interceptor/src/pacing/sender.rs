@@ -1847,6 +1847,61 @@ struct ActiveProbe {
 }
 
 impl PacerInterceptor {
+    /// Forgets the local stream `info` (its media and repair flows) in the pacer's sets.
+    fn forget_stream(&mut self, info: &StreamInfo) {
+        self.video.remove(&info.ssrc);
+        for ssrc in crate::twcc::flow_ssrcs(info) {
+            self.audio.remove(&ssrc);
+            self.discarded_frame.remove(&ssrc);
+            self.ceased.remove(&ssrc);
+        }
+        for ssrc in info.ssrc_rtx.into_iter().chain(info.ssrc_fec) {
+            self.repair_flows.remove(&ssrc);
+            self.flexfec_flows.remove(&ssrc);
+            self.repaired_by.retain(|(repair, _)| *repair != ssrc);
+        }
+    }
+
+    /// Drops everything held here of the flows `ssrcs` (a stream that ended): queued media and
+    /// retransmissions, held audio, padding, and what was released but not handed on.
+    fn drop_stream(&mut self, ssrcs: &[u32]) {
+        let ends = |packet: &Held| ssrcs.contains(&packet.rtp.header.ssrc);
+        let mut kept = VecDeque::with_capacity(self.queue.len());
+        for packet in std::mem::take(&mut self.queue) {
+            if ends(&packet) {
+                self.queued_bits = (self.queued_bits - Self::bits_of(&packet)).max(0.0);
+                self.uncount(&packet);
+                self.drop_not_sending(&packet);
+            } else {
+                kept.push_back(packet);
+            }
+        }
+        self.queue = kept;
+        if self.queue.is_empty() {
+            self.queued_bits = 0.0;
+        }
+        for packet in std::mem::take(&mut self.held_audio) {
+            if ends(&packet) {
+                self.unhold(&packet);
+                self.drop_not_sending(&packet);
+            } else {
+                self.held_audio.push_back(packet);
+            }
+        }
+        let padding = self.padding.len();
+        self.padding.retain(|(_, packet)| !ends(packet));
+        self.padding_discarded += (padding - self.padding.len()) as u64;
+        for packet in std::mem::take(&mut self.released) {
+            if ends(&packet) {
+                self.drop_not_sending(&packet);
+            } else {
+                self.released.push_back(packet);
+            }
+        }
+    }
+}
+
+impl PacerInterceptor {
     /// Hands on what the call made, in the order made: on the read leg the notices (targets,
     /// discards, flushes, retransmissions that left) and the key-frame requests for the
     /// application; on the write leg what was released, unpaced traffic first.
@@ -2223,18 +2278,22 @@ impl Interceptor for PacerInterceptor {
         }
     }
 
+    /// The stream ended: what it still has here (queued media, retransmissions and padding
+    /// on its repair flows, what was released and not handed on yet) is dropped. RFC 3550
+    /// section 6.6: its BYE is the last thing it sends, and the RTCP session sends that BYE
+    /// the next time it is called (a timeout, a packet passing it); a packet released from
+    /// here afterwards would follow the BYE, which way round depending only on when the
+    /// pacer's budget and the session's timers fell.
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
-        self.video.remove(&info.ssrc);
-        for ssrc in crate::twcc::flow_ssrcs(info) {
-            self.audio.remove(&ssrc);
-            self.discarded_frame.remove(&ssrc);
-            self.ceased.remove(&ssrc);
-        }
-        for ssrc in info.ssrc_rtx.into_iter().chain(info.ssrc_fec) {
-            self.repair_flows.remove(&ssrc);
-            self.flexfec_flows.remove(&ssrc);
-            self.repaired_by.retain(|(repair, _)| *repair != ssrc);
-        }
+        let flows: Vec<u32> = crate::twcc::flow_ssrcs(info).collect();
+        self.drop_stream(&flows);
+        self.forget_stream(info);
+    }
+
+    /// A stream moving to another RTP session leaves this pacer without ending: what it has
+    /// queued here still leaves, on this session's transport.
+    fn move_local_stream_out(&mut self, info: &StreamInfo) {
+        self.forget_stream(info);
     }
 
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}

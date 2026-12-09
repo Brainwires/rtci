@@ -93,6 +93,57 @@ fn left(interceptor: &mut impl Interceptor) -> Vec<(u32, u16)> {
 /// stream may not send: all of it is dropped at that instant, and so is what is written of
 /// the stream afterwards; another stream's queued media still leaves. Told the stream may
 /// send again, what is written of it leaves.
+/// A stream that ended (unbound: the RTCP session says BYE for it the next time it is
+/// called) has nothing of it leave the pacer afterwards: what it held of the stream (media, a
+/// retransmission and padding on its RTX stream) is dropped at the unbind, whatever the pacer's
+/// budget would have let go later. The other stream's packets still leave. A stream moving to
+/// another RTP session is not ending: what it has queued still leaves.
+#[test]
+fn nothing_of_an_ended_stream_leaves_the_pacer_after_it_is_unbound() {
+    for moved in [false, true] {
+        let start = Instant::now();
+        let mut pacer = rtci_interceptor::compat::Solo::new(
+            PacerBuilder::new().with_target_bitrate(RATE).build(),
+        );
+        pacer.bind_local_stream(&stream_info(VIDEO, Some(RTX)));
+        pacer.bind_local_stream(&stream_info(OTHER, None));
+        for seq in 0..10 {
+            pacer.handle_write(media(start, VIDEO, seq)).unwrap();
+        }
+        pacer.handle_write(retransmission(start, 500, 3)).unwrap();
+        pacer.handle_write(padding(start, 501)).unwrap();
+        pacer.handle_write(media(start, OTHER, 0)).unwrap();
+        let mut left_after = left(&mut pacer);
+        assert!(pacer.queued() >= 10, "queued: {}", pacer.queued());
+
+        if moved {
+            pacer.move_local_stream_out(&stream_info(VIDEO, Some(RTX)));
+        } else {
+            pacer.unbind_local_stream(&stream_info(VIDEO, Some(RTX)));
+        }
+        left_after.clear();
+        for ms in (0..3_000).step_by(10) {
+            pacer
+                .handle_timeout(start + Duration::from_millis(ms))
+                .unwrap();
+            left_after.extend(left(&mut pacer));
+        }
+        let of_the_stream = left_after
+            .iter()
+            .filter(|(ssrc, _)| *ssrc == VIDEO || *ssrc == RTX)
+            .count();
+        if moved {
+            assert!(of_the_stream > 0, "a moved stream's queue still leaves");
+        } else {
+            assert_eq!(
+                0, of_the_stream,
+                "nothing of it after the unbind: {left_after:?}"
+            );
+            assert_eq!(pacer.queued(), 0);
+        }
+    }
+}
+
 #[test]
 fn the_pacer_drops_what_it_holds_of_a_stream_that_may_not_send() {
     let start = Instant::now();
