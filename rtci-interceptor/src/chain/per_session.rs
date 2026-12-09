@@ -61,6 +61,9 @@ use shared::error::Error;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
+#[cfg(test)]
+mod equivalence_tests;
+
 /// Marks a copy of a control message for every session given to a session other than the
 /// first: whatever of it comes out again is dropped, so the message leaves the stage once.
 #[derive(Debug)]
