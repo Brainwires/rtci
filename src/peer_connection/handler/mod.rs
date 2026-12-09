@@ -1712,6 +1712,206 @@ impl RTCPeerConnection {
             return;
         }
 
+        // Fast-path straight through DTLS -> SCTP -> DataChannel for a steady-state single
+        // inbound DTLS/SCTP datagram when no other queues or capture hooks are active.
+        if !force
+            && carries_data
+            && intermediate_routs.is_empty()
+            && matches!(
+                direct_msg.as_ref().map(|m| &m.message),
+                Some(RTCMessageInternal::Dtls(_))
+            )
+            && self
+                .pipeline_context
+                .transports
+                .active()
+                .dtls_handler_context
+                .read_outs
+                .is_empty()
+            && self
+                .pipeline_context
+                .transports
+                .active()
+                .srtp_handler_context
+                .read_outs
+                .is_empty()
+            && self
+                .pipeline_context
+                .interceptor_handler_context
+                .read_outs
+                .is_empty()
+            && self
+                .pipeline_context
+                .endpoint_handler_context
+                .read_outs
+                .is_empty()
+            && (!self
+                .pipeline_context
+                .interceptor_handler_context
+                .is_dtls_handshake_complete
+                || self.interceptor.read_quiescent())
+            && self.pipeline_context.observability.capture.is_none()
+        {
+            let dtls_msg = direct_msg.unwrap();
+            {
+                let mut dtls = self.get_dtls_handler();
+                if let Err(err) = dtls.handle_read(dtls_msg) {
+                    warn!("{}.handle_read got error: {}", dtls.name(), err);
+                }
+            }
+            let dtls_has_out = !self
+                .pipeline_context
+                .transports
+                .active()
+                .dtls_handler_context
+                .read_outs
+                .is_empty();
+            let sctp_due = dtls_has_out
+                || self
+                    .pipeline_context
+                    .sctp_handler_context
+                    .read_due(self.data_selected_pair_changes());
+            if sctp_due {
+                while let Some(msg) = self.get_dtls_handler().poll_read() {
+                    let mut sctp = self.get_sctp_handler();
+                    if let Err(err) = sctp.handle_read(msg) {
+                        warn!("{}.handle_read got error: {}", sctp.name(), err);
+                    }
+                }
+                let mut sctp_emitted = false;
+                while let Some(msg) = self.get_sctp_handler().poll_read() {
+                    sctp_emitted = true;
+                    let mut dc = self.get_datachannel_handler();
+                    if let Err(err) = dc.handle_read(msg) {
+                        warn!("{}.handle_read got error: {}", dc.name(), err);
+                    }
+                }
+                self.apply_sctp_buffer_releases();
+                if sctp_emitted
+                    || !self
+                        .pipeline_context
+                        .datachannel_handler_context
+                        .read_outs
+                        .is_empty()
+                {
+                    let mut endpoint_emitted = false;
+                    while let Some(msg) = self.get_datachannel_handler().poll_read() {
+                        match msg.message {
+                            RTCMessageInternal::Dtls(DTLSMessage::DataChannel(
+                                ApplicationMessage {
+                                    data_channel_id,
+                                    data_channel_event: DataChannelEvent::Message(dc_msg),
+                                },
+                            )) => {
+                                self.pipeline_context
+                                    .data_read_outs
+                                    .push_back(TaggedRTCMessage {
+                                        now: msg.now,
+                                        message: RTCMessage::DataChannelMessage(
+                                            data_channel_id,
+                                            dc_msg,
+                                        ),
+                                    });
+                            }
+                            other => {
+                                endpoint_emitted = true;
+                                let mut endpoint = self.get_endpoint_handler();
+                                if let Err(err) = endpoint.handle_read(TaggedRTCMessageInternal {
+                                    now: msg.now,
+                                    transport: msg.transport,
+                                    message: other,
+                                }) {
+                                    warn!("{}.handle_read got error: {}", endpoint.name(), err);
+                                }
+                            }
+                        }
+                    }
+                    if endpoint_emitted {
+                        while let Some(msg) = self.get_endpoint_handler().poll_read() {
+                            if let RTCMessageInternal::Dtls(DTLSMessage::DataChannel(
+                                ApplicationMessage {
+                                    data_channel_id,
+                                    data_channel_event: DataChannelEvent::Message(dc_msg),
+                                },
+                            )) = msg.message
+                            {
+                                self.pipeline_context
+                                    .data_read_outs
+                                    .push_back(TaggedRTCMessage {
+                                        now: msg.now,
+                                        message: RTCMessage::DataChannelMessage(
+                                            data_channel_id,
+                                            dc_msg,
+                                        ),
+                                    });
+                            }
+                        }
+                    }
+                }
+            } else if !self
+                .pipeline_context
+                .datachannel_handler_context
+                .read_outs
+                .is_empty()
+            {
+                let mut endpoint_emitted = false;
+                while let Some(msg) = self.get_datachannel_handler().poll_read() {
+                    match msg.message {
+                        RTCMessageInternal::Dtls(DTLSMessage::DataChannel(
+                            ApplicationMessage {
+                                data_channel_id,
+                                data_channel_event: DataChannelEvent::Message(dc_msg),
+                            },
+                        )) => {
+                            self.pipeline_context
+                                .data_read_outs
+                                .push_back(TaggedRTCMessage {
+                                    now: msg.now,
+                                    message: RTCMessage::DataChannelMessage(
+                                        data_channel_id,
+                                        dc_msg,
+                                    ),
+                                });
+                        }
+                        other => {
+                            endpoint_emitted = true;
+                            let mut endpoint = self.get_endpoint_handler();
+                            if let Err(err) = endpoint.handle_read(TaggedRTCMessageInternal {
+                                now: msg.now,
+                                transport: msg.transport,
+                                message: other,
+                            }) {
+                                warn!("{}.handle_read got error: {}", endpoint.name(), err);
+                            }
+                        }
+                    }
+                }
+                if endpoint_emitted {
+                    while let Some(msg) = self.get_endpoint_handler().poll_read() {
+                        if let RTCMessageInternal::Dtls(DTLSMessage::DataChannel(
+                            ApplicationMessage {
+                                data_channel_id,
+                                data_channel_event: DataChannelEvent::Message(dc_msg),
+                            },
+                        )) = msg.message
+                        {
+                            self.pipeline_context
+                                .data_read_outs
+                                .push_back(TaggedRTCMessage {
+                                    now: msg.now,
+                                    message: RTCMessage::DataChannelMessage(
+                                        data_channel_id,
+                                        dc_msg,
+                                    ),
+                                });
+                        }
+                    }
+                }
+            }
+            self.pipeline_context.scratch.routs = intermediate_routs;
+            return;
+        }
+
         if let Some(m) = direct_msg {
             intermediate_routs.push_back(m);
         }
@@ -2366,7 +2566,11 @@ impl RTCPeerConnection {
             transport: msg.transport,
             message: RTCMessageInternal::Raw(msg.message),
         };
-        self.with_transport(id, |pc| pc.pump_reads(Some(msg)));
+        if self.pipeline_context.transports.len() == 1 {
+            self.pump_reads(Some(msg));
+        } else {
+            self.with_transport(id, |pc| pc.pump_reads(Some(msg)));
+        }
     }
 }
 
@@ -2574,20 +2778,31 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         // now that it has returned "connecting" (RFC 8832 section 6, W3C "announce the
         // RTCDataChannel as open"): its open goes up the pipeline as a read.
         let now = self.pipeline_context.now;
-        if self.setting_engine.data_channel_send_before_ack
-            && self.data_channels.values().any(|dc| {
-                dc.ready_state == crate::data_channel::state::RTCDataChannelState::Connecting
-                    && !dc.negotiated
-                    && dc.data_channel.is_some()
-            })
+        if self.data_channels.may_have_connecting
+            && self.setting_engine.data_channel_send_before_ack
         {
-            match self
-                .get_datachannel_handler()
-                .open_channels_whose_open_was_sent(now)
-            {
-                Ok(true) => self.pump_reads(None),
-                Ok(false) => {}
-                Err(err) => log::warn!("announcing data channels open: {err}"),
+            let mut any_connecting = false;
+            let mut open_sent = false;
+            for dc in self.data_channels.values() {
+                if dc.ready_state == crate::data_channel::state::RTCDataChannelState::Connecting {
+                    any_connecting = true;
+                    if !dc.negotiated && dc.data_channel.is_some() {
+                        open_sent = true;
+                        break;
+                    }
+                }
+            }
+            if !any_connecting {
+                self.data_channels.may_have_connecting = false;
+            } else if open_sent {
+                match self
+                    .get_datachannel_handler()
+                    .open_channels_whose_open_was_sent(now)
+                {
+                    Ok(true) => self.pump_reads(None),
+                    Ok(false) => {}
+                    Err(err) => log::warn!("announcing data channels open: {err}"),
+                }
             }
         }
         self.announce_lite_candidate_update();
@@ -2729,10 +2944,14 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         if self.is_closed() {
             return self.turn_releases_poll_timeout();
         }
-        let mut eto: Option<Instant> = None;
-        if let Some(next) = self.get_ice_handler().poll_timeout() {
-            eto = Some(next);
-        }
+        let mut eto: Option<Instant> = self
+            .pipeline_context
+            .transports
+            .active_mut()
+            .ice_handler_context
+            .ice_transport
+            .agent
+            .poll_timeout();
         if let Some(next) = self.get_dtls_handler().poll_timeout() {
             eto = Some(eto.map_or(next, |curr| curr.min(next)));
         }
@@ -2746,17 +2965,16 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         {
             eto = Some(eto.map_or(next, |curr| curr.min(next)));
         }
-        if !self.data_channels.is_empty()
+        if self.data_channels.may_have_connecting
             && let Some(next) = self.get_datachannel_handler().poll_timeout()
         {
             eto = Some(eto.map_or(next, |curr| curr.min(next)));
         }
-        if (self
+        if self
             .pipeline_context
             .interceptor_handler_context
             .is_dtls_handshake_complete
-            || !self.rtp_transceivers.is_empty())
-            && let Some(next) = self.get_interceptor_handler().poll_timeout()
+            && let Some(next) = self.interceptor.poll_timeout()
         {
             eto = Some(eto.map_or(next, |curr| curr.min(next)));
         }

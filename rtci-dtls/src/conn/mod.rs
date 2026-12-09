@@ -242,10 +242,10 @@ pub struct DTLSConnInner {
     pub(crate) v13: Option<Box<crate::dtls13::conn::Conn13>>,
     /// Server: the HelloRetryRequest cookie the endpoint verified for the ClientHello this
     /// association was made for (RFC 9147 5.1), with what it holds.
-    pub(crate) verified_retry: Option<(Vec<u8>, crate::dtls13::hello::RetryCookie)>,
+    pub(crate) verified_retry: Option<Box<(Vec<u8>, crate::dtls13::hello::RetryCookie)>>,
     /// Server: the endpoint's cookie secrets and the client's address, for an association
     /// the endpoint made to run the DTLS 1.3 cookie exchange of a fragmented ClientHello.
-    pub(crate) retry_keys: Option<crate::dtls13::hello::RetryKeys>,
+    pub(crate) retry_keys: Option<Box<crate::dtls13::hello::RetryKeys>>,
     /// Server: when the endpoint drops this association if the client's address has not
     /// been verified by then (see `Endpoint`'s `UNVERIFIED_ASSOCIATION_LIFETIME`).
     pub(crate) unverified_until: Option<Instant>,
@@ -1057,8 +1057,8 @@ impl DTLSConnInner {
                         message_seq,
                         record_sequence: record.sequence_number,
                         address_verified: self.address_verified,
-                        verified_retry: self.verified_retry.take(),
-                        retry_keys: self.retry_keys.take(),
+                        verified_retry: self.verified_retry.take().map(|b| *b),
+                        retry_keys: self.retry_keys.take().map(|b| *b),
                         now: self.state.clock,
                     };
                     let mut v13 = Conn13::server(cfg, body, start);
@@ -1126,7 +1126,7 @@ impl DTLSConnInner {
                     let next_sequence = self.state.local_sequence_number.first().copied();
                     let mut v13 = Conn13::client(
                         cfg,
-                        offer,
+                        *offer,
                         client_hello_body.to_vec(),
                         client_hello_seq,
                         next_sequence.unwrap_or(0),

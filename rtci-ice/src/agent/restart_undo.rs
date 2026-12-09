@@ -17,7 +17,7 @@ pub(crate) struct RestartUndo {
     nominated_pair: Option<usize>,
     selected_pair: Option<usize>,
     previous_media_path: Option<MediaPath>,
-    previous_generation: Option<PreviousGeneration>,
+    previous_generation: Option<Box<PreviousGeneration>>,
     previous_media_path_type: Option<CandidateType>,
     pending_binding_requests: Vec<BindingRequest>,
     early_requests: Vec<EarlyRequest>,
@@ -133,6 +133,7 @@ impl Agent {
         self.selected_pair = undo.selected_pair;
         // The pair data went on before the selection is found again from the restored pairs.
         self.preselected_pair = None;
+        self.bump_selected_pair_version();
         self.preselected_consent_at = None;
         self.previous_media_path = undo.previous_media_path;
         self.previous_generation = undo.previous_generation;

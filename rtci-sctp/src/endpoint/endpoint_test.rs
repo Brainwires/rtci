@@ -1393,12 +1393,12 @@ fn test_assoc_unreliable_rexmit_unordered_fragment() -> Result<()> {
         assert!(!q.is_readable(), "should no longer be readable");
         assert_eq!(
             0,
-            q.unordered.len(),
+            q.unordered_len(),
             "should be nothing in the unordered queue"
         );
         assert_eq!(
             0,
-            q.unordered_chunks.len(),
+            q.unordered_chunks_len(),
             "should be nothing in the unorderedChunks list"
         );
     }
@@ -2075,12 +2075,12 @@ fn test_assoc_unreliable_rexmit_timed_unordered() -> Result<()> {
         assert!(!q.is_readable(), "should no longer be readable");
         assert_eq!(
             0,
-            q.unordered.len(),
+            q.unordered_len(),
             "should be nothing in the unordered queue"
         );
         assert_eq!(
             0,
-            q.unordered_chunks.len(),
+            q.unordered_chunks_len(),
             "should be nothing in the unorderedChunks list"
         );
     }

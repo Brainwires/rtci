@@ -607,10 +607,10 @@ impl Endpoint {
                 // (RFC 9147 section 5.2): it is put together from there.
                 conn.start_reassembly_at(prefix.message_sequence);
                 let provider = config.provider().clone();
-                conn.retry_keys = Some(crate::dtls13::hello::RetryKeys {
+                conn.retry_keys = Some(Box::new(crate::dtls13::hello::RetryKeys {
                     secrets: self.cookie_secrets.secrets(now, provider.as_ref())?,
                     remote,
-                });
+                }));
                 conn.unverified_until = Some(now + UNVERIFIED_ASSOCIATION_LIFETIME);
                 if established {
                     self.pending.insert(remote, conn);
@@ -725,7 +725,7 @@ impl Endpoint {
 
         let mut conn = DTLSConn::accept(config.clone(), message_seq, record_sequence)?;
         self.adopt(&mut conn);
-        conn.verified_retry = verified_retry;
+        conn.verified_retry = verified_retry.map(Box::new);
         if established {
             self.pending.insert(remote, conn);
         } else {

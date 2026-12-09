@@ -29,7 +29,7 @@ use rtci::peer_connection::state::RTCPeerConnectionState;
 use rtci::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtci::rtp_transceiver::rtp_sender::{RTCRtpEncodingParameters, RtpCodecKind};
 use rtci::rtp_transceiver::{
-    RTCRtpTransceiverDirection, RTCRtpTransceiverId, RTCRtpTransceiverInit,
+    RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverId, RTCRtpTransceiverInit,
 };
 use rtci_stream_driver::shard::{
     PreboundSocket, ShardContext, ShardHandler, ShardPeerConfig, ShardPeerId, ShardPool,
@@ -95,7 +95,7 @@ struct MediaSender {
 #[derive(Clone, Copy)]
 struct ForwardOut {
     peer_id: ShardPeerId,
-    transceiver: RTCRtpTransceiverId,
+    sender_id: RTCRtpSenderId,
     ssrc: u32,
     payload_type: u8,
 }
@@ -154,10 +154,7 @@ fn write_rtp_packet(
     marker: bool,
     payload: Bytes,
 ) {
-    let Some(sender) = pc.rtp_transceiver(out.transceiver).and_then(|t| t.sender()) else {
-        return;
-    };
-    let Some(mut sender) = pc.rtp_sender(sender) else {
+    let Some(mut sender) = pc.rtp_sender(out.sender_id) else {
         return;
     };
     let _ = sender.write_rtp(
@@ -391,18 +388,18 @@ struct BuiltPair {
     pc_b: RTCPeerConnection,
     sock_a: PreboundSocket,
     sock_b: PreboundSocket,
-    video: Option<(RTCRtpTransceiverId, u32, u8)>,
+    video: Option<(RTCRtpTransceiverId, RTCRtpSenderId, u32, u8)>,
 }
 
 fn video_sender_params(
     pc: &mut RTCPeerConnection,
     transceiver: RTCRtpTransceiverId,
-) -> Result<(u32, u8), BoxError> {
-    let sender = pc
+) -> Result<(RTCRtpSenderId, u32, u8), BoxError> {
+    let sender_id = pc
         .rtp_transceiver(transceiver)
         .and_then(|t| t.sender())
         .ok_or("no sender")?;
-    let mut sender = pc.rtp_sender(sender).ok_or("no sender")?;
+    let mut sender = pc.rtp_sender(sender_id).ok_or("no sender")?;
     let parameters = sender.get_parameters();
     let ssrc = parameters
         .encodings
@@ -416,7 +413,7 @@ fn video_sender_params(
         .find(|c| c.rtp_codec.mime_type.eq_ignore_ascii_case("video/vp8"))
         .ok_or("VP8 not negotiated")?
         .payload_type;
-    Ok((ssrc, payload_type))
+    Ok((sender_id, ssrc, payload_type))
 }
 
 /// Builds a negotiated offerer/answerer pair with pre-bound loopback UDP host sockets and
@@ -476,8 +473,8 @@ fn build_pair(spec: PairSpec) -> Result<BuiltPair, BoxError> {
     pc_b.add_remote_candidate(eoc)?;
 
     let video = if let Some(tx) = tx_id {
-        let (ssrc, pt) = video_sender_params(&mut pc_a, tx)?;
-        Some((tx, ssrc, pt))
+        let (sender_id, ssrc, pt) = video_sender_params(&mut pc_a, tx)?;
+        Some((tx, sender_id, ssrc, pt))
     } else {
         None
     };
@@ -501,7 +498,9 @@ fn start_pair(
 ) -> Result<([ShardPeerId; 2], [Arc<Status>; 2]), BoxError> {
     let status_a = Arc::new(Status::default());
     let status_b = Arc::new(Status::default());
-    let cfg = ShardPeerConfig::on(vec![LOOPBACK]).with_gso(true);
+    let cfg = ShardPeerConfig::on(vec![LOOPBACK])
+        .with_gso(true)
+        .with_gro(built.video.is_some());
     let rx_a = pool.shard(shard_a).start_add_peer(
         built.pc_a,
         cfg.clone(),
@@ -629,7 +628,8 @@ fn media(args: &Args, pool: &ShardPool) -> Outcome {
     let mut statuses = Vec::with_capacity(args.conns * 2);
     for i in 0..args.conns {
         let built = build_pair(spec).map_err(Failure::from)?;
-        let (transceiver, ssrc, payload_type) = built.video.expect("video transceiver");
+        let (transceiver, _sender_id, ssrc, payload_type) =
+            built.video.expect("video transceiver");
         let sender = MediaSender {
             transceiver,
             ssrc,
@@ -674,7 +674,8 @@ fn forward(args: &Args, pool: &ShardPool) -> Outcome {
     // All forwarder-side connections sit on shard 0 so forwarding is same-shard and zero-channel.
     for i in 0..args.receivers {
         let built = build_pair(spec).map_err(Failure::from)?;
-        let (transceiver, ssrc, payload_type) = built.video.expect("video transceiver");
+        let (_transceiver, sender_id, ssrc, payload_type) =
+            built.video.expect("video transceiver");
         let sub_shard = 1 + (i % rest);
         let (ids, s) = start_pair(
             pool,
@@ -687,14 +688,14 @@ fn forward(args: &Args, pool: &ShardPool) -> Outcome {
         .map_err(Failure::from)?;
         forward_outs.push(ForwardOut {
             peer_id: ids[0],
-            transceiver,
+            sender_id,
             ssrc,
             payload_type,
         });
         statuses.extend(s);
     }
     let pub_built = build_pair(spec).map_err(Failure::from)?;
-    let (pub_tx, pub_ssrc, pub_pt) = pub_built.video.expect("video transceiver");
+    let (pub_tx, _pub_sender_id, pub_ssrc, pub_pt) = pub_built.video.expect("video transceiver");
     let pub_sender = MediaSender {
         transceiver: pub_tx,
         ssrc: pub_ssrc,
@@ -811,7 +812,8 @@ fn main() {
         .map(usize::from)
         .unwrap_or(1)
         .max(2);
-    let outcome = match ShardPool::new(shards) {
+    let use_gro = matches!(args.scenario, Scenario::Media | Scenario::Forward);
+    let outcome = match ShardPool::with_gro(shards, use_gro) {
         Err(e) => Err(Failure::from(e)),
         Ok(pool) => match args.scenario {
             Scenario::Throughput => throughput(&args, &pool),

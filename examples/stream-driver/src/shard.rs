@@ -15,8 +15,8 @@
 use crate::runtime::{TrafficClassMarker, enable_ecn_receive, set_dont_fragment};
 use crate::sockets::{PortRange, bind_udp_in_range};
 use crate::udp_batch::{
-    BatchIoState, MAX_BATCH, QueuedDatagram, RecvSlab, SendBatchStop, enable_udp_gro,
-    recv_batch_with_drained, send_batch,
+    BatchIoState, MAX_BATCH, QueuedDatagram, RecvSlab, SendBatchStop, SocketRecvHint,
+    enable_udp_gro, recv_batch_with_drained, send_batch_with_sticky_tc,
 };
 use mio::net::UdpSocket as MioUdpSocket;
 use mio::{Events, Interest, Poll, Token, Waker};
@@ -158,7 +158,6 @@ impl PreboundSocket {
     ) -> Result<(Self, RTCIceCandidateInit)> {
         let socket = bind_nonblocking_udp(ip, port_range).map_err(io_error)?;
         let local = socket.local_addr().map_err(io_error)?;
-        let _ = enable_ecn_receive(SockRef::from(&socket), local.is_ipv6());
         let init = host_candidate(local, mid, mline_index)?;
         Ok((
             Self {
@@ -402,6 +401,7 @@ struct ShardSocket {
     close_at: Option<Instant>,
     waiting: VecDeque<QueuedDatagram>,
     writable_interest: bool,
+    recv_hint: SocketRecvHint,
 }
 
 struct PeerSlot {
@@ -734,10 +734,16 @@ impl ShardInner {
         const UDP_BUF_BYTES: usize = 2 * 1024 * 1024;
         let _ = sock_ref.set_recv_buffer_size(UDP_BUF_BYTES);
         let _ = sock_ref.set_send_buffer_size(UDP_BUF_BYTES);
-        let _ = enable_ecn_receive(sock_ref, local.is_ipv6());
-        if enable_gro {
-            let _ = enable_udp_gro(SockRef::from(&std_sock));
-        }
+        let ecn_rx = if slot.pc.ecn_enabled() {
+            enable_ecn_receive(sock_ref, local.is_ipv6()).is_ok()
+        } else {
+            false
+        };
+        let gro_rx = if enable_gro {
+            enable_udp_gro(SockRef::from(&std_sock)).is_ok()
+        } else {
+            false
+        };
 
         let mut mio_sock = MioUdpSocket::from_std(std_sock);
         let tok_idx = if let Some(free) = self.free_tokens.pop() {
@@ -772,6 +778,12 @@ impl ShardInner {
             close_at: None,
             waiting: VecDeque::new(),
             writable_interest: false,
+            recv_hint: SocketRecvHint {
+                last_recv_count: 0,
+                burst_mode: false,
+                ecn_rx,
+                gro_rx,
+            },
         });
         Ok(())
     }
@@ -854,7 +866,7 @@ impl ShardInner {
             let Some(slot) = self.peers.get_mut(peer_id.0).and_then(|s| s.as_mut()) else {
                 return;
             };
-            let Some(sock) = slot.sockets.get(sock_idx) else {
+            let Some(sock) = slot.sockets.get_mut(sock_idx) else {
                 return;
             };
             let local = sock.local;
@@ -863,6 +875,7 @@ impl ShardInner {
                 SockRef::from(&sock.socket),
                 &mut self.slab,
                 &mut self.io_state,
+                &mut sock.recv_hint,
                 MAX_BATCH,
                 drain_single_shot,
                 &mut |data, peer, ecn| {
@@ -1345,13 +1358,16 @@ fn send_queued_on_socket(
     let ipv6 = sock.ipv6;
     let mut df_state = sock.dont_fragment;
     let mut df_refused = sock.dont_fragment_refused;
+    let sticky_tc = sock.marker.current();
     let marker = &mut sock.marker;
 
-    let stop = send_batch(
+    let stop = send_batch_with_sticky_tc(
         SockRef::from(raw_socket),
         datagrams,
         io_state,
         &mut gso,
+        sticky_tc,
+        ipv6,
         |tc, df| {
             if let Some(tc) = tc {
                 marker.apply(SockRef::from(raw_socket), ipv6, tc);

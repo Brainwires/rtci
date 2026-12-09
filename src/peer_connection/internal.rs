@@ -575,7 +575,7 @@ impl RTCPeerConnection {
             always_negotiate_data_channels: always_negotiate,
             announced: super::states_events::AnnouncedStates::new(),
             last_data_dscp: None,
-            dscp_fallback: Default::default(),
+            dscp_fallback: None,
             data_channel_coupling: Default::default(),
             streams: super::streams::EngineStreams::new(
                 streams_settings,

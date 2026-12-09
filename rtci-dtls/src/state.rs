@@ -90,7 +90,7 @@ pub struct State {
     pub(crate) cookie_verified_by_endpoint: bool,
     /// Client: the DTLS 1.3 part of the ClientHello (its key shares), until the server has
     /// chosen a version.
-    pub(crate) tls13_offer: Option<crate::dtls13::hello::ClientOffer>,
+    pub(crate) tls13_offer: Option<Box<crate::dtls13::hello::ClientOffer>>,
     /// The association negotiated DTLS 1.3: its suite and exporter secret (RFC 8446
     /// section 7.5), once the handshake is complete.
     pub(crate) tls13: Option<(crate::dtls13::suite::Suite13, SecretVec)>,

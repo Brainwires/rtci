@@ -689,6 +689,12 @@ impl Connection {
 /// connections by tag.
 pub struct StreamTable {
     config: StreamConfig,
+    /// Lazily allocated table state: stays `None` on UDP-only peer connections (~168 B saved).
+    inner: Option<Box<StreamTableInner>>,
+}
+
+struct StreamTableInner {
+    config: StreamConfig,
     next_id: u64,
     next_listener: u64,
     /// Each connection behind a pointer: a B-tree node holds room for eleven connections
@@ -703,10 +709,13 @@ pub struct StreamTable {
 
 impl fmt::Debug for StreamTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (conns, listeners, commands) = self.inner.as_deref().map_or((0, 0, 0), |i| {
+            (i.connections.len(), i.listeners.len(), i.commands.len())
+        });
         f.debug_struct("StreamTable")
-            .field("connections", &self.connections.len())
-            .field("listeners", &self.listeners.len())
-            .field("commands", &self.commands.len())
+            .field("connections", &conns)
+            .field("listeners", &listeners)
+            .field("commands", &commands)
             .finish()
     }
 }
@@ -717,9 +726,8 @@ impl Default for StreamTable {
     }
 }
 
-impl StreamTable {
-    /// An empty table.
-    pub fn new(config: StreamConfig) -> Self {
+impl StreamTableInner {
+    fn new(config: StreamConfig) -> Self {
         Self {
             config,
             next_id: 1,
@@ -731,11 +739,6 @@ impl StreamTable {
             last_transmit: None,
             next_query: 1,
         }
-    }
-
-    /// Its limits.
-    pub fn config(&self) -> StreamConfig {
-        self.config
     }
 
     /// Asks the driver to listen on `local`; connections it accepts get `framing` and `tag`.
@@ -1220,12 +1223,212 @@ impl StreamTable {
     }
 
     /// Whether anything is waiting for the driver: a command or a transmit it may take.
-    pub fn has_output(&self) -> bool {
+    fn has_output(&self) -> bool {
         !self.commands.is_empty()
             || self.connections.values().any(|c| {
                 (c.state != StreamState::Connecting && !c.queue.is_empty())
                     || (c.state == StreamState::Closing && !c.close_sent && c.queue.is_empty())
             })
+    }
+}
+
+impl StreamTable {
+    /// An empty table.
+    pub fn new(config: StreamConfig) -> Self {
+        Self {
+            config,
+            inner: None,
+        }
+    }
+
+    /// Its limits.
+    pub fn config(&self) -> StreamConfig {
+        self.config
+    }
+
+    #[inline]
+    fn ensure_inner(&mut self) -> &mut StreamTableInner {
+        let config = self.config;
+        self.inner
+            .get_or_insert_with(|| Box::new(StreamTableInner::new(config)))
+    }
+
+    /// Asks the driver to listen on `local`; connections it accepts get `framing` and `tag`.
+    pub fn listen(
+        &mut self,
+        local: SocketAddr,
+        framing: Framing,
+        tag: u32,
+        reuse_address: bool,
+    ) -> ListenerId {
+        self.ensure_inner()
+            .listen(local, framing, tag, reuse_address)
+    }
+
+    /// Asks the driver to resolve `host`; the answer comes as [`StreamNotice::Resolved`] with
+    /// the returned query id.
+    pub fn resolve(&mut self, host: String, port: u16) -> u64 {
+        self.ensure_inner().resolve(host, port)
+    }
+
+    /// Asks the driver for the `kind` records of `name`; the answer comes as
+    /// [`StreamNotice::ResolvedRecords`] with the returned query id (ids are shared with
+    /// [`resolve`](Self::resolve)).
+    pub fn resolve_records(&mut self, name: String, kind: RecordKind) -> u64 {
+        self.ensure_inner().resolve_records(name, kind)
+    }
+
+    /// Asks the driver to close the listener. Unknown listeners are ignored.
+    pub fn stop_listening(&mut self, listener: ListenerId) {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.stop_listening(listener);
+        }
+    }
+
+    /// The address a listener is bound to, once the driver said so.
+    pub fn listener_address(&self, listener: ListenerId) -> Option<SocketAddr> {
+        self.inner
+            .as_deref()
+            .and_then(|i| i.listener_address(listener))
+    }
+
+    /// The listeners: id, tag, requested and bound address.
+    pub fn listeners(
+        &self,
+    ) -> impl Iterator<Item = (ListenerId, u32, SocketAddr, Option<SocketAddr>)> + '_ {
+        self.inner
+            .as_deref()
+            .into_iter()
+            .flat_map(|i| i.listeners())
+    }
+
+    /// Asks the driver for a connection from `local` (port 0: ephemeral) to `remote`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ErrBufferFull`] when the table holds [`StreamConfig::max_connections`]; an
+    /// error of the layer.
+    pub fn connect(
+        &mut self,
+        local: SocketAddr,
+        remote: SocketAddr,
+        framing: Framing,
+        tag: u32,
+        reuse_address: bool,
+        layer: Option<Box<dyn StreamLayer>>,
+    ) -> Result<StreamId> {
+        self.ensure_inner()
+            .connect(local, remote, framing, tag, reuse_address, layer)
+    }
+
+    /// The driver accepted a connection from `remote` on `listener`, arriving on `local`.
+    /// Returns its id, or `None` when the listener is unknown or the table is full: the driver
+    /// closes the socket then.
+    pub fn accept(
+        &mut self,
+        listener: ListenerId,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Option<StreamId> {
+        self.inner
+            .as_deref_mut()
+            .and_then(|inner| inner.accept(listener, local, remote))
+    }
+
+    /// Queues `message` on `id`, framed (and encrypted, over a layer).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ErrStreamMessageTooLong`] or a framing/layer error.
+    pub fn send(&mut self, id: StreamId, message: &[u8]) -> Result<bool> {
+        match self.inner.as_deref_mut() {
+            Some(inner) => inner.send(id, message),
+            None => Ok(false),
+        }
+    }
+
+    /// Feeds bytes read from `id` and returns the decoded messages.
+    ///
+    /// # Errors
+    ///
+    /// A framing or layer error.
+    pub fn read(&mut self, id: StreamId, data: &[u8]) -> Result<Vec<Vec<u8>>> {
+        match self.inner.as_deref_mut() {
+            Some(inner) => inner.read(id, data),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Closes `id` cleanly once its queued transmits have been handed out.
+    pub fn close(&mut self, id: StreamId) {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.close(id);
+        }
+    }
+
+    /// Resets `id`, discarding queued bytes.
+    pub fn reset(&mut self, id: StreamId) {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.reset(id);
+        }
+    }
+
+    /// Feeds a driver event.
+    ///
+    /// # Errors
+    ///
+    /// A layer error when completing a connection handshake.
+    pub fn handle_event(&mut self, event: StreamEvent) -> Result<()> {
+        match self.inner.as_deref_mut() {
+            Some(inner) => inner.handle_event(event),
+            None => Ok(()),
+        }
+    }
+
+    /// The next command for the driver.
+    pub fn poll_command(&mut self) -> Option<StreamCommand> {
+        self.inner.as_deref_mut().and_then(|i| i.poll_command())
+    }
+
+    /// The next notice for the owner.
+    pub fn poll_notice(&mut self) -> Option<StreamNotice> {
+        self.inner.as_deref_mut().and_then(|i| i.poll_notice())
+    }
+
+    /// The next bytes to write, connections taking turns.
+    pub fn poll_transmit(&mut self) -> Option<StreamTransmit> {
+        self.inner.as_deref_mut().and_then(|i| i.poll_transmit())
+    }
+
+    /// A connection's description, while the table knows it.
+    pub fn info(&self, id: StreamId) -> Option<StreamInfo> {
+        self.inner.as_deref().and_then(|i| i.info(id))
+    }
+
+    /// Every connection.
+    pub fn connections(&self) -> impl Iterator<Item = StreamInfo> + '_ {
+        self.inner
+            .as_deref()
+            .into_iter()
+            .flat_map(|i| i.connections())
+    }
+
+    /// A connection of `tag` to `remote` from `local` that can still carry data (not closing).
+    pub fn find(
+        &self,
+        tag: u32,
+        local: SocketAddr,
+        remote: SocketAddr,
+        local_ip_only: bool,
+    ) -> Option<StreamId> {
+        self.inner
+            .as_deref()
+            .and_then(|i| i.find(tag, local, remote, local_ip_only))
+    }
+
+    /// Whether anything is waiting for the driver: a command or a transmit it may take.
+    pub fn has_output(&self) -> bool {
+        self.inner.as_deref().is_some_and(|i| i.has_output())
     }
 }
 

@@ -78,7 +78,7 @@ impl<V> SmallStrMap<V> {
         if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == &key) {
             return Some(std::mem::replace(existing, value));
         }
-        if self.entries.capacity() == 0 {
+        if self.entries.len() == self.entries.capacity() && self.entries.len() < 4 {
             self.entries.reserve_exact(1);
         }
         self.entries.push((key, value));
@@ -89,7 +89,7 @@ impl<V> SmallStrMap<V> {
         if let Some(idx) = self.index_of(&key) {
             return &mut self.entries[idx].1;
         }
-        if self.entries.capacity() == 0 {
+        if self.entries.len() == self.entries.capacity() && self.entries.len() < 4 {
             self.entries.reserve_exact(1);
         }
         self.entries.push((key, f()));

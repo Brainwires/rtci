@@ -911,6 +911,9 @@ impl Endpoint {
         );
 
         let peer = (remote_addr, ports.0, ports.1);
+        if self.associations.capacity() == 0 {
+            self.associations.reserve_exact(1);
+        }
         let id = self.associations.insert(AssociationMeta {
             init_cid: remote_aid,
             cids_issued: 0,

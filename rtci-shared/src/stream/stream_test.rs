@@ -804,6 +804,9 @@ fn the_connections_are_held_behind_a_pointer() {
     fn value_size<K, V>(_: &BTreeMap<K, V>) -> usize {
         std::mem::size_of::<V>()
     }
-    let table = StreamTable::new(StreamConfig::default());
-    assert_eq!(value_size(&table.connections), std::mem::size_of::<usize>());
+    let mut table = StreamTable::new(StreamConfig::default());
+    assert_eq!(
+        value_size(&table.ensure_inner().connections),
+        std::mem::size_of::<usize>()
+    );
 }

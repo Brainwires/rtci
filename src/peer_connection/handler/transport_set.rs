@@ -59,6 +59,10 @@ pub(crate) struct TransportAnnounced {
     /// [`Self::selected_pair`] was made from: avoids both rebuilding `RTCIceCandidatePair` and
     /// retaining two cloned `ice::candidate::Candidate` (~528 B heap) per peer.
     pub(crate) selected_pair_source: Option<(u64, u64, bool)>,
+    /// Last `ice::Agent::selected_pair_version()` observed by `announce_selected_candidate_pair`.
+    /// When unchanged, `get_selected_candidate_pair` and `remote_address_exposed` cannot have
+    /// changed, so the per-poll check is a single integer comparison instead of two SipHashes.
+    pub(crate) selected_pair_version: u64,
     pub(crate) dtls: RTCDtlsTransportState,
     /// The gatherer state last announced. The field on the ICE transport can run ahead of it:
     /// `create_offer` with an ICE restart moves it to "gathering" for the description it
@@ -78,6 +82,7 @@ impl Default for TransportAnnounced {
             ice: RTCIceTransportState::New,
             selected_pair: None,
             selected_pair_source: None,
+            selected_pair_version: u64::MAX,
             dtls: RTCDtlsTransportState::New,
             gathering: RTCIceGatheringState::New,
             gathering_ufrag: None,

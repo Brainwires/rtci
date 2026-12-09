@@ -1043,7 +1043,7 @@ pub struct RTCPeerConnection {
     pub(crate) last_data_dscp: Option<u8>,
     /// The marked media flows watched for blocking, and those turned back to Default
     /// Forwarding (RFC 8835 section 4.2; `priority.rs`).
-    pub(crate) dscp_fallback: priority::DscpFallback,
+    pub(crate) dscp_fallback: Option<Box<priority::DscpFallback>>,
     /// The data channels' send rate and the bound on their association (RFC 8836 section 2,
     /// requirement 6a; `priority.rs`).
     pub(crate) data_channel_coupling: priority::DataChannelCoupling,

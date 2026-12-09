@@ -172,6 +172,10 @@ impl RTCPeerConnection {
     }
 
     fn announce_selected_candidate_pair_on_active(&mut self) {
+        let version = self.ice_transport().agent.selected_pair_version();
+        if version == self.active_announced().selected_pair_version {
+            return;
+        }
         // The agent's pair still shows as the candidates the announced pair was made from:
         // the pair made now would be the announced one (a fingerprint compare, no allocation).
         let source = {
@@ -187,10 +191,12 @@ impl RTCPeerConnection {
                 })
         };
         if source.is_some() && source == self.active_announced().selected_pair_source {
+            self.active_announced_mut().selected_pair_version = version;
             return;
         }
         let pair = self.ice_transport().get_selected_candidate_pair();
         self.active_announced_mut().selected_pair_source = source;
+        self.active_announced_mut().selected_pair_version = version;
         if pair.as_ref() == self.active_announced().selected_pair.as_deref() {
             return;
         }
@@ -272,6 +278,7 @@ impl RTCPeerConnection {
             self.active_announced_mut().ice = RTCIceTransportState::Closed;
             self.active_announced_mut().selected_pair = None;
             self.active_announced_mut().selected_pair_source = None;
+            self.active_announced_mut().selected_pair_version = u64::MAX;
             self.fire_transport_event(
                 RTCPeerConnectionEvent::OnIceTransportStateChange(RTCIceTransportState::Closed),
                 RTCTransportEventKind::IceStateChange(RTCIceTransportState::Closed),
@@ -287,6 +294,7 @@ impl RTCPeerConnection {
             bundle.announced.dtls = bundle.dtls_handler_context.dtls_transport.state();
             bundle.announced.selected_pair = None;
             bundle.announced.selected_pair_source = None;
+            bundle.announced.selected_pair_version = u64::MAX;
         }
         self.announced.sctp = self.sctp().map(|sctp| sctp.state());
     }

@@ -1381,8 +1381,12 @@ impl DefaultMediaChain {
     }
 
     fn drain_read(&mut self) {
+        if self.belt.is_empty() && self.all_stages_read_quiescent() {
+            self.read_dirty = false;
+            return;
+        }
         if self.walk_read_from(0) {
-            self.read_dirty = true;
+            self.read_dirty = !self.all_stages_read_quiescent();
             self.write_dirty = true;
             self.collect_read_writes();
         } else {
@@ -2094,9 +2098,11 @@ impl Interceptor for DefaultMediaChain {
 
         // If CongestionControl published a bitrate change, walk that carrier through stages 2..17.
         if let Some(carrier) = cc_carrier {
-            self.read_dirty = true;
             self.belt.push_back(carrier);
             self.walk_read_from(2);
+            if !self.all_stages_read_quiescent() {
+                self.read_dirty = true;
+            }
             need_collect_writes = true;
         }
 

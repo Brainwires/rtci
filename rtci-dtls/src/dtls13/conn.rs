@@ -1754,6 +1754,15 @@ impl Conn13 {
         if self.failed {
             return None;
         }
+        // Steady-state fast path: after handshake completion with no active flight, post-handshake
+        // message, or pending ACK timer, only the server's handshake-keys grace deadline can exist.
+        if self.established
+            && self.flight.is_none()
+            && self.post_handshake.is_empty()
+            && self.ack_timer.is_none()
+        {
+            return self.handshake_keys_deadline;
+        }
         self.flight
             .as_deref()
             .into_iter()

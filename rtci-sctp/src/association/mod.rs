@@ -587,7 +587,7 @@ pub struct Association {
     configured_outbound_streams: u16,
     my_cookie: Option<ParamStateCookie>,
     /// What the INIT answered with `my_cookie` said, applied when the cookie is echoed.
-    cookie_tcb: Option<CookieTcb>,
+    cookie_tcb: Option<Box<CookieTcb>>,
     /// Makes this association's State Cookies with a MAC (RFC 9260 5.1.3), when the endpoint
     /// was given a crypto provider for it. Without one a cookie is random bytes, good only
     /// because this association remembers them.
@@ -599,7 +599,7 @@ pub struct Association {
     /// Without a cookie signer: the State Cookie of the INIT ACK that answered an
     /// unexpected INIT, what it stands for, and when it was made. Its COOKIE ECHO restarts
     /// the association (5.2.4 action A).
-    restart_cookie: Option<(Bytes, CookieFields, Instant)>,
+    restart_cookie: Option<Box<(Bytes, CookieFields, Instant)>>,
     /// The configuration the association was made with, for a restart.
     transport_config: Option<Arc<TransportConfig>>,
     /// Where the random values come from: the initial TSN, an unauthenticated State Cookie,
@@ -2815,7 +2815,7 @@ impl Association {
                 None => ParamStateCookie::random(&self.random),
             });
         }
-        self.cookie_tcb = Some(tcb);
+        self.cookie_tcb = Some(Box::new(tcb));
 
         let mut init_ack = ChunkInit {
             is_ack: true,
@@ -2968,7 +2968,7 @@ impl Association {
             destination_port: fields.destination_port,
         };
         self.apply_cookie_tcb(&tcb);
-        self.cookie_tcb = Some(tcb);
+        self.cookie_tcb = Some(Box::new(tcb));
         self.my_cookie = Some(ParamStateCookie { cookie });
         self.cookie_signer = Some(signer);
     }
@@ -3049,7 +3049,7 @@ impl Association {
             None => {
                 let cookie = ParamStateCookie::random(&self.random).cookie;
                 let kept = fields(0);
-                self.restart_cookie = Some((cookie.clone(), kept, now));
+                self.restart_cookie = Some(Box::new((cookie.clone(), kept, now)));
                 cookie
             }
         };
@@ -3104,7 +3104,7 @@ impl Association {
                 (fields, now.checked_sub(age).unwrap_or(now))
             }
             None => {
-                let (kept, fields, created_at) = self.restart_cookie.as_ref()?;
+                let (kept, fields, created_at) = self.restart_cookie.as_deref()?;
                 if !constant_time_eq(kept, cookie) {
                     return None;
                 }
@@ -3246,7 +3246,7 @@ impl Association {
             destination_port: fields.destination_port,
         };
         fresh.apply_cookie_tcb(&tcb);
-        fresh.cookie_tcb = Some(tcb);
+        fresh.cookie_tcb = Some(Box::new(tcb));
         fresh.handshake_completed = true;
         fresh.set_state(AssociationState::Established);
         fresh.start_heartbeat_timer(now);
@@ -4492,14 +4492,11 @@ impl Association {
                     "stream {id}: {} bytes, ordered sets {:?} (next ssn {} mid {}), {} unordered \
                      messages, {} unordered fragments, in partial delivery: {}",
                     q.get_num_bytes(),
-                    q.ordered
-                        .values()
-                        .map(|c| (c.ssn, c.mid, c.fragment_count(), c.is_complete()))
-                        .collect::<Vec<_>>(),
+                    q.ordered_summary(),
                     q.next_ssn,
                     q.next_mid,
-                    q.unordered.len(),
-                    q.unordered_chunks.len(),
+                    q.unordered_len(),
+                    q.unordered_chunks_len(),
                     q.in_partial_delivery(),
                 )
             })

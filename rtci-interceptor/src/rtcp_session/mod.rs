@@ -1757,25 +1757,94 @@ impl RtcpSessionInterceptor {
 
     /// The calculated interval T of a local SSRC, randomised (RFC 3550 6.3.1).
     fn interval(&mut self, index: usize, now: Instant) -> f64 {
-        let we_sent = self.we_sent(index, now);
+        let (rtcp_bw, sender_fraction) = self.rtcp_bandwidth(now);
+        let members = self.member_count().max(1);
+        let horizon = 2.0 * self.report_interval_with(now, rtcp_bw, members);
+        let sent_lately = |last_rtp: Option<Instant>| {
+            last_rtp
+                .is_some_and(|last| now.saturating_duration_since(last).as_secs_f64() <= horizon)
+        };
+        let we_sent = sent_lately(self.locals[index].last_rtp);
         let initial = self.locals[index]
             .timing
             .is_none_or(|timing| timing.initial);
-        let senders = self.sender_count(now);
-        let td = deterministic_interval(&self.interval_input(now, we_sent, initial, senders, true));
+        let senders = self
+            .members
+            .values()
+            .filter(|member| sent_lately(member.last_rtp))
+            .count()
+            + self
+                .locals
+                .iter()
+                .filter(|local| local.participates() && sent_lately(local.last_rtp))
+                .count();
+        let (own_bw, own_sf) = if self.share_follows_send_rate && self.send_rate.is_some() {
+            self.own_rtcp_bandwidth(now)
+        } else {
+            (rtcp_bw, sender_fraction)
+        };
+        let input = IntervalInput {
+            members,
+            senders,
+            rtcp_bw: own_bw,
+            sender_fraction: own_sf,
+            we_sent,
+            avg_rtcp_size: self.avg_rtcp_size,
+            t_min: self.t_min(now, initial),
+            initial,
+        };
+        let td = deterministic_interval(&input);
         let random = self.unit();
         randomized_interval(td, random).max(MIN_INTERVAL)
+    }
+
+    fn report_interval_with(&self, now: Instant, rtcp_bw: f64, members: usize) -> f64 {
+        let shared = if rtcp_bw > 0.0 {
+            self.avg_rtcp_size * members as f64 / rtcp_bw
+        } else {
+            RTCP_MIN_TIME
+        };
+        let floor = match self.profile {
+            RtcpProfile::Avp => self.t_min(now, false),
+            RtcpProfile::Avpf => self.t_rr_interval,
+        };
+        shared.max(floor).max(MIN_INTERVAL)
     }
 
     /// Td as the session calculates it now for a member that sends and for one that does not
     /// ([`RtcpReportingInterval`]).
     fn reporting_interval(&self, now: Instant) -> RtcpReportingInterval {
-        let senders = self.sender_count(now);
+        let (rtcp_bw, sender_fraction) = self.rtcp_bandwidth(now);
+        let members = self.member_count().max(1);
+        let horizon = 2.0 * self.report_interval_with(now, rtcp_bw, members);
+        let sent_lately = |last_rtp: Option<Instant>| {
+            last_rtp
+                .is_some_and(|last| now.saturating_duration_since(last).as_secs_f64() <= horizon)
+        };
+        let senders = self
+            .members
+            .values()
+            .filter(|member| sent_lately(member.last_rtp))
+            .count()
+            + self
+                .locals
+                .iter()
+                .filter(|local| local.participates() && sent_lately(local.last_rtp))
+                .count();
+        let t_min = self.t_min(now, false);
         let td = |we_sent: bool| {
             // A member that sends is one of the senders, whether or not it has been heard to.
             let senders = if we_sent { senders.max(1) } else { senders };
-            let td =
-                deterministic_interval(&self.interval_input(now, we_sent, false, senders, false));
+            let td = deterministic_interval(&IntervalInput {
+                members,
+                senders,
+                rtcp_bw,
+                sender_fraction,
+                we_sent,
+                avg_rtcp_size: self.avg_rtcp_size,
+                t_min,
+                initial: false,
+            });
             // A member with no share of the RTCP bandwidth sends no regular report: an hour
             // stands for never.
             let td = if td.is_finite() {

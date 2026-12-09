@@ -76,9 +76,15 @@ impl Hasher for FastSsrcHasher {
     fn write_u32(&mut self, i: u32) {
         self.0 = u64::from(i).wrapping_mul(0x517cc1b727220a95);
     }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (i as u64).wrapping_mul(0x517cc1b727220a95);
+    }
 }
 
 pub(crate) type FastSsrcMap<V> = HashMap<SSRC, V, BuildHasherDefault<FastSsrcHasher>>;
+pub(crate) type FastUsizeMap<V> = HashMap<usize, V, BuildHasherDefault<FastSsrcHasher>>;
 
 /// Master statistics accumulator for a peer connection.
 ///
@@ -129,7 +135,7 @@ pub(crate) struct RTCStatsAccumulator {
     pub(crate) codecs: SmallStrMap<CodecStatsAccumulator>,
 
     /// Data channel stats keyed by channel ID.
-    pub(crate) data_channels: HashMap<RTCDataChannelId, DataChannelStatsAccumulator>,
+    pub(crate) data_channels: FastUsizeMap<DataChannelStatsAccumulator>,
 
     /// The closed channels whose stats objects are kept, oldest first (at most
     /// [`MAX_CLOSED_DATA_CHANNEL_STATS`]).

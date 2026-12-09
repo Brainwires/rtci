@@ -1904,23 +1904,30 @@ impl<'a> InterceptorHandler<'a> {
 
     /// RFC 6051 section 3.3: the `ntp-64` or `ntp-56` timestamp `packet` carries, if its
     /// stream negotiated either, as the stream's newest RTP-to-NTP mapping.
-    fn record_in_band_ntp(&mut self, packet: &rtp::Packet, now: Instant) {
+    fn record_in_band_ntp(
+        &mut self,
+        packet: &rtp::Packet,
+        now: Instant,
+        ntp_64_id: u8,
+        ntp_56_id: u8,
+    ) {
         use shared::marshal::Unmarshal;
-        let id = |uri: &str| {
-            let (id, audio, video) = self.media_engine.header_extension_id(uri);
-            ((audio || video) && id != 0).then_some(id as u8)
-        };
+        if packet.header.extensions.is_empty() {
+            return;
+        }
         let Some(stream) = self.stats.inbound_rtp_streams.get_mut(&packet.header.ssrc) else {
             return;
         };
-        let ntp = if let Some(value) =
-            id(rtp::extension::NTP_64_URI).and_then(|id| packet.header.get_extension(id))
+        let ntp = if let Some(value) = (ntp_64_id != 0)
+            .then_some(ntp_64_id)
+            .and_then(|id| packet.header.get_extension(id))
         {
             rtp::extension::ntp_timestamp_extension::Ntp64Extension::unmarshal(&mut value.as_ref())
                 .ok()
                 .map(|extension| extension.ntp_time)
-        } else if let Some(value) =
-            id(rtp::extension::NTP_56_URI).and_then(|id| packet.header.get_extension(id))
+        } else if let Some(value) = (ntp_56_id != 0)
+            .then_some(ntp_56_id)
+            .and_then(|id| packet.header.get_extension(id))
         {
             let report = stream.remote_ntp_time;
             rtp::extension::ntp_timestamp_extension::Ntp56Extension::unmarshal(&mut value.as_ref())
@@ -3326,7 +3333,7 @@ impl<'a>
                             );
                         }
                         if rtp_packet.header.extension && (ntp_64_id != 0 || ntp_56_id != 0) {
-                            self.record_in_band_ntp(rtp_packet, msg.now);
+                            self.record_in_band_ntp(rtp_packet, msg.now, ntp_64_id, ntp_56_id);
                         }
                     }
                 }
