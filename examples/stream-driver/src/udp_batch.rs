@@ -88,7 +88,14 @@ impl RecvSlab {
             let target = self.batch_size * self.slot_size;
             let needed = target.saturating_sub(self.buf.len());
             if needed > 0 {
-                self.buf.reserve(needed);
+                // Allocate an exact `target`-sized slab rather than calling
+                // `BytesMut::reserve`, which doubles capacity (e.g. 128 KiB -> 256 KiB)
+                // whenever remaining slots are still pinned in `self.buf`.
+                if self.buf.capacity() - self.buf.len() < needed {
+                    let mut fresh = BytesMut::with_capacity(target);
+                    fresh.extend_from_slice(&self.buf);
+                    self.buf = fresh;
+                }
                 self.buf.resize(target, 0);
             }
         }

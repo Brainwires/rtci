@@ -45,7 +45,7 @@ impl RTCPeerConnection {
         if let Some(mid) = self
             .pending_local_description
             .as_ref()
-            .and_then(|d| d.parsed.as_ref())
+            .and_then(|d| d.parsed.as_deref())
             .and_then(get_application_media)
             .and_then(get_mid_value)
         {

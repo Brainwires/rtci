@@ -1332,6 +1332,44 @@ pub(crate) struct ReassemblyQueue {
 }
 
 impl ReassemblyQueue {
+    /// Releases idle capacity in empty reassembly containers so quiescent streams do not
+    /// pin heap buffers or empty B-tree root leaves.
+    pub(crate) fn shrink_idle(&mut self) {
+        if self.ready_ordered.is_empty() && self.ready_ordered.capacity() > 0 {
+            self.ready_ordered = VecDeque::new();
+        }
+        if self.unordered.is_empty() && self.unordered.capacity() > 0 {
+            self.unordered = VecDeque::new();
+        }
+        if self.ordered.is_empty() {
+            self.ordered = BTreeMap::new();
+            if self.ordered_noted.is_empty() && self.ordered_noted.capacity() > 0 {
+                self.ordered_noted = FxHashMap::default();
+            }
+            if self.ordered_highest.is_empty() {
+                self.ordered_highest = BTreeSet::new();
+            }
+            if self.ordered_headless.is_empty() {
+                self.ordered_headless = BTreeSet::new();
+            }
+            if self.ordered_unfinished.is_empty() {
+                self.ordered_unfinished = BTreeSet::new();
+            }
+        }
+        if self.unordered_partial.is_empty() {
+            self.unordered_partial = BTreeMap::new();
+            if self.partial_noted.is_empty() && self.partial_noted.capacity() > 0 {
+                self.partial_noted = FxHashMap::default();
+            }
+            if self.partial_highest.is_empty() {
+                self.partial_highest = BTreeSet::new();
+            }
+            if self.partial_headless.is_empty() {
+                self.partial_headless = BTreeSet::new();
+            }
+        }
+    }
+
     /// From RFC 4960 Sec 6.5:
     ///   The Stream Sequence Number in all the streams MUST start from 0 when
     ///   the association is Established.  Also, when the Stream Sequence

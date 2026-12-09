@@ -250,7 +250,13 @@ impl TransportSet {
         }
     }
 
+    #[inline]
     fn index(&self, id: TransportId) -> Option<usize> {
+        if let Some(first) = self.bundles.first()
+            && first.id == id
+        {
+            return Some(0);
+        }
         self.bundles.iter().position(|bundle| bundle.id == id)
     }
 

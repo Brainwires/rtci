@@ -155,6 +155,15 @@ impl SendIndex {
         self.retransmit_bytes = self.retransmit_bytes - before.map_or(0, |s| s.retransmit_bytes)
             + after.map_or(0, |s| s.retransmit_bytes);
     }
+
+    fn shrink_idle(&mut self) {
+        self.outstanding.shrink_idle();
+        self.gap_acked.shrink_idle();
+        self.abandoned_unacked.shrink_idle();
+        self.miss_open.shrink_idle();
+        self.fast_candidate.shrink_idle();
+        self.retransmit.shrink_idle();
+    }
 }
 
 /// A chunk of the queue to change; the queue's indexes follow the change when this goes.
@@ -227,6 +236,25 @@ impl PayloadQueue {
         PayloadQueue {
             send_index: Some(SendIndex::default()),
             ..PayloadQueue::default()
+        }
+    }
+
+    /// Releases idle capacity when the queue holds no chunks.
+    pub(crate) fn shrink_idle(&mut self) {
+        if self.chunk_map.is_empty() {
+            if self.chunk_map.capacity() > 0 {
+                self.chunk_map = FxHashMap::default();
+            }
+            if self.message_tsns.is_empty() && self.message_tsns.capacity() > 0 {
+                self.message_tsns = FxHashMap::default();
+            }
+            if self.dup_tsn.is_empty() && self.dup_tsn.capacity() > 0 {
+                self.dup_tsn = Vec::new();
+            }
+            self.tsns.shrink_idle();
+            if let Some(index) = self.send_index.as_mut() {
+                index.shrink_idle();
+            }
         }
     }
 

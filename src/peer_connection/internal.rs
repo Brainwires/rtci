@@ -116,8 +116,8 @@ pub(super) struct DescriptionSnapshot {
     last_answer: String,
     negotiation_needed_state: NegotiationNeededState,
     is_negotiation_ongoing: bool,
-    last_stable_state: Option<LastStableState>,
-    pending_remote_transport: Option<PendingRemoteTransport>,
+    last_stable_state: Option<Box<LastStableState>>,
+    pending_remote_transport: Option<Box<PendingRemoteTransport>>,
     events: usize,
     /// The remote description's declared CNAMEs and the declarations found contradicted
     /// (`InterceptorHandlerContext::declared_cnames`, `contradicted_declarations`).
@@ -301,7 +301,7 @@ impl RTCPeerConnection {
         now: Instant,
         mut configuration: RTCConfiguration,
         mut media_engine: MediaEngine,
-        mut setting_engine: SettingEngine,
+        setting_engine: std::sync::Arc<SettingEngine>,
         interceptor: Box<dyn Interceptor>,
     ) -> Result<Self> {
         configuration.validate()?;
@@ -334,7 +334,7 @@ impl RTCPeerConnection {
         // built-in here, once, at construction. Everything downstream —
         // ICE, DTLS, SRTP, STUN, certificates — receives it explicitly, so no library code
         // reaches for a default behind the caller's back.
-        let crypto_provider = match setting_engine.crypto_provider.take() {
+        let crypto_provider = match setting_engine.crypto_provider.clone() {
             Some(crypto_provider) => crypto_provider,
             None => crypto::default_provider().map_err(|error| {
                 Error::Crypto(format!(
@@ -342,9 +342,6 @@ impl RTCPeerConnection {
                 ))
             })?,
         };
-        // Record the resolution so `SettingEngine::crypto_provider` reports the provider this
-        // connection actually uses, not merely what was requested.
-        setting_engine.crypto_provider = Some(crypto_provider.clone());
         // The `o=` line of every description this peer connection generates (RFC 9429 section
         // 5.2.1): its version the time the peer connection is built, on the wall clock the
         // application gave or the system's, read here once.
@@ -1470,7 +1467,7 @@ impl RTCPeerConnection {
             // The offered BUNDLE group, whatever other `a=group` lines the offer has
             // (RFC 9429 section 5.3.1); none when the offer has none.
             remote_parsed
-                .as_ref()
+                .as_deref()
                 .map_or(BundleMode::Answer(vec![]), BundleMode::answering)
         };
 
@@ -1487,7 +1484,7 @@ impl RTCPeerConnection {
         } else {
             let offered = self
                 .remote_description()
-                .and_then(|d| d.parsed.as_ref())
+                .and_then(|d| d.parsed.as_deref())
                 .and_then(get_application_media);
             let offered_port = offered
                 .and_then(|media| {
@@ -1522,7 +1519,7 @@ impl RTCPeerConnection {
             rtcp_mux_only_renegotiated: self.setting_engine.rtcp_mux_only_in_subsequent_offers,
             offered_tag_rtcp_mux_only: !include_unmatched
                 && remote_parsed
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(offerer_tagged_section_is_rtcp_mux_only),
             bundle: match_bundle_group,
             sctp_max_message_size: self.setting_engine.sctp_max_message_size.as_usize(),
@@ -1545,7 +1542,7 @@ impl RTCPeerConnection {
                 answer_ice_options(
                     self.setting_engine.answer_ice_options,
                     &remote_parsed
-                        .as_ref()
+                        .as_deref()
                         .map(remote_ice_options)
                         .unwrap_or_default(),
                 )
@@ -1558,11 +1555,11 @@ impl RTCPeerConnection {
                 .into_iter()
                 .flatten()
                 .find(|d| d.sdp_type == RTCSdpType::Answer)
-                .and_then(|d| d.parsed.as_ref())
+                .and_then(|d| d.parsed.as_deref())
                 .map(ls_groups)
                 .unwrap_or_default()
             } else {
-                remote_parsed.as_ref().map(ls_groups).unwrap_or_default()
+                remote_parsed.as_deref().map(ls_groups).unwrap_or_default()
             },
             selected_destination,
             remote_candidates,
@@ -1658,7 +1655,7 @@ impl RTCPeerConnection {
             Some(RTCSessionDescription {
                 sdp_type: sd.sdp_type,
                 sdp: parsed.marshal(),
-                parsed: Some(parsed),
+                parsed: Some(Box::new(parsed)),
             })
         } else {
             None
@@ -1801,11 +1798,11 @@ impl RTCPeerConnection {
             && op == StateChangeOp::SetRemote
             && self.signaling_state == RTCSignalingState::Stable
         {
-            self.last_stable_state = Some(LastStableState {
+            self.last_stable_state = Some(Box::new(LastStableState {
                 media_engine: self.media_engine.clone(),
                 rtp_transceivers: self.rtp_transceivers.clone(),
                 can_trickle_ice_candidates: self.can_trickle_ice_candidates,
-            });
+            }));
         }
 
         // RFC 3264 section 8.3.2: every payload type number the description gives a format keeps
@@ -3348,7 +3345,7 @@ impl RTCPeerConnection {
             .set_declared_cnames(
                 remote_desc
                     .parsed
-                    .as_ref()
+                    .as_deref()
                     .map(sdp::declared_cnames)
                     .unwrap_or_default(),
             );

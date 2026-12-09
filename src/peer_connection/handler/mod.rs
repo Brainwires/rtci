@@ -1067,9 +1067,9 @@ impl RTCPeerConnection {
             let Some(bundle) = self.pipeline_context.transports.transport(*id) else {
                 continue;
             };
-            let context = bundle.srtp_handler_context.local_srtp_context.as_deref();
+            let has_keys = bundle.srtp_handler_context.has_srtp_keys();
             let ctx = &mut self.pipeline_context.interceptor_handler_context;
-            if context.is_some() {
+            if has_keys {
                 ctx.srtp_keyed.insert(id.0);
             }
             if !ctx.srtp_keyed.contains(&id.0) {
@@ -1084,6 +1084,14 @@ impl RTCPeerConnection {
                     })
             });
             if carries_rtp {
+                if let Some(bundle_mut) = self.pipeline_context.transports.transport_mut(*id) {
+                    let _ = bundle_mut.srtp_handler_context.ensure_materialized();
+                }
+                let context = self
+                    .pipeline_context
+                    .transports
+                    .transport(*id)
+                    .and_then(|b| b.srtp_handler_context.local_srtp_context.as_deref());
                 wanted.insert(
                     id.0,
                     (
@@ -1861,7 +1869,7 @@ impl RTCPeerConnection {
                     }
                     self.update_connection_state(false);
                 }
-                RTCEventInternal::DTLSHandshakeComplete(_, _) | RTCEventInternal::DTLSClosed => {
+                RTCEventInternal::DTLSHandshakeComplete(_) | RTCEventInternal::DTLSClosed => {
                     // The re-keying margin of the new keys is measured on the handshake that
                     // gave them (`SrtpHandlerContext::rekeying_margin_reached`).
                     for transport in self.pipeline_context.transports.iter_mut() {

@@ -949,18 +949,11 @@ pub(crate) enum RTCEventInternal {
 
     /// DTLS handshake completed successfully
     ///
-    /// Parameters:
-    /// - Remote socket address
-    /// - Optional SRTP context (send)
-    /// - Optional SRTCP context (receive)
-    ///
-    /// The contexts are boxed: every handler of a transport keeps a queue of these events,
-    /// whose places are as large as the largest variant (two contexts inline made each
-    /// place about 700 bytes).
-    DTLSHandshakeComplete(
-        Option<Box<Context>>, /*local_srtp_context*/
-        Option<Box<Context>>, /*remote_srtp_context*/
-    ),
+    /// Carries either pre-built SRTP contexts (tests) or deferred DTLS-SRTP keying material
+    /// exported immediately before the DTLS exporter secret is erased (RFC 8446 App. E.1.4),
+    /// allowing DataChannel-only peers to defer allocating SRTP cipher contexts until media
+    /// is actually used.
+    DTLSHandshakeComplete(Option<SrtpKeyMaterial>),
 
     /// The peer closed the DTLS transport with a `close_notify` alert.
     ///
@@ -1096,6 +1089,46 @@ pub(crate) enum RTCEventInternal {
 pub(crate) struct TaggedRTCEventInternal {
     pub(crate) now: Instant,
     pub(crate) event: RTCEventInternal,
+}
+
+/// DTLS-SRTP keys exported at handshake completion, held in `ZeroizeOnDrop` form so
+/// DataChannel-only peer connections do not eagerly allocate SRTP cipher contexts.
+pub(crate) struct DeferredSrtpKeys {
+    pub(crate) config: srtp::config::Config,
+    pub(crate) key_lifetime: srtp::keying::KeyLifetime,
+    pub(crate) crypto_provider: std::sync::Arc<dyn crypto::RTCCryptoProvider>,
+}
+
+impl DeferredSrtpKeys {
+    pub(crate) fn materialize(self) -> shared::error::Result<(Box<Context>, Box<Context>)> {
+        let mut local_context = Context::new(
+            &self.config.keys.local_master_key,
+            &self.config.keys.local_master_salt,
+            self.config.profile,
+            self.config.local_rtp_options,
+            self.config.local_rtcp_options,
+            self.crypto_provider.crypto(),
+        )?;
+        local_context.set_key_lifetime(self.key_lifetime)?;
+
+        let mut remote_context = Context::new(
+            &self.config.keys.remote_master_key,
+            &self.config.keys.remote_master_salt,
+            self.config.profile,
+            self.config.remote_rtp_options,
+            self.config.remote_rtcp_options,
+            self.crypto_provider.crypto(),
+        )?;
+        remote_context.set_key_lifetime(self.key_lifetime)?;
+
+        Ok((Box::new(local_context), Box::new(remote_context)))
+    }
+}
+
+/// SRTP keying payload delivered by [`RTCEventInternal::DTLSHandshakeComplete`].
+pub(crate) enum SrtpKeyMaterial {
+    Ready(Box<Context>, Box<Context>),
+    Deferred(Box<DeferredSrtpKeys>),
 }
 
 /// Queues `evt` on a handler's event queue. An empty queue's first place is made alone: the

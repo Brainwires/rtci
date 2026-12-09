@@ -429,7 +429,7 @@ impl RTCPeerConnection {
         .flatten()
         .find(|d| d.sdp_type == RTCSdpType::Answer)
         .and_then(|d| d.parsed.clone());
-        let groups = answer.as_ref().map(transport_groups).unwrap_or_default();
+        let groups = answer.as_deref().map(transport_groups).unwrap_or_default();
         if groups.is_empty() {
             let transports = &self.pipeline_context.transports;
             let default = transports.default_id();

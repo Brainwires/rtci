@@ -1,5 +1,6 @@
 use crate::peer_connection::event::{
-    RTCEventInternal, RTCPeerConnectionEvent, TaggedRTCEventInternal,
+    DeferredSrtpKeys, RTCEventInternal, RTCPeerConnectionEvent, SrtpKeyMaterial,
+    TaggedRTCEventInternal,
 };
 use crate::peer_connection::message::internal::{
     RTCMessageInternal, RTPMessage, TaggedRTCMessageInternal,
@@ -39,6 +40,10 @@ pub(crate) struct HeldInbound {
 pub(crate) struct SrtpHandlerContext {
     pub(crate) local_srtp_context: Option<Box<Context>>,
     pub(crate) remote_srtp_context: Option<Box<Context>>,
+    /// Deferred DTLS-SRTP keying material exported at handshake completion and materialized
+    /// lazily on first RTP/RTCP activity (or when a media transceiver joins the transport),
+    /// keeping DataChannel-only peer connections free of SRTP cipher state.
+    pub(crate) deferred_keys: Option<Box<DeferredSrtpKeys>>,
     /// RFC 5764 section 4.3: "DTLS-SRTP implementations SHOULD store multiple SRTP keys sets
     /// during a rekey in order to avoid the need for receivers to drop packets for which they
     /// lack a key." The inbound context a new handshake replaced, and until when it is kept.
@@ -132,6 +137,26 @@ pub(crate) fn parse_received_rtcp(
 }
 
 impl SrtpHandlerContext {
+    #[inline]
+    pub(crate) fn has_srtp_keys(&self) -> bool {
+        self.local_srtp_context.is_some() || self.deferred_keys.is_some()
+    }
+
+    pub(crate) fn ensure_materialized(&mut self) -> Result<()> {
+        if self.local_srtp_context.is_none()
+            && let Some(deferred) = self.deferred_keys.take()
+        {
+            let (local, remote) = deferred.materialize()?;
+            self.local_srtp_context = Some(local);
+            self.remote_srtp_context = Some(remote);
+            let cryptex = self.cryptex;
+            self.set_cryptex(cryptex);
+            let encrypted = self.encrypted_header_extensions;
+            self.set_encrypted_header_extensions(encrypted);
+        }
+        Ok(())
+    }
+
     /// Unprotects an inbound SRTP (`rtcp` false) or SRTCP packet with the current keys, or,
     /// for a packet of a stream the current keys have not authenticated yet, with the keys
     /// of the association before while they are kept (RFC 5764 section 4.3).
@@ -569,6 +594,7 @@ impl<'a>
         self.ctx.now = Some(self.ctx.now.map_or(msg.now, |now| now.max(msg.now)));
         if let RTCMessageInternal::Rtp(RTPMessage::Raw(message)) = msg.message {
             debug!("srtp read {:?}", msg.transport.peer_addr);
+            self.ctx.ensure_materialized()?;
             let rtcp = is_rtcp(&message);
             if self.ctx.remote_srtp_context.is_none() {
                 return Err(Error::Other(format!(
@@ -593,6 +619,7 @@ impl<'a>
         self.ctx.now = Some(self.ctx.now.map_or(msg.now, |now| now.max(msg.now)));
         if let RTCMessageInternal::Rtp(message) = msg.message {
             debug!("srtp write {:?}", msg.transport.peer_addr);
+            self.ctx.ensure_materialized()?;
 
             let encrypted = match message {
                 RTPMessage::Packet(Packet::Rtcp(rtcp_packets)) => {
@@ -685,9 +712,7 @@ impl<'a>
     }
 
     fn handle_event(&mut self, mut evt: TaggedRTCEventInternal) -> Result<()> {
-        if let RTCEventInternal::DTLSHandshakeComplete(local_srtp_context, remote_srtp_context) =
-            &mut evt.event
-        {
+        if let RTCEventInternal::DTLSHandshakeComplete(key_material) = &mut evt.event {
             debug!("srtp recv dtls handshake complete");
             // What the contexts being replaced still have to say is read first: a discarded
             // packet is reported, a lifetime warning of a key that is now retired is not
@@ -709,21 +734,43 @@ impl<'a>
             self.ctx.keys_since = Some(evt.now);
             self.ctx.awaiting_new_keys = false;
 
-            self.ctx.local_srtp_context = local_srtp_context.take();
-            let previous = std::mem::replace(
-                &mut self.ctx.remote_srtp_context,
-                remote_srtp_context.take(),
-            );
+            let materialize_now = self.ctx.local_srtp_context.is_some()
+                || self.ctx.remote_srtp_context.is_some()
+                || !self.ctx.held_inbound.is_empty();
+            let (new_local, new_remote) = match key_material.take() {
+                Some(SrtpKeyMaterial::Ready(local, remote)) => {
+                    self.ctx.deferred_keys = None;
+                    (Some(local), Some(remote))
+                }
+                Some(SrtpKeyMaterial::Deferred(deferred)) if materialize_now => {
+                    self.ctx.deferred_keys = None;
+                    let (local, remote) = deferred.materialize()?;
+                    (Some(local), Some(remote))
+                }
+                Some(SrtpKeyMaterial::Deferred(deferred)) => {
+                    self.ctx.deferred_keys = Some(deferred);
+                    (None, None)
+                }
+                None => {
+                    self.ctx.deferred_keys = None;
+                    (None, None)
+                }
+            };
+
+            self.ctx.local_srtp_context = new_local;
+            let previous = std::mem::replace(&mut self.ctx.remote_srtp_context, new_remote);
             // RFC 5764 section 4.3: the keys of the association before are kept a while for
             // its packets still on their way.
             self.ctx.previous_remote_srtp_context = previous
                 .filter(|_| self.ctx.remote_srtp_context.is_some())
                 .map(|context| (context, evt.now + PREVIOUS_SRTP_KEYS_LINGER));
             self.ctx.ssrcs_under_current_keys.clear();
-            let cryptex = self.ctx.cryptex;
-            self.ctx.set_cryptex(cryptex);
-            let encrypted = self.ctx.encrypted_header_extensions;
-            self.ctx.set_encrypted_header_extensions(encrypted);
+            if self.ctx.local_srtp_context.is_some() {
+                let cryptex = self.ctx.cryptex;
+                self.ctx.set_cryptex(cryptex);
+                let encrypted = self.ctx.encrypted_header_extensions;
+                self.ctx.set_encrypted_header_extensions(encrypted);
+            }
         }
 
         let retry = matches!(evt.event, RTCEventInternal::DTLSHandshakeComplete(..));
@@ -903,10 +950,10 @@ mod tests {
         SrtpHandler::new(ctx)
             .handle_event(TaggedRTCEventInternal {
                 now: Instant::now(),
-                event: RTCEventInternal::DTLSHandshakeComplete(
-                    Some(Box::new(context(key_byte))),
-                    Some(Box::new(context(key_byte))),
-                ),
+                event: RTCEventInternal::DTLSHandshakeComplete(Some(SrtpKeyMaterial::Ready(
+                    Box::new(context(key_byte)),
+                    Box::new(context(key_byte)),
+                ))),
             })
             .unwrap();
     }
@@ -994,10 +1041,10 @@ mod tests {
         SrtpHandler::new(&mut ctx)
             .handle_event(TaggedRTCEventInternal {
                 now: start,
-                event: RTCEventInternal::DTLSHandshakeComplete(
-                    Some(Box::new(context(2))),
-                    Some(Box::new(context(2))),
-                ),
+                event: RTCEventInternal::DTLSHandshakeComplete(Some(SrtpKeyMaterial::Ready(
+                    Box::new(context(2)),
+                    Box::new(context(2)),
+                ))),
             })
             .unwrap();
         assert!(
@@ -1160,10 +1207,10 @@ mod tests {
         SrtpHandler::new(&mut ctx)
             .handle_event(TaggedRTCEventInternal {
                 now: Instant::now(),
-                event: RTCEventInternal::DTLSHandshakeComplete(
-                    Some(Box::new(replay_protected())),
-                    Some(Box::new(replay_protected())),
-                ),
+                event: RTCEventInternal::DTLSHandshakeComplete(Some(SrtpKeyMaterial::Ready(
+                    Box::new(replay_protected()),
+                    Box::new(replay_protected()),
+                ))),
             })
             .unwrap();
         let packet = context(1)

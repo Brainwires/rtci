@@ -138,7 +138,7 @@ fn defaults() -> (MediaEngine, Registry) {
 fn handshake_complete(now: Instant) -> TaggedRTCEventInternal {
     TaggedRTCEventInternal {
         now,
-        event: RTCEventInternal::DTLSHandshakeComplete(None, None),
+        event: RTCEventInternal::DTLSHandshakeComplete(None),
     }
 }
 

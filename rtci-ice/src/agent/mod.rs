@@ -3491,6 +3491,15 @@ impl Agent {
         if self.triggered_queue.is_empty() && self.triggered_queue.capacity() > 0 {
             self.triggered_queue = VecDeque::new();
         }
+        if self.local_candidates.capacity() > self.local_candidates.len() {
+            self.local_candidates.shrink_to_fit();
+        }
+        if self.remote_candidates.capacity() > self.remote_candidates.len() {
+            self.remote_candidates.shrink_to_fit();
+        }
+        if self.candidate_pairs.capacity() > self.candidate_pairs.len() {
+            self.candidate_pairs.shrink_to_fit();
+        }
     }
 
     /// Returns the selected pair (local_candidate, remote_candidate) or none

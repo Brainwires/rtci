@@ -1,5 +1,5 @@
 use crate::peer_connection::event::RTCPeerConnectionEvent;
-use crate::peer_connection::event::{RTCEventInternal, TaggedRTCEventInternal};
+use crate::peer_connection::event::{RTCEventInternal, TaggedRTCEventInternal, queue_event};
 use crate::peer_connection::handler::previous_association_path::{
     PreviousAssociationPath, PreviousPathRoute,
 };
@@ -30,6 +30,9 @@ pub(crate) struct IceHandlerContext {
     /// accumulator up with this key instead of re-`format!`ing it on every packet
     /// — that formatting was a heap allocation on the hot path in both directions.
     pub(crate) selected_pair_key: Option<String>,
+    /// Cached `(generation, index)` into `stats.ice_candidate_pairs` for O(1),
+    /// hash-free packet accounting on the selected candidate pair.
+    pub(crate) selected_pair_slot: Option<(u64, usize)>,
 
     /// How many times the agent has reported another selected candidate pair. The SCTP
     /// transport, which runs on a placeholder address and so cannot see the path change under
@@ -83,6 +86,7 @@ impl IceHandlerContext {
             event_outs: VecDeque::new(),
 
             selected_pair_key: None,
+            selected_pair_slot: None,
             selected_pair_changes: 0,
             selected_pair_changes_told_chain: 0,
             lite_candidate_update: None,
@@ -311,23 +315,37 @@ impl<'a> IceHandler<'a> {
     /// pair with statistics, it is filled from the agent's selected pair. (During an ICE
     /// restart the agent has none and the path is the previous pair's, which the cache still
     /// names.)
+    #[inline]
     fn count_on_pair_in_use(&mut self, count: impl FnOnce(&mut IceCandidatePairAccumulator)) {
-        if let Some(key) = &self.ctx.selected_pair_key
-            && let Some(pair) = self.stats.ice_candidate_pairs.get_mut(key)
+        if let Some((generation, index)) = self.ctx.selected_pair_slot
+            && let Some(pair) = self.stats.ice_candidate_pairs.get_index_mut(generation, index)
         {
             count(pair);
             return;
         }
+        if let Some(key) = &self.ctx.selected_pair_key
+            && let Some(index) = self.stats.ice_candidate_pairs.index_of(key)
+        {
+            let generation = self.stats.ice_candidate_pairs.generation();
+            self.ctx.selected_pair_slot = Some((generation, index));
+            if let Some(pair) = self.stats.ice_candidate_pairs.get_index_mut(generation, index) {
+                count(pair);
+                return;
+            }
+        }
         if let Some((local, remote)) = self.ctx.ice_transport.agent.get_selected_candidate_pair() {
             let (local_id, remote_id) = (local.id().to_owned(), remote.id().to_owned());
-            self.stats
+            let pair = self
+                .stats
                 .get_or_create_candidate_pair(&local_id, &remote_id);
-            self.ctx.selected_pair_key = Some(candidate_pair_stats_id(&local_id, &remote_id));
-            if let Some(key) = &self.ctx.selected_pair_key
-                && let Some(pair) = self.stats.ice_candidate_pairs.get_mut(key)
-            {
-                count(pair);
-            }
+            count(pair);
+            let key = candidate_pair_stats_id(&local_id, &remote_id);
+            self.ctx.selected_pair_slot = self
+                .stats
+                .ice_candidate_pairs
+                .index_of(&key)
+                .map(|idx| (self.stats.ice_candidate_pairs.generation(), idx));
+            self.ctx.selected_pair_key = Some(key);
         }
     }
 }
@@ -488,14 +506,17 @@ impl<'a>
                         self.stats.on_selected_candidate_pair(None);
                     }
 
-                    self.ctx.event_outs.push_back(TaggedRTCEventInternal {
-                        now,
-                        event: RTCEventInternal::RTCPeerConnectionEvent(
-                            RTCPeerConnectionEvent::OnIceConnectionStateChangeEvent(
-                                ice_connection_state,
+                    queue_event(
+                        &mut self.ctx.event_outs,
+                        TaggedRTCEventInternal {
+                            now,
+                            event: RTCEventInternal::RTCPeerConnectionEvent(
+                                RTCPeerConnectionEvent::OnIceConnectionStateChangeEvent(
+                                    ice_connection_state,
+                                ),
                             ),
-                        ),
-                    });
+                        },
+                    );
                 }
                 // A selection announced before an ICE restart applied since then is no longer
                 // the agent's: a rolled-back local offer's restart is taken back (the agent
@@ -546,15 +567,23 @@ impl<'a>
                     // the accumulator up by borrow instead of re-formatting (and
                     // allocating) the key on every read/write.
                     let key = candidate_pair_stats_id(local.id(), remote.id());
+                    self.ctx.selected_pair_slot = self
+                        .stats
+                        .ice_candidate_pairs
+                        .index_of(&key)
+                        .map(|idx| (self.stats.ice_candidate_pairs.generation(), idx));
                     self.ctx.selected_pair_key = Some(key.clone());
                     self.ctx.selected_pair_changes += 1;
                     // Update transport stats for selected candidate pair change
                     self.stats.on_selected_candidate_pair(Some(key));
 
-                    self.ctx.event_outs.push_back(TaggedRTCEventInternal {
-                        now,
-                        event: RTCEventInternal::ICESelectedCandidatePairChange,
-                    });
+                    queue_event(
+                        &mut self.ctx.event_outs,
+                        TaggedRTCEventInternal {
+                            now,
+                            event: RTCEventInternal::ICESelectedCandidatePairChange,
+                        },
+                    );
                 }
                 // The nomination selected the pair data already went on: the pair in use is
                 // the same (no selected-pair change); its statistics say it is nominated now
@@ -571,21 +600,27 @@ impl<'a>
                 }
                 ::ice::Event::CandidatePairAdded(local, remote) => {
                     let pair = self.ctx.ice_transport.exposed_pair(&local, &remote);
-                    self.ctx.event_outs.push_back(TaggedRTCEventInternal {
-                        now,
-                        event: RTCEventInternal::RTCPeerConnectionEvent(
-                            RTCPeerConnectionEvent::OnIceCandidatePairAdd(pair),
-                        ),
-                    });
+                    queue_event(
+                        &mut self.ctx.event_outs,
+                        TaggedRTCEventInternal {
+                            now,
+                            event: RTCEventInternal::RTCPeerConnectionEvent(
+                                RTCPeerConnectionEvent::OnIceCandidatePairAdd(pair),
+                            ),
+                        },
+                    );
                 }
                 ::ice::Event::CandidatePairNominationProposed(local, remote) => {
                     let pair = self.ctx.ice_transport.exposed_pair(&local, &remote);
-                    self.ctx.event_outs.push_back(TaggedRTCEventInternal {
-                        now,
-                        event: RTCEventInternal::RTCPeerConnectionEvent(
-                            RTCPeerConnectionEvent::OnIceCandidatePairNominate(pair),
-                        ),
-                    });
+                    queue_event(
+                        &mut self.ctx.event_outs,
+                        TaggedRTCEventInternal {
+                            now,
+                            event: RTCEventInternal::RTCPeerConnectionEvent(
+                                RTCPeerConnectionEvent::OnIceCandidatePairNominate(pair),
+                            ),
+                        },
+                    );
                 }
                 ::ice::Event::CandidatePairRemoved(local, remote) => {
                     // The selected pair may be the one removed (the application removed it,
@@ -602,12 +637,15 @@ impl<'a>
                         self.stats.on_selected_candidate_pair(None);
                     }
                     let pair = self.ctx.ice_transport.exposed_pair(&local, &remote);
-                    self.ctx.event_outs.push_back(TaggedRTCEventInternal {
-                        now,
-                        event: RTCEventInternal::RTCPeerConnectionEvent(
-                            RTCPeerConnectionEvent::OnIceCandidatePairRemove(pair),
-                        ),
-                    });
+                    queue_event(
+                        &mut self.ctx.event_outs,
+                        TaggedRTCEventInternal {
+                            now,
+                            event: RTCEventInternal::RTCPeerConnectionEvent(
+                                RTCPeerConnectionEvent::OnIceCandidatePairRemove(pair),
+                            ),
+                        },
+                    );
                 }
                 ::ice::Event::RoleChange(is_controlling) => {
                     self.stats.transport.on_ice_role_changed(is_controlling);
@@ -626,18 +664,21 @@ impl<'a>
                     ) {
                         known.address = Some(rtc_candidate.address.clone());
                     }
-                    self.ctx.event_outs.push_back(TaggedRTCEventInternal {
-                        now,
-                        event: RTCEventInternal::RTCPeerConnectionEvent(
-                            RTCPeerConnectionEvent::OnIceCandidateEvent(
-                                crate::peer_connection::event::RTCPeerConnectionIceEvent {
-                                    candidate: Some(rtc_candidate),
-                                    url: None,
-                                    ice_transport: Some(self.ctx.ice_transport.id),
-                                },
+                    queue_event(
+                        &mut self.ctx.event_outs,
+                        TaggedRTCEventInternal {
+                            now,
+                            event: RTCEventInternal::RTCPeerConnectionEvent(
+                                RTCPeerConnectionEvent::OnIceCandidateEvent(
+                                    crate::peer_connection::event::RTCPeerConnectionIceEvent {
+                                        candidate: Some(rtc_candidate),
+                                        url: None,
+                                        ice_transport: Some(self.ctx.ice_transport.id),
+                                    },
+                                ),
                             ),
-                        ),
-                    });
+                        },
+                    );
                 }
                 ::ice::Event::LiteCandidateUpdate(local, remote) => {
                     // The peer connection makes the updated offer (`check_negotiation_needed`).

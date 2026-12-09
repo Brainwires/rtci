@@ -3413,7 +3413,7 @@ impl<'a>
     }
 
     fn handle_event(&mut self, evt: TaggedRTCEventInternal) -> Result<()> {
-        if let RTCEventInternal::DTLSHandshakeComplete(_, _) = &evt.event {
+        if let RTCEventInternal::DTLSHandshakeComplete(_) = &evt.event {
             debug!("interceptor recv dtls handshake complete");
             self.ctx.is_dtls_handshake_complete = true;
             // The RTCP session of the transport joins once it also carries a negotiated RTP

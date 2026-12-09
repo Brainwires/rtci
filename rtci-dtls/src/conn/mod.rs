@@ -475,6 +475,45 @@ impl DTLSConn {
     pub(crate) fn shrink_idle(&mut self) {
         if let Some(v13) = self.v13.as_deref_mut() {
             v13.shrink_idle();
+            if v13.established {
+                if self.inner.incoming_decrypted_packets.is_empty()
+                    && self.inner.incoming_decrypted_packets.capacity() > 0
+                {
+                    self.inner.incoming_decrypted_packets = VecDeque::new();
+                }
+                if self.inner.incoming_encrypted_packets.is_empty()
+                    && self.inner.incoming_encrypted_packets.capacity() > 0
+                {
+                    self.inner.incoming_encrypted_packets = VecDeque::new();
+                }
+                if self.inner.outgoing_packets.is_empty()
+                    && self.inner.outgoing_packets.capacity() > 0
+                {
+                    self.inner.outgoing_packets = VecDeque::new();
+                }
+                if self.inner.outgoing_queued_packets.is_empty()
+                    && self.inner.outgoing_queued_packets.capacity() > 0
+                {
+                    self.inner.outgoing_queued_packets = VecDeque::new();
+                }
+                if self.inner.outgoing_compacted_raw_packets.is_empty()
+                    && self.inner.outgoing_compacted_raw_packets.capacity() > 0
+                {
+                    self.inner.outgoing_compacted_raw_packets = VecDeque::new();
+                }
+                if self.inner.early_dtls13_datagrams.is_empty()
+                    && self.inner.early_dtls13_datagrams.capacity() > 0
+                {
+                    self.inner.early_dtls13_datagrams = Vec::new();
+                }
+                if self.inner.replay_detector.is_empty()
+                    && self.inner.replay_detector.capacity() > 0
+                {
+                    self.inner.replay_detector = Vec::new();
+                }
+                self.inner.fragment_buffer = FragmentBuffer::new();
+                self.inner.cache = HandshakeCache::new();
+            }
         }
     }
 

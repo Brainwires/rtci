@@ -5592,6 +5592,22 @@ impl Association {
         if self.endpoint_events.is_empty() && self.endpoint_events.capacity() > 0 {
             self.endpoint_events = VecDeque::new();
         }
+        self.payload_queue.shrink_idle();
+        self.inflight_queue.shrink_idle();
+        self.pending_queue.shrink_idle();
+        self.recently_acknowledged.shrink_idle();
+        for stream in self.streams.values_mut() {
+            stream.reassembly_queue.shrink_idle();
+            if stream.held_writes.is_empty() && stream.held_writes.capacity() > 0 {
+                stream.held_writes = Vec::new();
+            }
+        }
+        if self.draining_streams.is_empty() {
+            self.draining_streams = BTreeSet::new();
+        }
+        if self.undrained_streams.is_empty() {
+            self.undrained_streams = BTreeSet::new();
+        }
     }
 
     /// create_packet wraps chunks in a packet.

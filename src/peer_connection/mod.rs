@@ -475,7 +475,7 @@ const MAX_TRICKLED_REMOTE_CANDIDATES: usize = 256;
 pub struct RTCPeerConnectionBuilder {
     configuration: RTCConfiguration,
     media_engine: MediaEngine,
-    setting_engine: SettingEngine,
+    setting_engine: Option<SettingEngine>,
     interceptor_registry: Registry,
     rtcp_cname: Option<String>,
 }
@@ -595,7 +595,7 @@ impl RTCPeerConnectionBuilder {
     /// # }
     /// ```
     pub fn with_setting_engine(mut self, setting_engine: SettingEngine) -> Self {
-        self.setting_engine = setting_engine;
+        self.setting_engine = Some(setting_engine);
         self
     }
 
@@ -723,17 +723,31 @@ impl RTCPeerConnectionBuilder {
     /// # }
     /// ```
     pub fn build(self, now: Instant) -> Result<RTCPeerConnection> {
-        // RFC 3711 section 3.3.2: "A replay list ... the window size MUST be at least 64"; 0
-        // turns replay protection off, which the setting engine documents.
-        let replay = &self.setting_engine.replay_protection;
-        for (what, window) in [("SRTP", replay.srtp), ("SRTCP", replay.srtcp)] {
-            if (1..64).contains(&window) {
-                return Err(Error::ErrSrtpReplayWindowTooSmall(what, window));
+        let setting_engine = match self.setting_engine {
+            Some(mut custom) => {
+                // RFC 3711 section 3.3.2: "A replay list ... the window size MUST be at least 64"; 0
+                // turns replay protection off, which the setting engine documents.
+                let replay = &custom.replay_protection;
+                for (what, window) in [("SRTP", replay.srtp), ("SRTCP", replay.srtcp)] {
+                    if (1..64).contains(&window) {
+                        return Err(Error::ErrSrtpReplayWindowTooSmall(what, window));
+                    }
+                }
+                if let Some(lifetime) = custom.srtp_key_lifetime {
+                    ::srtp::keying::validate_key_lifetime(lifetime)?;
+                }
+                if custom.crypto_provider.is_none() {
+                    let provider = crypto::default_provider().map_err(|error| {
+                        Error::Crypto(format!(
+                            "peer connection requires a crypto provider: {error}; configure one with SettingEngineBuilder::with_crypto_provider"
+                        ))
+                    })?;
+                    custom.crypto_provider = Some(provider);
+                }
+                std::sync::Arc::new(custom)
             }
-        }
-        if let Some(lifetime) = self.setting_engine.srtp_key_lifetime {
-            ::srtp::keying::validate_key_lifetime(lifetime)?;
-        }
+            None => default_setting_engine_arc()?,
+        };
         if self
             .rtcp_cname
             .as_ref()
@@ -742,12 +756,12 @@ impl RTCPeerConnectionBuilder {
             return Err(Error::ErrRtcpCnameLength);
         }
         let interceptor =
-            with_rtcp_session(self.interceptor_registry, &self.setting_engine).build();
+            with_rtcp_session(self.interceptor_registry, &setting_engine).build();
         let mut pc = RTCPeerConnection::new(
             now,
             self.configuration,
             self.media_engine,
-            self.setting_engine,
+            setting_engine,
             // The registry is a list until here; `build` freezes it into the chain.
             Box::new(interceptor),
         )?;
@@ -760,6 +774,26 @@ impl RTCPeerConnectionBuilder {
         }
         Ok(pc)
     }
+}
+
+/// Shared default `SettingEngine` (with resolved default crypto provider) reused across
+/// default-configured `RTCPeerConnection` instances to avoid ~1.3 KiB/pc of duplicated config.
+fn default_setting_engine_arc() -> Result<std::sync::Arc<SettingEngine>> {
+    static DEFAULT: std::sync::OnceLock<std::sync::Arc<SettingEngine>> =
+        std::sync::OnceLock::new();
+    if let Some(shared) = DEFAULT.get() {
+        return Ok(std::sync::Arc::clone(shared));
+    }
+    let provider = crypto::default_provider().map_err(|error| {
+        Error::Crypto(format!(
+            "peer connection requires a crypto provider: {error}; configure one with SettingEngineBuilder::with_crypto_provider"
+        ))
+    })?;
+    let mut engine = SettingEngine::default();
+    engine.crypto_provider = Some(provider);
+    let arc = std::sync::Arc::new(engine);
+    let _ = DEFAULT.set(std::sync::Arc::clone(&arc));
+    Ok(arc)
 }
 
 /// RFC 8834 section 4.1: "The RTP Control Protocol (RTCP) ... MUST be implemented and used
@@ -890,7 +924,7 @@ pub struct RTCPeerConnection {
     //////////////////////////////////////////////////
     pub(crate) configuration: RTCConfiguration,
     pub(crate) media_engine: MediaEngine,
-    pub(crate) setting_engine: SettingEngine,
+    pub(crate) setting_engine: std::sync::Arc<SettingEngine>,
     pub(crate) interceptor: Box<dyn Interceptor>,
 
     current_local_description: Option<RTCSessionDescription>,
@@ -964,9 +998,9 @@ pub struct RTCPeerConnection {
     /// `identity`.
     peer_identity: Option<identity::EstablishedIdentity>,
     /// What a rollback restores: set while an offer applied in the stable state is pending.
-    last_stable_state: Option<internal::LastStableState>,
+    last_stable_state: Option<Box<internal::LastStableState>>,
     /// The transport part of the pending remote offer, applied with the local answer.
-    pending_remote_transport: Option<internal::PendingRemoteTransport>,
+    pending_remote_transport: Option<Box<internal::PendingRemoteTransport>>,
     negotiation_needed_state: NegotiationNeededState,
     is_negotiation_ongoing: bool,
     // wpt100:hdrext — `alwaysNegotiateDataChannels` (see `always_negotiate`).
@@ -1182,7 +1216,7 @@ impl RTCPeerConnection {
         let offer = RTCSessionDescription {
             sdp_type: RTCSdpType::Offer,
             sdp,
-            parsed: Some(d),
+            parsed: Some(Box::new(d)),
         };
 
         self.last_offer.clone_from(&offer.sdp);
@@ -1343,7 +1377,7 @@ impl RTCPeerConnection {
         // An offer that already took a role leaves the other one (RFC 5763 §5: an offerer's
         // setup:active is answered with setup:passive, and setup:passive with setup:active);
         // only an actpass offer lets the answerer choose.
-        if let Some(parsed) = self.remote_description().and_then(|r| r.parsed.as_ref()) {
+        if let Some(parsed) = self.remote_description().and_then(|r| r.parsed.as_deref()) {
             match RTCDtlsRole::from(parsed) {
                 RTCDtlsRole::Client => connection_role = ConnectionRole::Passive,
                 RTCDtlsRole::Server => connection_role = ConnectionRole::Active,
@@ -1401,7 +1435,7 @@ impl RTCPeerConnection {
         let answer = RTCSessionDescription {
             sdp_type: RTCSdpType::Answer,
             sdp,
-            parsed: Some(d),
+            parsed: Some(Box::new(d)),
         };
 
         self.last_answer.clone_from(&answer.sdp);
@@ -1563,7 +1597,7 @@ impl RTCPeerConnection {
         self.check_rollback_is_empty(&local_description)?;
         // Parse SDP (skip for rollback as content is ignored per spec)
         if local_description.sdp_type != RTCSdpType::Rollback {
-            local_description.parsed = Some(local_description.unmarshal()?);
+            local_description.parsed = Some(Box::new(local_description.unmarshal()?));
         }
 
         // Everything that can refuse the description is checked before anything is changed
@@ -1605,7 +1639,7 @@ impl RTCPeerConnection {
             // remains of it (`candidate_pool`).
             if sdp_type != RTCSdpType::Rollback {
                 let parsed = self.local_description().and_then(|d| d.parsed);
-                self.take_candidate_pool(sdp_type == RTCSdpType::Answer, parsed.as_ref());
+                self.take_candidate_pool(sdp_type == RTCSdpType::Answer, parsed.as_deref());
             }
             // W3C 4.4.1.4: release early candidates; RFC 9429 3.5.4: gathering begins with the
             // description (the probes and allocations that waited for it start).
@@ -1683,7 +1717,7 @@ impl RTCPeerConnection {
             local_description.sdp_type,
             RTCSdpType::Answer | RTCSdpType::Pranswer
         ) {
-            self.apply_local_answer_transports(now, local_description.parsed.as_ref())?;
+            self.apply_local_answer_transports(now, local_description.parsed.as_deref())?;
         }
 
         // The new ICE generation's gathering phase begins with the description that restarts
@@ -1996,7 +2030,7 @@ impl RTCPeerConnection {
     /// description.
     pub fn remote_ice_options(&self) -> Vec<String> {
         self.remote_description()
-            .and_then(|r| r.parsed.as_ref())
+            .and_then(|r| r.parsed.as_deref())
             .map(remote_ice_options)
             .unwrap_or_default()
     }
@@ -2007,7 +2041,7 @@ impl RTCPeerConnection {
     /// application that renders them. Empty without a remote description or groups.
     pub fn remote_lip_sync_groups(&self) -> Vec<Vec<String>> {
         self.remote_description()
-            .and_then(|r| r.parsed.as_ref())
+            .and_then(|r| r.parsed.as_deref())
             .map(crate::peer_connection::sdp::ls_groups)
             .unwrap_or_default()
     }
@@ -2019,7 +2053,7 @@ impl RTCPeerConnection {
     /// know which streams to decode together. Empty without a remote description or groups.
     pub fn remote_decoding_dependencies(&self) -> Vec<(String, ::sdp::attribute::Depend)> {
         self.remote_description()
-            .and_then(|r| r.parsed.as_ref())
+            .and_then(|r| r.parsed.as_deref())
             .map(crate::peer_connection::sdp::decoding_dependencies)
             .unwrap_or_default()
     }
@@ -2232,7 +2266,7 @@ impl RTCPeerConnection {
             {
                 return Err(Error::ErrUnsupportedFingerprintAlgorithm);
             }
-            remote_description.parsed = Some(parsed);
+            remote_description.parsed = Some(Box::new(parsed));
         }
 
         // The codecs and header extensions the description negotiates, worked out on a copy
@@ -2248,7 +2282,7 @@ impl RTCPeerConnection {
                     .then(|| {
                         self.pending_local_description
                             .as_ref()
-                            .and_then(|offer| offer.parsed.as_ref())
+                            .and_then(|offer| offer.parsed.as_deref())
                     })
                     .flatten();
                 media_engine.update_from_remote_description_merging(
@@ -2276,7 +2310,7 @@ impl RTCPeerConnection {
         let snapshot = self.description_snapshot();
         let (sdp_type, prior_state) = (remote_description.sdp_type, self.signaling_state);
         let msid_sections = self.remote_sections_with_msid();
-        let renewed = self.sections_with_new_msid_appdata(remote_description.parsed.as_ref());
+        let renewed = self.sections_with_new_msid_appdata(remote_description.parsed.as_deref());
         let applied = self.apply_remote_description(
             now,
             remote_description,
@@ -2680,14 +2714,14 @@ impl RTCPeerConnection {
         );
         let staged_tls_id =
             new_dtls_role.is_some() && self.dtls_transport_mut().stage_answer_tls_id()?;
-        self.pending_remote_transport = Some(internal::PendingRemoteTransport {
+        self.pending_remote_transport = Some(Box::new(internal::PendingRemoteTransport {
             ufrag,
             ice_restart,
             staged_restart,
             new_dtls_role,
             staged_tls_id,
             other_restarts: vec![],
-        });
+        }));
         Ok(())
     }
 
@@ -2759,14 +2793,14 @@ impl RTCPeerConnection {
             Some(pending) => pending.other_restarts = restarts,
             None => {
                 // No transport part pending to undo them with: nothing stays staged.
-                self.pending_remote_transport = Some(internal::PendingRemoteTransport {
+                self.pending_remote_transport = Some(Box::new(internal::PendingRemoteTransport {
                     ufrag: String::new(),
                     ice_restart: false,
                     staged_restart: None,
                     new_dtls_role: None,
                     staged_tls_id: false,
                     other_restarts: restarts,
-                });
+                }));
                 self.drop_pending_remote_transport();
             }
         }
@@ -3647,7 +3681,7 @@ impl RTCPeerConnection {
             let id = self.transport_of_candidate(
                 remote_candidate.sdp_mid.as_deref(),
                 remote_candidate.sdp_mline_index,
-                parsed.as_ref(),
+                parsed.as_deref(),
             );
             return self.with_transport(id, |pc| {
                 pc.add_remote_candidate_on_transport(remote_candidate)
@@ -4280,7 +4314,7 @@ impl RTCPeerConnection {
             let id = self.transport_of_candidate(
                 local_candidate.sdp_mid.as_deref(),
                 local_candidate.sdp_mline_index,
-                local.as_ref(),
+                local.as_deref(),
             );
             if id != self.pipeline_context.transports.default_id() {
                 return self
@@ -4337,7 +4371,7 @@ impl RTCPeerConnection {
                 self.transport_of_candidate(
                     init.sdp_mid.as_deref(),
                     init.sdp_mline_index,
-                    local.as_ref(),
+                    local.as_deref(),
                 )
             } else {
                 self.pipeline_context.transports.default_id()
@@ -6208,7 +6242,11 @@ mod tests {
 
         let builder = RTCPeerConnectionBuilder::new().with_setting_engine(setting_engine);
         assert_eq!(
-            builder.setting_engine.sctp_max_receive_buffer_size,
+            builder
+                .setting_engine
+                .as_ref()
+                .expect("setting_engine")
+                .sctp_max_receive_buffer_size,
             Some(200_000)
         );
 
@@ -6220,7 +6258,11 @@ mod tests {
                 .build();
             let builder = RTCPeerConnectionBuilder::new().with_setting_engine(setting_engine);
             assert_eq!(
-                builder.setting_engine.sctp_max_receive_buffer_size,
+                builder
+                    .setting_engine
+                    .as_ref()
+                    .expect("setting_engine")
+                    .sctp_max_receive_buffer_size,
                 Some(1500),
                 "input {input} should clamp up to the 1500-byte floor"
             );

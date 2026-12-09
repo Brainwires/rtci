@@ -66,6 +66,21 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
         self.len
     }
 
+    pub(crate) fn shrink_idle(&mut self) {
+        if self.len == 0 {
+            self.order = VecDeque::new();
+            self.live = FxHashMap::default();
+            self.dead = FxHashSet::default();
+        } else {
+            if self.dead.is_empty() && self.dead.capacity() > 0 {
+                self.dead = FxHashSet::default();
+            }
+            if self.order.capacity() > self.order.len() {
+                self.order.shrink_to_fit();
+            }
+        }
+    }
+
     /// Remembers `tsn`, dropping the oldest entry first when full.
     pub(crate) fn push(&mut self, tsn: u32, value: V) {
         if CAP == 0 {

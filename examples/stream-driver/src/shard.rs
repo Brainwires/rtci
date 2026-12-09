@@ -201,6 +201,10 @@ impl ShardPool {
         let count = num_shards.max(1);
         let mut handles = Vec::with_capacity(count);
         let mut threads = Vec::with_capacity(count);
+        // Wait for each shard thread to finish `ShardInner::new` (allocating its
+        // `RecvSlab`, `mio::Events`, and batch I/O buffers) before returning so
+        // callers observe steady-state shard memory immediately after pool startup.
+        let ready = Arc::new(std::sync::Barrier::new(count + 1));
         for index in 0..count {
             let poll = Poll::new()?;
             let waker = Arc::new(Waker::new(poll.registry(), WAKER_TOKEN)?);
@@ -209,15 +213,18 @@ impl ShardPool {
                 tx,
                 waker: Arc::clone(&waker),
             };
+            let ready_clone = Arc::clone(&ready);
             let thread = thread::Builder::new()
                 .name(format!("rtci-shard-{index}"))
                 .spawn(move || {
                     let mut shard = ShardInner::new(poll, rx, enable_gro);
+                    ready_clone.wait();
                     shard.run();
                 })?;
             handles.push(handle);
             threads.push(thread);
         }
+        ready.wait();
         Ok(Self { handles, threads })
     }
 
@@ -746,6 +753,9 @@ impl ShardInner {
 
         let sock_idx = slot.sockets.len();
         self.tokens[tok_idx] = Some((peer_id, sock_idx));
+        if slot.sockets.capacity() == 0 {
+            slot.sockets.reserve_exact(1);
+        }
         slot.sockets.push(ShardSocket {
             socket: mio_sock,
             token,

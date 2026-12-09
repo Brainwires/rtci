@@ -2724,6 +2724,12 @@ impl Conn13 {
     pub(crate) fn establish(&mut self) -> Result<()> {
         self.established = true;
         self.state = HandshakeState::Established;
+        if !self.is_client {
+            // Once the server is established, all further records (including ACKs of
+            // retransmitted client Finished flights per RFC 9147 §7) are sent under
+            // application keys; the server never writes in EPOCH_HANDSHAKE again.
+            self.drop_write_epoch(EPOCH_HANDSHAKE);
+        }
         if !(self.is_client && self.cfg.post_handshake_auth)
             && !(!self.is_client && self.post_handshake_auth_offered())
         {
@@ -2774,6 +2780,12 @@ impl Conn13 {
         }
         if self.post_handshake.is_empty() && self.post_handshake.capacity() > 0 {
             self.post_handshake = Vec::new();
+        }
+        if self.read.capacity() > self.read.len() {
+            self.read.shrink_to_fit();
+        }
+        if self.write.capacity() > self.write.len() {
+            self.write.shrink_to_fit();
         }
     }
 

@@ -172,7 +172,7 @@ pub struct RTCSessionDescription {
     /// This field is never initialized by callers and is used internally for
     /// performance optimization. It is not included in JSON serialization.
     #[serde(skip)]
-    pub(crate) parsed: Option<SessionDescription>,
+    pub(crate) parsed: Option<Box<SessionDescription>>,
 }
 
 impl Display for RTCSessionDescription {
@@ -238,7 +238,7 @@ impl RTCSessionDescription {
         };
 
         let parsed = desc.unmarshal()?;
-        desc.parsed = Some(parsed);
+        desc.parsed = Some(Box::new(parsed));
 
         Ok(desc)
     }
@@ -293,7 +293,7 @@ impl RTCSessionDescription {
         };
 
         let parsed = desc.unmarshal()?;
-        desc.parsed = Some(parsed);
+        desc.parsed = Some(Box::new(parsed));
 
         Ok(desc)
     }
@@ -354,7 +354,7 @@ impl RTCSessionDescription {
         };
 
         let parsed = desc.unmarshal()?;
-        desc.parsed = Some(parsed);
+        desc.parsed = Some(Box::new(parsed));
 
         Ok(desc)
     }
@@ -440,7 +440,7 @@ impl RTCSessionDescription {
 
         if !desc.sdp.is_empty() {
             let parsed = desc.unmarshal()?;
-            desc.parsed = Some(parsed);
+            desc.parsed = Some(Box::new(parsed));
         }
 
         Ok(desc)
