@@ -74,6 +74,31 @@ impl Chunks {
         Ok(buf)
     }
 
+    /// Consumes `self` and returns the reassembled payload as a `BytesMut`, avoiding any copy
+    /// or allocation when the message arrived as a single chunk whose buffer is uniquely owned.
+    pub fn into_payload(mut self, max_len: usize) -> Result<BytesMut> {
+        let total = self.len();
+        if total > max_len {
+            return Err(Error::ErrShortBuffer);
+        }
+        if self.chunks.len() == 1 {
+            let data = self.chunks.pop().unwrap().user_data;
+            return Ok(match data.try_into_mut() {
+                Ok(buf) => buf,
+                Err(shared) => {
+                    let mut buf = BytesMut::with_capacity(shared.len());
+                    buf.extend_from_slice(&shared);
+                    buf
+                }
+            });
+        }
+        let mut buf = BytesMut::with_capacity(total);
+        for c in &self.chunks {
+            buf.extend_from_slice(&c.user_data);
+        }
+        Ok(buf)
+    }
+
     /// Concatenates every fragment into `buf`, returning the number of bytes written.
     ///
     /// # Errors

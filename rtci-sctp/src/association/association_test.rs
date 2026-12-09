@@ -146,7 +146,7 @@ fn test_marshal_control_chunk_byte_identical_to_create_packet() -> Result<()> {
     };
     // Borrow for the helper, then move into create_packet (chunks are not Clone).
     let via_helper = a.marshal_control_chunk(&fwd_tsn)?;
-    let via_packet = a.create_packet(vec![Box::new(fwd_tsn)]).marshal()?;
+    let via_packet = a.create_packet(PacketChunks::single(fwd_tsn)).marshal()?;
     assert_eq!(
         via_helper, via_packet,
         "FORWARD-TSN: marshal_control_chunk must match create_packet(..).marshal()"
@@ -154,7 +154,7 @@ fn test_marshal_control_chunk_byte_identical_to_create_packet() -> Result<()> {
 
     let sack = a.create_selective_ack_chunk();
     let sack_via_helper = a.marshal_control_chunk(&sack)?;
-    let sack_via_packet = a.create_packet(vec![Box::new(sack)]).marshal()?;
+    let sack_via_packet = a.create_packet(PacketChunks::single(sack)).marshal()?;
     assert_eq!(
         sack_via_helper, sack_via_packet,
         "SACK: marshal_control_chunk must match create_packet(..).marshal()"

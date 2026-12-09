@@ -15,7 +15,7 @@ use crate::conn::{
 };
 use crate::extension::extension_use_srtp::SrtpProtectionProfile;
 use crate::signature_hash_algorithm::SignatureHashAlgorithm;
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use crypto::{RTCCryptoProvider, SecretVec};
 use log::{debug, warn};
 use shared::error::{Error, Result};
@@ -561,7 +561,7 @@ pub(crate) struct Conn13 {
     incoming: VecDeque<BytesMut>,
     held_application_data: VecDeque<BytesMut>,
     queued_writes: VecDeque<Vec<u8>>,
-    pending_records: Vec<Vec<u8>>,
+    pending_datagram: BytesMut,
     datagrams: VecDeque<BytesMut>,
     pub(crate) established: bool,
     established_at: Option<Instant>,
@@ -703,7 +703,7 @@ impl Conn13 {
             incoming: VecDeque::new(),
             held_application_data: VecDeque::new(),
             queued_writes: VecDeque::new(),
-            pending_records: vec![],
+            pending_datagram: BytesMut::new(),
             datagrams: VecDeque::new(),
             established: false,
             established_at: None,
@@ -895,7 +895,8 @@ impl Conn13 {
         }
     }
 
-    /// Writes one record of `epoch` and queues it. Returns its record number.
+    /// Writes one record of `epoch` and packs it into `pending_datagram` (flushing to
+    /// `datagrams` first when adding it would exceed the datagram MTU). Returns its record number.
     fn write_record(
         &mut self,
         epoch: u64,
@@ -909,8 +910,14 @@ impl Conn13 {
                 return Err(Error::ErrSequenceNumberOverflow);
             }
             self.plaintext_send_sequence += 1;
-            self.pending_records
-                .push(plaintext_record(content_type, sequence, content));
+            let wire_len = PLAINTEXT_HEADER_LEN + content.len();
+            if !self.pending_datagram.is_empty()
+                && self.pending_datagram.len() + wire_len > self.datagram_limit
+            {
+                self.datagrams
+                    .push_back(std::mem::take(&mut self.pending_datagram));
+            }
+            write_plaintext_record(content_type, sequence, content, &mut self.pending_datagram);
             return Ok(RecordNumber { epoch, sequence });
         }
         let limit = self
@@ -918,7 +925,7 @@ impl Conn13 {
             .or(self.suite.map(|suite| suite.confidentiality_limit()))
             .unwrap_or(u64::MAX)
             .min(MAX_SEQUENCE_NUMBER);
-        let connection_id = self.remote_connection_id.clone();
+        let connection_id = &self.remote_connection_id;
         let write = self
             .write
             .iter_mut()
@@ -933,16 +940,25 @@ impl Conn13 {
             epoch,
             sequence: write.next_sequence,
         };
-        write.next_sequence += 1;
-        let record = write.keys.seal(
+        let wire_len = write
+            .keys
+            .wire_len(connection_id.len(), HeaderForm::FULL, content.len(), 0);
+        if !self.pending_datagram.is_empty()
+            && self.pending_datagram.len() + wire_len > self.datagram_limit
+        {
+            self.datagrams
+                .push_back(std::mem::take(&mut self.pending_datagram));
+        }
+        write.keys.seal_into(
             number,
-            &connection_id,
+            connection_id,
             HeaderForm::FULL,
             content_type,
             content,
             0,
+            &mut self.pending_datagram,
         )?;
-        self.pending_records.push(record);
+        write.next_sequence += 1;
         Ok(number)
     }
 
@@ -954,8 +970,35 @@ impl Conn13 {
         if epoch == 0 {
             return None;
         }
-        self.write_record(epoch, content_type, content).ok()?;
-        self.pending_records.pop()
+        let limit = self
+            .confidentiality_limit
+            .or(self.suite.map(|suite| suite.confidentiality_limit()))
+            .unwrap_or(u64::MAX)
+            .min(MAX_SEQUENCE_NUMBER);
+        let connection_id = &self.remote_connection_id;
+        let write = self.write.iter_mut().find(|write| write.epoch == epoch)?;
+        if write.next_sequence >= limit {
+            return None;
+        }
+        let number = RecordNumber {
+            epoch,
+            sequence: write.next_sequence,
+        };
+        let mut out = BytesMut::new();
+        write
+            .keys
+            .seal_into(
+                number,
+                connection_id,
+                HeaderForm::FULL,
+                content_type,
+                content,
+                0,
+                &mut out,
+            )
+            .ok()?;
+        write.next_sequence += 1;
+        Some(out.to_vec())
     }
 
     /// A protected record whose content is longer than RFC 8446 section 5.1 allows, under
@@ -1054,18 +1097,11 @@ impl Conn13 {
         }
     }
 
-    /// Packs the queued records into datagrams no larger than the MTU, in order.
+    /// Moves the in-progress datagram into the outbound queue.
     fn flush(&mut self) {
-        let mtu = self.datagram_limit;
-        let mut datagram = BytesMut::new();
-        for record in self.pending_records.drain(..) {
-            if !datagram.is_empty() && datagram.len() + record.len() > mtu {
-                self.datagrams.push_back(std::mem::take(&mut datagram));
-            }
-            datagram.extend_from_slice(&record);
-        }
-        if !datagram.is_empty() {
-            self.datagrams.push_back(datagram);
+        if !self.pending_datagram.is_empty() {
+            self.datagrams
+                .push_back(std::mem::take(&mut self.pending_datagram));
         }
     }
 
@@ -1516,6 +1552,26 @@ impl Conn13 {
             .min(self.cfg.maximum_retransmit_interval);
     }
 
+    /// Whether [`Self::drive`] has any state transition, timer or ACK work to do.
+    ///
+    /// On the established steady-state application-data path with no active flight, ACK or
+    /// backed-off retransmit timer, `drive` is a no-op and callers may skip it.
+    pub(crate) fn needs_drive(&self) -> bool {
+        self.failed
+            || !self.established
+            || self.established_at.is_none()
+            || self.answered.is_some()
+            || self.peer_retransmitted
+            || self.flight_asked_unauthenticated
+            || self.flight_activity
+            || self.flight.is_some()
+            || !self.post_handshake.is_empty()
+            || self.ack_now
+            || self.ack_delayed
+            || (self.retransmit_interval != self.cfg.retransmit_interval
+                && self.last_flight_activity.is_some())
+    }
+
     /// Sets the timers that what happened since the last call armed, and sends what is due
     /// at once.
     pub(crate) fn drive(&mut self, now: Instant) -> Result<()> {
@@ -1717,15 +1773,25 @@ impl Conn13 {
     // Reading records.
     // ------------------------------------------------------------------------------------
 
-    /// Processes one datagram.
+    /// Processes one datagram by slice (copies into a `BytesMut` for in-place decryption).
     ///
     /// # Errors
     ///
     /// `ErrAlertFatalOrClose` when the datagram ended the association (a fatal alert, sent
     /// or received, or the peer's close_notify), `ErrConnClosed` when it was over already.
     pub(crate) fn read(&mut self, datagram: &[u8]) -> Result<()> {
+        self.read_owned(BytesMut::from(datagram))
+    }
+
+    /// Processes one owned datagram, decrypting ciphertext records in place and delivering
+    /// application data as a zero-copy slice of the datagram buffer.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::read`].
+    pub(crate) fn read_owned(&mut self, mut datagram: BytesMut) -> Result<()> {
         if self.failed {
-            self.repeat_fatal_alert(datagram);
+            self.repeat_fatal_alert(&datagram);
             return Err(Error::ErrConnClosed);
         }
         if self.closed_by_peer {
@@ -1733,28 +1799,34 @@ impl Conn13 {
             return Err(Error::ErrConnClosed);
         }
         self.newest_record_read = false;
-        let mut rest = datagram;
-        while !rest.is_empty() {
-            let (record, taken) = match next_record(rest, self.local_connection_id.len()) {
-                Ok(next) => next,
+        while !datagram.is_empty() {
+            let (kind, taken) = match next_record(&datagram, self.local_connection_id.len()) {
+                Ok((
+                    DatagramRecord::Plaintext {
+                        content_type,
+                        sequence,
+                        ..
+                    },
+                    taken,
+                )) => (Ok((content_type, sequence)), taken),
+                Ok((DatagramRecord::Ciphertext { header, .. }, taken)) => (Err(header), taken),
                 Err(err) => {
                     // RFC 9147 sections 4.1 and 4.5.2: an invalid record is discarded, and
                     // with it what follows, which cannot be delimited.
-                    debug!("discarded {} bytes of a datagram: {err}", rest.len());
+                    debug!("discarded {} bytes of a datagram: {err}", datagram.len());
                     self.note_invalid_record();
                     break;
                 }
             };
-            let outcome = match record {
-                DatagramRecord::Plaintext {
-                    content_type,
-                    sequence,
-                    fragment,
-                } => self.read_plaintext(content_type, sequence, fragment),
-                DatagramRecord::Ciphertext { header, record } => {
+            let rec = datagram.split_to(taken);
+            let outcome = match kind {
+                Ok((content_type, sequence)) => {
+                    self.read_plaintext(content_type, sequence, &rec[PLAINTEXT_HEADER_LEN..])
+                }
+                Err(header) => {
                     // RFC 9147 section 4: a record for another connection id ends the
                     // datagram.
-                    let connection_id = &record[header.connection_id.clone()];
+                    let connection_id = &rec[header.connection_id.clone()];
                     // 0-RTT records come before the client knows this side's connection id.
                     let early =
                         header.epoch_bits == 1 && connection_id.is_empty() && !self.established;
@@ -1768,7 +1840,7 @@ impl Conn13 {
                         debug!("discarded a record with another connection id");
                         break;
                     }
-                    self.read_ciphertext(&header, record)
+                    self.read_ciphertext_owned(&header, rec)
                 }
             };
             if let Err(refusal) = outcome {
@@ -1777,7 +1849,6 @@ impl Conn13 {
             if self.failed || self.closed_by_peer {
                 return Err(Error::ErrAlertFatalOrClose);
             }
-            rest = &rest[taken..];
         }
         Ok(())
     }
@@ -1903,10 +1974,10 @@ impl Conn13 {
             )
     }
 
-    fn read_ciphertext(
+    fn read_ciphertext_owned(
         &mut self,
         header: &UnifiedHeader,
-        record: &[u8],
+        mut record: BytesMut,
     ) -> std::result::Result<(), Refusal> {
         // RFC 9147 section 4.2.2: the keys are those of the most recent epoch whose low
         // bits are the record's.
@@ -1935,8 +2006,11 @@ impl Conn13 {
             .unwrap_or(u64::MAX);
         let read = &mut self.read[index];
         let epoch = read.epoch;
-        let (sequence, content_type, content) =
-            match read.keys.open(header, record, read.next_expected) {
+        let (sequence, content_type, range) =
+            match read
+                .keys
+                .open_in_place(header, &mut record[..], read.next_expected)
+            {
                 Ok(opened) => opened,
                 Err(Error::ErrInvalidMac) => {
                     // RFC 9147 section 4.5.3: failures are counted per key, and at the
@@ -2009,7 +2083,7 @@ impl Conn13 {
         // that have a zero-length TLSInnerPlaintext.content; if such a message is received,
         // the receiving implementation MUST terminate the connection with an
         // "unexpected_message" alert."
-        if content.is_empty()
+        if range.is_empty()
             && (content_type == CONTENT_TYPE_HANDSHAKE || content_type == CONTENT_TYPE_ALERT)
         {
             return Err(refuse(
@@ -2019,7 +2093,7 @@ impl Conn13 {
         }
         match content_type {
             CONTENT_TYPE_HANDSHAKE => {
-                let outcome = self.read_handshake_record(number, &content, true)?;
+                let outcome = self.read_handshake_record(number, &record[range], true)?;
                 // What has been processed may be acknowledged; a repeat of a message processed
                 // long since is acknowledged after the handshake (section 7).
                 for record in &outcome.acknowledge {
@@ -2049,22 +2123,24 @@ impl Conn13 {
                 }
                 Ok(())
             }
-            CONTENT_TYPE_ALERT => self.read_alert(&content),
-            CONTENT_TYPE_ACK => self.handle_ack(epoch, &content),
+            CONTENT_TYPE_ALERT => self.read_alert(&record[range]),
+            CONTENT_TYPE_ACK => self.handle_ack(epoch, &record[range]),
             CONTENT_TYPE_APPLICATION_DATA => {
+                record.truncate(range.end);
+                record.advance(range.start);
                 // 0-RTT data (RFC 8446 section 4.2.10), where the server accepted it: given
                 // to the application at once, up to the size the ticket allows (section
                 // 4.6.1: more is an unexpected_message).
                 if epoch == EPOCH_EARLY && !self.is_client && self.early_data_accepted == Some(true)
                 {
-                    self.early_data_received += content.len();
+                    self.early_data_received += record.len();
                     if self.early_data_received > self.early_data_limit {
                         return Err(refuse(
                             alert::UNEXPECTED_MESSAGE,
                             Error::Other("more 0-RTT data than max_early_data_size".to_owned()),
                         ));
                     }
-                    self.early_data.push_back(BytesMut::from(&content[..]));
+                    self.early_data.push_back(record);
                     return Ok(());
                 }
                 // RFC 8446 section 5: application data is never protected under the
@@ -2076,7 +2152,7 @@ impl Conn13 {
                     ));
                 }
                 if self.established {
-                    self.incoming.push_back(BytesMut::from(&content[..]));
+                    self.incoming.push_back(record);
                 } else {
                     // RFC 9147 section 5.8.1: held until the peer's Finished has arrived.
                     // The peer is past its Finished, so that was lost or is late: our
@@ -2086,10 +2162,9 @@ impl Conn13 {
                     }
                     let held: usize = self.held_application_data.iter().map(BytesMut::len).sum();
                     if self.held_application_data.len() < MAX_PRE_HANDSHAKE_APPLICATION_DATA_PACKETS
-                        && held + content.len() <= MAX_PRE_HANDSHAKE_APPLICATION_DATA_BYTES
+                        && held + record.len() <= MAX_PRE_HANDSHAKE_APPLICATION_DATA_BYTES
                     {
-                        self.held_application_data
-                            .push_back(BytesMut::from(&content[..]));
+                        self.held_application_data.push_back(record);
                     }
                 }
                 Ok(())
@@ -2129,7 +2204,8 @@ impl Conn13 {
                 break;
             }
             if let Ok(header) = UnifiedHeader::parse(&record, self.local_connection_id.len()) {
-                self.read_ciphertext(&header, &record[..header.record_len])?;
+                let rec = BytesMut::from(&record[..header.record_len]);
+                self.read_ciphertext_owned(&header, rec)?;
             }
         }
         Ok(())

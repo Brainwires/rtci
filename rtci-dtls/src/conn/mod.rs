@@ -511,6 +511,23 @@ impl DTLSConn {
         result
     }
 
+    fn read_dtls13_owned(&mut self, datagram: BytesMut) -> Result<()> {
+        let Some(v13) = &mut self.v13 else {
+            return Ok(());
+        };
+        if self.state.clock.is_some() {
+            v13.clock = self.state.clock;
+        }
+        let result = v13.read_owned(datagram);
+        self.sync_dtls13();
+        result
+    }
+
+    /// Whether a DTLS 1.3 association has handshake, timer or ACK work for [`Self::handshake`].
+    pub(crate) fn needs_dtls13_handshake(&self) -> bool {
+        self.v13.as_ref().is_some_and(|v13| v13.needs_drive())
+    }
+
     /// Starts a key update (RFC 9147 section 8, DTLS 1.3 only): this side moves to new
     /// sending keys once the peer has acknowledged its KeyUpdate. With `request_peer` the
     /// peer is asked to update its own as well.
@@ -1521,6 +1538,19 @@ impl DTLSConn {
     /// # Errors
     ///
     /// Fails if the record is malformed or fails authentication.
+    /// Processes an owned UDP datagram, avoiding buffer copies on the DTLS 1.3 fast path.
+    pub(crate) fn read_owned(&mut self, buf: BytesMut) -> Result<()> {
+        if self.v13.is_some() {
+            let result = self.read_dtls13_owned(buf);
+            if self.start_over_after_refused_cookie() {
+                return Ok(());
+            }
+            return result;
+        }
+        self.read(&buf)
+    }
+
+    /// Reads an incoming UDP datagram from a borrowed slice.
     pub fn read(&mut self, buf: &[u8]) -> Result<()> {
         if self.v13.is_some() {
             let result = self.read_dtls13(buf);

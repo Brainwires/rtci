@@ -397,17 +397,41 @@ impl Endpoint {
         data: &[u8],
         messages: &mut Vec<EndpointEvent>,
     ) -> Result<()> {
+        Self::read_into_inner(conn, now, Ok(data), messages)
+    }
+
+    fn read_into_owned(
+        conn: &mut DTLSConn,
+        now: Instant,
+        data: BytesMut,
+        messages: &mut Vec<EndpointEvent>,
+    ) -> Result<()> {
+        Self::read_into_inner(conn, now, Err(data), messages)
+    }
+
+    fn read_into_inner(
+        conn: &mut DTLSConn,
+        now: Instant,
+        data: std::result::Result<&[u8], BytesMut>,
+        messages: &mut Vec<EndpointEvent>,
+    ) -> Result<()> {
         let is_handshake_completed_before = conn.is_handshake_completed();
         let authentications_before = conn.post_handshake_authentications;
         conn.set_clock(now);
-        conn.read(data)?;
+        match data {
+            Ok(slice) => conn.read(slice)?,
+            Err(owned) => conn.read_owned(owned)?,
+        }
         while let Some(early) = conn.incoming_early_data() {
             messages.push(EndpointEvent::EarlyData(early));
         }
         if conn.is_dtls13() {
-            // DTLS 1.3 has handshake messages after the handshake too (ACKs, key updates),
-            // so its timers are set after every datagram.
-            conn.handshake(now)?;
+            // DTLS 1.3 has handshake messages after the handshake too (ACKs, key updates);
+            // skip the drive call on steady-state application data when no flight/timer/ACK
+            // is active.
+            if conn.needs_dtls13_handshake() {
+                conn.handshake(now)?;
+            }
         } else if !conn.is_handshake_completed() {
             conn.handshake(now)?;
             // Drain any queued future-epoch packets (e.g. Finished that arrived
@@ -973,7 +997,22 @@ impl Endpoint {
         ecn: Option<EcnCodepoint>,
         data: BytesMut,
     ) -> Result<Vec<EndpointEvent>> {
-        let result = self.read_datagram(now, remote, ecn, data);
+        let mut events = Vec::new();
+        self.read_into_events(now, remote, ecn, data, &mut events)?;
+        Ok(events)
+    }
+
+    /// Processes an incoming UDP datagram, appending any resulting events into `events` so
+    /// callers can reuse the event buffer across datagrams.
+    pub fn read_into_events(
+        &mut self,
+        now: Instant,
+        remote: SocketAddr,
+        ecn: Option<EcnCodepoint>,
+        data: BytesMut,
+        events: &mut Vec<EndpointEvent>,
+    ) -> Result<()> {
+        let result = self.read_datagram(now, remote, ecn, data, events);
         self.keep_reassembly_within_bound();
         result
     }
@@ -984,16 +1023,18 @@ impl Endpoint {
         remote: SocketAddr,
         ecn: Option<EcnCodepoint>,
         data: BytesMut,
-    ) -> Result<Vec<EndpointEvent>> {
+        messages: &mut Vec<EndpointEvent>,
+    ) -> Result<()> {
         if !self.connections.contains_key(&remote)
             && !self.pending.contains_key(&remote)
             && let Some(events) = self.migrate(now, remote, &data)
         {
-            return Ok(events);
+            messages.extend(events);
+            return Ok(());
         }
         if let Some(config) = self.server_config.clone() {
             if let Admission::Done = self.admit(now, remote, ecn, &data, &config)? {
-                return Ok(vec![]);
+                return Ok(());
             }
             // An association for an unverified address lives on while datagrams come.
             for conn in [
@@ -1023,7 +1064,7 @@ impl Endpoint {
                         self.transport_protocol,
                     );
                 }
-                return Ok(vec![]);
+                return Ok(());
             }
         } else if !self.connections.contains_key(&remote) {
             return Err(Error::NoServerConfig);
@@ -1047,29 +1088,62 @@ impl Endpoint {
                         .map(|conn| conn.authenticated_records)
                 };
                 let before = authenticated(self);
-                let result = self.read_association(now, remote, ecn, &data);
+                let result = self.read_association(now, remote, ecn, &data, messages);
                 if authenticated(self) != before || !self.connections.contains_key(&remote) {
                     return result;
                 }
             }
-            return self.read_pending(now, remote, ecn, &data);
+            return self.read_pending(now, remote, ecn, &data, messages);
         }
 
-        self.read_association(now, remote, ecn, &data)
+        self.read_association_owned(now, remote, ecn, data, messages)
     }
 
-    /// Hands a datagram to the association of `remote`.
+    /// Hands a borrowed datagram to the association of `remote`.
     fn read_association(
         &mut self,
         now: Instant,
         remote: SocketAddr,
         ecn: Option<EcnCodepoint>,
         data: &[u8],
-    ) -> Result<Vec<EndpointEvent>> {
-        // Handle packet on existing association, if any
-        let mut messages = vec![];
+        messages: &mut Vec<EndpointEvent>,
+    ) -> Result<()> {
         if let Some(conn) = self.connections.get_mut(&remote) {
-            let result = Self::read_into(conn, now, data, &mut messages);
+            let result = Self::read_into(conn, now, data, messages);
+            while let Some(message) = conn.incoming_application_data() {
+                messages.push(EndpointEvent::ApplicationData(message));
+            }
+            Self::queue_transmits(
+                &mut self.transmits,
+                conn,
+                now,
+                self.local_addr,
+                remote,
+                ecn,
+                self.transport_protocol,
+            );
+            if conn.closed_by_peer {
+                self.connections.remove(&remote);
+                self.pending.remove(&remote);
+                messages.push(EndpointEvent::PeerClosed);
+                return Ok(());
+            }
+            result?;
+        }
+        Ok(())
+    }
+
+    /// Hands an owned datagram to the association of `remote` for zero-copy DTLS 1.3 decryption.
+    fn read_association_owned(
+        &mut self,
+        now: Instant,
+        remote: SocketAddr,
+        ecn: Option<EcnCodepoint>,
+        data: BytesMut,
+        messages: &mut Vec<EndpointEvent>,
+    ) -> Result<()> {
+        if let Some(conn) = self.connections.get_mut(&remote) {
+            let result = Self::read_into_owned(conn, now, data, messages);
             // Whatever the outcome, deliver the data that arrived and send what the connection
             // queued: an alert in reply to the peer's (its close_notify, or a fatal alert) has to
             // go out even though this read is ending in an error.
@@ -1091,12 +1165,11 @@ impl Endpoint {
                 self.connections.remove(&remote);
                 self.pending.remove(&remote);
                 messages.push(EndpointEvent::PeerClosed);
-                return Ok(messages);
+                return Ok(());
             }
             result?;
         }
-
-        Ok(messages)
+        Ok(())
     }
 
     /// Hands a datagram to the association in the making for `remote` (RFC 6347 4.2.8). When
@@ -1109,12 +1182,13 @@ impl Endpoint {
         remote: SocketAddr,
         ecn: Option<EcnCodepoint>,
         data: &[u8],
-    ) -> Result<Vec<EndpointEvent>> {
-        let mut messages = vec![];
+        messages: &mut Vec<EndpointEvent>,
+    ) -> Result<()> {
         let Some(conn) = self.pending.get_mut(&remote) else {
-            return Ok(messages);
+            return Ok(());
         };
-        let result = Self::read_into(conn, now, data, &mut messages);
+        let before = messages.len();
+        let result = Self::read_into(conn, now, data, messages);
         Self::queue_transmits(
             &mut self.transmits,
             conn,
@@ -1126,7 +1200,8 @@ impl Endpoint {
         );
         if result.is_err() || conn.is_failed() {
             self.pending.remove(&remote);
-            return Ok(vec![]);
+            messages.truncate(before);
+            return Ok(());
         }
         if conn.is_handshake_completed()
             && let Some(mut conn) = self.pending.remove(&remote)
@@ -1136,7 +1211,7 @@ impl Endpoint {
             }
             self.connections.insert(remote, conn);
         }
-        Ok(messages)
+        Ok(())
     }
 
     /// Queues application data for `remote`.
@@ -1149,7 +1224,7 @@ impl Endpoint {
     pub fn write(&mut self, now: Instant, remote: SocketAddr, data: &[u8]) -> Result<()> {
         if let Some(conn) = self.connections.get_mut(&remote) {
             conn.write(data)?;
-            if conn.is_dtls13() {
+            if conn.is_dtls13() && conn.needs_dtls13_handshake() {
                 conn.handshake(now)?;
             }
             Self::queue_transmits(

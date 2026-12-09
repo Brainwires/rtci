@@ -1,13 +1,21 @@
 use super::*;
+use crate::cipher::RtpHeaderMeta;
 use crate::cryptex;
-use shared::{
-    error::{Error, Result},
-    marshal::{MarshalSize, Unmarshal},
-};
+use shared::error::{Error, Result};
 
 use bytes::BytesMut;
 
 impl Context {
+    /// Bytes appended to an RTP packet when protected under the current sending key
+    /// (authentication tag + MKI): callers can pre-size a `BytesMut` with
+    /// `packet_len + context.rtp_protection_overhead()` so [`Self::encrypt_rtp_in_place`]
+    /// performs zero reallocations.
+    pub fn rtp_protection_overhead(&self) -> usize {
+        self.profile.rtp_auth_tag_len()
+            + self.profile.aead_auth_tag_len()
+            + self.keys[self.sending_key].mki.len()
+    }
+
     /// Decrypts an SRTP packet whose header has already been parsed.
     ///
     /// Saves re-parsing when the caller needed the header to route the packet. The header must
@@ -24,19 +32,128 @@ impl Context {
         encrypted: &[u8],
         header: &rtp::Header,
     ) -> Result<BytesMut> {
-        let result = self.unprotect_rtp(encrypted, header);
+        let meta = RtpHeaderMeta::from_header(header);
+        let result = self.unprotect_rtp(encrypted, meta);
         self.note_unprotect_result(
             PacketKind::Rtp,
-            header.ssrc,
-            u64::from(header.sequence_number),
+            meta.ssrc,
+            u64::from(meta.sequence_number),
             result,
         )
     }
 
-    fn unprotect_rtp(&mut self, encrypted: &[u8], header: &rtp::Header) -> Result<BytesMut> {
+    /// Decrypts an SRTP packet directly in `buf`, truncating off the authentication tag (and
+    /// MKI) on success.
+    ///
+    /// Parses only the RTP version, SSRC, sequence number and header length from the wire
+    /// without allocating CSRC or extension lists.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::decrypt_rtp`].
+    pub fn decrypt_rtp_in_place(&mut self, buf: &mut BytesMut) -> Result<()> {
+        let meta = RtpHeaderMeta::parse(buf)?;
+        let result = self.unprotect_rtp_in_place(buf, meta);
+        self.note_unprotect_result(
+            PacketKind::Rtp,
+            meta.ssrc,
+            u64::from(meta.sequence_number),
+            result,
+        )
+    }
+
+    fn unprotect_rtp_in_place(&mut self, buf: &mut BytesMut, header: RtpHeaderMeta) -> Result<()> {
         let auth_tag_len = self.profile.rtp_auth_tag_len();
         let mki_len = self.mki_field_len();
-        if encrypted.len() < header.marshal_size() + auth_tag_len + mki_len {
+        if buf.len() < header.header_len + auth_tag_len + mki_len {
+            return Err(Error::ErrTooShortRtp);
+        }
+
+        let key = self.receiving_key(buf, auth_tag_len)?;
+        self.check_key_lifetime(key, PacketKind::Rtp)?;
+
+        let (roc, diff) = match self.srtp_ssrc_states.get_mut(&header.ssrc) {
+            Some(state) => {
+                let (roc, diff, overflow) = state.next_rollover_count(header.sequence_number);
+                if overflow {
+                    return Err(Error::ErrExceededMaxPackets);
+                }
+                if let Some(replay_detector) = &mut state.replay_detector
+                    && !replay_detector.check(header.sequence_number as u64)
+                {
+                    return Err(Error::SrtpSsrcDuplicated(
+                        header.ssrc,
+                        header.sequence_number,
+                    ));
+                }
+                (roc, diff)
+            }
+            None => {
+                self.check_srtp_ssrc_capacity(header.ssrc)?;
+                let fresh = SrtpSsrcState {
+                    ssrc: header.ssrc,
+                    ..Default::default()
+                };
+                let (roc, diff, _) = fresh.next_rollover_count(header.sequence_number);
+                (roc, diff)
+            }
+        };
+
+        let mki_end = buf.len() - auth_tag_len;
+        let mki_start = mki_end - mki_len;
+        let mut mki_stack = [0u8; 256];
+        let mki_vec;
+        let mki_slice: &[u8] = if mki_len <= mki_stack.len() {
+            mki_stack[..mki_len].copy_from_slice(&buf[mki_start..mki_end]);
+            &mki_stack[..mki_len]
+        } else {
+            mki_vec = buf[mki_start..mki_end].to_vec();
+            &mki_vec
+        };
+        let options = PacketOptions {
+            mki: mki_slice,
+            header_extensions: &self.encrypted_header_extensions,
+        };
+        let cipher = &mut self.keys[key].cipher;
+        match cryptex::received(buf) {
+            cryptex::Received::Cryptex(layout) => {
+                let mut dst = cipher.decrypt_rtp_cryptex(buf, header, roc, layout, options)?;
+                cryptex::restore_profile(&mut dst, layout);
+                *buf = dst;
+            }
+            cryptex::Received::Clear if self.cryptex.require => {
+                cipher.decrypt_rtp(buf, header, roc, options)?;
+                if !self.cryptex_violation_reported {
+                    self.cryptex_violation_reported = true;
+                    self.events
+                        .push_back(ContextEvent::CryptexRequiredViolation { ssrc: header.ssrc });
+                }
+                return Err(Error::Other(format!(
+                    "SRTP packet (SSRC {}, sequence number {}) carries CSRCs or header \
+                     extensions without Cryptex, which is required",
+                    header.ssrc, header.sequence_number
+                )));
+            }
+            _ => cipher.decrypt_rtp_in_place(buf, header, roc, options)?,
+        }
+        {
+            let is_new = !self.srtp_ssrc_states.contains_key(&header.ssrc);
+            let state = self.get_srtp_ssrc_state(header.ssrc)?;
+            if let Some(replay_detector) = &mut state.replay_detector
+                && (!is_new || replay_detector.check(header.sequence_number as u64))
+            {
+                replay_detector.accept();
+            }
+            state.update_rollover_count(header.sequence_number, diff);
+        }
+        self.count_packet(key, PacketKind::Rtp);
+        Ok(())
+    }
+
+    fn unprotect_rtp(&mut self, encrypted: &[u8], header: RtpHeaderMeta) -> Result<BytesMut> {
+        let auth_tag_len = self.profile.rtp_auth_tag_len();
+        let mki_len = self.mki_field_len();
+        if encrypted.len() < header.header_len + auth_tag_len + mki_len {
             return Err(Error::ErrTooShortRtp);
         }
 
@@ -128,9 +245,138 @@ impl Context {
 
     /// DecryptRTP decrypts a RTP packet with an encrypted payload
     pub fn decrypt_rtp(&mut self, encrypted: &[u8]) -> Result<BytesMut> {
-        let mut buf = encrypted;
-        let header = rtp::Header::unmarshal(&mut buf)?;
-        self.decrypt_rtp_with_header(encrypted, &header)
+        let meta = RtpHeaderMeta::parse(encrypted)?;
+        let result = self.unprotect_rtp(encrypted, meta);
+        self.note_unprotect_result(
+            PacketKind::Rtp,
+            meta.ssrc,
+            u64::from(meta.sequence_number),
+            result,
+        )
+    }
+
+    /// Encrypts an RTP packet directly in `buf`, appending the authentication tag (and MKI)
+    /// without allocating a second buffer or re-parsing the RTP header.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::encrypt_rtp_with_header`].
+    pub fn encrypt_rtp_in_place(&mut self, buf: &mut BytesMut, header: &rtp::Header) -> Result<()> {
+        let meta = RtpHeaderMeta::from_header(header);
+        self.encrypt_rtp_in_place_meta(buf, meta)
+    }
+
+    fn encrypt_rtp_in_place_meta(
+        &mut self,
+        buf: &mut BytesMut,
+        header: RtpHeaderMeta,
+    ) -> Result<()> {
+        if buf.len() < header.header_len {
+            return Err(Error::ErrTooShortRtp);
+        }
+        let key = self.sending_key;
+        self.check_key_lifetime(key, PacketKind::Rtp)?;
+
+        let digest = if self.tags_tell_packets_apart() {
+            None
+        } else {
+            #[cfg(test)]
+            {
+                self.digests_computed += 1;
+            }
+            Some(self.sent_digest_hasher.hash_one(&buf[..]))
+        };
+        let epoch = if digest.is_none() {
+            self.send_epoch()
+        } else {
+            0
+        };
+        let (roc, diff, index, used) = {
+            let state = self.get_srtp_ssrc_state(header.ssrc)?;
+            let (roc, diff, ovf) = state.next_rollover_count(header.sequence_number);
+            if ovf {
+                return Err(Error::ErrExceededMaxPackets);
+            }
+            let index = ((roc as u64) << 16) | header.sequence_number as u64;
+            let sent = state.sent_indexes.get_or_insert_with(SentIndexes::new);
+            let used = match sent.check(index) {
+                SendIndexUse::New => None,
+                SendIndexUse::Used(slot) => Some(slot),
+                SendIndexUse::Refused => {
+                    return Err(Error::SrtpIndexReused(header.ssrc, header.sequence_number));
+                }
+            };
+            (roc, diff, index, used)
+        };
+
+        let mut again = None;
+        if let Some(slot) = used {
+            let same = match digest {
+                Some(digest) => slot.fingerprint == digest,
+                None => {
+                    let (same, output) = self.same_packet_as(slot, epoch, buf, header, roc);
+                    again = output;
+                    same
+                }
+            };
+            if !same {
+                return Err(Error::SrtpIndexReused(header.ssrc, header.sequence_number));
+            }
+        }
+
+        let cryptex_packet = self
+            .cryptex
+            .send
+            .then(|| cryptex::sender_packet(buf))
+            .flatten();
+        if cryptex_packet.is_none()
+            && self.cryptex.require
+            && cryptex::carries_csrcs_or_extension(buf)
+        {
+            return Err(Error::Other(format!(
+                "RTP packet (SSRC {}, sequence number {}) has CSRCs or a header extension that \
+                 Cryptex, which is required, cannot protect",
+                header.ssrc, header.sequence_number
+            )));
+        }
+
+        match again {
+            Some(dst) => *buf = dst,
+            None => {
+                let header_extensions = self.encrypted_header_extensions;
+                let master_key = &mut self.keys[key];
+                let options = PacketOptions {
+                    mki: &master_key.mki,
+                    header_extensions: &header_extensions,
+                };
+                match cryptex_packet {
+                    Some((packet, layout)) => {
+                        *buf = master_key
+                            .cipher
+                            .encrypt_rtp_cryptex(&packet, header, roc, layout, options)?;
+                    }
+                    None => {
+                        master_key
+                            .cipher
+                            .encrypt_rtp_in_place(buf, header, roc, options)?;
+                    }
+                }
+            }
+        }
+
+        if used.is_none() {
+            let fingerprint = match digest {
+                Some(digest) => digest,
+                None => self.tag_fingerprint(buf, key),
+            };
+            let state = self.get_srtp_ssrc_state(header.ssrc)?;
+            if let Some(sent) = state.sent_indexes.as_mut() {
+                sent.record(index, fingerprint, epoch);
+            }
+            state.update_rollover_count(header.sequence_number, diff);
+        }
+        self.count_packet(key, PacketKind::Rtp);
+        Ok(())
     }
 
     /// Encrypts an RTP payload, using an already-parsed header.
@@ -159,122 +405,11 @@ impl Context {
         plaintext: &[u8],
         header: &rtp::Header,
     ) -> Result<BytesMut> {
-        if plaintext.len() < header.marshal_size() {
-            return Err(Error::ErrTooShortRtp);
-        }
-        let key = self.sending_key;
-        self.check_key_lifetime(key, PacketKind::Rtp)?;
-
-        // What tells this packet from another one protected under the same index. With a tag
-        // of 64 bits or more, the tag itself: the same key, index and bytes give the same tag,
-        // and two different packets the same first 64 bits about once in 2^64, as two digests
-        // of 64 bits would. It costs nothing for a new packet, which is nearly every packet;
-        // a packet under a used index is protected once more to compare. A 32-bit tag is too
-        // short for that, and those profiles keep a keyed digest of every plaintext.
-        let digest = if self.tags_tell_packets_apart() {
-            None
-        } else {
-            #[cfg(test)]
-            {
-                self.digests_computed += 1;
-            }
-            Some(self.sent_digest_hasher.hash_one(plaintext))
-        };
-        let epoch = if digest.is_none() {
-            self.send_epoch()
-        } else {
-            0
-        };
-        let (roc, diff, index, used) = {
-            let state = self.get_srtp_ssrc_state(header.ssrc)?;
-            let (roc, diff, ovf) = state.next_rollover_count(header.sequence_number);
-            if ovf {
-                // ... when 2^48 SRTP packets or 2^31 SRTCP packets have been secured with the same key
-                // (whichever occurs before), the key management MUST be called to provide new master key(s)
-                // (previously stored and used keys MUST NOT be used again), or the session MUST be terminated.
-                // https://www.rfc-editor.org/rfc/rfc3711#section-9.2
-                return Err(Error::ErrExceededMaxPackets);
-            }
-
-            // Each packet index is protected at most once (RFC 3711 Section 3.3.1, RFC 7714
-            // Section 8.1).
-            let index = ((roc as u64) << 16) | header.sequence_number as u64;
-            let sent = state.sent_indexes.get_or_insert_with(SentIndexes::new);
-            let used = match sent.check(index) {
-                SendIndexUse::New => None,
-                SendIndexUse::Used(slot) => Some(slot),
-                SendIndexUse::Refused => {
-                    return Err(Error::SrtpIndexReused(header.ssrc, header.sequence_number));
-                }
-            };
-            (roc, diff, index, used)
-        };
-
-        // A used index: the packet it protected may be protected again, nothing else.
-        let mut again = None;
-        if let Some(slot) = used {
-            let same = match digest {
-                Some(digest) => slot.fingerprint == digest,
-                None => {
-                    let (same, output) = self.same_packet_as(slot, epoch, plaintext, header, roc);
-                    again = output;
-                    same
-                }
-            };
-            if !same {
-                return Err(Error::SrtpIndexReused(header.ssrc, header.sequence_number));
-            }
-        }
-
-        let cryptex_packet = self
-            .cryptex
-            .send
-            .then(|| cryptex::sender_packet(plaintext))
-            .flatten();
-        if cryptex_packet.is_none()
-            && self.cryptex.require
-            && cryptex::carries_csrcs_or_extension(plaintext)
-        {
-            // RFC 9335 section 5.1 applies Cryptex to RFC 8285 extensions only, and the peer,
-            // under the same policy, discards anything else that has CSRCs or an extension.
-            return Err(Error::Other(format!(
-                "RTP packet (SSRC {}, sequence number {}) has CSRCs or a header extension that \
-                 Cryptex, which is required, cannot protect",
-                header.ssrc, header.sequence_number
-            )));
-        }
-
-        let dst = match again {
-            Some(dst) => dst,
-            None => {
-                let header_extensions = self.encrypted_header_extensions;
-                self.protect_rtp(
-                    key,
-                    cryptex_packet,
-                    header_extensions,
-                    plaintext,
-                    header,
-                    roc,
-                )?
-            }
-        };
-
-        if used.is_none() {
-            let fingerprint = match digest {
-                Some(digest) => digest,
-                None => self.tag_fingerprint(&dst, key),
-            };
-            let state = self.get_srtp_ssrc_state(header.ssrc)?;
-            if let Some(sent) = state.sent_indexes.as_mut() {
-                sent.record(index, fingerprint, epoch);
-            }
-            state.update_rollover_count(header.sequence_number, diff);
-        }
-        // Protecting the same packet again counts too: the count is of packets secured with the
-        // key, and it only ever errs on the side of re-keying early.
-        self.count_packet(key, PacketKind::Rtp);
-
-        Ok(dst)
+        let meta = RtpHeaderMeta::from_header(header);
+        let mut buf = BytesMut::with_capacity(plaintext.len() + self.rtp_protection_overhead());
+        buf.extend_from_slice(plaintext);
+        self.encrypt_rtp_in_place_meta(&mut buf, meta)?;
+        Ok(buf)
     }
 
     /// Protects `plaintext` (or its Cryptex form, `cryptex_packet`) with the master key at
@@ -285,7 +420,7 @@ impl Context {
         cryptex_packet: Option<(Vec<u8>, cryptex::CryptexLayout)>,
         header_extensions: EncryptedHeaderExtensions,
         plaintext: &[u8],
-        header: &rtp::Header,
+        header: RtpHeaderMeta,
         roc: u32,
     ) -> Result<BytesMut> {
         let master_key = &mut self.keys[key];
@@ -362,7 +497,7 @@ impl Context {
         slot: SentSlot,
         epoch: u32,
         plaintext: &[u8],
-        header: &rtp::Header,
+        header: RtpHeaderMeta,
         roc: u32,
     ) -> (bool, Option<BytesMut>) {
         let Some(then) = self
@@ -403,8 +538,10 @@ impl Context {
     /// EncryptRTP marshals and encrypts an RTP packet, writing to the dst buffer provided.
     /// If the dst buffer does not have the capacity to hold `len(plaintext) + 10` bytes, a new one will be allocated and returned.
     pub fn encrypt_rtp(&mut self, plaintext: &[u8]) -> Result<BytesMut> {
-        let mut buf = plaintext;
-        let header = rtp::Header::unmarshal(&mut buf)?;
-        self.encrypt_rtp_with_header(plaintext, &header)
+        let meta = RtpHeaderMeta::parse(plaintext)?;
+        let mut buf = BytesMut::with_capacity(plaintext.len() + self.rtp_protection_overhead());
+        buf.extend_from_slice(plaintext);
+        self.encrypt_rtp_in_place_meta(&mut buf, meta)?;
+        Ok(buf)
     }
 }

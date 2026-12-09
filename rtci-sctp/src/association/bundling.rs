@@ -13,17 +13,13 @@ use crate::util::get_padding_size;
 /// the chunk without Gap Ack Blocks, and a few duplicate TSNs.
 const SACK_RESERVE: usize = CHUNK_HEADER_SIZE + SELECTIVE_ACK_HEADER_SIZE + 4 * 8;
 
-fn chunk_wire_size(c: &dyn Chunk) -> usize {
+fn chunk_wire_size(c: &PacketChunk) -> usize {
     let len = CHUNK_HEADER_SIZE + c.value_length();
     len + get_padding_size(len)
 }
 
 fn packet_wire_size(p: &Packet) -> usize {
-    COMMON_HEADER_SIZE as usize
-        + p.chunks
-            .iter()
-            .map(|c| chunk_wire_size(c.as_ref()))
-            .sum::<usize>()
+    COMMON_HEADER_SIZE as usize + p.chunks.iter().map(chunk_wire_size).sum::<usize>()
 }
 
 impl Association {
@@ -93,7 +89,7 @@ impl Association {
                 );
             }
             for c in data {
-                p.chunks.push(Box::new(c));
+                p.chunks.push(PacketChunk::PayloadData(c));
             }
         }
         packets
@@ -122,12 +118,13 @@ impl Association {
             }
         }
         if let Some(chunk) = sack.take() {
+            let sack_len = {
+                let len = CHUNK_HEADER_SIZE + chunk.value_length();
+                len + get_padding_size(len)
+            };
             match out.last_mut() {
-                Some(last)
-                    if self.is_bundle(last)
-                        && packet_wire_size(last) + chunk_wire_size(&chunk) <= mtu =>
-                {
-                    last.chunks.push(Box::new(chunk));
+                Some(last) if self.is_bundle(last) && packet_wire_size(last) + sack_len <= mtu => {
+                    last.chunks.push(PacketChunk::SelectiveAck(chunk));
                 }
                 _ => *sack = Some(chunk),
             }
@@ -148,7 +145,7 @@ impl Association {
         // An ABORT is the whole answer.
         if let Some(abort) = replies
             .iter()
-            .position(|p| p.chunks.iter().any(|c| c.as_any().is::<ChunkAbort>()))
+            .position(|p| p.chunks.iter().any(|c| matches!(c, PacketChunk::Abort(_))))
         {
             self.control_queue
                 .extend(replies.into_iter().skip(abort).take(1));
@@ -172,7 +169,7 @@ impl Association {
                 Some(b) => {
                     let mut size = packet_wire_size(b);
                     for c in p.chunks {
-                        let wire = chunk_wire_size(c.as_ref());
+                        let wire = chunk_wire_size(&c);
                         if size + wire <= room {
                             size += wire;
                             b.chunks.push(c);
@@ -202,7 +199,8 @@ impl Association {
         raw_packets: &mut [Bytes],
         first_data_packet: usize,
     ) -> bool {
-        let wire = chunk_wire_size(chunk);
+        let len = CHUNK_HEADER_SIZE + chunk.value_length();
+        let wire = len + get_padding_size(len);
         let header = COMMON_HEADER_SIZE as usize;
         let Some(slot) = raw_packets.iter_mut().skip(first_data_packet).find(|raw| {
             raw.len() > header

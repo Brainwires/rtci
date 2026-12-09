@@ -58,6 +58,18 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Changed
 
+- Protocol-crate hot paths (`rtci-dtls`, `rtci-srtp`, `rtci-sctp`, and the DTLS/SRTP/SCTP
+  peer-connection handlers) now avoid per-packet intermediate allocations and copies:
+  - `rtci-dtls`: DTLS 1.3 seals directly into a coalesced `BytesMut` datagram without
+    per-record AAD/tag/ciphertext `Vec` allocations, opens records in place directly on owned
+    `BytesMut` slices, skips steady-state handshake polling once established, and reuses
+    handler event/message scratch buffers.
+  - `rtci-srtp`: parses RTP header metadata directly from wire bytes without allocating
+    `Vec<Extension>` / `Vec<u32>` CSRCs, and encrypts/decrypts steady-state RTP packets
+    in place on `BytesMut` via `encrypt_rtp_in_place` / `decrypt_rtp_in_place`.
+  - `rtci-sctp`: replaces `Vec<Box<dyn Chunk>>` on `Packet` with a concrete `PacketChunk`
+    enum and inline 0–2 chunk `PacketChunks` storage, and delivers single-chunk messages
+    zero-copy into `SctpHandler` via `Chunks::into_payload` (`Bytes::try_into_mut`).
 - The key-erasure evidence (`docs/key-erasure.md`, "Inside the providers") cites `ml-kem`
   0.3.7 and `module-lattice` 0.2.6, re-read from 0.3.4 / 0.2.4: the decapsulation key's
   erasure is unchanged and the new NTT code allocates no secret on the heap

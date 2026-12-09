@@ -5,6 +5,7 @@
 use super::codec::Reader;
 use super::key_schedule::TrafficKeys;
 use super::suite::Suite13;
+use bytes::BytesMut;
 use crypto::{AeadCipher, HEADER_MASK_SAMPLE_LEN, HeaderMask, RTCCrypto};
 use shared::error::{Error, Result};
 
@@ -241,6 +242,54 @@ impl RecordKeys {
         Ok(())
     }
 
+    /// The wire length of one protected record carrying `content_len` bytes with `padding`.
+    pub(crate) fn wire_len(
+        &self,
+        connection_id_len: usize,
+        form: HeaderForm,
+        content_len: usize,
+        padding: usize,
+    ) -> usize {
+        let mut inner_len = content_len + 1 + padding;
+        inner_len = inner_len.max(MIN_CIPHERTEXT.saturating_sub(self.tag_len));
+        inner_len = inner_len.min(MAX_PLAINTEXT + 1).max(content_len + 1);
+        form.header_len(connection_id_len) + inner_len + self.tag_len
+    }
+
+    /// Protects one record directly into `out`: a DTLSCiphertext holding `content` of
+    /// `content_type`.
+    ///
+    /// Writes the unified header, inner plaintext, AEAD tag and encrypted sequence number in
+    /// place in `out` without intermediate buffer, AAD or tag heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `content` is longer than a record may carry.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn seal_into(
+        &mut self,
+        number: RecordNumber,
+        connection_id: &[u8],
+        form: HeaderForm,
+        content_type: u8,
+        content: &[u8],
+        padding: usize,
+        out: &mut BytesMut,
+    ) -> Result<()> {
+        if content.len() > MAX_PLAINTEXT {
+            return Err(Error::ErrRecordOverflow);
+        }
+        self.seal_any_length_into(
+            number,
+            connection_id,
+            form,
+            content_type,
+            content,
+            padding,
+            out,
+        )
+    }
+
     /// Protects one record: a DTLSCiphertext holding `content` of `content_type`.
     ///
     /// `padding` zero bytes follow the content type inside the protection; more are added
@@ -262,7 +311,22 @@ impl RecordKeys {
         if content.len() > MAX_PLAINTEXT {
             return Err(Error::ErrRecordOverflow);
         }
-        self.seal_any_length(number, connection_id, form, content_type, content, padding)
+        let mut out = BytesMut::with_capacity(self.wire_len(
+            connection_id.len(),
+            form,
+            content.len(),
+            padding,
+        ));
+        self.seal_any_length_into(
+            number,
+            connection_id,
+            form,
+            content_type,
+            content,
+            padding,
+            &mut out,
+        )?;
+        Ok(out.to_vec())
     }
 
     /// A record longer than a record may be, which no peer of this crate sends: for the
@@ -274,10 +338,21 @@ impl RecordKeys {
         content_type: u8,
         content: &[u8],
     ) -> Result<Vec<u8>> {
-        self.seal_any_length(number, &[], HeaderForm::FULL, content_type, content, 0)
+        let mut out = BytesMut::with_capacity(self.wire_len(0, HeaderForm::FULL, content.len(), 0));
+        self.seal_any_length_into(
+            number,
+            &[],
+            HeaderForm::FULL,
+            content_type,
+            content,
+            0,
+            &mut out,
+        )?;
+        Ok(out.to_vec())
     }
 
-    fn seal_any_length(
+    #[allow(clippy::too_many_arguments)]
+    fn seal_any_length_into(
         &mut self,
         number: RecordNumber,
         connection_id: &[u8],
@@ -285,7 +360,8 @@ impl RecordKeys {
         content_type: u8,
         content: &[u8],
         padding: usize,
-    ) -> Result<Vec<u8>> {
+        out: &mut BytesMut,
+    ) -> Result<()> {
         if number.sequence > MAX_SEQUENCE_NUMBER {
             return Err(Error::ErrSequenceNumberOverflow);
         }
@@ -296,7 +372,13 @@ impl RecordKeys {
         let ciphertext_len = inner_len + self.tag_len;
 
         let header_len = form.header_len(connection_id.len());
-        let mut record = Vec::with_capacity(header_len + ciphertext_len);
+        let mut tag = [0u8; 32];
+        if self.tag_len > tag.len() {
+            return Err(Error::ErrInvalidPacketLength);
+        }
+
+        out.reserve(header_len + ciphertext_len);
+        let start = out.len();
         let mut first = UNIFIED_HEADER_FIXED_BITS | (number.epoch as u8 & UNIFIED_HEADER_EPOCH);
         if !connection_id.is_empty() {
             first |= UNIFIED_HEADER_CID;
@@ -307,62 +389,53 @@ impl RecordKeys {
         if form.length {
             first |= UNIFIED_HEADER_LENGTH;
         }
-        record.push(first);
-        record.extend_from_slice(connection_id);
-        let sequence_at = record.len();
+        out.extend_from_slice(&[first]);
+        out.extend_from_slice(connection_id);
+        let sequence_at = out.len() - start;
         if form.sequence_16 {
-            record.extend_from_slice(&(number.sequence as u16).to_be_bytes());
+            out.extend_from_slice(&(number.sequence as u16).to_be_bytes());
         } else {
-            record.push(number.sequence as u8);
+            out.extend_from_slice(&[number.sequence as u8]);
         }
-        let sequence = sequence_at..record.len();
+        let sequence = sequence_at..(out.len() - start);
         if form.length {
-            record.extend_from_slice(&(ciphertext_len as u16).to_be_bytes());
+            out.extend_from_slice(&(ciphertext_len as u16).to_be_bytes());
         }
-        debug_assert_eq!(record.len(), header_len);
+        debug_assert_eq!(out.len() - start, header_len);
 
+        out.extend_from_slice(content);
+        out.extend_from_slice(&[content_type]);
+        out.resize(start + header_len + inner_len, 0);
+
+        let nonce = self.nonce(number.sequence);
         // The additional data is the header as written so far, before the sequence number is
         // encrypted (RFC 9147 section 4).
-        let additional_data = record.clone();
-        record.extend_from_slice(content);
-        record.push(content_type);
-        record.resize(header_len + inner_len, 0);
-        let mut tag = vec![0u8; self.tag_len];
-        let nonce = self.nonce(number.sequence);
-        self.aead
-            .seal_in_place(
-                &nonce,
-                &additional_data,
-                &mut record[header_len..],
-                &mut tag,
-            )
-            .map_err(|error| Error::Crypto(error.to_string()))?;
-        record.extend_from_slice(&tag);
+        {
+            let (additional_data, plaintext) = out[start..].split_at_mut(header_len);
+            self.aead
+                .seal_in_place(&nonce, additional_data, plaintext, &mut tag[..self.tag_len])
+                .map_err(|error| Error::Crypto(error.to_string()))?;
+        }
+        out.extend_from_slice(&tag[..self.tag_len]);
 
-        self.mask_sequence_number(&mut record, sequence, header_len)?;
-        Ok(record)
+        self.mask_sequence_number(&mut out[start..], sequence, header_len)?;
+        Ok(())
     }
 
-    /// Removes the protection of the record `record` (exactly one record, whose header is
-    /// `header`). `expected_sequence` is one more than the highest sequence number
-    /// deprotected in this epoch so far; the record's own is reconstructed from it.
-    ///
-    /// Returns the record's full sequence number, its content type and its content.
+    /// Removes the protection of `record` in place (exactly one record, whose header is
+    /// `header`). Returns `(sequence, content_type, content_range)` where `content_range`
+    /// locates the decrypted content inside `record`.
     ///
     /// # Errors
     ///
-    /// `ErrInvalidMac` when the record does not authenticate. A record that authenticates
-    /// and is nonetheless malformed gives the error that names the alert RFC 8446 section
-    /// 5.4 asks for: `ErrRecordOverflow` for more than 2^14 bytes of content, and
-    /// `ErrInvalidContentType` for one that is all padding.
-    pub(crate) fn open(
+    /// Same as [`Self::open`].
+    pub(crate) fn open_in_place(
         &mut self,
         header: &UnifiedHeader,
-        record: &[u8],
+        record: &mut [u8],
         expected_sequence: u64,
-    ) -> Result<(u64, u8, Vec<u8>)> {
-        let mut record = record.to_vec();
-        self.mask_sequence_number(&mut record, header.sequence.clone(), header.header_len)?;
+    ) -> Result<(u64, u8, std::ops::Range<usize>)> {
+        self.mask_sequence_number(record, header.sequence.clone(), header.header_len)?;
         let (truncated, bits) = match &record[header.sequence.clone()] {
             [low] => (u64::from(*low), 8),
             [high, low] => (u64::from(u16::from_be_bytes([*high, *low])), 16),
@@ -387,11 +460,37 @@ impl RecordKeys {
         if type_at > MAX_PLAINTEXT {
             return Err(Error::ErrRecordOverflow);
         }
+        let content_type = ciphertext[type_at];
         Ok((
             sequence,
-            ciphertext[type_at],
-            ciphertext[..type_at].to_vec(),
+            content_type,
+            header.header_len..header.header_len + type_at,
         ))
+    }
+
+    /// Removes the protection of the record `record` (exactly one record, whose header is
+    /// `header`). `expected_sequence` is one more than the highest sequence number
+    /// deprotected in this epoch so far; the record's own is reconstructed from it.
+    ///
+    /// Returns the record's full sequence number, its content type and its content.
+    ///
+    /// # Errors
+    ///
+    /// `ErrInvalidMac` when the record does not authenticate. A record that authenticates
+    /// and is nonetheless malformed gives the error that names the alert RFC 8446 section
+    /// 5.4 asks for: `ErrRecordOverflow` for more than 2^14 bytes of content, and
+    /// `ErrInvalidContentType` for one that is all padding.
+    #[cfg(test)]
+    pub(crate) fn open(
+        &mut self,
+        header: &UnifiedHeader,
+        record: &[u8],
+        expected_sequence: u64,
+    ) -> Result<(u64, u8, Vec<u8>)> {
+        let mut buf = record.to_vec();
+        let (sequence, content_type, range) =
+            self.open_in_place(header, &mut buf, expected_sequence)?;
+        Ok((sequence, content_type, buf[range].to_vec()))
     }
 }
 
@@ -436,14 +535,25 @@ pub(crate) fn decode_ack(content: &[u8]) -> Result<Vec<RecordNumber>> {
 /// the version always {254, 253}.
 pub(crate) const PLAINTEXT_HEADER_LEN: usize = 13;
 
+/// Writes a DTLSPlaintext record directly into `out`.
+pub(crate) fn write_plaintext_record(
+    content_type: u8,
+    sequence: u64,
+    fragment: &[u8],
+    out: &mut BytesMut,
+) {
+    out.reserve(PLAINTEXT_HEADER_LEN + fragment.len());
+    out.extend_from_slice(&[content_type, 254, 253, 0, 0]);
+    out.extend_from_slice(&sequence.to_be_bytes()[2..]);
+    out.extend_from_slice(&(fragment.len() as u16).to_be_bytes());
+    out.extend_from_slice(fragment);
+}
+
 /// Writes a DTLSPlaintext record.
 pub(crate) fn plaintext_record(content_type: u8, sequence: u64, fragment: &[u8]) -> Vec<u8> {
-    let mut record = Vec::with_capacity(PLAINTEXT_HEADER_LEN + fragment.len());
-    record.extend_from_slice(&[content_type, 254, 253, 0, 0]);
-    record.extend_from_slice(&sequence.to_be_bytes()[2..]);
-    record.extend_from_slice(&(fragment.len() as u16).to_be_bytes());
-    record.extend_from_slice(fragment);
-    record
+    let mut out = BytesMut::with_capacity(PLAINTEXT_HEADER_LEN + fragment.len());
+    write_plaintext_record(content_type, sequence, fragment, &mut out);
+    out.to_vec()
 }
 
 /// One record cut from a datagram.

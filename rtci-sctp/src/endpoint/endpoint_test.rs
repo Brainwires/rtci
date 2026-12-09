@@ -18,10 +18,10 @@ use crate::chunk::chunk_shutdown::ChunkShutdown;
 use crate::chunk::chunk_shutdown_ack::ChunkShutdownAck;
 use crate::chunk::chunk_shutdown_complete::ChunkShutdownComplete;
 use crate::chunk::{
-    Chunk, ErrorCause, ErrorCauseCode, ErrorCauseProtocolViolation, INVALID_STREAM_IDENTIFIER,
+    ErrorCause, ErrorCauseCode, ErrorCauseProtocolViolation, INVALID_STREAM_IDENTIFIER,
     PROTOCOL_VIOLATION, UNRECOGNIZED_CHUNK_TYPE,
 };
-use crate::packet::{CommonHeader, Packet};
+use crate::packet::{CommonHeader, Packet, PacketChunk, PacketChunks};
 use crate::param::param_outgoing_reset_request::ParamOutgoingResetRequest;
 use crate::param::param_reconfig_response::ParamReconfigResponse;
 use assert_matches::assert_matches;
@@ -2619,7 +2619,7 @@ fn test_assoc_abort() -> Result<()> {
 
         let packet = pair
             .client_conn_mut(client_ch)
-            .create_packet(vec![Box::new(abort)])
+            .create_packet(PacketChunks::single(abort))
             .marshal()?;
 
         TransportMessage {
@@ -2668,7 +2668,7 @@ fn test_assoc_abort() -> Result<()> {
 fn client_chunks_transmit(
     pair: &mut Pair,
     client_ch: AssociationHandle,
-    chunks: Vec<Box<dyn Chunk>>,
+    chunks: impl Into<PacketChunks>,
 ) -> Result<TransportMessage<Payload>> {
     let packet = pair
         .client_conn_mut(client_ch)
@@ -2722,7 +2722,8 @@ fn test_assoc_error_chunk_is_not_fatal() -> Result<()> {
     establish_session_pair(&mut pair, client_ch, server_ch, si)?;
 
     debug!("send ChunkError");
-    let transmit = client_chunks_transmit(&mut pair, client_ch, vec![Box::new(error_chunk())])?;
+    let transmit =
+        client_chunks_transmit(&mut pair, client_ch, PacketChunks::single(error_chunk()))?;
     pair.client.outbound.push_back(transmit);
 
     pair.drive();
@@ -2792,7 +2793,7 @@ fn test_assoc_abort_bundled_after_error_chunk() -> Result<()> {
     let transmit = client_chunks_transmit(
         &mut pair,
         client_ch,
-        vec![Box::new(error_chunk()), Box::new(abort)],
+        PacketChunks::Two(PacketChunk::from(error_chunk()), PacketChunk::from(abort)),
     )?;
     pair.client.outbound.push_back(transmit);
 
@@ -2826,14 +2827,14 @@ fn test_association_handle_packet_before_init() -> Result<()> {
                     destination_port: 1,
                     verification_tag: 0,
                 },
-                chunks: vec![Box::new(ChunkInit {
+                chunks: PacketChunks::single(ChunkInit {
                     is_ack: true,
                     initiate_tag: 1,
                     num_inbound_streams: 1,
                     num_outbound_streams: 1,
                     advertised_receiver_window_credit: 1500,
                     ..Default::default()
-                })],
+                }),
             },
         ),
         (
@@ -2844,7 +2845,7 @@ fn test_association_handle_packet_before_init() -> Result<()> {
                     destination_port: 1,
                     verification_tag: 0,
                 },
-                chunks: vec![Box::new(ChunkAbort::default())],
+                chunks: PacketChunks::single(ChunkAbort::default()),
             },
         ),
         (
@@ -2855,7 +2856,7 @@ fn test_association_handle_packet_before_init() -> Result<()> {
                     destination_port: 1,
                     verification_tag: 0,
                 },
-                chunks: vec![Box::new(ChunkCookieEcho::default())],
+                chunks: PacketChunks::single(ChunkCookieEcho::default()),
             },
         ),
         (
@@ -2866,7 +2867,7 @@ fn test_association_handle_packet_before_init() -> Result<()> {
                     destination_port: 1,
                     verification_tag: 0,
                 },
-                chunks: vec![Box::new(ChunkHeartbeat::default())],
+                chunks: PacketChunks::single(ChunkHeartbeat::default()),
             },
         ),
         (
@@ -2877,7 +2878,7 @@ fn test_association_handle_packet_before_init() -> Result<()> {
                     destination_port: 1,
                     verification_tag: 0,
                 },
-                chunks: vec![Box::new(ChunkPayloadData::default())],
+                chunks: PacketChunks::single(ChunkPayloadData::default()),
             },
         ),
         (
@@ -2888,7 +2889,7 @@ fn test_association_handle_packet_before_init() -> Result<()> {
                     destination_port: 1,
                     verification_tag: 0,
                 },
-                chunks: vec![Box::new(ChunkSelectiveAck {
+                chunks: PacketChunks::single(ChunkSelectiveAck {
                     cumulative_tsn_ack: 1000,
                     advertised_receiver_window_credit: 1500,
                     gap_ack_blocks: vec![GapAckBlock {
@@ -2896,7 +2897,7 @@ fn test_association_handle_packet_before_init() -> Result<()> {
                         end: 200,
                     }],
                     ..Default::default()
-                })],
+                }),
             },
         ),
         (
@@ -2907,10 +2908,10 @@ fn test_association_handle_packet_before_init() -> Result<()> {
                     destination_port: 1,
                     verification_tag: 0,
                 },
-                chunks: vec![Box::new(ChunkReconfig {
+                chunks: PacketChunks::single(ChunkReconfig {
                     param_a: Some(Box::new(ParamOutgoingResetRequest::default())),
                     param_b: Some(Box::new(ParamReconfigResponse::default())),
-                })],
+                }),
             },
         ),
         (
@@ -2921,10 +2922,10 @@ fn test_association_handle_packet_before_init() -> Result<()> {
                     destination_port: 1,
                     verification_tag: 0,
                 },
-                chunks: vec![Box::new(ChunkForwardTsn {
+                chunks: PacketChunks::single(ChunkForwardTsn {
                     new_cumulative_tsn: 100,
                     ..Default::default()
-                })],
+                }),
             },
         ),
         (
@@ -2935,7 +2936,7 @@ fn test_association_handle_packet_before_init() -> Result<()> {
                     destination_port: 1,
                     verification_tag: 0,
                 },
-                chunks: vec![Box::new(ChunkError::default())],
+                chunks: PacketChunks::single(ChunkError::default()),
             },
         ),
         (
@@ -2946,7 +2947,7 @@ fn test_association_handle_packet_before_init() -> Result<()> {
                     destination_port: 1,
                     verification_tag: 0,
                 },
-                chunks: vec![Box::new(ChunkShutdown::default())],
+                chunks: PacketChunks::single(ChunkShutdown::default()),
             },
         ),
         (
@@ -2957,7 +2958,7 @@ fn test_association_handle_packet_before_init() -> Result<()> {
                     destination_port: 1,
                     verification_tag: 0,
                 },
-                chunks: vec![Box::new(ChunkShutdownAck)],
+                chunks: PacketChunks::single(ChunkShutdownAck),
             },
         ),
         (
@@ -2968,7 +2969,7 @@ fn test_association_handle_packet_before_init() -> Result<()> {
                     destination_port: 1,
                     verification_tag: 0,
                 },
-                chunks: vec![Box::new(ChunkShutdownComplete::default())],
+                chunks: PacketChunks::single(ChunkShutdownComplete::default()),
             },
         ),
     ];
@@ -3257,8 +3258,8 @@ fn kps_repro_816_bundled_data_and_reset_must_not_lose_data() -> Result<()> {
             destination_port: dport,
             verification_tag: vtag,
         },
-        chunks: vec![
-            Box::new(ChunkPayloadData {
+        chunks: PacketChunks::Two(
+            PacketChunk::from(ChunkPayloadData {
                 beginning_fragment: true,
                 ending_fragment: true,
                 tsn,
@@ -3268,7 +3269,7 @@ fn kps_repro_816_bundled_data_and_reset_must_not_lose_data() -> Result<()> {
                 user_data: msg.clone(),
                 ..Default::default()
             }),
-            Box::new(ChunkReconfig {
+            PacketChunk::from(ChunkReconfig {
                 param_a: Some(Box::new(ParamOutgoingResetRequest {
                     reconfig_request_sequence_number: rsn,
                     reconfig_response_sequence_number: 0,
@@ -3277,7 +3278,7 @@ fn kps_repro_816_bundled_data_and_reset_must_not_lose_data() -> Result<()> {
                 })),
                 ..Default::default()
             }),
-        ],
+        ),
     };
     pair.server
         .inbound
@@ -3343,8 +3344,8 @@ fn a_reset_bundled_ahead_of_its_data_must_not_lose_data() -> Result<()> {
             destination_port: dport,
             verification_tag: vtag,
         },
-        chunks: vec![
-            Box::new(ChunkReconfig {
+        chunks: PacketChunks::Two(
+            PacketChunk::from(ChunkReconfig {
                 param_a: Some(Box::new(ParamOutgoingResetRequest {
                     reconfig_request_sequence_number: rsn,
                     reconfig_response_sequence_number: 0,
@@ -3353,7 +3354,7 @@ fn a_reset_bundled_ahead_of_its_data_must_not_lose_data() -> Result<()> {
                 })),
                 ..Default::default()
             }),
-            Box::new(ChunkPayloadData {
+            PacketChunk::from(ChunkPayloadData {
                 beginning_fragment: true,
                 ending_fragment: true,
                 tsn,
@@ -3363,7 +3364,7 @@ fn a_reset_bundled_ahead_of_its_data_must_not_lose_data() -> Result<()> {
                 user_data: msg.clone(),
                 ..Default::default()
             }),
-        ],
+        ),
     };
     pair.server
         .inbound

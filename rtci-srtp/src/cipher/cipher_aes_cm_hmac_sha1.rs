@@ -5,9 +5,8 @@ use crypto::{
     HmacAlgorithm, Mac, RTCCrypto, RTCCryptoProvider, SecretVec, StreamCipher, constant_time_eq,
 };
 use rtcp::header::{HEADER_LENGTH, SSRC_LENGTH};
-use shared::marshal::*;
 
-use super::{Cipher, Epochs, KeySource, PacketOptions, crypto_error, new_aes_cm};
+use super::{Cipher, Epochs, KeySource, PacketOptions, RtpHeaderMeta, crypto_error, new_aes_cm};
 use crate::cryptex::CryptexLayout;
 use crate::header_extension::HeaderExtensionKeys;
 use crate::key_derivation::*;
@@ -117,7 +116,7 @@ impl SrtpKeys {
         Ok(tag)
     }
 
-    fn counter(&self, header: &rtp::Header, roc: u32) -> [u8; 16] {
+    fn counter(&self, header: RtpHeaderMeta, roc: u32) -> [u8; 16] {
         generate_counter(header.sequence_number, roc, header.ssrc, self.salt.as_ref())
     }
 }
@@ -210,7 +209,7 @@ impl CipherAesCmHmacSha1 {
     }
 
     /// The SRTP keys for packet index `roc || sequence_number`.
-    fn srtp_keys(&mut self, header: &rtp::Header, roc: u32) -> Result<&mut SrtpKeys> {
+    fn srtp_keys(&mut self, header: RtpHeaderMeta, roc: u32) -> Result<&mut SrtpKeys> {
         let index = ((roc as u64) << 16) | header.sequence_number as u64;
         let (profile, source) = (self.profile, &self.source);
         self.srtp.get(source.rate.epoch(index), |epoch| {
@@ -261,24 +260,35 @@ impl Cipher for CipherAesCmHmacSha1 {
     fn encrypt_rtp(
         &mut self,
         plaintext: &[u8],
-        header: &rtp::Header,
+        header: RtpHeaderMeta,
         roc: u32,
         options: PacketOptions<'_>,
     ) -> Result<BytesMut> {
         let tag_len = self.rtp_auth_tag_len();
-        let header_len = header.marshal_size();
-        if plaintext.len() < header_len {
+        let mut writer = BytesMut::with_capacity(plaintext.len() + options.mki.len() + tag_len);
+        writer.extend_from_slice(plaintext);
+        self.encrypt_rtp_in_place(&mut writer, header, roc, options)?;
+        Ok(writer)
+    }
+
+    fn encrypt_rtp_in_place(
+        &mut self,
+        buf: &mut BytesMut,
+        header: RtpHeaderMeta,
+        roc: u32,
+        options: PacketOptions<'_>,
+    ) -> Result<()> {
+        let tag_len = self.rtp_auth_tag_len();
+        let header_len = header.header_len;
+        if buf.len() < header_len {
             return Err(Error::ErrTooShortRtp);
         }
         let keys = self.srtp_keys(header, roc)?;
 
-        let mut writer = BytesMut::with_capacity(plaintext.len() + options.mki.len() + tag_len);
-        writer.extend_from_slice(plaintext);
-
         // RFC 6904 section 3: the header extension elements are encrypted before the tag is
         // computed, which covers them as they go out.
         keys.header.apply(
-            &mut writer,
+            buf,
             header_len,
             header.sequence_number,
             roc,
@@ -289,29 +299,30 @@ impl Cipher for CipherAesCmHmacSha1 {
         // Encrypt the payload
         let counter = keys.counter(header, roc);
         if let Some(cipher) = keys.cipher.as_mut() {
-            apply_keystream(cipher.as_mut(), &counter, &mut writer[header_len..])?;
+            apply_keystream(cipher.as_mut(), &counter, &mut buf[header_len..])?;
         }
 
         // Generate the auth tag. The MKI is not part of the authenticated portion (RFC 3711
         // section 3.1) and goes between it and the tag.
-        let full_auth_tag = keys.tag(&writer, roc)?;
-        writer.extend_from_slice(options.mki);
-        writer.extend_from_slice(&full_auth_tag[..tag_len]);
+        let full_auth_tag = keys.tag(buf, roc)?;
+        buf.reserve(options.mki.len() + tag_len);
+        buf.extend_from_slice(options.mki);
+        buf.extend_from_slice(&full_auth_tag[..tag_len]);
 
-        Ok(writer)
+        Ok(())
     }
 
     fn decrypt_rtp(
         &mut self,
         encrypted: &[u8],
-        header: &rtp::Header,
+        header: RtpHeaderMeta,
         roc: u32,
         options: PacketOptions<'_>,
     ) -> Result<BytesMut> {
         let encrypted_len = encrypted.len();
         let tag_len = self.rtp_auth_tag_len();
         let trailer_len = tag_len + options.mki.len();
-        let header_len = header.marshal_size();
+        let header_len = header.header_len;
         if encrypted_len < header_len + trailer_len {
             return Err(Error::SrtpTooSmall(encrypted_len, header_len + trailer_len));
         }
@@ -353,10 +364,53 @@ impl Cipher for CipherAesCmHmacSha1 {
         Ok(writer)
     }
 
+    fn decrypt_rtp_in_place(
+        &mut self,
+        buf: &mut BytesMut,
+        header: RtpHeaderMeta,
+        roc: u32,
+        options: PacketOptions<'_>,
+    ) -> Result<()> {
+        let encrypted_len = buf.len();
+        let tag_len = self.rtp_auth_tag_len();
+        let trailer_len = tag_len + options.mki.len();
+        let header_len = header.header_len;
+        if encrypted_len < header_len + trailer_len {
+            return Err(Error::SrtpTooSmall(encrypted_len, header_len + trailer_len));
+        }
+        let keys = self.srtp_keys(header, roc)?;
+
+        let cipher_len = encrypted_len - trailer_len;
+        let full_expected_tag = keys.tag(&buf[..cipher_len], roc)?;
+        if !constant_time_eq(
+            &buf[encrypted_len - tag_len..],
+            &full_expected_tag[..tag_len],
+        ) {
+            return Err(Error::RtpFailedToVerifyAuthTag);
+        }
+
+        buf.truncate(cipher_len);
+        let counter = keys.counter(header, roc);
+        if let Some(cipher) = keys.cipher.as_mut() {
+            apply_keystream(cipher.as_mut(), &counter, &mut buf[header_len..])?;
+        }
+
+        // RFC 6904 section 3: header extensions are decrypted only once the tag is validated.
+        keys.header.apply(
+            buf,
+            header_len,
+            header.sequence_number,
+            roc,
+            header.ssrc,
+            options.header_extensions,
+        )?;
+        Ok(())
+    }
+
     fn encrypt_rtp_cryptex(
         &mut self,
         packet: &[u8],
-        header: &rtp::Header,
+        header: RtpHeaderMeta,
         roc: u32,
         layout: CryptexLayout,
         options: PacketOptions<'_>,
@@ -390,7 +444,7 @@ impl Cipher for CipherAesCmHmacSha1 {
     fn decrypt_rtp_cryptex(
         &mut self,
         encrypted: &[u8],
-        header: &rtp::Header,
+        header: RtpHeaderMeta,
         roc: u32,
         layout: CryptexLayout,
         options: PacketOptions<'_>,

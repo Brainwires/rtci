@@ -9,7 +9,7 @@ use crate::peer_connection::cryptex::RTCRtpHeaderEncryptionPolicy;
 use interceptor::Packet;
 use log::{debug, warn};
 use shared::error::{Error, Result};
-use shared::marshal::{Marshal, Unmarshal};
+use shared::marshal::{Marshal, MarshalSize, Unmarshal};
 use shared::util::is_rtcp;
 use srtp::context::Context;
 use srtp::cryptex::Cryptex;
@@ -359,10 +359,30 @@ impl<'a> SrtpHandler<'a> {
         &mut self,
         now: Instant,
         transport: shared::TransportContext,
-        message: bytes::BytesMut,
+        mut message: bytes::BytesMut,
         rtcp: bool,
         may_hold: bool,
     ) -> Result<()> {
+        // On the steady-state RTP path (no previous association keys lingering and not awaiting
+        // new keys), decrypt directly in place inside `message` with zero buffer copies.
+        if !rtcp
+            && self.ctx.previous_remote_srtp_context.is_none()
+            && !(may_hold && self.ctx.awaiting_new_keys)
+        {
+            let context = self
+                .ctx
+                .remote_srtp_context
+                .as_mut()
+                .ok_or_else(|| Error::Other("no inbound SRTP context".to_owned()))?;
+            context.decrypt_rtp_in_place(&mut message)?;
+            let packet = RTPMessage::Packet(Packet::Rtp(rtp::Packet::unmarshal(&mut message)?));
+            self.ctx.read_outs.push_back(TaggedRTCMessageInternal {
+                now,
+                transport,
+                message: RTCMessageInternal::Rtp(packet),
+            });
+            return Ok(());
+        }
         let decrypted = match self.ctx.unprotect(now, &message, rtcp) {
             Ok(decrypted) => decrypted,
             Err(err) => {
@@ -589,9 +609,19 @@ impl<'a>
                 }
                 RTPMessage::Packet(Packet::Rtp(rtp_message)) => {
                     if let Some(context) = self.ctx.local_srtp_context.as_mut() {
-                        let packet = rtp_message.marshal()?;
-                        match context.encrypt_rtp(&packet) {
-                            Ok(encrypted) => encrypted,
+                        let wire_len = rtp_message.marshal_size();
+                        let mut buf = bytes::BytesMut::with_capacity(
+                            wire_len + context.rtp_protection_overhead(),
+                        );
+                        buf.resize(wire_len, 0);
+                        let written = rtp_message.marshal_to(&mut buf)?;
+                        if written != wire_len {
+                            return Err(Error::Other(format!(
+                                "marshal_to output size {written}, but expect {wire_len}"
+                            )));
+                        }
+                        match context.encrypt_rtp_in_place(&mut buf, &rtp_message.header) {
+                            Ok(()) => buf,
                             // A packet index protects one packet only: a retransmission of
                             // the same packet is protected again, but a different packet with an
                             // already sent sequence number is dropped.
