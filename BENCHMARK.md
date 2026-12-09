@@ -8,34 +8,34 @@ Every number in this file comes from an automated GitHub Actions run of [`.githu
 
 ---
 
-## Current Scoreboard (`M2` vs `v0.6.13` and `str0m`)
+## Current Scoreboard (`M3` vs `v0.6.13` and `str0m`)
 
-Source: [Run `48245076913`](https://github.com/Brainwires/rtci/actions/runs/48245076913) · `2026-12-09` · Intel Xeon 6973P-C (4 cores, Linux `7.0.0-1020-azure`, `rustc 1.100.1`) · profile `quick` (2 interleaved runs/cell, **Gate: PASS**, 0 regressions).
+Source: [Run `48252976791`](https://github.com/Brainwires/rtci/actions/runs/48252976791) · `2026-12-09` · AMD EPYC 7763 (4 cores, Linux `7.0.0-1020-azure`, `rustc 1.100.1`) · profile `quick` (2 interleaved runs/cell, **Gate: PASS**, **20 / 20 metrics better than `v0.6.13`**, 0 regressions).
 
-| Metric | `v0.6.13` (`32c6bfb27`) | **Current (`M2`, `a056f3a6c`)** | `str0m` | `M2 / v0.6.13` | `M2 / str0m` | 0.7 Target | Status |
+| Metric | `v0.6.13` (`32c6bfb27`) | **Current (`M3`, `adb982f26`)** | `str0m` | `M3 / v0.6.13` | `M3 / str0m` | 0.7 Target | Status |
 |---|---:|---:|---:|---:|---:|---|---|
-| **DC throughput 64 KiB** (Mbit/s) | 1,257.3 | **4,599.8** | 1,117.4 | **3.66x** | **4.12x** | ≥ 1.10x str0m | ✅ Met |
-| **DC throughput 16 KiB** (Mbit/s) | 956.5 | **3,961.4** | 1,080.9 | **4.14x** | **3.67x** | ≥ 1.10x str0m | ✅ Met |
-| **DC throughput 1 KiB** (Mbit/s) | 1,246.4 | **2,639.3** | 1,222.2 | **2.12x** | **2.16x** | ≥ 1.10x str0m | ✅ Met |
-| **DC throughput 200 B** (Mbit/s) | 573.6 | **926.1** | 748.9 | **1.61x** | **1.24x** | ≥ 1.10x str0m | ✅ Met |
-| **DC CPU/Gbit 64 KiB** (core-s) | 0.761 | **0.421** | 1.134 | **0.55x** | **0.37x** | ≤ 0.90x str0m | ✅ Met |
-| **DC CPU/Gbit 16 KiB** (core-s) | 0.775 | **0.454** | 1.158 | **0.59x** | **0.39x** | ≤ 0.90x str0m | ✅ Met |
-| **DC CPU/Gbit 1 KiB** (core-s) | 1.321 | **0.718** | 1.213 | **0.54x** | **0.59x** | ≤ 0.90x str0m | ✅ Met |
-| **DC CPU/Gbit 200 B** (core-s) | 2.521 | **1.834** | 1.822 | **0.73x** | 1.01x | ≤ 0.90x str0m | 🚧 M4 |
-| **DC allocs/msg 1 KiB** | 30.2 | **17.6** | 34.7 | **0.58x** | **0.51x** | ≤ 4.0 | 🚧 M4 |
-| **DC RTT p50** (µs) | 89 | **59** | 41 | **0.66x** | 1.43x | ≤ 1.00x str0m | 🚧 M4 |
-| **DC RTT p99** (µs) | 131 | **75** | 59 | **0.58x** | 1.28x | ≤ 1.00x str0m | 🚧 M4 |
-| **SRTP media CPU/pkt** (µs) | 42.47 | **40.42** | 10.17 | **0.95x** | 3.97x | ≤ 0.90x str0m | 🚧 M4 |
-| **SRTP media allocs/pkt** | 55.8 | **46.8** | 2.4 | **0.84x** | 19.60x | ≤ 1.0 | 🚧 M4 |
-| **Forwarding CPU/pkt** (µs) | 89.35 | **65.44** | 17.71 | **0.73x** | 3.70x | ≤ 0.90x str0m | 🚧 M4 |
-| **Setup offer→open p50** (ms) | 4.84 | **4.94** | 2.29 | 1.02x | 2.16x | ≤ 1.00x str0m | 🚧 M3 |
-| **Setup offer→open p99** (ms) | 5.52 | **5.42** | 23.01 | **0.98x** | **0.24x** | ≤ 1.00x str0m | ✅ Met |
-| **Idle RSS/conn 100 pairs** (B) | 300,083 | **262,451** | 72,745 | **0.87x** | 3.61x | ≤ 72 KiB | 🚧 M3 |
-| **Idle PSS/conn 100 pairs** (B) | 299,190 | **261,243** | 72,592 | **0.87x** | 3.60x | ≤ 72 KiB | 🚧 M3 |
-| **Idle CPU/conn 1 pair** (µs/s) | 185.11 | **79.85** | 501.79 | **0.43x** | **0.16x** | ≤ 1.00x str0m | ✅ Met |
-| **Idle CPU/conn 100 pairs** (µs/s) | 40.86 | **18.83** | 23.29 | **0.46x** | **0.81x** | ≤ 1.00x str0m | ✅ Met |
+| **DC throughput 64 KiB** (Mbit/s) | 887.2 | **2,769.0** | 666.1 | **3.12x** | **4.16x** | ≥ 1.10x str0m | ✅ Met |
+| **DC throughput 16 KiB** (Mbit/s) | 877.8 | **2,706.4** | 778.3 | **3.08x** | **3.48x** | ≥ 1.10x str0m | ✅ Met |
+| **DC throughput 1 KiB** (Mbit/s) | 646.5 | **1,589.2** | 549.2 | **2.46x** | **2.89x** | ≥ 1.10x str0m | ✅ Met |
+| **DC throughput 200 B** (Mbit/s) | 373.2 | **542.0** | 386.2 | **1.45x** | **1.40x** | ≥ 1.10x str0m | ✅ Met |
+| **DC CPU/Gbit 64 KiB** (core-s) | 2.486 | **0.692** | 2.264 | **0.28x** | **0.31x** | ≤ 0.90x str0m | ✅ Met |
+| **DC CPU/Gbit 16 KiB** (core-s) | 2.561 | **0.734** | 2.312 | **0.29x** | **0.32x** | ≤ 0.90x str0m | ✅ Met |
+| **DC CPU/Gbit 1 KiB** (core-s) | 3.373 | **1.105** | 2.510 | **0.33x** | **0.44x** | ≤ 0.90x str0m | ✅ Met |
+| **DC CPU/Gbit 200 B** (core-s) | 4.634 | **3.133** | 3.710 | **0.68x** | **0.84x** | ≤ 0.90x str0m | ✅ Met |
+| **DC allocs/msg 1 KiB** | 31.3 | **17.6** | 35.2 | **0.56x** | **0.50x** | ≤ 4.0 | 🚧 M4 |
+| **DC RTT p50** (µs) | 186 | **111** | 63 | **0.59x** | 1.75x | ≤ 1.00x str0m | 🚧 M4 |
+| **DC RTT p99** (µs) | 262 | **148** | 95 | **0.56x** | 1.55x | ≤ 1.00x str0m | 🚧 M4 |
+| **SRTP media CPU/pkt** (µs) | 85.43 | **74.53** | 27.46 | **0.87x** | 2.71x | ≤ 0.90x str0m | 🚧 M4 |
+| **SRTP media allocs/pkt** | 56.1 | **46.9** | 2.4 | **0.84x** | 19.62x | ≤ 1.0 | 🚧 M4 |
+| **Forwarding CPU/pkt** (µs) | 190.88 | **132.76** | 51.15 | **0.70x** | 2.60x | ≤ 0.90x str0m | 🚧 M4 |
+| **Setup offer→open p50** (ms) | 7.54 | **6.60** | 3.24 | **0.88x** | 2.04x | ≤ 1.00x str0m | 🚧 M4/M5 |
+| **Setup offer→open p99** (ms) | 8.38 | **7.79** | 40.91 | **0.93x** | **0.19x** | ≤ 1.00x str0m | ✅ Met |
+| **Idle RSS/conn 100 pairs** (B) | 298,936 | **154,768** | 69,212 | **0.52x** | 2.24x | ≤ 72 KiB | 🚧 M4 |
+| **Idle PSS/conn 100 pairs** (B) | 298,042 | **153,672** | 69,048 | **0.52x** | 2.23x | ≤ 72 KiB | 🚧 M4 |
+| **Idle CPU/conn 1 pair** (µs/s) | 226.65 | **61.60** | 1,352.17 | **0.27x** | **0.05x** | ≤ 1.00x str0m | ✅ Met |
+| **Idle CPU/conn 100 pairs** (µs/s) | 95.42 | **43.48** | 46.23 | **0.46x** | **0.94x** | ≤ 1.00x str0m | ✅ Met |
 
-**Targets met so far:** **10 / 20** (0 regressions vs `v0.6.13`).
+**Targets met so far:** **11 / 20** (**20 / 20** improved vs `v0.6.13`, 0 regressions).
 
 > **Note on protocol parity:** `bench-rtci` runs full default WebRTC (`crypto-ring`, **DTLS 1.3 + hybrid post-quantum `X25519MLKEM768`**, full GCC congestion control, pacer, TWCC, RFC 8888, NACK, RTX, circuit breaker, RTCP session) while `bench-str0m` runs `aws-lc-rs`, DTLS 1.2 ECDHE, and BWE disabled.
 
@@ -48,7 +48,7 @@ Source: [Run `48245076913`](https://github.com/Brainwires/rtci/actions/runs/4824
 | **M0** | Same-job interleaved A/B harness (`ab.sh`/`ab.py`/`ab.yml`) + `tests/alloc_budget.rs` + heap profiling | [#126](https://github.com/Brainwires/rtci/pull/126) | ✅ Merged (`e0bd5d8c8`) | Verified `v0.6.13` baseline (`head/base = 1.00x` across all 20 rows, Gate: PASS) |
 | **M1** | Protocol-crate hot paths in place (`rtci-dtls` in-place seal/open, `rtci-srtp` zero-alloc header meta + in-place AEAD/HMAC, `rtci-sctp` `PacketChunk`/`PacketChunks` + zero-copy `into_payload`) | [#127](https://github.com/Brainwires/rtci/pull/127) | ✅ Merged | `-37.2%` DC allocs/msg (`33.9 → 21.3`), `-8.1%` media allocs/pkt, `-24.4%` DTLS 1.3 record, `-15.2%` SRTP 160B encrypt, `-8.2%` `RTCI/dc-16384`, `-8.1%` `RTCI/poll-timeout` |
 | **M2** | `rtci-stream-driver` `ShardPool` (`mio` reactor, exact `BinaryHeap` timers, inline `ShardHandler`), `udp_batch` (`RecvSlab`, Linux `recvmmsg`/`sendmmsg`, optional GRO/GSO), `PeerDriver::read_loop` slab, `bench-rtci` on `ShardPool` | [#128](https://github.com/Brainwires/rtci/pull/128) | ✅ Merged (`a63bb5451`) | **4.6 Gbit/s** DC 64 KiB (**4.12x str0m**), **3.96 Gbit/s** 16 KiB (**3.67x str0m**), **2.64 Gbit/s** 1 KiB (**2.16x str0m**), **0.37x str0m** DC CPU/Gbit, **0.16x / 0.81x str0m** idle CPU, DC RTT `-34%/-43%`, Forwarding `-27%`, Idle RSS `-13%` |
-| **M3** | Setup & idle footprint diet (boxed `DTLSConn` + drop handshake transcript/v12 cache, lazy `Registry`/`PerRtpSession` default interceptors, `MediaEngine` `Arc` CoW cache, lazy `QueryOnly` mDNS, PC struct & handshake queue diet) | _this PR_ | 🚧 CI & A/B running | Targets: Idle RSS/PSS `≤ 72 KiB/pc`, Setup p50 `≤ 1.00x str0m` |
+| **M3** | Setup & idle footprint diet (boxed `DTLSConn` + drop handshake transcript/v12 cache, lazy `Registry`/`PerRtpSession` default interceptors, `MediaEngine` `Arc` CoW cache, lazy `QueryOnly` mDNS, PC struct & handshake queue diet) | [#129](https://github.com/Brainwires/rtci/pull/129) | 🚧 CI finishing | **Idle RSS/PSS `-48%`** (`298,936 → 154,768 B`, `0.52x` base), **Setup p50 `-12.5%`** (`7.54 → 6.60 ms`, p99 `0.19x str0m`), **DC CPU/Gbit 200 B `0.84x str0m` ✅**, **20 / 20 metrics better than `v0.6.13`** |
 | **M4** | Zero-copy RTP/RTCP hot path + collapse 8-layer handler pipeline & 17-layer interceptor chain into concrete `MediaSession` + optional `PacketHook` | _pending_ | ⏳ Planned | Targets: Media CPU `≤ 0.90x str0m`, Media allocs `≤ 1.0`, Forwarding `≤ 0.90x str0m`, DC RTT `≤ 1.00x str0m`, DC allocs `≤ 4.0` |
 | **M5** | Remove superseded interceptor-chain plumbing, full release gates (ensemble, capacity-compare, full 5-run A/B all targets, fuzz, Miri/ASan/TSan, wasm32), release `0.7.0`, migrate `ParolNet` & `reachmydevice` | _pending_ | ⏳ Planned | 20 / 20 targets met, 0 regressions |
 
@@ -110,11 +110,20 @@ Source: [Run `48245076913`](https://github.com/Brainwires/rtci/actions/runs/4824
 ---
 
 ### M2 — `rtci-stream-driver` `ShardPool` Reactor + `recvmmsg`/`sendmmsg`/GSO + `RecvSlab`
-- **PR:** [#128](https://github.com/Brainwires/rtci/pull/128)
+- **PR:** [#128](https://github.com/Brainwires/rtci/pull/128) (merged `a63bb5451`)
 - **A/B Workflow run:** [Run `48245076913`](https://github.com/Brainwires/rtci/actions/runs/48245076913) (`2026-12-09`)
 - **Machine:** Intel Xeon 6973P-C (4 cores, Linux `7.0.0-1020-azure`, `rustc 1.100.1`)
 - **Profile:** `quick` (2 interleaved runs/cell, `refs=str0m`, **Gate: PASS**)
-- Full results shown in the **Current Scoreboard** above. A full 5-run `ab` + `webrtc-rs` + `micro` gate will be recorded alongside M3/M4/M5 milestones.
+- **Key deltas vs `v0.6.13`:** DC 64 KiB `4,599.8 Mbit/s` (`3.66x` base, `4.12x str0m`), DC 16 KiB `3,961.4 Mbit/s` (`4.14x` base, `3.67x str0m`), DC 1 KiB `2,639.3 Mbit/s` (`2.12x` base, `2.16x str0m`), DC CPU/Gbit 64/16/1 KiB `0.37x/0.39x/0.59x str0m`, Idle CPU 1/100 pairs `0.16x/0.81x str0m`, DC RTT p50/p99 `-34%/-42%`, Forwarding `-27%`, Idle RSS `-13%` (`300,083 → 262,451 B`).
+
+---
+
+### M3 — Setup & Idle Footprint Diet
+- **PR:** [#129](https://github.com/Brainwires/rtci/pull/129)
+- **A/B Workflow run:** [Run `48252976791`](https://github.com/Brainwires/rtci/actions/runs/48252976791) (`2026-12-09`)
+- **Machine:** AMD EPYC 7763 (4 cores, Linux `7.0.0-1020-azure`, `rustc 1.100.1`)
+- **Profile:** `quick` (2 interleaved runs/cell, `refs=str0m`, **Gate: PASS**)
+- Full results shown in the **Current Scoreboard** above. **Idle RSS/PSS dropped from `298,936 B` → `154,768 B` (`0.52x` base, `-144 KiB/pc`)**, **Setup p50 dropped `7.54 → 6.60 ms` (`0.88x` base)**, **DC CPU/Gbit 200 B crossed the 0.7 target (`0.84x str0m`)**, and **20 / 20 metrics beat `v0.6.13`** with zero regressions.
 
 ---
 

@@ -650,8 +650,8 @@ impl Registry {
         self
     }
 
-    /// Like [`Self::with_per_rtp_session`], constructing the [`PerRtpSession`] wrapper lazily on
-    /// first media/control activity.
+    /// Like [`Self::with_per_rtp_session`], constructing the [`PerRtpSession`](crate::PerRtpSession)
+    /// wrapper lazily on first media/control activity.
     pub fn with_per_rtp_session_lazy<T: Interceptor + 'static>(
         mut self,
         slot: Slot,
