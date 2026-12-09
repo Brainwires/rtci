@@ -45,7 +45,8 @@ impl RTCPeerConnection {
         if let Some(mid) = self
             .pending_local_description
             .as_ref()
-            .and_then(|d| d.parsed.as_deref())
+            .and_then(|d| d.parsed_cow())
+            .as_deref()
             .and_then(get_application_media)
             .and_then(get_mid_value)
         {
@@ -88,7 +89,7 @@ impl RTCPeerConnection {
         .into_iter()
         .flatten()
         {
-            if let Some(parsed) = &description.parsed {
+            if let Some(parsed) = description.parsed_cow() {
                 mids.extend(
                     parsed
                         .media_descriptions

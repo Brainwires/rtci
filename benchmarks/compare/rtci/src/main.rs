@@ -343,6 +343,22 @@ fn interceptor_options(media_bps: Option<f64>) -> DefaultInterceptorOptions {
     options
 }
 
+fn shared_setting_engine() -> Result<Arc<rtci::peer_connection::configuration::setting_engine::SettingEngine>, BoxError> {
+    static SHARED: std::sync::OnceLock<Arc<rtci::peer_connection::configuration::setting_engine::SettingEngine>> =
+        std::sync::OnceLock::new();
+    if let Some(se) = SHARED.get() {
+        return Ok(Arc::clone(se));
+    }
+    let provider = rtci::crypto::default_provider()?;
+    let se = Arc::new(
+        SettingEngineBuilder::new()
+            .with_tcp_candidate_gathering(false)
+            .with_crypto_provider(provider)
+            .build(),
+    );
+    Ok(Arc::clone(SHARED.get_or_init(|| se)))
+}
+
 fn new_pc(media_bps: Option<f64>) -> Result<RTCPeerConnection, BoxError> {
     let mut media_engine = MediaEngine::default();
     media_engine.register_default_codecs()?;
@@ -352,14 +368,12 @@ fn new_pc(media_bps: Option<f64>) -> Result<RTCPeerConnection, BoxError> {
         &interceptor_options(media_bps),
     )?;
     // Host candidates on 127.0.0.1 UDP only (benchmarks/compare/README.md).
-    let setting_engine = SettingEngineBuilder::new()
-        .with_tcp_candidate_gathering(false)
-        .build();
+    let setting_engine = shared_setting_engine()?;
     let pc = RTCPeerConnectionBuilder::new()
         .with_configuration(RTCConfigurationBuilder::new().build())
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
-        .with_setting_engine(setting_engine)
+        .with_shared_setting_engine(setting_engine)
         .build(Instant::now())?;
     Ok(pc)
 }

@@ -135,9 +135,10 @@ pub struct Extension {
 
 /// Inline capacity of [`Extensions`] before spilling to the heap.
 ///
-/// Two slots hold the steady-state WebRTC extension set (TWCC, abs-send-time)
-/// without any heap allocation per RTP packet while keeping `rtp::Packet` compact.
-const INLINE_EXTENSIONS_CAP: usize = 2;
+/// Three slots hold the steady-state WebRTC extension set (TWCC, abs-send-time)
+/// plus an additional MID or rapid-sync NTP timestamp extension without any heap
+/// allocation per RTP packet while keeping `rtp::Packet` compact.
+const INLINE_EXTENSIONS_CAP: usize = 3;
 
 /// Inline-first collection of RTP header extensions ([RFC 8285]).
 ///

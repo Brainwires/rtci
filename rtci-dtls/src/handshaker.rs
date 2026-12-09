@@ -197,9 +197,13 @@ impl crate::conn::DTLSConnInner {
         self.early_data_retransmit_done = false;
         self.retransmit = self.current_flight.has_retransmit();
 
-        let result =
-            self.current_flight
-                .generate(&mut self.state, &self.cache, &self.handshake_config);
+        let result = self.current_flight.generate(
+            &mut self.state,
+            &self.cache,
+            self.handshake_config
+                .as_ref()
+                .expect("DTLS 1.2 handshake config"),
+        );
 
         match result {
             Err((a, err)) => {
@@ -213,7 +217,7 @@ impl crate::conn::DTLSConnInner {
             Ok(pkts) => self.flights = Some(pkts),
         };
 
-        let epoch = self.handshake_config.initial_epoch;
+        let epoch = self.handshake_config().initial_epoch;
         let mut next_epoch = epoch;
         if let Some(pkts) = &mut self.flights {
             for p in pkts {
@@ -264,7 +268,7 @@ impl crate::conn::DTLSConnInner {
         if self.is_handshake_completed() || self.failed {
             return None;
         }
-        Some(self.handshake_started? + self.handshake_config.handshake_timeout?)
+        Some(self.handshake_started? + self.handshake_config.as_ref()?.handshake_timeout?)
     }
 
     /// When this association next needs [`Self::handle_timeout`]: its retransmission timer or,
@@ -324,7 +328,9 @@ impl crate::conn::DTLSConnInner {
             let result = self.current_flight.parse(
                 /*&mut self.handle_queue_tx,*/ &mut self.state,
                 &self.cache,
-                &self.handshake_config,
+                self.handshake_config
+                    .as_ref()
+                    .expect("DTLS 1.2 handshake config"),
             );
             match result {
                 Err((alert, err)) => {
@@ -355,7 +361,7 @@ impl crate::conn::DTLSConnInner {
                     // through without loss, and this one did if it was never retransmitted.
                     if self.current_retransmit_count == 0 {
                         self.current_retransmit_interval =
-                            self.handshake_config.retransmit_interval;
+                            self.handshake_config().retransmit_interval;
                     }
                     debug!(
                         "[handshake:{}] {} -> {}",
@@ -393,7 +399,7 @@ impl crate::conn::DTLSConnInner {
             let keypair = self
                 .state
                 .named_curve
-                .generate_keypair_with_crypto(self.handshake_config.provider().crypto())?;
+                .generate_keypair_with_crypto(self.handshake_config().provider().crypto())?;
             self.state.local_keypair = Some(keypair);
         }
         Ok(())
@@ -410,7 +416,9 @@ impl crate::conn::DTLSConnInner {
             let result = self.current_flight.parse(
                 /*&mut self.handle_queue_tx,*/ &mut self.state,
                 &self.cache,
-                &self.handshake_config,
+                self.handshake_config
+                    .as_ref()
+                    .expect("DTLS 1.2 handshake config"),
             );
             if let Err((alert, err)) = result {
                 if let Some(alert) = alert {
@@ -457,8 +465,8 @@ impl crate::conn::DTLSConnInner {
                 // (`handle_timeout`) is what gives a handshake up.
                 self.current_retransmit_count += 1;
                 self.current_retransmit_interval = (self.current_retransmit_interval * 2)
-                    .min(self.handshake_config.maximum_retransmit_interval)
-                    .max(self.handshake_config.retransmit_interval);
+                    .min(self.handshake_config().maximum_retransmit_interval)
+                    .max(self.handshake_config().retransmit_interval);
                 // RFC 6347 4.1.1.1: when retransmissions go unanswered the records may be too
                 // large for the path, so they are cut smaller.
                 if self.current_retransmit_count > RETRANSMITS_BEFORE_MTU_BACKOFF {
@@ -469,7 +477,7 @@ impl crate::conn::DTLSConnInner {
                 Some(HandshakeState::Sending)
             } else {
                 self.current_retransmit_timer =
-                    Some(now + self.handshake_config.retransmit_interval);
+                    Some(now + self.handshake_config().retransmit_interval);
                 Some(HandshakeState::Waiting)
             }
         } else if self.current_handshake_state == HandshakeState::Finished {

@@ -5,7 +5,7 @@ const MAX_INIT_RETRANS: usize = 8;
 const PATH_MAX_RETRANS: usize = 5;
 /// Association.Max.Retrans (RFC 9260 16).
 const ASSOCIATION_MAX_RETRANS: usize = 10;
-const NO_MAX_RETRANS: usize = usize::MAX;
+const NO_MAX_RETRANS: u16 = u16::MAX;
 const TIMER_COUNT: usize = 9;
 
 #[derive(Debug, Copy, Clone)]
@@ -94,13 +94,13 @@ impl Timer {
 #[derive(Debug, Copy, Clone, Default)]
 pub(crate) struct TimerTable {
     data: [Option<Instant>; TIMER_COUNT],
-    retrans: [usize; TIMER_COUNT],
-    max_retrans: [usize; TIMER_COUNT],
-    shutdown_interval: Option<u64>,
-    reconfig_interval: Option<u64>,
-    /// RTO.Max in milliseconds when it is not the default, bounding the backoff of the timers
+    retrans: [u16; TIMER_COUNT],
+    max_retrans: [u16; TIMER_COUNT],
+    shutdown_interval: u32,
+    reconfig_interval: u32,
+    /// RTO.Max in milliseconds when non-zero, bounding the backoff of the timers
     /// that double their own interval.
-    rto_max: Option<u64>,
+    rto_max: u32,
     /// T1-init and T1-cookie run on the path's RTO, which their expiries back off (RFC 9260
     /// 5.1 and 6.3.3 E2), instead of doubling an interval of their own.
     t1_follows_rto: bool,
@@ -108,17 +108,18 @@ pub(crate) struct TimerTable {
 
 impl TimerTable {
     pub fn new(time_config: TimerConfig) -> Self {
+        let clamp = |v: usize| u16::try_from(v).unwrap_or(u16::MAX - 1);
         TimerTable {
             max_retrans: [
-                time_config.max_t1_init_retrans,     //T1Init
-                time_config.max_t1_cookie_retrans,   //T1Cookie
-                time_config.max_t2_shutdown_retrans, //T2Shutdown
-                time_config.max_t3_rtx_retrans,      //T3RTX
-                time_config.max_reconfig_retrans,    //Reconfig
-                time_config.max_ack_retrans,         //Ack
-                0,                                   //HalfOpen
-                0,                                   //T5ShutdownGuard
-                NO_MAX_RETRANS,                      //Heartbeat
+                clamp(time_config.max_t1_init_retrans),     //T1Init
+                clamp(time_config.max_t1_cookie_retrans),   //T1Cookie
+                clamp(time_config.max_t2_shutdown_retrans), //T2Shutdown
+                clamp(time_config.max_t3_rtx_retrans),      //T3RTX
+                clamp(time_config.max_reconfig_retrans),    //Reconfig
+                clamp(time_config.max_ack_retrans),         //Ack
+                0,                                          //HalfOpen
+                0,                                          //T5ShutdownGuard
+                NO_MAX_RETRANS,                             //Heartbeat
             ],
             ..Default::default()
         }
@@ -126,10 +127,10 @@ impl TimerTable {
 
     /// Bounds the timers' backoff by `config.max` (RTO.Max) instead of the default 60 seconds.
     pub fn with_rto_config(mut self, config: RtoConfig) -> Self {
-        let max = u64::try_from(config.max.as_millis())
-            .unwrap_or(u64::MAX)
+        let max = u32::try_from(config.max.as_millis())
+            .unwrap_or(u32::MAX)
             .max(1);
-        self.rto_max = Some(max);
+        self.rto_max = max;
         self
     }
 
@@ -141,8 +142,16 @@ impl TimerTable {
         self
     }
 
+    fn effective_rto_max(&self) -> u64 {
+        if self.rto_max == 0 {
+            RTO_MAX
+        } else {
+            u64::from(self.rto_max)
+        }
+    }
+
     fn backoff(&self, interval: u64, n_rtos: usize) -> u64 {
-        calculate_next_timeout(interval, n_rtos, self.rto_max.unwrap_or(RTO_MAX))
+        calculate_next_timeout(interval, n_rtos, self.effective_rto_max())
     }
 
     pub fn set(&mut self, timer: Timer, time: Option<Instant>) {
@@ -157,7 +166,7 @@ impl TimerTable {
         self.data.iter().filter_map(|&x| x).min()
     }
 
-    fn control_interval(&mut self, timer: Timer) -> Option<&mut Option<u64>> {
+    fn control_interval(&mut self, timer: Timer) -> Option<&mut u32> {
         match timer {
             Timer::T2Shutdown => Some(&mut self.shutdown_interval),
             Timer::Reconfig => Some(&mut self.reconfig_interval),
@@ -169,21 +178,18 @@ impl TimerTable {
         // T3 uses the destination's current RTO, which already includes backoff.
         // Successful DATA acknowledgments reset its error counter independently.
         let interval = if let Some(current) = self.control_interval(timer) {
-            // Seed T2/RECONFIG from the current DATA RTO, then double their own
-            // interval on expiry. Rearming after serialization must neither
-            // compound T3 backoff nor apply this control timer's backoff twice.
-            // See RFC 9260 9.2 and RFC 6525 5.1.1.
-            *current.get_or_insert(interval)
+            if *current == 0 {
+                *current = u32::try_from(interval).unwrap_or(u32::MAX).max(1);
+            }
+            u64::from(*current)
         } else if matches!(
             timer,
             Timer::Ack | Timer::T3RTX | Timer::HalfOpen | Timer::T5ShutdownGuard
         ) || (self.t1_follows_rto && matches!(timer, Timer::T1Init | Timer::T1Cookie))
         {
-            // T1-init and T1-cookie following RFC 9260 6.3: the RTO passed is the path's,
-            // already backed off by their expiries (E2).
             interval
         } else {
-            self.backoff(interval, self.retrans[timer as usize])
+            self.backoff(interval, usize::from(self.retrans[timer as usize]))
         };
 
         let time = now + Duration::from_millis(interval);
@@ -204,7 +210,7 @@ impl TimerTable {
         self.data[timer as usize] = None;
         self.reset_retrans(timer);
         if let Some(interval) = self.control_interval(timer) {
-            *interval = None;
+            *interval = 0;
         }
     }
 
@@ -212,13 +218,19 @@ impl TimerTable {
     /// unanswered HEARTBEAT counts with the T3-rtx expiries, RFC 9260 8.1). Returns whether
     /// the limit is passed.
     pub fn count_error(&mut self, timer: Timer) -> bool {
+        let max = self.max_retrans[timer as usize];
         self.retrans[timer as usize] = self.retrans[timer as usize].saturating_add(1);
-        self.retrans[timer as usize] > self.max_retrans[timer as usize]
+        max != NO_MAX_RETRANS && self.retrans[timer as usize] > max
     }
 
     /// How many times `timer` may expire before it fails.
     pub fn max_retrans(&self, timer: Timer) -> usize {
-        self.max_retrans[timer as usize]
+        let max = self.max_retrans[timer as usize];
+        if max == NO_MAX_RETRANS {
+            usize::MAX
+        } else {
+            usize::from(max)
+        }
     }
 
     pub fn reset_retrans(&mut self, timer: Timer) {
@@ -228,18 +240,23 @@ impl TimerTable {
     pub fn is_expired(&mut self, timer: Timer, after: Instant) -> (bool, bool, usize) {
         let expired = self.data[timer as usize].is_some_and(|x| x <= after);
         let mut failure = false;
-        let rto_max = self.rto_max.unwrap_or(RTO_MAX);
-        if expired && let Some(interval) = self.control_interval(timer) {
-            *interval = interval.map(|previous| calculate_next_timeout(previous, 1, rto_max));
+        let rto_max = self.effective_rto_max();
+        if expired
+            && let Some(interval) = self.control_interval(timer)
+            && *interval != 0
+        {
+            let next = calculate_next_timeout(u64::from(*interval), 1, rto_max);
+            *interval = u32::try_from(next).unwrap_or(u32::MAX).max(1);
         }
         if expired {
-            self.retrans[timer as usize] += 1;
-            if self.retrans[timer as usize] > self.max_retrans[timer as usize] {
+            let max = self.max_retrans[timer as usize];
+            self.retrans[timer as usize] = self.retrans[timer as usize].saturating_add(1);
+            if max != NO_MAX_RETRANS && self.retrans[timer as usize] > max {
                 failure = true;
             }
         }
 
-        (expired, failure, self.retrans[timer as usize])
+        (expired, failure, usize::from(self.retrans[timer as usize]))
     }
 }
 

@@ -2725,19 +2725,36 @@ fn padding_packet(
     ssrc_rtx: u32,
     pt_rtx: u8,
 ) -> rtp::Packet {
-    let mut packet = rtx_packet(
-        rtx_sequence_number,
-        rid_extension_ids,
-        identifiers,
-        template,
-        ssrc_rtx,
-        pt_rtx,
-    );
-    packet.payload = bytes::Bytes::new();
-    packet.header.marker = false;
-    packet.header.padding = true;
-    packet.header.padding_size = PROBE_PADDING_OCTETS;
-    packet
+    let (rid_extension_id, repaired_rid_extension_id) = rid_extension_ids;
+    let rtx_seq = *rtx_sequence_number;
+    *rtx_sequence_number = rtx_sequence_number.wrapping_add(1);
+
+    let mut header = template.header.clone();
+    header.version = 2;
+    header.ssrc = ssrc_rtx;
+    header.payload_type = pt_rtx;
+    header.sequence_number = rtx_seq;
+    header.marker = false;
+    header.padding = true;
+    header.padding_size = PROBE_PADDING_OCTETS;
+    for (id, value) in identifiers {
+        if header.get_extension(*id).is_none() {
+            let _ = header.set_extension_upgrading(*id, value.clone());
+        }
+    }
+    if let Some(rid_id) = rid_extension_id
+        && let Some(rid) = header.get_extension(rid_id)
+    {
+        let _ = header.del_extension(rid_id);
+        if let Some(repaired_id) = repaired_rid_extension_id {
+            let _ = header.set_extension(repaired_id, rid);
+        }
+    }
+
+    rtp::Packet {
+        header,
+        payload: bytes::Bytes::new(),
+    }
 }
 
 impl NackResponderInterceptor {

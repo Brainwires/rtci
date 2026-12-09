@@ -133,8 +133,8 @@ impl RTCPeerConnection {
 
     fn parsed_has_cryptex(&self, description: Option<&RTCSessionDescription>) -> bool {
         description
-            .and_then(|d| d.parsed.as_ref())
-            .is_some_and(|d| self.has_cryptex(d))
+            .and_then(|d| d.parsed_cow())
+            .is_some_and(|d| self.has_cryptex(&d))
     }
 }
 

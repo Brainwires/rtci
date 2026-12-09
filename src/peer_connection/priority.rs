@@ -847,9 +847,9 @@ impl crate::peer_connection::RTCPeerConnection {
         if self.setting_engine.dscp_marking != RTCDscpMarking::Rfc8837 {
             return;
         }
-        // A flow already found delivered or blocked is done with (the sets only grow, and the
-        // loop below skips it too): it is not gathered, so that a timeout once every flow is
-        // decided allocates nothing.
+        // A flow already found delivered or blocked, or whose effective DSCP is default-forwarding
+        // (0), needs no blocking check: skip it before allocating `flows` or cloning `mid` so
+        // steady-state timeouts with default DSCP allocate nothing.
         let mut flows = Vec::new();
         for transceiver in &self.rtp_transceivers {
             let Some(sender) = transceiver.sender().as_ref() else {
@@ -859,6 +859,12 @@ impl crate::peer_connection::RTCPeerConnection {
                 if let Some(ssrc) = coding_ssrc(encoding) {
                     let fallback = &self.dscp_fallback;
                     if fallback.blocked.contains(&ssrc) || fallback.delivered.contains(&ssrc) {
+                        continue;
+                    }
+                    if self.flow_dscp(ssrc).is_none_or(|(_, dscp)| dscp == DSCP_DF) {
+                        if fallback.watched.contains_key(&ssrc) {
+                            flows.push((ssrc, String::new()));
+                        }
                         continue;
                     }
                     flows.push((ssrc, transceiver.mid().clone().unwrap_or_default()));

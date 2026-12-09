@@ -54,19 +54,11 @@ pub(crate) struct TransportBundle {
 #[derive(Debug)]
 pub(crate) struct TransportAnnounced {
     pub(crate) ice: RTCIceTransportState,
-    pub(crate) selected_pair: Option<RTCIceCandidatePair>,
-    /// The agent's candidates [`Self::selected_pair`] was made from, as they were then, and
-    /// whether the remote one's address was shown: while the agent's pair still shows as
-    /// these, the pair it makes is the one announced, and is not made again to be compared
-    /// (making it allocates a dozen strings). `None` whenever `selected_pair` was set
-    /// otherwise.
-    pub(crate) selected_pair_source: Option<
-        Box<(
-            ::ice::candidate::Candidate,
-            ::ice::candidate::Candidate,
-            bool,
-        )>,
-    >,
+    pub(crate) selected_pair: Option<Box<RTCIceCandidatePair>>,
+    /// Compact fingerprint `(local_fp, remote_fp, remote_exposed)` of the candidates
+    /// [`Self::selected_pair`] was made from: avoids both rebuilding `RTCIceCandidatePair` and
+    /// retaining two cloned `ice::candidate::Candidate` (~528 B heap) per peer.
+    pub(crate) selected_pair_source: Option<(u64, u64, bool)>,
     pub(crate) dtls: RTCDtlsTransportState,
     /// The gatherer state last announced. The field on the ICE transport can run ahead of it:
     /// `create_offer` with an ICE restart moves it to "gathering" for the description it

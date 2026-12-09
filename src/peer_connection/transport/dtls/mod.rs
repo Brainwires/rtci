@@ -147,7 +147,7 @@ pub(crate) struct DtlsTransport {
     pub(crate) fingerprint_mismatch: Arc<std::sync::atomic::AtomicBool>,
     /// The error the transport failed with (W3C `RTCDtlsTransport` `error` event), until the
     /// peer connection has announced it.
-    pub(crate) failure: Option<crate::peer_connection::rtc_error::RTCError>,
+    pub(crate) failure: Option<Box<crate::peer_connection::rtc_error::RTCError>>,
     /// The SRTP key lifetime the setting engine sets, if any (`DtlsHandler::key_lifetime`).
     pub(crate) srtp_key_lifetime: Option<srtp::keying::KeyLifetime>,
     /// `SettingEngineBuilder::with_dtls_connection_id`: the length of the connection id this

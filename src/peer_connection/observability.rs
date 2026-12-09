@@ -44,7 +44,8 @@ impl RTCPeerConnection {
     /// decisions; no payload, address or key. `docs/observability.md` lists the records.
     /// Off by default; while off nothing is built and the cost is a branch per event.
     pub fn enable_event_log(&mut self, start: Instant, capacity: usize) {
-        self.pipeline_context.observability.event_log = Some(EventLogQueue::new(start, capacity));
+        self.pipeline_context.observability.event_log =
+            Some(Box::new(EventLogQueue::new(start, capacity)));
     }
 
     /// Turns the event log off and discards what it held.
@@ -74,7 +75,7 @@ impl RTCPeerConnection {
     /// behaviour profile, setting or feature turns it on. While off the cost is a branch per
     /// batch of packets.
     pub fn enable_plaintext_capture(&mut self, capacity: usize) {
-        self.pipeline_context.observability.capture = Some(CaptureQueue::new(capacity));
+        self.pipeline_context.observability.capture = Some(Box::new(CaptureQueue::new(capacity)));
     }
 
     /// Turns plaintext capture off and discards the packets it held.
@@ -93,7 +94,7 @@ impl RTCPeerConnection {
         self.pipeline_context
             .observability
             .capture
-            .as_ref()
+            .as_deref()
             .map_or(0, CaptureQueue::dropped)
     }
 

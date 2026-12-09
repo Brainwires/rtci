@@ -219,7 +219,10 @@ pub(crate) struct PayloadQueue {
     /// uses its candidate TSN directly; only fragmented messages need a group.
     message_tsns: FxHashMap<MessageId, MessageTsns>,
     /// The chunks by state, for a queue of sent chunks ([`PayloadQueue::for_sending`]).
-    send_index: Option<SendIndex>,
+    /// Boxed and allocated lazily so receive queues and idle associations pay 8 B instead of ~240 B.
+    send_index: Option<Box<SendIndex>>,
+    /// Whether this queue maintains a [`SendIndex`] when chunks are present.
+    indexed: bool,
     #[cfg(test)]
     pub(crate) track_lookups: bool,
     #[cfg(test)]
@@ -234,9 +237,17 @@ impl PayloadQueue {
     /// A queue of sent chunks (the in-flight queue), with its chunks indexed by state.
     pub(crate) fn for_sending() -> Self {
         PayloadQueue {
-            send_index: Some(SendIndex::default()),
+            send_index: None,
+            indexed: true,
             ..PayloadQueue::default()
         }
+    }
+
+    #[inline]
+    pub(crate) fn has_gap_acknowledged(&self) -> bool {
+        self.send_index
+            .as_deref()
+            .is_some_and(|index| !index.gap_acked.is_empty())
     }
 
     /// Releases idle capacity when the queue holds no chunks.
@@ -252,22 +263,27 @@ impl PayloadQueue {
                 self.dup_tsn = Vec::new();
             }
             self.tsns.shrink_idle();
-            if let Some(index) = self.send_index.as_mut() {
-                index.shrink_idle();
-            }
+            self.send_index = None;
         }
     }
 
     fn note(&mut self, tsn: u32, before: Option<ChunkState>, after: Option<ChunkState>) {
-        if let Some(index) = self.send_index.as_mut() {
-            index.apply(tsn, before, after);
+        if !self.indexed {
+            return;
         }
+        if after.is_none() && self.send_index.is_none() {
+            return;
+        }
+        let index = self
+            .send_index
+            .get_or_insert_with(|| Box::new(SendIndex::default()));
+        index.apply(tsn, before, after);
     }
 
     /// The chunk with `tsn`, to change (the indexes follow).
     fn chunk_mut(&mut self, tsn: u32) -> Option<ChunkMut<'_>> {
         let chunk = self.chunk_map.get_mut(&tsn)?;
-        let index = self.send_index.as_mut().map(|index| {
+        let index = self.send_index.as_deref_mut().map(|index| {
             let before = ChunkState::of(chunk);
             (index, before)
         });
@@ -656,7 +672,7 @@ impl PayloadQueue {
         let sorted: Vec<u32> = self.tsns.iter().collect();
         self.tsns.clear();
         if self.send_index.is_some() {
-            self.send_index = Some(SendIndex::default());
+            self.send_index = None;
         }
         let mut chunks = std::mem::take(&mut self.chunk_map);
         self.message_tsns.clear();

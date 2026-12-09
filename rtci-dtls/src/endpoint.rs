@@ -775,7 +775,7 @@ impl Endpoint {
                             && data.get(at..at + connection_id.len()) == Some(connection_id)
                     }),
             };
-            let migrates = conn.handshake_config.connection_id_migration
+            let migrates = conn.connection_id_migration
                 && conn.is_handshake_completed()
                 && !conn.is_failed()
                 && owns;
@@ -1256,6 +1256,31 @@ impl Endpoint {
         }
     }
 
+    /// Like [`Self::shrink_idle`], and for single-association endpoints (such as a WebRTC
+    /// `RTCDtlsTransport`, which constructs a new `Endpoint` on renegotiation) releases
+    /// `server_config` once the lone association is established and no handshakes are pending.
+    pub fn shrink_idle_single_connection(&mut self) {
+        if self.transmits.is_empty() && self.transmits.capacity() > 0 {
+            self.transmits = VecDeque::new();
+        }
+        let drop_cfg = self.connections.len() == 1
+            && self.pending.is_empty()
+            && self
+                .connections
+                .values()
+                .all(DTLSConn::is_handshake_completed);
+        for conn in self.connections.values_mut() {
+            if drop_cfg {
+                conn.shrink_idle_drop_config();
+            } else {
+                conn.shrink_idle();
+            }
+        }
+        if drop_cfg {
+            self.server_config = None;
+        }
+    }
+
     /// Advances `remote`'s association to `now`: retransmits its handshake flight when the
     /// retransmission timer has expired (RFC 6347 4.2.4), and gives the handshake up at its
     /// deadline ([`ConfigBuilder::with_handshake_timeout`](crate::config::ConfigBuilder::with_handshake_timeout)).
@@ -1342,6 +1367,33 @@ impl Endpoint {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    /// Earliest timeout across every active or pending association on this endpoint without
+    /// per-key `BTreeMap` lookups.
+    pub fn next_timeout(&self) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        let consider = |earliest: &mut Option<Instant>, conn: &DTLSConn| {
+            let expiry = conn
+                .unverified_until
+                .filter(|_| !conn.is_address_verified());
+            let next = match (conn.next_timeout(), expiry) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(t) = next {
+                *earliest = Some(earliest.map_or(t, |e| e.min(t)));
+            }
+        };
+        for conn in self.connections.values() {
+            consider(&mut earliest, conn);
+        }
+        if !self.pending.is_empty() {
+            for conn in self.pending.values() {
+                consider(&mut earliest, conn);
+            }
+        }
+        earliest
     }
 }
 

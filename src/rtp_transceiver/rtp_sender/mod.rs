@@ -580,7 +580,7 @@ impl RTCRtpSender<'_> {
             .clone();
         let attributes = mid
             .and_then(|mid| {
-                let parsed = self.peer_connection.remote_description()?.parsed.as_ref()?;
+                let parsed = self.peer_connection.remote_description()?.parsed_cow()?;
                 parsed
                     .media_descriptions
                     .iter()
@@ -624,7 +624,7 @@ impl RTCRtpSender<'_> {
             .mid()
             .clone();
         let section = mid.and_then(|mid| {
-            let parsed = self.peer_connection.remote_description()?.parsed.as_ref()?;
+            let parsed = self.peer_connection.remote_description()?.parsed_cow()?;
             parsed
                 .media_descriptions
                 .iter()

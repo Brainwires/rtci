@@ -252,6 +252,14 @@ impl<'a> IceHandler<'a> {
             if self.ctx.early_dtls.len() == MAX_EARLY_DTLS_DATAGRAMS {
                 self.ctx.early_dtls.pop_front();
             }
+            // Detach from any shared receive slab so pre-pair DTLS packets held across turns
+            // never pin a 128 KiB slab alive.
+            if let RTCMessageInternal::Dtls(
+                crate::peer_connection::message::internal::DTLSMessage::Raw(ref mut buf),
+            ) = msg.message
+            {
+                *buf = bytes::BytesMut::from(&buf[..]);
+            }
             self.ctx.early_dtls.push_back(msg);
         } else {
             // Media written with no path to send it on is lost: counted, so that it does not
@@ -302,6 +310,104 @@ impl<'a> IceHandler<'a> {
 
     pub(crate) fn name(&self) -> &'static str {
         "IceHandler"
+    }
+
+    /// Direct fast path for a steady-state inbound non-STUN datagram (RTP/RTCP or DTLS) when
+    /// `early_dtls` is empty and no previous-association demuxing is active. Returns `Ok(Some(msg))`
+    /// on the stack without touching `self.ctx.read_outs`, or falls back to `self.handle_read(msg)`.
+    pub(crate) fn read_direct(
+        &mut self,
+        mut msg: TaggedRTCMessageInternal,
+    ) -> Result<Option<TaggedRTCMessageInternal>> {
+        if matches!(msg.message, RTCMessageInternal::Stun(_))
+            || !self.ctx.early_dtls.is_empty()
+            || self.ctx.previous_association_path.is_some()
+            || !self
+                .ctx
+                .ice_transport
+                .previous_association_addresses
+                .is_empty()
+        {
+            sansio::Protocol::handle_read(self, msg)?;
+            return Ok(self.ctx.read_outs.pop_front());
+        }
+        if self.ctx.ice_transport.agent.media_path().is_some() {
+            let other_pair = match self.ctx.ice_transport.agent.data_path(msg.transport) {
+                None => {
+                    trace!(
+                        "drop non-STUN message from {:?}: not from a valid pair",
+                        msg.transport.peer_addr
+                    );
+                    let _ = self
+                        .ctx
+                        .ice_transport
+                        .agent
+                        .handle_non_stun_before_validation(msg.now, msg.transport);
+                    return Ok(None);
+                }
+                Some(::ice::DataPath::InUse) => None,
+                Some(::ice::DataPath::Valid(local, remote)) => {
+                    Some((local.id().to_owned(), remote.id().to_owned()))
+                }
+            };
+            let bytes = msg.message.len();
+            let now = msg.now;
+            match other_pair {
+                None => self.count_on_pair_in_use(|pair| pair.on_packet_received(bytes, now)),
+                Some((local_id, remote_id)) => self
+                    .stats
+                    .get_or_create_candidate_pair(&local_id, &remote_id)
+                    .on_packet_received(bytes, now),
+            }
+            let ecn = if matches!(msg.message, RTCMessageInternal::Rtp(_)) {
+                msg.transport.ecn
+            } else {
+                None
+            };
+            msg.transport = TransportContext {
+                ecn,
+                ..TransportContext::default()
+            };
+            return Ok(Some(msg));
+        }
+        sansio::Protocol::handle_read(self, msg)?;
+        Ok(self.ctx.read_outs.pop_front())
+    }
+
+    /// Direct fast path for a steady-state outbound datagram (SRTP/SRTCP or DTLS) returning the
+    /// path-stamped message on the stack without touching `self.ctx.write_outs`.
+    pub(crate) fn write_direct(
+        &mut self,
+        mut msg: TaggedRTCMessageInternal,
+    ) -> Result<Option<TaggedRTCMessageInternal>> {
+        if matches!(
+            msg.message,
+            RTCMessageInternal::Dtls(DTLSMessage::PreviousAssociation(_))
+        ) {
+            sansio::Protocol::handle_write(self, msg)?;
+            return Ok(self.ctx.write_outs.pop_front());
+        }
+        if let Some(path) = self.ctx.ice_transport.agent.media_path() {
+            msg.transport.local_addr = path.local_addr;
+            msg.transport.peer_addr = path.peer_addr;
+            msg.transport.transport_protocol = path.transport_protocol;
+            if matches!(msg.message, RTCMessageInternal::Dtls(_))
+                && let Some(previous) = self.ctx.previous_association_path.as_mut()
+            {
+                previous.sent_current(&path);
+            }
+            if !matches!(msg.message, RTCMessageInternal::Rtp(_))
+                || path.transport_protocol != shared::TransportProtocol::UDP
+            {
+                msg.transport.ecn = None;
+            }
+            let bytes = msg.message.len();
+            let now = msg.now;
+            self.count_on_pair_in_use(|pair| pair.on_packet_sent(bytes, now));
+            return Ok(Some(msg));
+        }
+        sansio::Protocol::handle_write(self, msg)?;
+        Ok(self.ctx.write_outs.pop_front())
     }
 
     /// Counts a datagram on the candidate pair it travels on (webrtc-stats

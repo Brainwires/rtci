@@ -339,6 +339,7 @@ impl<E: BandwidthEstimator> CongestionControlBuilder<E> {
             probe_chain_changed: false,
             probe_senders: std::collections::BTreeSet::new(),
             last_prune: None,
+            reports_scratch: Vec::new(),
             sent: SentWindow::default(),
             last_target: None,
             last_published_stats: None,
@@ -639,6 +640,8 @@ pub struct CongestionControlInterceptor<E: BandwidthEstimator> {
     write_queue: VecDeque<TaggedPacket>,
     /// Last instant `history.prune_before` ran during `handle_timeout`.
     last_prune: Option<Instant>,
+    /// Reusable scratch buffer for `history.take_reports_into` (zero per-feedback allocation).
+    reports_scratch: Vec<crate::PacketReport>,
 }
 
 /// The most departures [`SentWindow`] keeps.
@@ -1537,8 +1540,8 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
         false
     }
 
-    /// Direct fast path for a validated inbound compound RTCP packet containing only
-    /// `SR | RR | SDES | XR(RRTR/DLRR)`.
+    /// Direct fast path for a validated inbound compound RTCP packet containing
+    /// `SR | RR | SDES | XR(RRTR/DLRR) | RTPFB(CCFB)`.
     ///
     /// Returns `Some(carrier)` if a target bitrate announcement must walk stages 2..17.
     pub(crate) fn on_read_raw_rtcp_direct(
@@ -1547,6 +1550,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
         transport: &shared::TransportContext,
         wire: &[u8],
     ) -> Option<TaggedPacket> {
+        let mut reported = false;
         if !wire.is_empty() {
             self.observe_path(now, transport);
             crate::rtcp_wire::for_each_subpacket(wire, |sub| {
@@ -1576,6 +1580,77 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
                             }
                         });
                     }
+                } else if sub.pt == crate::rtcp_wire::PT_RTPFB
+                    && sub.count == crate::rtcp_wire::FMT_CCFB
+                    && let Some((sender_ssrc, report_timestamp)) =
+                        crate::rtcp_wire::parse_ccfb_header(sub.body)
+                {
+                    let report_time = self.timeline.extend_ccfb_timestamp(report_timestamp);
+                    let timing_unused = self.leap_second_window && {
+                        let clock = *self
+                            .wall_clock
+                            .get_or_insert_with(|| shared::time::SystemInstant::shared(now));
+                        crate::rfc8888::sender::report_timestamp_near_leap_second(
+                            report_timestamp,
+                            clock.ntp(now),
+                        )
+                    };
+                    let mut newest_arrival: Option<Duration> = None;
+                    let mut round_trip: Option<Duration> = None;
+                    crate::rtcp_wire::for_each_ccfb_block(
+                        sub.body,
+                        |media_ssrc, begin_seq, num_reports, metrics| {
+                            let skip_cc = self.streams.get(&media_ssrc).is_some_and(|stream| {
+                                stream.feedback == Some(CongestionFeedbackFormat::TransportCc)
+                            });
+                            for idx in 0..num_reports {
+                                let word =
+                                    u16::from_be_bytes([metrics[idx * 2], metrics[idx * 2 + 1]]);
+                                let received = (word & 0x8000) != 0;
+                                let seq = begin_seq.wrapping_add(idx as u16);
+                                let ack = if !received {
+                                    crate::Acknowledgement::lost(seq)
+                                } else {
+                                    let ecn = match ((word >> 13) & 0x03) as u8 {
+                                        0 => rtcp::transport_feedbacks::cc_feedback_report::Ecn::NotEct,
+                                        1 => rtcp::transport_feedbacks::cc_feedback_report::Ecn::Ect1,
+                                        2 => rtcp::transport_feedbacks::cc_feedback_report::Ecn::Ect0,
+                                        _ => rtcp::transport_feedbacks::cc_feedback_report::Ecn::Ce,
+                                    };
+                                    let ato = word & 0x1FFF;
+                                    let arrival = if ato == 0x1FFF || ato == 0x1FFE {
+                                        None
+                                    } else {
+                                        let offset =
+                                            Duration::from_secs_f64(f64::from(ato) / 1024.0);
+                                        newest_arrival = Some(match newest_arrival {
+                                            Some(newest) => newest.min(offset),
+                                            None => offset,
+                                        });
+                                        if timing_unused {
+                                            None
+                                        } else {
+                                            Some(report_time.saturating_sub(offset))
+                                        }
+                                    };
+                                    crate::Acknowledgement::received(seq, arrival, ecn)
+                                };
+                                if !skip_cc
+                                    && let Some(rtt) =
+                                        self.history.on_ccfb_feedback(now, media_ssrc, ack)
+                                    && ack.arrived
+                                {
+                                    round_trip = Some(round_trip.map_or(rtt, |best| best.min(rtt)));
+                                }
+                            }
+                        },
+                    );
+                    if let Some(rtt) = round_trip.filter(|_| !timing_unused) {
+                        let report_delay = newest_arrival.unwrap_or_default();
+                        self.note_round_trip_time(now, rtt.saturating_sub(report_delay));
+                    }
+                    self.tmmbr_owner_seen(now, sender_ssrc);
+                    reported = true;
                 }
             });
         }
@@ -1585,6 +1660,17 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
             self.send_tmmbn(now, named);
         }
         self.send_tmmbr(now);
+        if reported {
+            self.per_packet_feedback = true;
+            let mut reports = std::mem::take(&mut self.reports_scratch);
+            self.history.take_reports_into(&mut reports);
+            self.estimator.on_reports(now, &reports);
+            if !reports.is_empty() {
+                lock(&self.shared).feedback += 1;
+            }
+            self.collect_probe_reports(now, &reports);
+            self.reports_scratch = reports;
+        }
         self.apply_bounds(now);
         self.tell_rtcp(now);
         if let Some(attribute) = self.publish() {

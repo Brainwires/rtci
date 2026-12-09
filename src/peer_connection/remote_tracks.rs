@@ -82,7 +82,7 @@ impl RTCPeerConnection {
     pub(super) fn after_local_description(&mut self, sdp_type: RTCSdpType) {
         let Some(parsed) = self
             .local_description()
-            .and_then(|description| description.parsed)
+            .and_then(|description| description.parsed_owned())
         else {
             self.after_description(sdp_type);
             return;
@@ -157,7 +157,7 @@ impl RTCPeerConnection {
             }
         } else if let Some(parsed) = self
             .remote_description()
-            .and_then(|description| description.parsed.clone())
+            .and_then(|description| description.parsed_owned())
         {
             for (id, index) in associated_sections(&self.rtp_transceivers, &parsed) {
                 let media = &parsed.media_descriptions[index];
@@ -239,7 +239,7 @@ impl RTCPeerConnection {
             return HashSet::new();
         }
         self.remote_description()
-            .and_then(|description| description.parsed.as_ref())
+            .and_then(|description| description.parsed_cow())
             .map(|parsed| {
                 parsed
                     .media_descriptions

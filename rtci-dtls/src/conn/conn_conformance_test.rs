@@ -630,7 +630,7 @@ fn a_repeated_client_finished_is_verified_again() {
     let exchange = Exchange::run(client(builder()), server(builder()));
     assert!(exchange.completed());
     let mut server = exchange.server;
-    let cfg = server.handshake_config.clone();
+    let cfg = server.handshake_config().clone();
     let inner = &mut *server.inner;
 
     assert!(
@@ -1013,7 +1013,7 @@ fn client_refuses_a_server_hello_with_a_suite_it_did_not_offer() {
     ] {
         assert!(
             !client(builder())
-                .handshake_config
+                .handshake_config()
                 .local_cipher_suites
                 .contains(&CipherSuiteId::from(suite)),
             "{what}"

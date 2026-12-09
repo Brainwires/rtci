@@ -471,7 +471,14 @@ impl MediaSession {
         if let Some(s) = &mut self.rfc8888
             && s.poll_timeout().is_some_and(|t| t <= now)
         {
-            s.handle_timeout(now)?;
+            if self.rtcp_session.can_send_raw_congestion_feedback() {
+                let rtcp_session = &mut self.rtcp_session;
+                s.on_timeout_raw(now, |wire| {
+                    rtcp_session.send_raw_congestion_feedback(now, wire);
+                });
+            } else {
+                s.handle_timeout(now)?;
+            }
         }
         Ok(())
     }
@@ -1622,9 +1629,17 @@ impl DefaultMediaChain {
         // Stage 10 (9_000): Rfc8888
         if let Some(rfc8888) = &mut s0.rfc8888
             && let Packet::Rtp(rtp) = &msg.message.packet
-            && rfc8888.on_read_rtp_direct(now, rtp, wire_len, ecn)
         {
-            need_collect_writes = true;
+            if s0.rtcp_session.can_send_raw_congestion_feedback() {
+                let rtcp_session = &mut s0.rtcp_session;
+                if rfc8888.on_read_rtp_direct_raw(now, rtp, wire_len, ecn, |wire| {
+                    rtcp_session.send_raw_congestion_feedback(now, wire);
+                }) {
+                    need_collect_writes = true;
+                }
+            } else if rfc8888.on_read_rtp_direct(now, rtp, wire_len, ecn) {
+                need_collect_writes = true;
+            }
         }
 
         // Stage 11 (9_500): RembGenerator

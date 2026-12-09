@@ -1223,7 +1223,7 @@ fn a_certificate_request_with_unknown_extensions_is_taken() -> Result<()> {
         &body,
         EPOCH_HANDSHAKE,
     ))?;
-    let (schemes, filters, _) = pair
+    let (schemes, filters, _) = *pair
         .client_conn()
         .certificate_requested
         .clone()
@@ -1542,7 +1542,7 @@ fn a_client_certificate_meets_the_requests_oid_filters() -> Result<()> {
             &request,
             EPOCH_HANDSHAKE,
         ))?;
-        let (schemes, filters, _) = pair.client_conn().certificate_requested.clone().unwrap();
+        let (schemes, filters, _) = *pair.client_conn().certificate_requested.clone().unwrap();
         assert_eq!(
             pair.client_conn()
                 .client_credentials_for_test(&schemes, &filters),
@@ -1690,7 +1690,7 @@ fn a_client_chain_not_issued_by_a_listed_authority_is_not_sent() -> Result<()> {
             &request,
             EPOCH_HANDSHAKE,
         ))?;
-        let (schemes, _, listed) = pair.client_conn().certificate_requested.clone().unwrap();
+        let (schemes, _, listed) = *pair.client_conn().certificate_requested.clone().unwrap();
         assert_eq!(listed, authorities.clone().unwrap_or_default());
         assert_eq!(
             pair.client_conn()
@@ -1744,7 +1744,7 @@ fn a_client_chain_signed_with_an_algorithm_the_request_lacks_is_not_sent() -> Re
             &messages::certificate_request(&[], &[0x0807]),
             EPOCH_HANDSHAKE,
         ))?;
-        let (schemes, filters, _) = pair.client_conn().certificate_requested.clone().unwrap();
+        let (schemes, filters, _) = *pair.client_conn().certificate_requested.clone().unwrap();
         assert_eq!(
             pair.client_conn()
                 .client_credentials_for_test(&schemes, &filters),

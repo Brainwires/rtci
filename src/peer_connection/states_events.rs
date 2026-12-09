@@ -162,6 +162,10 @@ impl RTCPeerConnection {
     /// W3C 5.6 "selected candidate pair changed": `selectedcandidatepairchange` of each
     /// transport whose agent has a pair other than the one last announced.
     pub(crate) fn announce_selected_candidate_pair(&mut self) {
+        if self.pipeline_context.transports.len() == 1 {
+            self.announce_selected_candidate_pair_on_active();
+            return;
+        }
         for id in self.pipeline_context.transports.ids() {
             self.with_transport(id, |pc| pc.announce_selected_candidate_pair_on_active());
         }
@@ -169,37 +173,28 @@ impl RTCPeerConnection {
 
     fn announce_selected_candidate_pair_on_active(&mut self) {
         // The agent's pair still shows as the candidates the announced pair was made from:
-        // the pair made now would be the announced one (a comparison, no allocation).
-        {
-            let ice = self.ice_transport();
-            if let (Some((local, remote)), Some(source)) = (
-                ice.agent.get_selected_candidate_pair(),
-                self.active_announced().selected_pair_source.as_deref(),
-            ) && local.shows_as(&source.0)
-                && remote.shows_as(&source.1)
-                && ice.remote_address_exposed(remote) == source.2
-            {
-                return;
-            }
-        }
+        // the pair made now would be the announced one (a fingerprint compare, no allocation).
         let source = {
             let ice = self.ice_transport();
             ice.agent
                 .get_selected_candidate_pair()
                 .map(|(local, remote)| {
-                    Box::new((
-                        local.clone(),
-                        remote.clone(),
+                    (
+                        local.shows_as_fingerprint(),
+                        remote.shows_as_fingerprint(),
                         ice.remote_address_exposed(remote),
-                    ))
+                    )
                 })
         };
-        let pair = self.ice_transport().get_selected_candidate_pair();
-        self.active_announced_mut().selected_pair_source = source;
-        if pair == self.active_announced().selected_pair {
+        if source.is_some() && source == self.active_announced().selected_pair_source {
             return;
         }
-        self.active_announced_mut().selected_pair = pair.clone();
+        let pair = self.ice_transport().get_selected_candidate_pair();
+        self.active_announced_mut().selected_pair_source = source;
+        if pair.as_ref() == self.active_announced().selected_pair.as_deref() {
+            return;
+        }
+        self.active_announced_mut().selected_pair = pair.clone().map(Box::new);
         if let Some(pair) = pair {
             self.fire_transport_event(
                 RTCPeerConnectionEvent::OnSelectedCandidatePairChange(pair.clone()),
@@ -217,8 +212,12 @@ impl RTCPeerConnection {
         if self.is_closed() {
             return;
         }
-        for id in self.pipeline_context.transports.ids() {
-            self.with_transport(id, |pc| pc.announce_dtls_state_on_active());
+        if self.pipeline_context.transports.len() == 1 {
+            self.announce_dtls_state_on_active();
+        } else {
+            for id in self.pipeline_context.transports.ids() {
+                self.with_transport(id, |pc| pc.announce_dtls_state_on_active());
+            }
         }
 
         let sctp = self.sctp().map(|sctp| sctp.state());
@@ -243,6 +242,7 @@ impl RTCPeerConnection {
         if dtls == RTCDtlsTransportState::Failed
             && let Some(error) = self.dtls_transport_mut().failure.take()
         {
+            let error = *error;
             self.fire_transport_event(
                 RTCPeerConnectionEvent::OnDtlsTransportError(error.clone()),
                 RTCTransportEventKind::DtlsError(error),
@@ -421,7 +421,7 @@ impl RTCPeerConnection {
             .pending_local_description
             .as_ref()
             .or(self.current_local_description.as_ref())
-            .and_then(|description| description.parsed.as_ref())
+            .and_then(|description| description.parsed_cow())
             .map(|description| {
                 description
                     .media_descriptions
@@ -516,7 +516,7 @@ impl RTCPeerConnection {
         ]
         .into_iter()
         .flatten()
-        .filter_map(|description| description.parsed)
+        .filter_map(|description| description.parsed_owned())
         .flat_map(|parsed| description_ufrags(&parsed))
         .collect();
         ufrags.sort();
@@ -535,7 +535,7 @@ impl RTCPeerConnection {
         // its credentials; until a first answer there is no current description to look at.
         let Some(current) = self
             .current_local_description()
-            .and_then(|description| description.parsed)
+            .and_then(|description| description.parsed_owned())
         else {
             return true;
         };

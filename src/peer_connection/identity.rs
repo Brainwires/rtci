@@ -66,9 +66,9 @@ impl RTCPeerConnection {
         }
         let parsed = self
             .remote_description()
-            .and_then(|description| description.parsed.as_ref())
+            .and_then(|description| description.parsed_cow())
             .ok_or(Error::ErrNoRemoteIdentityAssertion)?;
-        let described = extract_fingerprints(parsed)?;
+        let described = extract_fingerprints(&parsed)?;
         if !described.iter().all(|fingerprint| {
             verified
                 .fingerprints
@@ -127,8 +127,8 @@ impl RTCPeerConnection {
         };
         let current = self
             .remote_description()
-            .and_then(|description| description.parsed.as_ref())
-            .and_then(|parsed| extract_fingerprints(parsed).ok());
+            .and_then(|description| description.parsed_cow())
+            .and_then(|parsed| extract_fingerprints(&parsed).ok());
         if !current.is_some_and(|current| same_set(&current, &established.description_fingerprints))
         {
             self.peer_identity = None;

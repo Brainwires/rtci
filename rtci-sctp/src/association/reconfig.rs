@@ -953,7 +953,9 @@ impl Association {
         {
             self.list_kept_every_stream_requests(id, entered);
         }
-        if let Some(rsns) = self.deferred_listing.get(&id) {
+        if !self.deferred_listing.is_empty()
+            && let Some(rsns) = self.deferred_listing.get(&id)
+        {
             for rsn in rsns {
                 work(1);
                 if let Some(list) = self.deferred_resets.get_mut(rsn)

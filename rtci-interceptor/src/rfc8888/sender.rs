@@ -285,6 +285,9 @@ pub struct Rfc8888Interceptor {
     write_queue: VecDeque<TaggedPacket>,
     /// Inbound packets ready for the next interceptor.
     read_queue: VecDeque<TaggedPacket>,
+    /// Reusable scratch buffers for zero-allocation raw CCFB wire serialization.
+    scratch_ssrcs: Vec<u32>,
+    scratch_wire: Vec<u8>,
 }
 
 impl Rfc8888Interceptor {
@@ -308,6 +311,8 @@ impl Rfc8888Interceptor {
             epoch: None,
             leap_second_window: false,
             write_queue: VecDeque::new(),
+            scratch_ssrcs: Vec::new(),
+            scratch_wire: Vec::new(),
         }
     }
 
@@ -411,6 +416,87 @@ impl Rfc8888Interceptor {
         }
         !self.write_queue.is_empty()
     }
+    /// Builds reports directly onto the wire without allocating `CcFeedbackReport` objects.
+    fn build_reports_raw(&mut self, now: Instant, mut on_report: impl FnMut(&[u8])) {
+        self.cadence.reported(now);
+        self.last_report = Some(now);
+        if self.recorder.is_empty() {
+            return;
+        }
+        if self.leap_second_window {
+            let epoch = *self.epoch.get_or_insert_with(|| SystemInstant::shared(now));
+            if near_leap_second(epoch.ntp(now)) {
+                return;
+            }
+        }
+        let report_timestamp = self.report_timestamp(now);
+        let sender_ssrc = self.sender_ssrc();
+        let cadence = &mut self.cadence;
+        self.recorder.write_reports_wire(
+            now,
+            sender_ssrc,
+            report_timestamp,
+            self.max_report_size,
+            &mut self.scratch_ssrcs,
+            &mut self.scratch_wire,
+            |wire| {
+                cadence.on_feedback(wire.len());
+                on_report(wire);
+            },
+        );
+    }
+
+    /// Zero-allocation timeout handler when `RtcpSession` can transmit raw CCFB directly.
+    pub(crate) fn on_timeout_raw(&mut self, now: Instant, on_report: impl FnMut(&[u8])) {
+        self.arm(now);
+        if let Some(next_timeout) = self.next_timeout
+            && now >= next_timeout
+        {
+            self.next_timeout = Some(now + self.cadence.interval(now));
+            self.build_reports_raw(now, on_report);
+        }
+    }
+
+    /// Zero-allocation inbound RTP fast path when `RtcpSession` can transmit raw CCFB directly.
+    pub(crate) fn on_read_rtp_direct_raw(
+        &mut self,
+        now: Instant,
+        rtp_packet: &rtp::Packet,
+        wire_len: usize,
+        ecn: Option<shared::EcnCodepoint>,
+        on_report: impl FnMut(&[u8]),
+    ) -> bool {
+        let frame_ended = self
+            .cadence
+            .on_rtp_direct(now, &rtp_packet.header, wire_len);
+        if let (Some(due), Some(next)) = (self.cadence.stretched_deadline(now), self.next_timeout)
+            && due < next
+        {
+            self.next_timeout = Some(due.max(now));
+        }
+        let (ssrc, sequence_number) = (rtp_packet.header.ssrc, rtp_packet.header.sequence_number);
+        let mut emitted = false;
+        if self.streams.contains(&ssrc) {
+            self.recorder
+                .add_packet(now, ssrc, sequence_number, ecn_of(ecn));
+            self.arm(now);
+            if frame_ended {
+                self.next_timeout = Some(now + self.cadence.interval(now));
+                let mut cb = on_report;
+                self.build_reports_raw(now, |wire| {
+                    emitted = true;
+                    cb(wire);
+                });
+            } else if !self.cadence.is_off() && self.recorder.fills_a_report(self.max_report_size) {
+                let early = self
+                    .last_report
+                    .map_or(now, |last| now.max(last + MIN_EARLY_REPORT_SPACING));
+                self.next_timeout = Some(self.next_timeout.map_or(early, |due| due.min(early)));
+            }
+        }
+        emitted || !self.write_queue.is_empty()
+    }
+
     /// Direct fast path for an RTCP bandwidth share update from `RtcpSession`.
     pub(crate) fn on_rtcp_share_direct(&mut self, now: Instant, share: crate::RtcpBandwidthShare) {
         self.cadence.on_rtcp_share_direct(share);

@@ -3388,6 +3388,9 @@ impl Association {
             return Ok(vec![]);
         };
 
+        // Detach the cookie from the caller's receive buffer (e.g. a shared 128 KiB RecvSlab)
+        // so retaining `stored_cookie_echo` across handshake RTTs cannot pin an entire slab.
+        let cookie = Bytes::copy_from_slice(&cookie);
         self.stored_cookie_echo = Some(ChunkCookieEcho { cookie });
 
         if params.unrecognized.is_empty() {
@@ -4349,8 +4352,6 @@ impl Association {
 
     /// Brings stream `id`'s entries in `held_index` and `orphan_index` up to date.
     pub(crate) fn note_stream_index(&mut self, id: StreamId) {
-        let cum = self.index_tsn_keys.key32(self.peer_last_tsn);
-        self.index_tsn_keys.note(cum);
         let (held, orphan, forward) = self.streams.get(&id).map_or((None, None, None), |s| {
             (
                 s.reassembly_queue.max_held_tsn(),
@@ -4358,6 +4359,18 @@ impl Association {
                 s.reassembly_queue.unordered_forward_tsn(),
             )
         });
+        // Fast path: complete in-order messages leave all three TSN indexes empty.
+        if held.is_none()
+            && orphan.is_none()
+            && forward.is_none()
+            && self.forward_noted.is_empty()
+            && self.held_noted.is_empty()
+            && self.orphan_noted.is_empty()
+        {
+            return;
+        }
+        let cum = self.index_tsn_keys.key32(self.peer_last_tsn);
+        self.index_tsn_keys.note(cum);
         let forward = forward.map(|tsn| self.index_key(tsn));
         if let Some(old) = self.forward_noted.remove(&id) {
             self.forward_index.remove(&(old, id));
@@ -5151,33 +5164,39 @@ impl Association {
         // against every block). The TSNs reneged on are those gap-acknowledged in the offsets
         // between the ranges covered, found in the index (perf-1, Batch C: every TSN
         // gap-acknowledged was checked, per SACK).
-        let coverage = gap_coverage(&d.gap_ack_blocks);
-        self.gap_block_work += d.gap_ack_blocks.len();
-        let reneged: Vec<u32> = if self.acknowledging_by_shutdown {
-            vec![]
+        if d.gap_ack_blocks.is_empty() && !self.inflight_queue.has_gap_acknowledged() {
+            self.gap_block_work += 1;
+            self.reneged_in_last_sack.clear();
         } else {
-            self.inflight_queue
-                .gap_acknowledged_outside(d.cumulative_tsn_ack, &coverage)
-        };
-        self.gap_block_work += reneged.len() + coverage.len() + 1;
-        for tsn in &reneged {
-            if self.inflight_queue.renege(*tsn) {
-                debug!("[{}] SACK: the peer reneged on TSN {}", self.side, tsn);
-                if let Some(mut c) = self.inflight_queue.get_mut(*tsn)
-                    && c.miss_indicator < 3
-                {
-                    c.miss_indicator += 1;
-                    if c.miss_indicator == 3 {
-                        self.fast_retransmit_marked.push(*tsn);
+            let coverage = gap_coverage(&d.gap_ack_blocks);
+            self.gap_block_work += d.gap_ack_blocks.len();
+            let reneged: Vec<u32> = if self.acknowledging_by_shutdown {
+                vec![]
+            } else {
+                self.inflight_queue
+                    .gap_acknowledged_outside(d.cumulative_tsn_ack, &coverage)
+            };
+            self.gap_block_work += reneged.len() + coverage.len() + 1;
+            for tsn in &reneged {
+                if self.inflight_queue.renege(*tsn) {
+                    debug!("[{}] SACK: the peer reneged on TSN {}", self.side, tsn);
+                    if let Some(mut c) = self.inflight_queue.get_mut(*tsn)
+                        && c.miss_indicator < 3
+                    {
+                        c.miss_indicator += 1;
+                        if c.miss_indicator == 3 {
+                            self.fast_retransmit_marked.push(*tsn);
+                        }
                     }
                 }
             }
+            if !reneged.is_empty() {
+                self.timers
+                    .start_if_idle(Timer::T3RTX, now, self.rto_mgr.get_rto());
+            }
+            self.reneged_in_last_sack.clear();
+            self.reneged_in_last_sack.extend(reneged);
         }
-        if !reneged.is_empty() {
-            self.timers
-                .start_if_idle(Timer::T3RTX, now, self.rto_mgr.get_rto());
-        }
-        self.reneged_in_last_sack = reneged.into_iter().collect();
 
         // Record peer acknowledgments independently of local payload release. Each block in the
         // order received, and of it only the TSNs no block before it covered: walking those

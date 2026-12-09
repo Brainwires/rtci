@@ -16,8 +16,13 @@ pub const PT_SR: u8 = 200;
 pub const PT_RR: u8 = 201;
 /// Source Description.
 pub const PT_SDES: u8 = 202;
+/// Transport-layer feedback (RFC 4585 / RFC 8888).
+pub const PT_RTPFB: u8 = 205;
 /// Extended Reports (RFC 3611).
 pub const PT_XR: u8 = 207;
+
+/// RTPFB FMT: Congestion Control Feedback (RFC 8888 §3.1).
+pub const FMT_CCFB: u8 = 11;
 
 /// XR Block Type: Receiver Reference Time Report (RFC 3611 §4.4).
 pub const XR_BT_RRTR: u8 = 4;
@@ -138,12 +143,85 @@ pub fn is_fast_path_rtcp(wire: &[u8]) -> bool {
                     return false;
                 }
             }
+            PT_RTPFB if count == FMT_CCFB => {
+                if !validate_ccfb_body(body) {
+                    return false;
+                }
+            }
             _ => return false,
         }
 
         off += pkt_len;
     }
     true
+}
+
+/// Validates an RFC 8888 Congestion Control Feedback sub-packet body (after the 4-byte RTCP header).
+fn validate_ccfb_body(body: &[u8]) -> bool {
+    // 4-byte sender SSRC + 0..N report blocks + 4-byte report timestamp.
+    if body.len() < 8 || !body.len().is_multiple_of(4) {
+        return false;
+    }
+    let blocks_end = body.len() - 4;
+    let mut pos = 4;
+    while pos < blocks_end {
+        if blocks_end - pos < 8 {
+            return false;
+        }
+        let num_reports = u16::from_be_bytes([body[pos + 6], body[pos + 7]]) as usize;
+        if num_reports > 16384 {
+            return false;
+        }
+        let padded = num_reports + (num_reports & 1);
+        let consumed = 8 + 2 * padded;
+        if consumed > blocks_end - pos {
+            return false;
+        }
+        pos += consumed;
+    }
+    pos == blocks_end
+}
+
+/// Parses `(sender_ssrc, report_timestamp)` from a validated RFC 8888 CCFB sub-packet body.
+#[inline]
+pub fn parse_ccfb_header(body: &[u8]) -> Option<(u32, u32)> {
+    if body.len() < 8 {
+        return None;
+    }
+    let sender_ssrc = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+    let ts_off = body.len() - 4;
+    let report_timestamp = u32::from_be_bytes([
+        body[ts_off],
+        body[ts_off + 1],
+        body[ts_off + 2],
+        body[ts_off + 3],
+    ]);
+    Some((sender_ssrc, report_timestamp))
+}
+
+/// Iterates over report blocks of a validated RFC 8888 CCFB sub-packet body, invoking
+/// `f(media_ssrc, begin_sequence, num_reports, metric_words_bytes)` for each block.
+#[inline]
+pub fn for_each_ccfb_block<'a>(body: &'a [u8], mut f: impl FnMut(u32, u16, usize, &'a [u8])) {
+    if body.len() < 8 {
+        return;
+    }
+    let blocks_end = body.len() - 4;
+    let mut pos = 4;
+    while pos + 8 <= blocks_end {
+        let media_ssrc =
+            u32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
+        let begin_seq = u16::from_be_bytes([body[pos + 4], body[pos + 5]]);
+        let num_reports = u16::from_be_bytes([body[pos + 6], body[pos + 7]]) as usize;
+        let padded = num_reports + (num_reports & 1);
+        let consumed = 8 + 2 * padded;
+        if consumed > blocks_end - pos {
+            return;
+        }
+        let metrics = &body[pos + 8..pos + 8 + 2 * num_reports];
+        f(media_ssrc, begin_seq, num_reports, metrics);
+        pos += consumed;
+    }
 }
 
 fn validate_sdes_body(chunk_count: u8, body: &[u8]) -> bool {

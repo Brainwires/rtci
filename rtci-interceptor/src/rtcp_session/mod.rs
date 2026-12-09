@@ -392,6 +392,7 @@ pub struct RtcpSessionBuilder {
     joins_on_start: bool,
     first_report_at_join: bool,
     random: Box<dyn RtcpRandom>,
+    custom_random: bool,
     wall_clock: Option<SystemInstant>,
 }
 
@@ -417,6 +418,7 @@ impl Default for RtcpSessionBuilder {
             joins_on_start: false,
             first_report_at_join: false,
             random: Box::new(ThreadRandom),
+            custom_random: false,
             wall_clock: None,
         }
     }
@@ -662,6 +664,7 @@ impl RtcpSessionBuilder {
     /// The source of the session's random numbers; a test supplies one that repeats.
     pub fn with_random(mut self, random: impl RtcpRandom + 'static) -> Self {
         self.random = Box::new(random);
+        self.custom_random = true;
         self
     }
 
@@ -712,6 +715,7 @@ impl RtcpSessionBuilder {
             joins_on_start: template.joins_on_start,
             first_report_at_join: template.first_report_at_join,
             random: Box::new(random.clone()),
+            custom_random: template.custom_random,
             wall_clock: template.wall_clock,
         };
         let first = make(&template).build();
@@ -755,12 +759,14 @@ impl RtcpSessionBuilder {
             joins_on_start: template.joins_on_start,
             first_report_at_join: template.first_report_at_join,
             random: Box::new(random.clone()),
+            custom_random: template.custom_random,
             wall_clock: template.wall_clock,
         };
         crate::PerRtpSession::lazy(move || make(&template).build()).with_idle_until_called(true)
     }
 
-    /// Turns this builder into a reusable per-session factory sharing one CNAME and RNG.
+    /// Turns this builder into a reusable per-session factory sharing one CNAME (and sharing
+    /// the RNG only when a custom RNG was installed; the default `ThreadRandom` needs no mutex).
     pub(crate) fn into_factory(
         mut self,
     ) -> Box<dyn FnMut() -> RtcpSessionInterceptor + Send + Sync> {
@@ -768,13 +774,15 @@ impl RtcpSessionBuilder {
             .cname
             .take()
             .unwrap_or_else(|| generate_cname(self.random.as_mut()));
-        let random = SharedRandom(Arc::new(std::sync::Mutex::new(std::mem::replace(
-            &mut self.random,
-            Box::new(ThreadRandom),
-        ))));
+        let shared_random = self.custom_random.then(|| {
+            SharedRandom(Arc::new(std::sync::Mutex::new(std::mem::replace(
+                &mut self.random,
+                Box::new(ThreadRandom),
+            ))))
+        });
         let template = RtcpSessionBuilder {
             cname: Some(cname),
-            random: Box::new(random.clone()),
+            random: Box::new(ThreadRandom),
             ..self
         };
         let make = move |template: &RtcpSessionBuilder| RtcpSessionBuilder {
@@ -796,7 +804,11 @@ impl RtcpSessionBuilder {
             max_feedback_delay: template.max_feedback_delay,
             joins_on_start: template.joins_on_start,
             first_report_at_join: template.first_report_at_join,
-            random: Box::new(random.clone()),
+            random: match &shared_random {
+                Some(r) => Box::new(r.clone()),
+                None => Box::new(ThreadRandom),
+            },
+            custom_random: template.custom_random,
             wall_clock: template.wall_clock,
         };
         Box::new(move || make(&template).build())
@@ -1007,11 +1019,13 @@ struct ByeBackoff {
 struct RateWindow {
     buckets: VecDeque<(Instant, u64)>,
     first: Option<Instant>,
+    total_octets: u64,
 }
 
 impl RateWindow {
     fn add(&mut self, now: Instant, octets: usize) {
         self.first.get_or_insert(now);
+        self.total_octets += octets as u64;
         match self.buckets.back_mut() {
             Some((start, sum)) if now.saturating_duration_since(*start) < RATE_BUCKET => {
                 *sum += octets as u64;
@@ -1023,7 +1037,9 @@ impl RateWindow {
             .front()
             .is_some_and(|(start, _)| now.saturating_duration_since(*start) > RATE_WINDOW)
         {
-            self.buckets.pop_front();
+            if let Some((_, sum)) = self.buckets.pop_front() {
+                self.total_octets = self.total_octets.saturating_sub(sum);
+            }
         }
     }
 
@@ -1031,12 +1047,15 @@ impl RateWindow {
         let Some(first) = self.first else {
             return 0.0;
         };
-        let octets: u64 = self
-            .buckets
-            .iter()
-            .filter(|(start, _)| now.saturating_duration_since(*start) <= RATE_WINDOW)
-            .map(|(_, sum)| *sum)
-            .sum();
+        // Fast path: when the oldest bucket is still within `RATE_WINDOW`, `total_octets` is exact
+        // in O(1) without scanning all buckets.
+        let mut octets = self.total_octets;
+        for &(start, sum) in &self.buckets {
+            if now.saturating_duration_since(start) <= RATE_WINDOW {
+                break;
+            }
+            octets = octets.saturating_sub(sum);
+        }
         let span = now
             .saturating_duration_since(first)
             .clamp(RATE_BUCKET, RATE_WINDOW);
@@ -3080,10 +3099,10 @@ impl RtcpSessionInterceptor {
         // Reserve slab space with tail headroom for in-place SRTCP encryption.
         let tail_reserve = self.srtcp_overhead.max(24);
         let needed = self.mtu.max(512) + tail_reserve + 64;
-        if self.wire_slab.capacity() < needed {
+        self.wire_slab.clear();
+        if self.wire_slab.capacity() < needed && !self.wire_slab.try_reclaim(needed) {
             self.wire_slab = bytes::BytesMut::with_capacity(16_384.max(needed));
         }
-        self.wire_slab.clear();
 
         // Helper closure to write one local's SR or RR and return its wire size.
         let write_local_report =
@@ -4071,6 +4090,117 @@ impl RtcpSessionInterceptor {
 }
 
 impl RtcpSessionInterceptor {
+    /// Returns `true` when raw RFC 8888 CCFB wire packets can be sent directly via
+    /// [`Self::send_raw_congestion_feedback`] without allocating `CcFeedbackReport` objects.
+    pub(crate) fn can_send_raw_congestion_feedback(&self) -> bool {
+        self.started
+            && !self.left
+            && self.immediate_congestion_feedback
+            && self.pending.is_empty()
+            && self.repeats.is_empty()
+            && self.clock_rate_switch.is_none()
+            && self.bye.is_none()
+            && !self.locals.is_empty()
+            && self.locals.len() <= 8
+    }
+
+    /// Zero-allocation fast path for transmitting a pre-serialized RFC 8888 CCFB sub-packet
+    /// immediately (reduced-size when negotiated, else Minimal compound `SR/RR + SDES + CCFB`),
+    /// writing directly into `self.wire_slab` with tail headroom for in-place SRTCP encryption.
+    pub(crate) fn send_raw_congestion_feedback(&mut self, now: Instant, ccfb_wire: &[u8]) {
+        self.sync(now);
+        self.run_timers(now);
+        let media = (ccfb_wire.len() >= 16).then(|| {
+            u32::from_be_bytes([ccfb_wire[8], ccfb_wire[9], ccfb_wire[10], ccfb_wire[11]])
+        });
+        let Some(first) = self.feedback_source(media) else {
+            return;
+        };
+        if self.locals[first].timing.is_none() {
+            return;
+        }
+        let reduced = self.reduced_size
+            && self.compound_sent
+            && !self.reduced_size_failed
+            && ccfb_wire.len() <= REDUCED_SIZE_MAX;
+
+        let tail_reserve = self.srtcp_overhead.max(24);
+        let needed = ccfb_wire.len() + 64 + self.cname_bytes.len() + tail_reserve;
+        self.wire_slab.clear();
+        if self.wire_slab.capacity() < needed && !self.wire_slab.try_reclaim(needed) {
+            self.wire_slab = bytes::BytesMut::with_capacity(16_384.max(needed));
+        }
+
+        if reduced {
+            self.wire_slab.extend_from_slice(ccfb_wire);
+        } else {
+            let we_sent = self.we_sent(first, now);
+            let local = &mut self.locals[first];
+            local.rtcp_sent = true;
+            if we_sent
+                && let Some(sr) = local.stream.generate_report(now)
+                && !near_leap_second(sr.ntp_time)
+            {
+                local
+                    .sent_reports
+                    .push_back(((sr.ntp_time >> 16) as u32, now));
+                if local.sent_reports.len() > 8 {
+                    local.sent_reports.pop_front();
+                }
+                self.wire_slab.extend_from_slice(&[2u8 << 6, 200u8, 0, 6]);
+                self.wire_slab.extend_from_slice(&sr.ssrc.to_be_bytes());
+                self.wire_slab.extend_from_slice(&sr.ntp_time.to_be_bytes());
+                self.wire_slab.extend_from_slice(&sr.rtp_time.to_be_bytes());
+                self.wire_slab
+                    .extend_from_slice(&sr.packet_count.to_be_bytes());
+                self.wire_slab
+                    .extend_from_slice(&sr.octet_count.to_be_bytes());
+            } else {
+                let ssrc = local.ssrc;
+                self.wire_slab.extend_from_slice(&[2u8 << 6, 201u8, 0, 1]);
+                self.wire_slab.extend_from_slice(&ssrc.to_be_bytes());
+            }
+            // Minimal SDES chunk (CNAME only, matching `sdes_chunk(ssrc, false)`).
+            let ssrc = self.locals[first].ssrc;
+            let sdes_start = self.wire_slab.len();
+            self.wire_slab
+                .extend_from_slice(&[(2u8 << 6) | 1u8, 202u8, 0, 0]);
+            let chunk_start = self.wire_slab.len();
+            self.wire_slab.extend_from_slice(&ssrc.to_be_bytes());
+            self.wire_slab
+                .extend_from_slice(&[1u8, self.cname_bytes.len() as u8]);
+            self.wire_slab.extend_from_slice(&self.cname_bytes);
+            self.wire_slab.extend_from_slice(&[0u8]);
+            let chunk_len = self.wire_slab.len() - chunk_start;
+            let pad = (4 - (chunk_len & 3)) & 3;
+            if pad > 0 {
+                self.wire_slab.extend_from_slice(&[0u8; 3][..pad]);
+            }
+            let sdes_words = (((self.wire_slab.len() - sdes_start) / 4) - 1) as u16;
+            self.wire_slab[sdes_start + 2] = (sdes_words >> 8) as u8;
+            self.wire_slab[sdes_start + 3] = (sdes_words & 0xFF) as u8;
+
+            self.wire_slab.extend_from_slice(ccfb_wire);
+            self.compound_sent = true;
+            self.early_at = None;
+        }
+
+        let wire_len = self.wire_slab.len();
+        let total_wire = LOWER_LAYER_OVERHEAD + wire_len + self.srtcp_overhead;
+        self.congestion_feedback_rate.add(now, total_wire);
+        self.avg_rtcp_size = update_avg_rtcp_size(self.avg_rtcp_size, total_wire as f64);
+
+        self.wire_slab.resize(wire_len + tail_reserve, 0);
+        let mut bytes = self.wire_slab.split();
+        bytes.truncate(wire_len);
+
+        self.write_queue.push_back(QueuedWrite::RawRtcp {
+            now,
+            transport: TransportContext::default(),
+            bytes,
+        });
+    }
+
     /// Direct fast path for a steady-state outbound RTP packet with empty attributes.
     pub(crate) fn on_write_rtp_direct(
         &mut self,
@@ -4081,9 +4211,13 @@ impl RtcpSessionInterceptor {
         if self.left || !self.may_join() {
             return;
         }
-        self.sync(now);
+        if !self.started {
+            self.sync(now);
+        }
         if let Some(index) = self.local_index(packet.header.ssrc) {
             let local = &mut self.locals[index];
+            let was_rtp_sent = local.rtp_sent;
+            let has_timing = local.timing.is_some();
             local.stream.process_rtp(now, packet);
             local.last_rtp = Some(now);
             local.rtp_sent = true;
@@ -4096,7 +4230,9 @@ impl RtcpSessionInterceptor {
                 now,
                 LOWER_LAYER_OVERHEAD + wire_len.saturating_sub(padding) + self.srtp_overhead,
             );
-            self.sync(now);
+            if !was_rtp_sent || !has_timing {
+                self.sync(now);
+            }
         }
     }
 
@@ -4313,6 +4449,16 @@ impl RtcpSessionInterceptor {
                         },
                         |_, _, _, _| {},
                     );
+                }
+                205 => {
+                    // Transport-layer feedback (e.g. RFC 8888 CCFB): record sender SSRC as heard.
+                    if let Some(sender_ssrc) = crate::rtcp_wire::parse_ssrc(sub.body) {
+                        if self.local_index(sender_ssrc).is_some() {
+                            self.collision(now, sender_ssrc);
+                            return;
+                        }
+                        self.heard(now, sender_ssrc, false);
+                    }
                 }
                 _ => {}
             });

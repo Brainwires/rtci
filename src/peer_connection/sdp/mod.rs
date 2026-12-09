@@ -3995,9 +3995,15 @@ pub(crate) fn insert_media_line(sdp: &str, index: usize, key: &str, value: Optio
         return sdp.to_owned();
     }
     let end = starts.get(index + 1).copied().unwrap_or(sdp.len());
-    let mut out = String::with_capacity(sdp.len() + key.len() + 64);
+    let needs_leading_eol = !sdp[..end].ends_with('\n');
+    let extra = (if needs_leading_eol { eol.len() } else { 0 })
+        + 2
+        + key.len()
+        + value.map_or(0, |v| 1 + v.len())
+        + eol.len();
+    let mut out = String::with_capacity(sdp.len() + extra);
     out.push_str(&sdp[..end]);
-    if !out.ends_with('\n') {
+    if needs_leading_eol {
         out.push_str(eol);
     }
     out.push_str("a=");
@@ -5559,17 +5565,19 @@ pub(crate) fn get_application_media_section_max_message_size(
 pub(crate) fn get_by_mid<'a>(
     search_mid: &str,
     desc: &'a session_description::RTCSessionDescription,
-) -> Option<&'a MediaDescription> {
-    if let Some(parsed) = &desc.parsed {
-        for m in &parsed.media_descriptions {
-            if let Some(mid) = m.attribute(ATTR_KEY_MID).flatten()
-                && mid == search_mid
-            {
-                return Some(m);
-            }
-        }
+) -> Option<std::borrow::Cow<'a, MediaDescription>> {
+    match desc.parsed_cow()? {
+        std::borrow::Cow::Borrowed(parsed) => parsed
+            .media_descriptions
+            .iter()
+            .find(|m| m.attribute(ATTR_KEY_MID).flatten() == Some(search_mid))
+            .map(std::borrow::Cow::Borrowed),
+        std::borrow::Cow::Owned(parsed) => parsed
+            .media_descriptions
+            .into_iter()
+            .find(|m| m.attribute(ATTR_KEY_MID).flatten() == Some(search_mid))
+            .map(std::borrow::Cow::Owned),
     }
-    None
 }
 
 /// The data channel section of a description: the one in use if it has several (an offer
@@ -5591,8 +5599,15 @@ pub(crate) fn get_application_media(desc: &SessionDescription) -> Option<&MediaD
 /// have_data_channel return MediaDescription with MediaName equal application
 pub(crate) fn have_data_channel(
     desc: &session_description::RTCSessionDescription,
-) -> Option<&MediaDescription> {
-    get_application_media(desc.parsed.as_ref()?)
+) -> Option<std::borrow::Cow<'_, MediaDescription>> {
+    match desc.parsed_cow()? {
+        std::borrow::Cow::Borrowed(parsed) => {
+            get_application_media(parsed).map(std::borrow::Cow::Borrowed)
+        }
+        std::borrow::Cow::Owned(parsed) => get_application_media(&parsed)
+            .cloned()
+            .map(std::borrow::Cow::Owned),
+    }
 }
 
 const ATTR_KEY_RTCP_FB: &str = "rtcp-fb";
@@ -6662,7 +6677,7 @@ pub(crate) fn is_ext_map_allow_mixed_set(
     remote_description: Option<&RTCSessionDescription>,
 ) -> bool {
     remote_description.is_some_and(|r| {
-        r.parsed.as_ref().is_some_and(|parsed| {
+        r.parsed_cow().is_some_and(|parsed| {
             parsed.has_attribute(ATTR_KEY_EXTMAP_ALLOW_MIXED)
                 || parsed
                     .media_descriptions

@@ -657,7 +657,9 @@ impl<'a>
                         } else {
                             let wire_len = buf.len();
                             let total = wire_len + overhead;
-                            if self.ctx.send_slab.capacity() < total {
+                            if self.ctx.send_slab.capacity() < total
+                                && !self.ctx.send_slab.try_reclaim(total)
+                            {
                                 self.ctx.send_slab =
                                     bytes::BytesMut::with_capacity(total.max(65_536));
                             }
@@ -683,7 +685,9 @@ impl<'a>
                     if let Some(context) = self.ctx.local_srtp_context.as_mut() {
                         let wire_len: usize = rtcp_packets.iter().map(|p| p.marshal_size()).sum();
                         let total = wire_len + context.srtcp_protection_overhead();
-                        if self.ctx.send_slab.capacity() < total {
+                        if self.ctx.send_slab.capacity() < total
+                            && !self.ctx.send_slab.try_reclaim(total)
+                        {
                             self.ctx.send_slab = bytes::BytesMut::with_capacity(total.max(65_536));
                         }
                         self.ctx.send_slab.resize(total, 0);
@@ -708,7 +712,9 @@ impl<'a>
                     if let Some(context) = self.ctx.local_srtp_context.as_mut() {
                         let wire_len = rtp_message.marshal_size();
                         let total = wire_len + context.rtp_protection_overhead();
-                        if self.ctx.send_slab.capacity() < total {
+                        if self.ctx.send_slab.capacity() < total
+                            && !self.ctx.send_slab.try_reclaim(total)
+                        {
                             self.ctx.send_slab = bytes::BytesMut::with_capacity(total.max(65_536));
                         }
                         self.ctx.send_slab.resize(total, 0);

@@ -86,14 +86,27 @@ impl RTCPeerConnection {
     /// that requires an identity checks the assertion of a description before it applies it,
     /// and does not apply one whose verification fails (section 5.1.3).
     pub fn remote_identity_assertion(&self) -> Option<&str> {
-        self.remote_description()?
-            .parsed
-            .as_ref()?
-            .attributes
-            .iter()
-            .find(|attribute| attribute.key == ATTR_KEY_IDENTITY)?
-            .value
-            .as_deref()
+        let desc = self.remote_description()?;
+        if let Some(parsed) = desc.parsed.as_deref() {
+            return parsed
+                .attributes
+                .iter()
+                .find(|attribute| attribute.key == ATTR_KEY_IDENTITY)?
+                .value
+                .as_deref();
+        }
+        // Fallback when the cached parsed AST was evicted on an idle connection: scan the
+        // session-level lines before the first `m=` section for `a=identity:<value>`.
+        for raw_line in desc.sdp.lines() {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            if line.starts_with("m=") {
+                break;
+            }
+            if let Some(rest) = line.strip_prefix("a=identity") {
+                return rest.strip_prefix(':');
+            }
+        }
+        None
     }
 
     /// Adds `a=identity` and `a=tls-id` to an offer or answer being generated.
@@ -139,10 +152,10 @@ impl RTCPeerConnection {
         } else {
             let offered = self
                 .remote_description()
-                .and_then(|remote| remote.parsed.as_ref())
+                .and_then(|remote| remote.parsed_cow())
                 // The default transport's: each transport of the offer has its own.
                 .and_then(|parsed| {
-                    extract_tls_id(&self.default_transport_view(parsed))
+                    extract_tls_id(&self.default_transport_view(&parsed))
                         .ok()
                         .flatten()
                 });
@@ -168,7 +181,7 @@ impl RTCPeerConnection {
         let mut values = vec![(self.pipeline_context.transports.default_id(), tls_id)];
         if self.pipeline_context.transports.len() > 1 {
             let default = self.pipeline_context.transports.default_id();
-            let remote = self.remote_description().and_then(|r| r.parsed.clone());
+            let remote = self.remote_description().and_then(|r| r.parsed_owned());
             for id in self.pipeline_context.transports.ids() {
                 if id == default {
                     continue;

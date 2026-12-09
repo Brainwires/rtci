@@ -268,6 +268,71 @@ impl StreamLog {
         }
     }
 
+    /// Zero-allocation wire serialization of this stream's CCFB report block directly into `out`,
+    /// byte-for-byte identical to `CcFeedbackReportBlock::marshal_to`.
+    ///
+    /// Returns `true` when at least one metric block was written (non-empty block).
+    pub(crate) fn write_block_wire(
+        &mut self,
+        reference: Instant,
+        max_blocks: usize,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        self.prune(reference);
+
+        if self.is_empty() || max_blocks == 0 {
+            out.extend_from_slice(&self.ssrc.to_be_bytes());
+            out.extend_from_slice(&(self.highest_received as u16).to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            return false;
+        }
+
+        let pending = self.highest_received - self.next_to_report + 1;
+        if pending > MAX_REPORTS_PER_BLOCK as u64 {
+            let new_next = self.highest_received + 1 - MAX_REPORTS_PER_BLOCK as u64;
+            self.next_to_report = new_next;
+            self.floor = self.floor.max(new_next);
+            self.advance_base(new_next);
+        }
+
+        let begin = self.next_to_report;
+        let count = (self.highest_received - begin + 1).min(max_blocks as u64);
+        let end = begin + count;
+
+        out.extend_from_slice(&self.ssrc.to_be_bytes());
+        out.extend_from_slice(&(begin as u16).to_be_bytes());
+        out.extend_from_slice(&(count as u16).to_be_bytes());
+
+        for extended in begin..end {
+            let word: u16 = match self.get(extended) {
+                Some(report) => {
+                    let ato = arrival_time_offset(reference, report.arrival) & 0x1FFF;
+                    0x8000 | ((report.ecn as u16 & 0x03) << 13) | ato
+                }
+                None => 0u16,
+            };
+            out.extend_from_slice(&word.to_be_bytes());
+        }
+        if (count & 1) != 0 {
+            out.extend_from_slice(&0u16.to_be_bytes());
+        }
+
+        self.next_to_report = end;
+        self.reported.push_back((reference, end));
+        self.reported_high = self.reported_high.max(end);
+        let start = self.reported_high.saturating_sub(self.base) as usize;
+        self.arrivals_waiting = if start >= self.log.len() {
+            0
+        } else {
+            self.log
+                .iter()
+                .skip(start)
+                .filter(|slot| slot.is_some())
+                .count() as u64
+        };
+        count > 0
+    }
+
     /// How many packets arrived that no report has described yet: received packets, not the
     /// sequence span they cover (a late arrival a report already passed is not counted again).
     pub(crate) fn arrivals_waiting(&self) -> u64 {

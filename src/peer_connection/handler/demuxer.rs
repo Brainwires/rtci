@@ -84,6 +84,84 @@ impl<'a> DemuxerHandler<'a> {
     pub(crate) fn name(&self) -> &'static str {
         "DemuxerHandler"
     }
+
+    /// Direct single-packet read demuxer returning the classified message on the stack without
+    /// touching `self.ctx.read_outs`.
+    pub(crate) fn demux_read_direct(
+        &mut self,
+        msg: TaggedRTCMessageInternal,
+    ) -> Option<TaggedRTCMessageInternal> {
+        let RTCMessageInternal::Raw(message) = msg.message else {
+            debug!("drop non-RAW packet {:?}", msg.message);
+            return None;
+        };
+        let is_mdns = msg.transport.local_addr.port() == mdns::MDNS_PORT
+            && (msg.transport.peer_addr.port() == mdns::MDNS_PORT || self.ctx.mdns_legacy_unicast);
+        let is_payload = !is_mdns
+            && message
+                .first()
+                .is_some_and(|first| matches!(demux(*first), Demuxed::Dtls | Demuxed::Srtp));
+        self.stats
+            .transport
+            .on_packet_received(message.len(), is_payload);
+
+        if message.is_empty() {
+            error!("drop invalid packet due to zero length");
+            return None;
+        }
+        if is_mdns {
+            return Some(TaggedRTCMessageInternal {
+                now: msg.now,
+                transport: msg.transport,
+                message: RTCMessageInternal::Stun(STUNMessage::Raw(message)),
+            });
+        }
+        let message = match demux(message[0]) {
+            Demuxed::Stun => RTCMessageInternal::Stun(STUNMessage::Raw(message)),
+            Demuxed::Dtls => RTCMessageInternal::Dtls(DTLSMessage::Raw(message)),
+            Demuxed::Srtp => RTCMessageInternal::Rtp(RTPMessage::Raw(message)),
+            Demuxed::Drop => {
+                trace!(
+                    "drop datagram from {:?}: first byte {} is in no demultiplexing range",
+                    msg.transport.peer_addr, message[0]
+                );
+                return None;
+            }
+        };
+        Some(TaggedRTCMessageInternal {
+            now: msg.now,
+            transport: msg.transport,
+            message,
+        })
+    }
+
+    /// Direct single-packet write unwrapper returning `TaggedBytesMut` on the stack without
+    /// touching `self.ctx.write_outs`.
+    pub(crate) fn unwrap_write_direct(
+        &mut self,
+        msg: TaggedRTCMessageInternal,
+    ) -> Option<shared::TaggedBytesMut> {
+        let is_payload = !matches!(msg.message, RTCMessageInternal::Stun(_));
+        match msg.message {
+            RTCMessageInternal::Raw(message)
+            | RTCMessageInternal::Stun(STUNMessage::Raw(message))
+            | RTCMessageInternal::Dtls(DTLSMessage::Raw(message))
+            | RTCMessageInternal::Rtp(RTPMessage::Raw(message)) => {
+                self.stats
+                    .transport
+                    .on_packet_sent(message.len(), is_payload);
+                Some(shared::TaggedBytesMut {
+                    now: msg.now,
+                    transport: msg.transport,
+                    message,
+                })
+            }
+            _ => {
+                debug!("drop non-RAW packet {:?}", msg.message);
+                None
+            }
+        }
+    }
 }
 
 impl<'a>

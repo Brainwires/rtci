@@ -37,7 +37,7 @@ pub(crate) struct ProposedRemoval {
 #[derive(Default)]
 pub(crate) struct PairRemovals {
     /// The proposal the application has not answered (`[[ProposalPending]]`).
-    pub(crate) pending: Option<ProposedRemoval>,
+    pub(crate) pending: Option<Box<ProposedRemoval>>,
     /// Removals the application cancelled.
     kept: Vec<ProposedRemoval>,
 }
@@ -118,12 +118,12 @@ impl RTCPeerConnection {
         let pair = self
             .ice_transport_of(transport)
             .exposed_pair(&local, &remote);
-        self.pair_removals.pending = Some(ProposedRemoval {
+        self.pair_removals.pending = Some(Box::new(ProposedRemoval {
             transport,
             ufrag,
             local,
             remote,
-        });
+        }));
         self.with_transport(transport, |pc| {
             pc.fire_transport_event(
                 RTCPeerConnectionEvent::OnIceCandidatePairRemoveProposal(pair.clone()),
@@ -140,7 +140,7 @@ impl RTCPeerConnection {
     /// stays and its checks go on, and the resource is kept until the next ICE restart.
     /// `[[ProposalPending]]` ends either way. A no-op without a pending proposal.
     pub fn resolve_candidate_pair_removal(&mut self, now: std::time::Instant, accept: bool) {
-        let Some(proposal) = self.pair_removals.pending.take() else {
+        let Some(proposal) = self.pair_removals.pending.take().map(|p| *p) else {
             return;
         };
         if self.is_closed() {

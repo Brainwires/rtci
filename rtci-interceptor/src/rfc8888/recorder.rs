@@ -160,6 +160,68 @@ impl CcFeedbackRecorder {
         report
     }
 
+    /// Zero-allocation wire serialization of up to `MAX_REPORTS_PER_CALL` RFC 8888 reports into
+    /// reusable scratch buffers, invoking `on_report(wire_bytes)` for each non-empty report.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_reports_wire(
+        &mut self,
+        now: Instant,
+        sender_ssrc: u32,
+        report_timestamp: u32,
+        max_size: usize,
+        scratch_ssrcs: &mut Vec<u32>,
+        scratch_wire: &mut Vec<u8>,
+        mut on_report: impl FnMut(&[u8]),
+    ) {
+        let mut emitted = 0usize;
+        loop {
+            let every_stream = emitted == 0;
+            scratch_ssrcs.clear();
+            for (&ssrc, stream) in &self.streams {
+                if every_stream || !stream.is_empty() {
+                    scratch_ssrcs.push(ssrc);
+                }
+            }
+            if scratch_ssrcs.is_empty() {
+                break;
+            }
+            scratch_ssrcs.sort_unstable();
+            let stream_count = scratch_ssrcs.len();
+            let per_stream = per_stream_share(max_size, stream_count);
+
+            scratch_wire.clear();
+            // 4-byte RTCP header (V=2, P=0, FMT=11, PT=205, length patched below) + 4-byte sender SSRC
+            scratch_wire.extend_from_slice(&[
+                (2u8 << 6) | crate::rtcp_wire::FMT_CCFB,
+                crate::rtcp_wire::PT_RTPFB,
+                0,
+                0,
+            ]);
+            scratch_wire.extend_from_slice(&sender_ssrc.to_be_bytes());
+
+            let mut any_metrics = false;
+            for &ssrc in scratch_ssrcs.iter() {
+                if let Some(stream) = self.streams.get_mut(&ssrc) {
+                    any_metrics |= stream.write_block_wire(now, per_stream, scratch_wire);
+                }
+            }
+            scratch_wire.extend_from_slice(&report_timestamp.to_be_bytes());
+
+            let words = ((scratch_wire.len() / 4) - 1) as u16;
+            scratch_wire[2] = (words >> 8) as u8;
+            scratch_wire[3] = (words & 0xFF) as u8;
+
+            if !every_stream && !any_metrics {
+                break;
+            }
+            on_report(scratch_wire);
+            emitted += 1;
+            if emitted >= MAX_REPORTS_PER_CALL || self.is_empty() {
+                break;
+            }
+        }
+    }
+
     /// Forget a stream entirely.
     pub fn remove_stream(&mut self, ssrc: u32) {
         self.streams.remove(&ssrc);

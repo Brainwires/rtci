@@ -25,6 +25,9 @@ pub(crate) struct SctpHandlerContext {
     pub(crate) read_outs: VecDeque<TaggedRTCMessageInternal>,
     pub(crate) write_outs: VecDeque<TaggedRTCMessageInternal>,
     pub(crate) event_outs: VecDeque<TaggedRTCEventInternal>,
+    /// Direct buffer-release accounting `(stream_id, n_bytes)` drained inline by the pipeline
+    /// into `data_channels` without waking an 8-handler `pump_events` sweep on every SACK.
+    pub(crate) buffer_releases: Vec<(StreamId, usize)>,
 
     // Batch-drain state: handle_read/handle_write/handle_timeout only INGEST (set
     // `flush_dirty`); the single transmit flush runs in poll_write, once per driver
@@ -154,6 +157,7 @@ impl SctpHandlerContext {
             read_outs: VecDeque::new(),
             write_outs: VecDeque::new(),
             event_outs: VecDeque::new(),
+            buffer_releases: Vec::new(),
             flush_dirty: false,
             abort_requested: false,
             pending_readable: BTreeSet::new(),
@@ -673,6 +677,7 @@ impl<'a> SctpHandler<'a> {
         ch: AssociationHandle,
         now: Instant,
         event_outs: &mut VecDeque<TaggedRTCEventInternal>,
+        buffer_releases: &mut Vec<(StreamId, usize)>,
         pending_readable: &mut BTreeSet<(AssociationHandle, StreamId)>,
         peer_opened: &mut BTreeSet<(AssociationHandle, StreamId)>,
         ordered_until_reply: &mut BTreeMap<(AssociationHandle, StreamId), (ReliabilityType, u32)>,
@@ -890,13 +895,9 @@ impl<'a> SctpHandler<'a> {
                     });
                 }
                 Event::Stream(StreamEvent::BufferedAmountReleased { id, n_bytes }) => {
-                    // Forward the exact released byte count so the data
-                    // channel handler can decrement its synchronous
-                    // send back-pressure counter (see DataChannelHandler).
-                    event_outs.push_back(TaggedRTCEventInternal {
-                        now,
-                        event: RTCEventInternal::SCTPBufferReleased(ch.0, id, n_bytes),
-                    });
+                    // Record directly for the pipeline's inline `data_channels` decrement so
+                    // steady-state SACKs never trigger an 8-handler `pump_events` sweep.
+                    buffer_releases.push((id, n_bytes));
                 }
                 _ => {}
             }
@@ -1438,6 +1439,7 @@ impl<'a>
                         *ch,
                         now,
                         &mut self.ctx.event_outs,
+                        &mut self.ctx.buffer_releases,
                         &mut self.ctx.pending_readable,
                         &mut self.ctx.peer_opened_streams,
                         &mut self.ctx.ordered_until_reply,
@@ -1869,6 +1871,7 @@ impl<'a>
                 *ch,
                 now,
                 &mut self.ctx.event_outs,
+                &mut self.ctx.buffer_releases,
                 &mut self.ctx.pending_readable,
                 &mut self.ctx.peer_opened_streams,
                 &mut self.ctx.ordered_until_reply,

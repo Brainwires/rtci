@@ -15,8 +15,8 @@
 use crate::runtime::{TrafficClassMarker, enable_ecn_receive, set_dont_fragment};
 use crate::sockets::{PortRange, bind_udp_in_range};
 use crate::udp_batch::{
-    BatchIoState, MAX_BATCH, QueuedDatagram, RecvSlab, SendBatchStop, enable_udp_gro, recv_batch,
-    send_batch,
+    BatchIoState, MAX_BATCH, QueuedDatagram, RecvSlab, SendBatchStop, enable_udp_gro,
+    recv_batch_with_drained, send_batch,
 };
 use mio::net::UdpSocket as MioUdpSocket;
 use mio::{Events, Interest, Poll, Token, Waker};
@@ -548,17 +548,19 @@ impl ShardInner {
 
     fn run(&mut self) {
         let mut events = Events::with_capacity(1024);
+        let mut now = Instant::now();
         while !self.stop {
-            let now = Instant::now();
             let timeout = self.next_poll_timeout(now);
             if let Err(e) = self.poll.poll(&mut events, timeout) {
                 if e.kind() == io::ErrorKind::Interrupted {
+                    now = Instant::now();
                     continue;
                 }
                 log::warn!("shard poll error: {e}");
+                now = Instant::now();
                 continue;
             }
-            let now = Instant::now();
+            now = Instant::now();
             let mut wake_commands = false;
 
             for event in events.iter() {
@@ -843,8 +845,11 @@ impl ShardInner {
     }
 
     fn on_socket_readable(&mut self, peer_id: ShardPeerId, sock_idx: usize, now: Instant) {
-        // Loop in batches of up to MAX_BATCH datagrams; flush after each batch so SACKs leave
-        // promptly and RecvSlab slices are dropped and reclaimed in place with zero allocations.
+        // Loop in batches of up to MAX_BATCH datagrams; flush after each batch so SACKs and RTT
+        // replies leave promptly and RecvSlab slices are reclaimed in place with zero allocations.
+        // On the first iteration, allow a single-shot `recvmsg` when the socket is at low rate so
+        // replies leave before the follow-up `WouldBlock` poll.
+        let mut drain_single_shot = false;
         loop {
             let Some(slot) = self.peers.get_mut(peer_id.0).and_then(|s| s.as_mut()) else {
                 return;
@@ -854,12 +859,13 @@ impl ShardInner {
             };
             let local = sock.local;
             let pc = slot.pc.as_mut();
-            let result = recv_batch(
+            let result = recv_batch_with_drained(
                 SockRef::from(&sock.socket),
                 &mut self.slab,
                 &mut self.io_state,
                 MAX_BATCH,
-                |data, peer, ecn| {
+                drain_single_shot,
+                &mut |data, peer, ecn| {
                     let _ = pc.handle_read(TaggedBytesMut {
                         now,
                         transport: TransportContext {
@@ -873,13 +879,14 @@ impl ShardInner {
                 },
             );
             match result {
-                Ok(0) => break,
-                Ok(n) => {
+                Ok((0, _)) => break,
+                Ok((_, drained)) => {
                     self.mark_dirty(peer_id);
                     self.flush_dirty(now);
-                    if n < MAX_BATCH {
+                    if drained {
                         break;
                     }
+                    drain_single_shot = true;
                 }
                 Err(e) => {
                     log::debug!("shard recv error on {local}: {e}");
@@ -1083,22 +1090,27 @@ impl ShardInner {
         self.flush_peer_writes(id, now);
 
         // 4. Drive an immediate zero-delay engine timeout (such as a newly armed DTLS first
-        //    flight once ICE selects a pair) inline to avoid an extra epoll round-trip.
-        let due_now = self
+        //    flight once ICE selects a pair) inline to avoid an extra epoll round-trip, and
+        //    update the timer heap from a single `pc.poll_timeout()` call in the common case.
+        let mut next = self
             .peers
             .get_mut(id.0)
             .and_then(|s| s.as_mut())
-            .is_some_and(|slot| slot.pc.poll_timeout().is_some_and(|at| at <= now));
-        if due_now {
+            .and_then(|slot| slot.pc.poll_timeout());
+        if next.is_some_and(|at| at <= now) {
             if let Some(slot) = self.peers.get_mut(id.0).and_then(|s| s.as_mut()) {
                 let _ = slot.pc.handle_timeout(now);
             }
             self.flush_peer_writes(id, now);
+            next = self
+                .peers
+                .get_mut(id.0)
+                .and_then(|s| s.as_mut())
+                .and_then(|slot| slot.pc.poll_timeout());
         }
 
-        // 5. Update the timer heap from `pc.poll_timeout()`.
+        // 5. Update the timer heap from `next`.
         if let Some(slot) = self.peers.get_mut(id.0).and_then(|s| s.as_mut()) {
-            let next = slot.pc.poll_timeout();
             if next != slot.next_timeout {
                 slot.timeout_gen = slot.timeout_gen.wrapping_add(1);
                 slot.next_timeout = next;

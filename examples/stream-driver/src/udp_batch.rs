@@ -88,10 +88,10 @@ impl RecvSlab {
             let target = self.batch_size * self.slot_size;
             let needed = target.saturating_sub(self.buf.len());
             if needed > 0 {
-                // Allocate an exact `target`-sized slab rather than calling
-                // `BytesMut::reserve`, which doubles capacity (e.g. 128 KiB -> 256 KiB)
-                // whenever remaining slots are still pinned in `self.buf`.
-                if self.buf.capacity() - self.buf.len() < needed {
+                // Reclaim the existing slab in place whenever all previously split slices have
+                // been dropped (the common steady-state case), falling back to an exact
+                // `target`-sized allocation rather than `BytesMut::reserve`'s capacity doubling.
+                if !self.buf.try_reclaim(needed) {
                     let mut fresh = BytesMut::with_capacity(target);
                     fresh.extend_from_slice(&self.buf);
                     self.buf = fresh;
@@ -269,20 +269,99 @@ pub fn recv_batch<F>(
 where
     F: FnMut(BytesMut, SocketAddr, Option<u8>),
 {
+    let (delivered, _drained) =
+        recv_batch_with_drained(socket, slab, state, max_batch, true, &mut on_datagram)?;
+    Ok(delivered)
+}
+
+/// Receives up to `max_batch` datagrams from `socket`, returning `(delivered, drained)` where
+/// `drained` is `true` when the kernel reported no more queued datagrams (`WouldBlock` or a
+/// short `recvmmsg` read). When `drain_single_shot` is `false` and the previous receive saw at
+/// most one datagram, a single `recvmsg` is issued and returned immediately so latency-sensitive
+/// reactors can process and transmit a reply before issuing the follow-up `WouldBlock` poll.
+pub(crate) fn recv_batch_with_drained<F>(
+    socket: SockRef<'_>,
+    slab: &mut RecvSlab,
+    state: &mut BatchIoState,
+    max_batch: usize,
+    drain_single_shot: bool,
+    on_datagram: &mut F,
+) -> io::Result<(usize, bool)>
+where
+    F: FnMut(BytesMut, SocketAddr, Option<u8>),
+{
     let limit = max_batch.clamp(1, MAX_BATCH.min(slab.batch_size()));
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        recv_batch_linux(socket, slab, state, limit, &mut on_datagram)
+        recv_batch_linux(socket, slab, state, limit, drain_single_shot, on_datagram)
     }
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     {
-        let _ = state;
-        recv_batch_unix(socket, slab, limit, &mut on_datagram)
+        let _ = (state, drain_single_shot);
+        let n = recv_batch_unix(socket, slab, limit, on_datagram)?;
+        Ok((n, n < limit))
     }
     #[cfg(not(unix))]
     {
-        let _ = state;
-        recv_batch_generic(socket, slab, limit, &mut on_datagram)
+        let _ = (state, drain_single_shot);
+        let n = recv_batch_generic(socket, slab, limit, on_datagram)?;
+        Ok((n, n < limit))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn deliver_linux_msg<F>(
+    hdr: &libc::msghdr,
+    name: &libc::sockaddr_storage,
+    len: usize,
+    slab: &mut RecvSlab,
+    on_datagram: &mut F,
+) -> usize
+where
+    F: FnMut(BytesMut, SocketAddr, Option<u8>),
+{
+    const LINUX_UDP_GRO: libc::c_int = 104;
+    let mut slot = slab.take_slot(len);
+    let Some(from) = sockaddr_to_std(name) else {
+        return 0;
+    };
+
+    let mut ecn = None;
+    let mut stride: usize = 0;
+    // SAFETY: control messages were written into `hdr.msg_control` by `recvmsg`/`recvmmsg` and
+    // are walked with the system `CMSG_*` macros; values are read unaligned.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(hdr);
+        while !cmsg.is_null() {
+            let header = &*cmsg;
+            let data = libc::CMSG_DATA(cmsg);
+            if header.cmsg_level == libc::IPPROTO_IP
+                && (header.cmsg_type == libc::IP_TOS || header.cmsg_type == libc::IP_RECVTOS)
+            {
+                ecn = Some(std::ptr::read_unaligned(data) & 0b11);
+            } else if header.cmsg_level == libc::IPPROTO_IPV6
+                && header.cmsg_type == libc::IPV6_TCLASS
+            {
+                ecn = Some((std::ptr::read_unaligned(data.cast::<libc::c_int>()) as u8) & 0b11);
+            } else if header.cmsg_level == libc::SOL_UDP && header.cmsg_type == LINUX_UDP_GRO {
+                stride = usize::from(std::ptr::read_unaligned(data.cast::<u16>()));
+            }
+            cmsg = libc::CMSG_NXTHDR(hdr, cmsg);
+        }
+    }
+
+    if stride > 0 && stride < slot.len() {
+        let mut delivered = 0;
+        while !slot.is_empty() {
+            let take = stride.min(slot.len());
+            let chunk = slot.split_to(take);
+            on_datagram(chunk, from, ecn);
+            delivered += 1;
+        }
+        delivered
+    } else {
+        on_datagram(slot, from, ecn);
+        1
     }
 }
 
@@ -292,17 +371,60 @@ fn recv_batch_linux<F>(
     slab: &mut RecvSlab,
     state: &mut BatchIoState,
     limit: usize,
+    drain_single_shot: bool,
     on_datagram: &mut F,
-) -> io::Result<usize>
+) -> io::Result<(usize, bool)>
 where
     F: FnMut(BytesMut, SocketAddr, Option<u8>),
 {
     use std::os::fd::AsRawFd;
 
-    const LINUX_UDP_GRO: libc::c_int = 104;
-    let mut delivered = 0usize;
-    let mut cap = (state.last_recv_count.saturating_mul(2)).clamp(16, limit);
     let slot_size = slab.slot_size();
+    // Low-rate / ping-pong fast path: use a single `recvmsg` instead of `recvmmsg(..., 16)` to
+    // avoid 16x mmsghdr setup and a second kernel `___sys_recvmsg` (`EAGAIN`) before delivering
+    // the datagram. On a follow-up call (`drain_single_shot == true`) or once a burst arrives,
+    // immediately promote to batched `recvmmsg`.
+    if !drain_single_shot && state.last_recv_count <= 1 {
+        let _ = slab.ensure_slots(1);
+        let buf = slab.slots_mut(1);
+        state.recv_iovs[0] = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: slot_size,
+        };
+        let hdr = &mut state.recv_msgs[0].msg_hdr;
+        hdr.msg_name = (&mut state.recv_names[0] as *mut libc::sockaddr_storage).cast();
+        hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        hdr.msg_iov = &mut state.recv_iovs[0];
+        hdr.msg_iovlen = 1;
+        hdr.msg_control = state.recv_controls[0].as_mut_ptr().cast();
+        hdr.msg_controllen = std::mem::size_of_val(&state.recv_controls[0]);
+        hdr.msg_flags = 0;
+
+        // SAFETY: `hdr` points into live `slab` and `state` buffers for the duration of `recvmsg`.
+        let n = unsafe { libc::recvmsg(socket.as_raw_fd(), hdr, libc::MSG_DONTWAIT) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                state.last_recv_count = 0;
+                return Ok((0, true));
+            }
+            return Err(err);
+        }
+        let len = (n as usize).min(slot_size);
+        let delivered = deliver_linux_msg(
+            &state.recv_msgs[0].msg_hdr,
+            &state.recv_names[0],
+            len,
+            slab,
+            on_datagram,
+        );
+        state.last_recv_count = 1;
+        return Ok((delivered, false));
+    }
+
+    let mut delivered = 0usize;
+    let mut drained = false;
+    let mut cap = (state.last_recv_count.saturating_mul(2)).clamp(8, limit);
     while delivered < limit {
         let remaining = limit - delivered;
         let ready = slab.ensure_slots(1).min(cap).min(remaining);
@@ -342,6 +464,10 @@ where
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::WouldBlock {
+                if delivered == 0 {
+                    state.last_recv_count = 0;
+                }
+                drained = true;
                 break;
             }
             if delivered > 0 {
@@ -354,59 +480,21 @@ where
         state.last_recv_count = count;
         for i in 0..count {
             let len = (state.recv_msgs[i].msg_len as usize).min(slot_size);
-            let mut slot = slab.take_slot(len);
-            let Some(from) = sockaddr_to_std(&state.recv_names[i]) else {
-                continue;
-            };
-
-            let mut ecn = None;
-            let mut stride: usize = 0;
-            let hdr = &state.recv_msgs[i].msg_hdr;
-            // SAFETY: control messages were written into `state.recv_controls[i]` by `recvmmsg` and
-            // are walked with the system `CMSG_*` macros; values are read unaligned.
-            unsafe {
-                let mut cmsg = libc::CMSG_FIRSTHDR(hdr);
-                while !cmsg.is_null() {
-                    let header = &*cmsg;
-                    let data = libc::CMSG_DATA(cmsg);
-                    if header.cmsg_level == libc::IPPROTO_IP
-                        && (header.cmsg_type == libc::IP_TOS
-                            || header.cmsg_type == libc::IP_RECVTOS)
-                    {
-                        ecn = Some(std::ptr::read_unaligned(data) & 0b11);
-                    } else if header.cmsg_level == libc::IPPROTO_IPV6
-                        && header.cmsg_type == libc::IPV6_TCLASS
-                    {
-                        ecn = Some(
-                            (std::ptr::read_unaligned(data.cast::<libc::c_int>()) as u8) & 0b11,
-                        );
-                    } else if header.cmsg_level == libc::SOL_UDP
-                        && header.cmsg_type == LINUX_UDP_GRO
-                    {
-                        stride = usize::from(std::ptr::read_unaligned(data.cast::<u16>()));
-                    }
-                    cmsg = libc::CMSG_NXTHDR(hdr, cmsg);
-                }
-            }
-
-            if stride > 0 && stride < slot.len() {
-                while !slot.is_empty() {
-                    let take = stride.min(slot.len());
-                    let chunk = slot.split_to(take);
-                    on_datagram(chunk, from, ecn);
-                    delivered += 1;
-                }
-            } else {
-                on_datagram(slot, from, ecn);
-                delivered += 1;
-            }
+            delivered += deliver_linux_msg(
+                &state.recv_msgs[i].msg_hdr,
+                &state.recv_names[i],
+                len,
+                slab,
+                on_datagram,
+            );
         }
         if count < ready {
+            drained = true;
             break;
         }
         cap = (cap * 2).min(limit);
     }
-    Ok(delivered)
+    Ok((delivered, drained))
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]

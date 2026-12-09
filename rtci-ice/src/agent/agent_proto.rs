@@ -83,9 +83,9 @@ impl sansio::Protocol<TaggedBytesMut, (), ()> for Agent {
         self.clock = self.clock.max(now);
         if let Some(mdns_conn) = &mut self.mdns {
             let _ = mdns_conn.handle_timeout(now);
+            let remote_candidates = self.drain_mdns_events(now);
+            self.trigger_request_connectivity_check(remote_candidates);
         }
-        let remote_candidates = self.drain_mdns_events(now);
-        self.trigger_request_connectivity_check(remote_candidates);
 
         // Requests that were answered before the peer's credentials arrived (RFC 8445
         // Section 7.3) are processed now that there are some.
@@ -95,7 +95,9 @@ impl sansio::Protocol<TaggedBytesMut, (), ()> for Agent {
 
         // The path an ICE restart left in use keeps its consent checks, with or without the
         // peer's new credentials.
-        self.maintain_previous_generation(now);
+        if self.previous_generation.is_some() {
+            self.maintain_previous_generation(now);
+        }
 
         if self.ice_deadline().is_some_and(|deadline| deadline <= now) {
             self.contact(now);

@@ -543,7 +543,7 @@ impl AbsSendTimeInterceptor {
             let (ssrc, sequence_number) = (packet.header.ssrc, packet.header.sequence_number);
             let stamp = self.stamp(now);
             self.first.remember(ssrc, sequence_number, stamp);
-            if self.ext_slab.capacity() < stamp.len() {
+            if self.ext_slab.capacity() < stamp.len() && !self.ext_slab.try_reclaim(stamp.len()) {
                 self.ext_slab = bytes::BytesMut::with_capacity(4096);
             }
             self.ext_slab.extend_from_slice(&stamp);
@@ -605,7 +605,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for AbsSendTimeInterceptor {
                     stamp
                 }
             };
-            if self.ext_slab.capacity() < stamp.len() {
+            if self.ext_slab.capacity() < stamp.len() && !self.ext_slab.try_reclaim(stamp.len()) {
                 self.ext_slab = bytes::BytesMut::with_capacity(4096);
             }
             self.ext_slab.extend_from_slice(&stamp);

@@ -8,6 +8,7 @@ use std::sync::Arc;
 /// by interceptors in the chain.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[allow(clippy::large_enum_variant)]
 pub enum Packet {
     /// RTP (Real-time Transport Protocol) packet containing media data
     Rtp(rtp::Packet),

@@ -235,7 +235,7 @@ impl TwccSenderInterceptor {
                     seq
                 }
             };
-            if self.ext_slab.capacity() < 2 {
+            if self.ext_slab.capacity() < 2 && !self.ext_slab.try_reclaim(2) {
                 self.ext_slab = bytes::BytesMut::with_capacity(4096);
             }
             self.ext_slab.extend_from_slice(&seq.to_be_bytes());
@@ -373,7 +373,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
                 }
             }
 
-            if self.ext_slab.capacity() < 2 {
+            if self.ext_slab.capacity() < 2 && !self.ext_slab.try_reclaim(2) {
                 self.ext_slab = bytes::BytesMut::with_capacity(4096);
             }
             self.ext_slab.extend_from_slice(&seq.to_be_bytes());

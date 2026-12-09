@@ -1076,16 +1076,10 @@ impl<'a>
             .flatten()
             .min();
         if let Some(dtls_endpoint) = self.ctx.dtls_transport.dtls_endpoint.as_ref() {
-            let mut eto = deadline;
-
-            let remotes = dtls_endpoint.get_connections_keys();
-            for remote in remotes {
-                if let Some(timeout) = dtls_endpoint.poll_timeout(remote) {
-                    eto = Some(eto.map_or(timeout, |e: Instant| e.min(timeout)));
-                }
+            match (deadline, dtls_endpoint.next_timeout()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
             }
-
-            eto
         } else {
             deadline
         }
@@ -1114,7 +1108,7 @@ impl<'a> DtlsHandler<'a> {
     ) {
         self.fail_transport(now);
         if self.ctx.dtls_transport.state == RTCDtlsTransportState::Failed {
-            self.ctx.dtls_transport.failure = Some(error);
+            self.ctx.dtls_transport.failure = Some(Box::new(error));
         }
     }
 
@@ -1127,7 +1121,7 @@ impl<'a> DtlsHandler<'a> {
         }
         warn!("dtls transport failed");
         self.close_previous_association(now);
-        self.ctx.dtls_transport.failure = Some(self.ctx.dtls_transport.failure_error());
+        self.ctx.dtls_transport.failure = Some(Box::new(self.ctx.dtls_transport.failure_error()));
         self.ctx
             .dtls_transport
             .state_change(RTCDtlsTransportState::Failed);
