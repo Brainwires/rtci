@@ -562,6 +562,9 @@ pub(crate) struct Conn13 {
     held_application_data: VecDeque<BytesMut>,
     queued_writes: VecDeque<Vec<u8>>,
     pending_datagram: BytesMut,
+    /// Reusable outbound record slab carved via `split()` for steady-state application data
+    /// records (lazily allocated on first post-handshake write so idle connections keep 0 B).
+    send_slab: BytesMut,
     datagrams: VecDeque<BytesMut>,
     pub(crate) established: bool,
     established_at: Option<Instant>,
@@ -704,6 +707,7 @@ impl Conn13 {
             held_application_data: VecDeque::new(),
             queued_writes: VecDeque::new(),
             pending_datagram: BytesMut::new(),
+            send_slab: BytesMut::new(),
             datagrams: VecDeque::new(),
             established: false,
             established_at: None,
@@ -943,6 +947,28 @@ impl Conn13 {
         let wire_len = write
             .keys
             .wire_len(connection_id.len(), HeaderForm::FULL, content.len(), 0);
+        if self.established
+            && content_type == CONTENT_TYPE_APPLICATION_DATA
+            && self.pending_datagram.is_empty()
+        {
+            const SEND_SLAB_BYTES: usize = 64 * 1024;
+            if self.send_slab.capacity() < wire_len {
+                self.send_slab = BytesMut::with_capacity(wire_len.max(SEND_SLAB_BYTES));
+            }
+            write.keys.seal_into(
+                number,
+                connection_id,
+                HeaderForm::FULL,
+                content_type,
+                content,
+                0,
+                &mut self.send_slab,
+            )?;
+            let record = self.send_slab.split();
+            self.datagrams.push_back(record);
+            write.next_sequence += 1;
+            return Ok(number);
+        }
         if !self.pending_datagram.is_empty()
             && self.pending_datagram.len() + wire_len > self.datagram_limit
         {
@@ -2693,6 +2719,20 @@ impl Conn13 {
             self.transcript.release();
         }
         self.early_records = VecDeque::new();
+        self.client_hello = Vec::new();
+        if self.reassembly.is_empty() {
+            self.reassembly = BTreeMap::new();
+        }
+        if self.pending_datagram.is_empty() {
+            self.pending_datagram = BytesMut::new();
+        }
+        self.offer = None;
+        self.verified_retry = None;
+        self.retry_keys = None;
+        self.certificate_requested = None;
+        if self.early_data.is_empty() {
+            self.early_data = VecDeque::new();
+        }
         self.incoming.extend(self.held_application_data.drain(..));
         self.held_application_data = VecDeque::new();
         while let Some(data) = self.queued_writes.pop_front() {

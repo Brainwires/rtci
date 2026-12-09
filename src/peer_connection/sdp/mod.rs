@@ -6620,20 +6620,39 @@ pub(crate) fn jsep_origin(
 /// higher than the previous description's when it differs from it (`last_generated`, the
 /// text of the previous one) and the same version when it is the same text. Offers and
 /// answers are one sequence: they describe one session.
+/// Fingerprint of a marshalled SDP string (`(byte_len, fnv1a_64, siphash_64)`), so
+/// `RTCPeerConnection` can detect whether a newly generated description differs from the
+/// previous one without retaining a full multi-KiB `String` copy for the connection's lifetime.
+pub(crate) type SdpTextFingerprint = (usize, u64, u64);
+
+fn fingerprint_sdp_text(text: &str) -> SdpTextFingerprint {
+    use std::hash::{Hash, Hasher};
+    let bytes = text.as_bytes();
+    let mut fnv: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        fnv ^= u64::from(b);
+        fnv = fnv.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    (bytes.len(), fnv, hasher.finish())
+}
+
 pub(crate) fn update_sdp_origin(
     origin: &mut Origin,
-    last_generated: &mut String,
+    last_generated: &mut Option<SdpTextFingerprint>,
     d: &mut SessionDescription,
 ) {
     d.origin = origin.clone();
     let text = d.marshal();
-    if last_generated.is_empty() || text == *last_generated {
-        *last_generated = text;
+    let fp = fingerprint_sdp_text(&text);
+    if last_generated.is_none() || *last_generated == Some(fp) {
+        *last_generated = Some(fp);
         return;
     }
     origin.session_version = origin.session_version.incremented();
     d.origin.session_version = origin.session_version.clone();
-    *last_generated = d.marshal();
+    *last_generated = Some(fingerprint_sdp_text(&d.marshal()));
 }
 
 /// Whether a received description has `a=extmap-allow-mixed`, at session level or in any

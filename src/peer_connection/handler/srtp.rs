@@ -37,13 +37,13 @@ pub(crate) struct HeldInbound {
 
 #[derive(Default)]
 pub(crate) struct SrtpHandlerContext {
-    pub(crate) local_srtp_context: Option<Context>,
-    pub(crate) remote_srtp_context: Option<Context>,
+    pub(crate) local_srtp_context: Option<Box<Context>>,
+    pub(crate) remote_srtp_context: Option<Box<Context>>,
     /// RFC 5764 section 4.3: "DTLS-SRTP implementations SHOULD store multiple SRTP keys sets
     /// during a rekey in order to avoid the need for receivers to drop packets for which they
     /// lack a key." The inbound context a new handshake replaced, and until when it is kept.
     /// It only unprotects: nothing is sent with it.
-    pub(crate) previous_remote_srtp_context: Option<(Context, Instant)>,
+    pub(crate) previous_remote_srtp_context: Option<(Box<Context>, Instant)>,
     /// The SSRCs whose packets the current inbound context has authenticated: from then on,
     /// their packets are not tried with the previous context (it has a later sender's key
     /// behind it, so an old-key packet now is a replay of the old association, not a late one).
@@ -709,10 +709,10 @@ impl<'a>
             self.ctx.keys_since = Some(evt.now);
             self.ctx.awaiting_new_keys = false;
 
-            self.ctx.local_srtp_context = local_srtp_context.take().map(|context| *context);
+            self.ctx.local_srtp_context = local_srtp_context.take();
             let previous = std::mem::replace(
                 &mut self.ctx.remote_srtp_context,
-                remote_srtp_context.take().map(|context| *context),
+                remote_srtp_context.take(),
             );
             // RFC 5764 section 4.3: the keys of the association before are kept a while for
             // its packets still on their way.

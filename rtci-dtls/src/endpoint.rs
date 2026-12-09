@@ -200,7 +200,11 @@ impl Endpoint {
     /// Get the next packet to transmit
     #[must_use]
     pub fn poll_transmit(&mut self) -> Option<TransportMessage<BytesMut>> {
-        self.transmits.pop_front()
+        let out = self.transmits.pop_front();
+        if self.transmits.is_empty() && self.transmits.capacity() > 4 {
+            self.transmits = VecDeque::new();
+        }
+        out
     }
 
     /// Get keys of Connections

@@ -53,6 +53,7 @@ use sansio::Protocol;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -363,8 +364,21 @@ struct Shared {
     round_trip_time: Option<Duration>,
 }
 
-fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
+/// Shared state with lock-free flags for the hot path.
+///
+/// `CircuitBreakerInterceptor::handle_read`/`handle_write` check `has_restarts` and
+/// `CircuitBreakerHandle::rate_limit` checks `has_rate_limit` before acquiring `inner`,
+/// avoiding mutex operations on steady-state RTP packets.
+#[derive(Default)]
+struct SharedHandle {
+    has_restarts: AtomicBool,
+    has_rate_limit: AtomicBool,
+    inner: Mutex<Shared>,
+}
+
+fn lock(shared: &SharedHandle) -> MutexGuard<'_, Shared> {
     shared
+        .inner
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -372,7 +386,7 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 /// The application's view of the circuit breaker, and its way to restart a ceased flow.
 #[derive(Clone)]
 pub struct CircuitBreakerHandle {
-    shared: Arc<Mutex<Shared>>,
+    shared: Arc<SharedHandle>,
 }
 
 impl Default for CircuitBreakerHandle {
@@ -386,7 +400,7 @@ impl CircuitBreakerHandle {
     /// the one it watches.
     pub fn new() -> Self {
         Self {
-            shared: Arc::new(Mutex::new(Shared::default())),
+            shared: Arc::new(SharedHandle::default()),
         }
     }
 
@@ -412,6 +426,9 @@ impl CircuitBreakerHandle {
     /// The lowest rate any flow has been asked to stay under after the congestion breaker
     /// tripped, in bits per second. A congestion controller takes it as an upper bound.
     pub fn rate_limit(&self) -> Option<f64> {
+        if !self.shared.has_rate_limit.load(Ordering::Acquire) {
+            return None;
+        }
         lock(&self.shared)
             .states
             .values()
@@ -464,6 +481,7 @@ impl CircuitBreakerHandle {
             Some(CircuitBreakerState::Ceased { restart_after, .. }) if now >= *restart_after => {
                 shared.states.insert(ssrc, CircuitBreakerState::Running);
                 shared.restarts.push(ssrc);
+                self.shared.has_restarts.store(true, Ordering::Release);
                 true
             }
             _ => false,
@@ -804,7 +822,7 @@ pub struct CircuitBreakerInterceptor {
     /// What the chain's RTCP session last calculated as the deterministic reporting interval
     /// (RFC 3550 section 6.3.1), `None` when no RTCP session says.
     calculated_interval: Option<crate::RtcpReportingInterval>,
-    shared: Arc<Mutex<Shared>>,
+    shared: Arc<SharedHandle>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
 }
@@ -916,13 +934,28 @@ fn tcp_throughput(s: f64, tr: Duration, p: f64, full: bool) -> f64 {
 impl CircuitBreakerInterceptor {
     fn publish(&self, ssrc: u32) {
         if let Some(flow) = self.flows.get(&ssrc) {
-            lock(&self.shared).states.insert(ssrc, flow.state);
+            let mut shared = lock(&self.shared);
+            shared.states.insert(ssrc, flow.state);
+            let has_reduced = shared
+                .states
+                .values()
+                .any(|s| matches!(s, CircuitBreakerState::Reduced { .. }));
+            self.shared
+                .has_rate_limit
+                .store(has_reduced, Ordering::Release);
         }
     }
 
     /// Apply the restarts the application asked for through the handle.
     fn apply_restarts(&mut self, now: Instant) {
-        let restarts = std::mem::take(&mut lock(&self.shared).restarts);
+        if !self.shared.has_restarts.load(Ordering::Acquire) {
+            return;
+        }
+        let restarts = {
+            let mut shared = lock(&self.shared);
+            self.shared.has_restarts.store(false, Ordering::Relaxed);
+            std::mem::take(&mut shared.restarts)
+        };
         for ssrc in restarts {
             self.restart(now, ssrc);
         }
@@ -1645,10 +1678,19 @@ impl Interceptor for CircuitBreakerInterceptor {
 
     /// Stopping a stream cancels its breakers (section 4.2).
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
+        let mut shared = lock(&self.shared);
         for ssrc in flow_ssrcs(info) {
             self.flows.remove(&ssrc);
-            lock(&self.shared).states.remove(&ssrc);
+            shared.states.remove(&ssrc);
         }
+        let has_reduced = shared
+            .states
+            .values()
+            .any(|s| matches!(s, CircuitBreakerState::Reduced { .. }));
+        self.shared
+            .has_rate_limit
+            .store(has_reduced, Ordering::Release);
+        drop(shared);
         if self.flows.values().all(|flow| flow.current_frame.is_none()) {
             self.awaiting_rtcp_since = None;
         }

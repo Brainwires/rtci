@@ -15,18 +15,29 @@
 //! sender byte for byte as it first left. An RTX retransmission never matches: it is a new
 //! packet of the retransmission stream, with a sequence number of its own.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 /// How many recent packets of a stream are remembered: the NACK responder's own send buffer
 /// holds 1024 packets by default, and nothing older can be asked for again.
 const REMEMBERED: usize = crate::twcc::sender::REMEMBERED;
+const RING_MASK: usize = REMEMBERED - 1;
 
-/// What was written on recent packets of one stream, by sequence number.
+/// Fixed power-of-2 ring of recent packets of one stream, indexed by `sequence_number & RING_MASK`:
+/// O(1) lookup and insert with zero steady-state allocations.
 #[derive(Debug)]
 struct Stream<V> {
-    values: BTreeMap<u16, V>,
-    /// The sequence numbers remembered, oldest first.
-    order: VecDeque<u16>,
+    slots: Box<[Option<(u16, V)>]>,
+}
+
+impl<V> Stream<V> {
+    fn new() -> Self {
+        debug_assert!(REMEMBERED.is_power_of_two());
+        let mut slots = Vec::with_capacity(REMEMBERED);
+        slots.resize_with(REMEMBERED, || None);
+        Self {
+            slots: slots.into_boxed_slice(),
+        }
+    }
 }
 
 /// What an interceptor wrote on the first transmission of each recent packet, by SSRC and
@@ -47,26 +58,20 @@ impl<V> Default for FirstTransmissions<V> {
 impl<V> FirstTransmissions<V> {
     /// Remembers `value` as what the packet `sequence_number` of `ssrc` was given.
     pub(crate) fn remember(&mut self, ssrc: u32, sequence_number: u16, value: V) {
-        let stream = self.streams.entry(ssrc).or_insert_with(|| Stream {
-            values: BTreeMap::new(),
-            order: VecDeque::new(),
-        });
-        if stream.values.insert(sequence_number, value).is_none() {
-            stream.order.push_back(sequence_number);
-            if stream.order.len() > REMEMBERED
-                && let Some(oldest) = stream.order.pop_front()
-            {
-                stream.values.remove(&oldest);
-            }
-        }
+        let stream = self.streams.entry(ssrc).or_insert_with(Stream::new);
+        let idx = usize::from(sequence_number) & RING_MASK;
+        stream.slots[idx] = Some((sequence_number, value));
     }
 
     /// What the packet `sequence_number` of `ssrc` was given when it first passed, if it is
     /// still remembered.
     pub(crate) fn of(&self, ssrc: u32, sequence_number: u16) -> Option<&V> {
-        self.streams
-            .get(&ssrc)
-            .and_then(|stream| stream.values.get(&sequence_number))
+        let stream = self.streams.get(&ssrc)?;
+        let idx = usize::from(sequence_number) & RING_MASK;
+        match &stream.slots[idx] {
+            Some((seq, value)) if *seq == sequence_number => Some(value),
+            _ => None,
+        }
     }
 
     /// Forgets the stream `ssrc`.
@@ -79,7 +84,7 @@ impl<V> FirstTransmissions<V> {
     pub(crate) fn len(&self) -> usize {
         self.streams
             .values()
-            .map(|stream| stream.values.len().max(stream.order.len()))
+            .map(|stream| stream.slots.iter().filter(|slot| slot.is_some()).count())
             .sum()
     }
 }

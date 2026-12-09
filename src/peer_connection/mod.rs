@@ -924,7 +924,7 @@ pub struct RTCPeerConnection {
     sdp_origin: Origin,
     /// The text of the description `create_offer` or `create_answer` made last: the next one
     /// takes the following `o=` session version when it differs (`update_sdp_origin`).
-    last_generated_sdp: String,
+    last_generated_sdp: Option<sdp::SdpTextFingerprint>,
     last_offer: String,
     last_answer: String,
 

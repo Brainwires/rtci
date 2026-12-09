@@ -6,6 +6,38 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 
+#[derive(Debug, Clone)]
+enum TsnEntries<V> {
+    One(u64, V),
+    Many(VecDeque<(u64, V)>),
+}
+
+impl<V: Copy> TsnEntries<V> {
+    fn push_back(&mut self, seq: u64, value: V) {
+        match self {
+            TsnEntries::One(first_seq, first_val) => {
+                let mut q = VecDeque::with_capacity(2);
+                q.push_back((*first_seq, *first_val));
+                q.push_back((seq, value));
+                *self = TsnEntries::Many(q);
+            }
+            TsnEntries::Many(q) => q.push_back((seq, value)),
+        }
+    }
+
+    /// Pops the oldest entry, returning `(entry, is_now_empty)`.
+    fn pop_front(&mut self) -> ((u64, V), bool) {
+        match self {
+            TsnEntries::One(seq, val) => ((*seq, *val), true),
+            TsnEntries::Many(q) => {
+                let item = q.pop_front().expect("TsnEntries::Many is never empty");
+                let empty = q.is_empty();
+                (item, empty)
+            }
+        }
+    }
+}
+
 /// A FIFO of `(tsn, value)` holding at most `cap` entries (the oldest goes when a new one comes
 /// with it full), from which the oldest entry of a TSN is taken out by TSN. A TSN may be in it
 /// more than once. What a `VecDeque` with `iter().position()` and `remove()` gave, without the
@@ -13,7 +45,7 @@ use std::collections::VecDeque;
 #[derive(Debug, Clone)]
 pub(crate) struct RecentTsns<V, const CAP: usize> {
     order: VecDeque<(u32, u64)>,
-    live: FxHashMap<u32, VecDeque<(u64, V)>>,
+    live: FxHashMap<u32, TsnEntries<V>>,
     dead: FxHashSet<u64>,
     next: u64,
     len: usize,
@@ -45,7 +77,12 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
         let seq = self.next;
         self.next += 1;
         self.order.push_back((tsn, seq));
-        self.live.entry(tsn).or_default().push_back((seq, value));
+        match self.live.get_mut(&tsn) {
+            Some(entries) => entries.push_back(seq, value),
+            None => {
+                self.live.insert(tsn, TsnEntries::One(seq, value));
+            }
+        }
         self.len += 1;
         if self.order.len() > 2 * CAP + 16 {
             // Entries taken out stay in `order` until they reach its front; compact.
@@ -59,11 +96,14 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
             if self.dead.remove(&seq) {
                 continue;
             }
-            if let Some(entries) = self.live.get_mut(&tsn) {
-                entries.pop_front();
-                if entries.is_empty() {
-                    self.live.remove(&tsn);
-                }
+            let remove = if let Some(entries) = self.live.get_mut(&tsn) {
+                let (_, empty) = entries.pop_front();
+                empty
+            } else {
+                false
+            };
+            if remove {
+                self.live.remove(&tsn);
             }
             self.len -= 1;
             return;
@@ -72,9 +112,8 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
 
     /// Takes out the oldest entry of `tsn`, if one is held, and gives its value.
     pub(crate) fn take(&mut self, tsn: u32) -> Option<V> {
-        let entries = self.live.get_mut(&tsn)?;
-        let (seq, value) = entries.pop_front()?;
-        if entries.is_empty() {
+        let ((seq, value), empty) = self.live.get_mut(&tsn)?.pop_front();
+        if empty {
             self.live.remove(&tsn);
         }
         self.dead.insert(seq);

@@ -3279,8 +3279,10 @@ fn post_handshake_messages_out_of_place_draw_the_alert_their_rfc_names() -> Resu
 
     // RFC 8446 section 4.1.2: a ClientHello after the handshake, protected, to the server
     // that negotiated DTLS 1.3. (A plaintext one is a new client's, RFC 9147 section 5.11.)
-    let mut pair = Pair::new(client_builder(), no_cookies())?.complete();
-    let hello = pair.client_conn().client_hello.clone();
+    let mut pair = Pair::new(client_builder(), no_cookies())?;
+    let (up, _) = pair.round();
+    let (_, _, hello, _) = first_message(&up[0]);
+    let mut pair = pair.complete();
     assert!(!hello.is_empty());
     let refused = alert_of(
         pair.server_conn()
@@ -3290,7 +3292,6 @@ fn post_handshake_messages_out_of_place_draw_the_alert_their_rfc_names() -> Resu
         mismatches.push(format!("ClientHello: refused with {refused:?}"));
     }
     let mut pair = Pair::new(client_builder(), no_cookies())?.complete();
-    let hello = pair.client_conn().client_hello.clone();
     pair.client_conn().send_post_handshake(
         FlightKind::NewConnectionId,
         messages::CLIENT_HELLO,

@@ -916,10 +916,18 @@ impl PendingQueue {
 
     /// Enqueue one complete packetized message. An empty packetization is a
     /// no-op, matching an empty application write.
+    pub(crate) fn push_whole(&mut self, chunk: ChunkPayloadData) {
+        self.push_queued_message(QueuedMessage::Whole(chunk));
+    }
+
     pub(crate) fn push_message(&mut self, chunks: Vec<ChunkPayloadData>) {
         let Some(message) = QueuedMessage::new(chunks) else {
             return;
         };
+        self.push_queued_message(message);
+    }
+
+    fn push_queued_message(&mut self, message: QueuedMessage) {
         self.n_bytes += message.bytes();
         self.queue_len += message.len();
         let snapshot = message.snapshot();

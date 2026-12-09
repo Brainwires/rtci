@@ -141,6 +141,10 @@ pub(crate) struct PipelineContext {
     /// The queues a pass of the pipeline carries messages on, kept between passes (empty) so
     /// that a pass does not allocate them again.
     pub(crate) scratch: PipelineScratch,
+
+    /// Set after connection / data-channel open and on connected idle timeouts so
+    /// `shrink_empty_queues()` runs once outbound transmits have fully drained.
+    pub(crate) shrink_on_idle: bool,
 }
 
 /// The queues of [`PipelineContext::scratch`]. Each is taken for a pass and given back empty;
@@ -225,6 +229,7 @@ impl PipelineContext {
         shrink_deque(&mut self.sctp_handler_context.read_outs);
         shrink_deque(&mut self.sctp_handler_context.write_outs);
         shrink_deque(&mut self.sctp_handler_context.event_outs);
+        shrink_vec(&mut self.sctp_handler_context.messages_scratch);
 
         shrink_deque(&mut self.datachannel_handler_context.read_outs);
         shrink_deque(&mut self.datachannel_handler_context.pending_writes);
@@ -383,6 +388,7 @@ impl RTCPeerConnection {
                         | crate::peer_connection::event::RTCDataChannelEvent::OnDataChannel(_)
                 )
         ) {
+            self.pipeline_context.shrink_on_idle = true;
             self.pipeline_context.shrink_empty_queues();
         }
         evt
@@ -834,6 +840,10 @@ impl RTCPeerConnection {
                                 .pipeline_context
                                 .is_pre_reduction_fragment(packet)
                                 .then_some(packet.len()),
+                            RTCMessageInternal::Dtls(DTLSMessage::RawBytes(packet)) => self
+                                .pipeline_context
+                                .is_pre_reduction_fragment(packet)
+                                .then_some(packet.len()),
                             _ => None,
                         };
                         let mut handler = self.get_dtls_handler();
@@ -1036,7 +1046,7 @@ impl RTCPeerConnection {
             let Some(bundle) = self.pipeline_context.transports.transport(*id) else {
                 continue;
             };
-            let context = bundle.srtp_handler_context.local_srtp_context.as_ref();
+            let context = bundle.srtp_handler_context.local_srtp_context.as_deref();
             let ctx = &mut self.pipeline_context.interceptor_handler_context;
             if context.is_some() {
                 ctx.srtp_keyed.insert(id.0);
@@ -2103,6 +2113,10 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
                 }
             }
             if flushed {
+                if self.pipeline_context.shrink_on_idle {
+                    self.pipeline_context.shrink_on_idle = false;
+                    self.pipeline_context.shrink_empty_queues();
+                }
                 return None;
             }
             self.flush_writes();
@@ -2214,6 +2228,9 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         self.turn_handle_timeout(now);
         self.srflx_handle_timeout(now);
         self.end_srtp_rekeying_waits(now);
+        if self.connection_state() == RTCPeerConnectionState::Connected {
+            self.pipeline_context.shrink_on_idle = true;
+        }
         Ok(())
     }
 

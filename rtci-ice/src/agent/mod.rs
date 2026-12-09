@@ -4015,6 +4015,20 @@ impl Agent {
                 self.consent_unanswered_since = None;
             }
 
+            if matches!(
+                new_state,
+                ConnectionState::Connected | ConnectionState::Completed
+            ) {
+                if self.pending_binding_requests.is_empty()
+                    && self.pending_binding_requests.capacity() > 0
+                {
+                    self.pending_binding_requests = Vec::new();
+                }
+                if self.write_outs.is_empty() && self.write_outs.capacity() > 0 {
+                    self.write_outs = VecDeque::new();
+                }
+            }
+
             info!(
                 "[{}]: Setting new connection state: {}",
                 self.get_name(),

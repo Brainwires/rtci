@@ -225,6 +225,9 @@ fn plaintext_of(
         (CapturePoint::Dtls, RTCMessageInternal::Dtls(DTLSMessage::Raw(packet))) => {
             Some((RTCCapturedKind::Sctp, Bytes::copy_from_slice(packet)))
         }
+        (CapturePoint::Dtls, RTCMessageInternal::Dtls(DTLSMessage::RawBytes(packet))) => {
+            Some((RTCCapturedKind::Sctp, packet.clone()))
+        }
         _ => None,
     }
 }

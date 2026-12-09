@@ -32,12 +32,9 @@
 
 use crate::stream_info::StreamInfo;
 use crate::{Attribute, Interceptor, Packet, TaggedPacket};
-use rtp::extension::ntp_timestamp_extension::{
-    NTP_56_URI, NTP_64_URI, Ntp56Extension, Ntp64Extension,
-};
+use rtp::extension::ntp_timestamp_extension::{NTP_56_URI, NTP_64_URI};
 use sansio::Protocol;
 use shared::error::Error;
-use shared::marshal::Marshal;
 use shared::time::{SystemInstant, near_leap_second};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -108,6 +105,7 @@ impl NtpTimestampBuilder {
             first: Default::default(),
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
+            ext_slab: bytes::BytesMut::new(),
         }
     }
 }
@@ -137,6 +135,8 @@ pub struct NtpTimestampInterceptor {
     first: crate::first_transmission::FirstTransmissions<Option<bytes::Bytes>>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
+    /// Reusable 4 KiB slab for 7-byte (`ntp-56`) and 8-byte (`ntp-64`) header extensions.
+    ext_slab: bytes::BytesMut,
 }
 
 impl NtpTimestampInterceptor {
@@ -220,18 +220,17 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NtpTimestampInterceptor {
                 if !near_leap_second(ntp)
                     && self.wanted(&mut stream, packet.header.timestamp, msg.now)
                 {
-                    let value = if stream.short {
-                        Ntp56Extension::new(ntp).marshal()
-                    } else {
-                        Ntp64Extension { ntp_time: ntp }.marshal()
-                    };
-                    if let Ok(value) = value {
-                        let value = value.freeze();
-                        let _ = packet
-                            .header
-                            .set_extension_upgrading(stream.id, value.clone());
-                        written = Some(value);
+                    let be = ntp.to_be_bytes();
+                    let slice: &[u8] = if stream.short { &be[1..8] } else { &be[..] };
+                    if self.ext_slab.capacity() < slice.len() {
+                        self.ext_slab = bytes::BytesMut::with_capacity(4096);
                     }
+                    self.ext_slab.extend_from_slice(slice);
+                    let value = self.ext_slab.split().freeze();
+                    let _ = packet
+                        .header
+                        .set_extension_upgrading(stream.id, value.clone());
+                    written = Some(value);
                 }
                 self.first.remember(ssrc, sequence_number, written);
                 self.streams.insert(ssrc, stream);

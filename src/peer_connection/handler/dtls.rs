@@ -475,17 +475,17 @@ impl<'a> DtlsHandler<'a> {
 
         // Register the local certificate and the certificates it was issued through, and set
         // local_certificate_id
+        let crypto = self.ctx.dtls_transport.crypto_provider.crypto();
         if let Some(local_cert) = self.ctx.dtls_transport.certificates.first() {
-            let fingerprints =
-                local_cert.get_fingerprints(self.ctx.dtls_transport.crypto_provider.crypto())?;
+            let fingerprints = local_cert.get_fingerprints(crypto)?;
             if let Some(fp) = fingerprints.first() {
-                let chain: Vec<Vec<u8>> = local_cert
-                    .dtls_certificate
-                    .certificate
-                    .iter()
-                    .map(|der| der.as_ref().to_vec())
-                    .collect();
-                let issuer_certificate_id = self.register_issuers(&chain, "local")?;
+                let chain = &local_cert.dtls_certificate.certificate;
+                let issuer_certificate_id = Self::register_issuers(
+                    self.stats,
+                    crypto,
+                    chain.iter().map(|der| der.as_ref()),
+                    "local",
+                )?;
                 // Register certificate in accumulator, the DER base64-encoded (webrtc-stats
                 // `base64Certificate`)
                 if let Some(der) = chain.first() {
@@ -494,7 +494,7 @@ impl<'a> DtlsHandler<'a> {
                         CertificateStatsAccumulator {
                             fingerprint: fp.value.clone(),
                             fingerprint_algorithm: fp.algorithm.clone(),
-                            base64_certificate: base64_encode(der),
+                            base64_certificate: base64_encode(der.as_ref()),
                             issuer_certificate_id,
                         },
                     );
@@ -507,9 +507,14 @@ impl<'a> DtlsHandler<'a> {
 
         // Register the remote certificate chain and set remote_certificate_id
         if let Some(peer_cert_der) = peer_certificates.first() {
-            let fingerprint = self.sha256_fingerprint(peer_cert_der)?;
+            let fingerprint = Self::sha256_fingerprint(crypto, peer_cert_der)?;
             let cert_id = format!("remote-certificate-{}", &fingerprint[..8]);
-            let issuer_certificate_id = self.register_issuers(peer_certificates, "remote")?;
+            let issuer_certificate_id = Self::register_issuers(
+                self.stats,
+                crypto,
+                peer_certificates.iter().map(Vec::as_slice),
+                "remote",
+            )?;
 
             // Register remote certificate in accumulator
             self.stats.register_certificate(
@@ -529,19 +534,20 @@ impl<'a> DtlsHandler<'a> {
     }
 
     /// The SHA-256 fingerprint of a DER certificate, as RFC 8122 writes one (lower case here).
-    fn sha256_fingerprint(&self, der: &[u8]) -> Result<String> {
-        let hash = self
-            .ctx
-            .dtls_transport
-            .crypto_provider
-            .crypto()
+    fn sha256_fingerprint(crypto: &dyn crypto::RTCCrypto, der: &[u8]) -> Result<String> {
+        let hash = crypto
             .hash(crypto::HashAlgorithm::Sha256, der)
             .map_err(|error| Error::Crypto(error.to_string()))?;
-        Ok(hash
-            .iter()
-            .map(|b| format!("{:02x}", b))
-            .collect::<Vec<_>>()
-            .join(":"))
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(hash.len().saturating_mul(3).saturating_sub(1));
+        for (i, &b) in hash.iter().enumerate() {
+            if i > 0 {
+                out.push(':');
+            }
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        Ok(out)
     }
 
     /// Registers the certificates after the first of `chain` (the ones the end-entity
@@ -550,12 +556,17 @@ impl<'a> DtlsHandler<'a> {
     /// certificate's `issuerCertificateId` (webrtc-stats 8.22: "the stats object that contains
     /// the next certificate in the certificate chain"). Empty when the chain is one
     /// certificate, as a WebRTC certificate usually is.
-    fn register_issuers(&mut self, chain: &[Vec<u8>], side: &str) -> Result<String> {
+    fn register_issuers<'b>(
+        stats: &mut RTCStatsAccumulator,
+        crypto: &dyn crypto::RTCCrypto,
+        chain: impl DoubleEndedIterator<Item = &'b [u8]> + ExactSizeIterator,
+        side: &str,
+    ) -> Result<String> {
         let mut issuer_certificate_id = String::new();
-        for der in chain.iter().skip(1).rev() {
-            let fingerprint = self.sha256_fingerprint(der)?;
+        for der in chain.skip(1).rev() {
+            let fingerprint = Self::sha256_fingerprint(crypto, der)?;
             let id = format!("{side}-issuer-certificate-{fingerprint}");
-            self.stats.register_certificate(
+            stats.register_certificate(
                 id.clone(),
                 CertificateStatsAccumulator {
                     fingerprint,
@@ -903,7 +914,12 @@ impl<'a>
     }
 
     fn handle_write(&mut self, msg: TaggedRTCMessageInternal) -> Result<()> {
-        if let RTCMessageInternal::Dtls(DTLSMessage::Raw(dtls_message)) = msg.message {
+        let dtls_bytes: Option<&[u8]> = match &msg.message {
+            RTCMessageInternal::Dtls(DTLSMessage::Raw(b)) => Some(b.as_ref()),
+            RTCMessageInternal::Dtls(DTLSMessage::RawBytes(b)) => Some(b.as_ref()),
+            _ => None,
+        };
+        if let Some(dtls_message) = dtls_bytes {
             debug!("send dtls RAW {:?}", msg.transport.peer_addr);
 
             let dtls_endpoint = self
@@ -913,7 +929,7 @@ impl<'a>
                 .as_mut()
                 .ok_or(Error::ErrDtlsTransportNotStarted)?;
 
-            dtls_endpoint.write(msg.now, msg.transport.peer_addr, &dtls_message)?;
+            dtls_endpoint.write(msg.now, msg.transport.peer_addr, dtls_message)?;
             while let Some(transmit) = dtls_endpoint.poll_transmit() {
                 self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
                     now: transmit.now,

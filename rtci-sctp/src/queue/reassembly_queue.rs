@@ -917,6 +917,26 @@ pub struct MessagePart {
     pub end_of_record: bool,
 }
 
+/// Either a complete single-chunk message (returned directly without wrapping in a `Vec` of
+/// fragments) or a multi-chunk / partial [`MessagePart`].
+#[derive(Debug)]
+pub enum ReadyMessagePart {
+    /// Complete single-chunk message, ready to deliver whole (`first == true`,
+    /// `end_of_record == true`).
+    Whole {
+        /// Payload protocol identifier of the message.
+        ppi: PayloadProtocolIdentifier,
+        /// Raw numeric Payload Protocol Identifier from the wire.
+        ppid: u32,
+        /// Whether the message was sent unordered.
+        unordered: bool,
+        /// Zero-copy payload bytes of the single chunk.
+        payload: Bytes,
+    },
+    /// Multi-chunk message or partial-delivery fragment.
+    Part(MessagePart),
+}
+
 /// The message of a stream that is in partial delivery.
 #[derive(Debug)]
 struct Partial {
@@ -1253,6 +1273,11 @@ pub(crate) struct ReassemblyQueue {
     /// The ordered messages by Stream Sequence Number (Message Identifier with I-DATA), keyed
     /// by [`SerialKeys`] (`ordered_keys`): one arriving anywhere among them costs no shifting.
     pub(crate) ordered: BTreeMap<u64, Assembly>,
+    /// Fast path for consecutive, in-order, unfragmented ordered messages starting at
+    /// `next_mid` (I-DATA) / `next_ssn` (DATA): avoids allocating an `Assembly` and its
+    /// internal `BTreeMap`/`AugTree` nodes (and avoids allocating the ~3.2 KiB `ordered`
+    /// B-tree leaf node on idle streams that only exchanged DCEP OPEN/ACK).
+    ready_ordered: VecDeque<(u64, ChunkPayloadData)>,
     ordered_keys: SerialKeys,
     /// Complete unordered messages, consumed strictly from the front by `read`.
     pub(crate) unordered: VecDeque<Chunks>,
@@ -1317,6 +1342,7 @@ impl ReassemblyQueue {
             si,
             next_ssn: 0, // From RFC 4960 Sec 6.5:
             ordered: BTreeMap::new(),
+            ready_ordered: VecDeque::new(),
             ordered_keys: SerialKeys::default(),
             unordered: VecDeque::new(),
             unordered_chunks: UnorderedData::default(),
@@ -1344,12 +1370,73 @@ impl ReassemblyQueue {
         }
     }
 
+    fn chunk_into_chunks(arrival: u64, chunk: ChunkPayloadData) -> Chunks {
+        let ssn = if chunk.i_data {
+            chunk.mid as u16
+        } else {
+            chunk.stream_sequence_number
+        };
+        let mid = if chunk.i_data { chunk.mid } else { 0 };
+        let ppi = chunk.payload_type;
+        let ppid = chunk.ppid();
+        Chunks {
+            ssn,
+            mid,
+            ppi,
+            ppid,
+            chunks: vec![chunk],
+            offset: 0,
+            index: 0,
+            arrival,
+        }
+    }
+
+    /// Moves any fast-path unfragmented ordered chunks into `self.ordered` as full `Assembly`
+    /// entries so cold-path operations (out-of-order arrivals, reneging, FORWARD-TSN, etc.)
+    /// observe a single unified `self.ordered` map.
+    fn flush_ready_ordered(&mut self) {
+        while let Some((arrival, chunk)) = self.ready_ordered.pop_front() {
+            if self.interleaved {
+                let mid = chunk.mid;
+                let key = self.ordered_place(0, mid);
+                self.ordered_keys.note(key);
+                let mut set = Assembly::new_interleaved(arrival, mid);
+                set.insert_fragment(chunk);
+                self.ordered.insert(key, set);
+                self.note_ordered(key);
+            } else {
+                let ssn = chunk.stream_sequence_number;
+                let key = self.ordered_place(ssn, 0);
+                self.ordered_keys.note(key);
+                let mut set = Assembly::new(arrival, ssn, chunk.payload_type);
+                set.push(chunk);
+                self.ordered.insert(key, set);
+                self.note_ordered(key);
+            }
+        }
+    }
+
     /// RFC 8260 2.2.3: an I-DATA chunk goes to the message its stream, U bit and Message
     /// Identifier name, at the place its Fragment Sequence Number gives it. Returns whether
     /// the message is complete with it.
     fn push_interleaved(&mut self, chunk: ChunkPayloadData) -> bool {
         let (mid, len) = (chunk.mid, chunk.user_data.len());
         if chunk.unordered {
+            if chunk.beginning_fragment
+                && chunk.ending_fragment
+                && (self.unordered_partial.is_empty()
+                    || !self
+                        .unordered_partial
+                        .contains_key(&self.partial_keys.key32(mid)))
+            {
+                self.placement_work += 1;
+                self.n_bytes += len;
+                let arrival = self.next_arrival;
+                self.next_arrival += 1;
+                self.unordered
+                    .push_back(Self::chunk_into_chunks(arrival, chunk));
+                return true;
+            }
             if self.unordered_partial.is_empty() {
                 self.partial_keys.reset();
             }
@@ -1384,6 +1471,23 @@ impl ReassemblyQueue {
 
         if sna32lt(mid, self.next_mid) {
             return false;
+        }
+        // Fast path: in-order, unfragmented ordered message when `ordered` is empty.
+        if chunk.beginning_fragment
+            && chunk.ending_fragment
+            && self.ordered.is_empty()
+            && self.partial.is_none()
+            && mid == self.next_mid.wrapping_add(self.ready_ordered.len() as u32)
+        {
+            self.placement_work += 1;
+            self.n_bytes += len;
+            let arrival = self.next_arrival;
+            self.next_arrival += 1;
+            self.ready_ordered.push_back((arrival, chunk));
+            return true;
+        }
+        if !self.ready_ordered.is_empty() {
+            self.flush_ready_ordered();
         }
         if chunk.beginning_fragment {
             let key = self.ordered_place(0, mid);
@@ -1657,16 +1761,24 @@ impl ReassemblyQueue {
                     .get(&self.partial_keys.key32(mid))
                     .is_some_and(|s| s.mid == mid)
             } else {
-                !self
-                    .ordered
-                    .get(&self.ordered_key(0, mid))
-                    .is_some_and(|s| s.mid == mid)
+                !self.ready_ordered.iter().any(|(_, c)| c.mid == mid)
+                    && !self
+                        .ordered
+                        .get(&self.ordered_key(0, mid))
+                        .is_some_and(|s| s.mid == mid)
             };
         }
         if chunk.unordered {
             return !self.unordered_chunks.contains(before);
         }
         let ssn = chunk.stream_sequence_number;
+        if let Some((_, c)) = self
+            .ready_ordered
+            .iter()
+            .find(|(_, c)| c.stream_sequence_number == ssn)
+        {
+            return c.tsn != before;
+        }
         match self.ordered.get(&self.ordered_key(ssn, 0)) {
             Some(s) if s.ssn == ssn => !s.holds_tsn(before),
             _ => true,
@@ -1722,6 +1834,9 @@ impl ReassemblyQueue {
                 }
             }
         } else {
+            if !self.ready_ordered.is_empty() {
+                self.flush_ready_ordered();
+            }
             if !self.ordered.is_empty() {
                 let last = self.ordered_key(0, mid);
                 let keys: Vec<u64> = self.ordered_unfinished.range(..=last).copied().collect();
@@ -1792,8 +1907,25 @@ impl ReassemblyQueue {
                 return false;
             }
 
+            let ssn = chunk.stream_sequence_number;
+            if chunk.beginning_fragment
+                && chunk.ending_fragment
+                && self.ordered.is_empty()
+                && self.partial.is_none()
+                && ssn == self.next_ssn.wrapping_add(self.ready_ordered.len() as u16)
+            {
+                self.n_bytes += chunk.user_data.len();
+                self.placement_work += 1;
+                let arrival = self.next_arrival;
+                self.next_arrival += 1;
+                self.ready_ordered.push_back((arrival, chunk));
+                return true;
+            }
+            if !self.ready_ordered.is_empty() {
+                self.flush_ready_ordered();
+            }
+
             if chunk.beginning_fragment {
-                let ssn = chunk.stream_sequence_number;
                 let key = self.ordered_place(ssn, 0);
                 self.drop_superseded(chunk.tsn, key);
             }
@@ -1917,6 +2049,9 @@ impl ReassemblyQueue {
         }
 
         // Check ordered sets
+        if !self.ready_ordered.is_empty() {
+            return true;
+        }
         if let Some(cset) = self.ordered.values().next()
             && cset.is_complete()
             && self.is_due(cset)
@@ -1948,6 +2083,21 @@ impl ReassemblyQueue {
     pub(crate) fn read(&mut self) -> Option<Chunks> {
         if self.partial.is_some() {
             return None;
+        }
+        if let Some(&(ordered_arrival, _)) = self.ready_ordered.front() {
+            let take_unordered = self
+                .unordered
+                .front()
+                .is_some_and(|u| u.arrival < ordered_arrival);
+            let chunks = if take_unordered {
+                self.unordered.pop_front()?
+            } else {
+                let (arrival, chunk) = self.ready_ordered.pop_front()?;
+                self.delivered(chunk.stream_sequence_number, chunk.mid);
+                Self::chunk_into_chunks(arrival, chunk)
+            };
+            self.subtract_num_bytes(chunks.len());
+            return Some(chunks);
         }
         let chunks = if let (Some(unordered_chunks), Some(ordered_chunks)) = (
             self.readable_unordered_chunks(),
@@ -1992,6 +2142,9 @@ impl ReassemblyQueue {
     /// not been complete
     pub(crate) fn forward_tsn_for_ordered(&mut self, last_ssn: u16) {
         self.forward_passes += 1;
+        if !self.ready_ordered.is_empty() {
+            self.flush_ready_ordered();
+        }
         if self.partial.as_ref().is_some_and(|p| {
             !p.unordered && sna16lte(p.set.ssn, last_ssn) && !p.set.remaining_complete()
         }) {
@@ -2045,7 +2198,8 @@ impl ReassemblyQueue {
     /// sets the next sequence numbers to 0): messages by number, unordered fragments, or a
     /// message read in parts that cannot be completed.
     pub(crate) fn reset_changes_held_data(&self) -> bool {
-        !self.ordered.is_empty()
+        !self.ready_ordered.is_empty()
+            || !self.ordered.is_empty()
             || !self.unordered_chunks.is_empty()
             || !self.unordered_partial.is_empty()
             || self
@@ -2065,6 +2219,10 @@ impl ReassemblyQueue {
             .is_some_and(|p| !p.set.remaining_complete())
         {
             self.abort_partial();
+        }
+        for (arrival, chunk) in self.ready_ordered.drain(..) {
+            self.unordered
+                .push_back(Self::chunk_into_chunks(arrival, chunk));
         }
         let mut dropped = 0;
         for set in std::mem::take(&mut self.ordered).into_values() {
@@ -2226,6 +2384,9 @@ impl ReassemblyQueue {
                     .and_then(Assembly::highest_tsn),
             );
         }
+        for (_, chunk) in self.ready_ordered.iter().skip(1) {
+            consider(Some(chunk.tsn));
+        }
         let front = self.ordered.keys().next().copied();
         for &(_, key) in self.ordered_highest.iter().rev().take(2) {
             let Some(set) = self.ordered.get(&key) else {
@@ -2320,13 +2481,17 @@ impl ReassemblyQueue {
 
     /// Whether the chunk with `tsn` is held for reordering (see `held_for_reordering`).
     pub(crate) fn is_held_for_reordering(&self, tsn: u32) -> bool {
-        self.held_for_reordering(tsn).is_some()
+        self.ready_ordered.iter().skip(1).any(|(_, c)| c.tsn == tsn)
+            || self.held_for_reordering(tsn).is_some()
     }
 
     /// Drops the chunk with `tsn` if it is held for reordering (see `held_for_reordering`):
     /// RFC 9260 6.2, a receiver whose window is closed dropping "the largest TSN held for
     /// reordering" to take a chunk that fills a gap. Returns its user data's length.
     pub(crate) fn remove_held(&mut self, tsn: u32) -> Option<usize> {
+        if self.ready_ordered.iter().skip(1).any(|(_, c)| c.tsn == tsn) {
+            self.flush_ready_ordered();
+        }
         let at = match self.held_at_the_top(tsn) {
             Some(at) => Some(at),
             None => self.held_for_reordering(tsn),
@@ -2522,11 +2687,37 @@ impl ReassemblyQueue {
         })
     }
 
+    /// Like [`read_part`](Self::read_part), but returns a complete single-chunk message
+    /// directly as [`ReadyMessagePart::Whole`] without allocating a `Vec<ChunkPayloadData>`.
+    pub(crate) fn read_part_payload(&mut self, threshold: usize) -> Option<ReadyMessagePart> {
+        if self.partial.is_none()
+            && let Some(&(ordered_arrival, _)) = self.ready_ordered.front()
+            && !self
+                .unordered
+                .front()
+                .is_some_and(|u| u.arrival < ordered_arrival)
+        {
+            let (_, chunk) = self.ready_ordered.pop_front()?;
+            let len = chunk.user_data.len();
+            self.delivered(chunk.stream_sequence_number, chunk.mid);
+            self.subtract_num_bytes(len);
+            let ppid = chunk.ppid();
+            return Some(ReadyMessagePart::Whole {
+                ppi: chunk.payload_type,
+                ppid,
+                unordered: false,
+                payload: chunk.user_data,
+            });
+        }
+        self.read_part(threshold).map(ReadyMessagePart::Part)
+    }
+
     /// Whether the queue holds no fragment and no message, and no message is in partial
     /// delivery (one whose next fragment is still to come has to hear of a FORWARD TSN).
     pub(crate) fn is_empty(&self) -> bool {
         self.n_bytes == 0
             && self.partial.is_none()
+            && self.ready_ordered.is_empty()
             && self.ordered.is_empty()
             && self.unordered.is_empty()
             && self.unordered_chunks.is_empty()

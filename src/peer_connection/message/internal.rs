@@ -1,7 +1,7 @@
 use crate::data_channel::RTCDataChannelId;
 use crate::data_channel::message::RTCDataChannelMessage;
 use crate::media_stream::track::MediaStreamTrackId;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use datachannel::data_channel::DataChannelMessage;
 use interceptor::Packet;
 use shared::TransportContext;
@@ -38,6 +38,9 @@ pub(crate) enum STUNMessage {
 #[derive(Debug, Clone)]
 pub(crate) enum DTLSMessage {
     Raw(BytesMut),
+    /// Outbound SCTP packet carried as immutable [`Bytes`] directly into DTLS encryption,
+    /// avoiding a `BytesMut::from` copy per packet.
+    RawBytes(Bytes),
     /// A DTLS datagram of the association a new one replaced (RFC 8842 section 5.5: "each
     /// endpoint needs to be prepared to receive data on both the new and old DTLS associations
     /// as long as both are alive"). Read: it arrived on a local transport address of the
@@ -82,6 +85,7 @@ impl RTCMessageInternal {
                 DTLSMessage::Raw(bytes)
                 | DTLSMessage::PreviousAssociation(bytes)
                 | DTLSMessage::PreviousPath(bytes) => bytes.len(),
+                DTLSMessage::RawBytes(bytes) => bytes.len(),
                 DTLSMessage::Sctp(dcm) => dcm.payload.len(),
                 DTLSMessage::DataChannel(app_msg) => match &app_msg.data_channel_event {
                     DataChannelEvent::Announced
