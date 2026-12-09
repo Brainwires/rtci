@@ -2720,7 +2720,6 @@ impl Conn13 {
         }
         self.early_records = VecDeque::new();
         self.client_hello = Vec::new();
-        self.offered_extensions = Vec::new();
         if self.reassembly.is_empty() {
             self.reassembly = BTreeMap::new();
         }
