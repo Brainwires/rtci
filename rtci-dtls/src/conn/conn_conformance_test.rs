@@ -631,16 +631,17 @@ fn a_repeated_client_finished_is_verified_again() {
     assert!(exchange.completed());
     let mut server = exchange.server;
     let cfg = server.handshake_config.clone();
+    let inner = &mut *server.inner;
 
     assert!(
         Flight6 {}
-            .parse(&mut server.state, &server.cache, &cfg)
+            .parse(&mut inner.state, &inner.cache, &cfg)
             .is_ok()
     );
 
     // Under another master secret the cached Finished is not this handshake's.
-    server.state.master_secret.as_mut()[0] ^= 1;
-    match (Flight6 {}).parse(&mut server.state, &server.cache, &cfg) {
+    inner.state.master_secret.as_mut()[0] ^= 1;
+    match (Flight6 {}).parse(&mut inner.state, &inner.cache, &cfg) {
         Err((Some(alert), Some(Error::ErrVerifyDataMismatch))) => {
             assert_eq!(alert.alert_level, AlertLevel::Fatal);
             assert_eq!(alert.alert_description, AlertDescription::DecryptError);

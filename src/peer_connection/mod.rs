@@ -771,14 +771,11 @@ impl RTCPeerConnectionBuilder {
 ///
 /// [`configure_rtcp_reports`]: configuration::interceptor_registry::configure_rtcp_reports
 fn with_rtcp_session(registry: Registry, setting_engine: &SettingEngine) -> Registry {
-    let reports_by_itself = registry
-        .slots()
-        .iter()
-        .any(|(_, name)| name == "SenderReportInterceptor" || name == "ReceiverReportInterceptor");
     let registry = if setting_engine.rtcp_session_omitted
         || registry.holds(interceptor::Slot::RtcpSession)
-        || reports_by_itself
-    {
+        || registry.slots().iter().any(|(_, name)| {
+            name == "SenderReportInterceptor" || name == "ReceiverReportInterceptor"
+        }) {
         registry
     } else {
         configuration::interceptor_registry::configure_rtcp_reports_from(
@@ -898,10 +895,8 @@ pub struct RTCPeerConnection {
     pub(crate) setting_engine: SettingEngine,
     pub(crate) interceptor: Box<dyn Interceptor>,
 
-    local_description: Option<RTCSessionDescription>,
     current_local_description: Option<RTCSessionDescription>,
     pending_local_description: Option<RTCSessionDescription>,
-    remote_description: Option<RTCSessionDescription>,
     current_remote_description: Option<RTCSessionDescription>,
     pending_remote_description: Option<RTCSessionDescription>,
 

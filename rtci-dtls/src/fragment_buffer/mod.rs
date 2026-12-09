@@ -154,7 +154,7 @@ impl FragmentBuffer {
 
     /// Forgets every fragment, and the message sequence reached; the shared count stays shared.
     pub(crate) fn clear(&mut self) {
-        self.cache.clear();
+        self.cache = HashMap::new();
         self.current_message_sequence_number = 0;
         self.set_held(0);
     }

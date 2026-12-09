@@ -1172,7 +1172,9 @@ impl<'a> InterceptorHandler<'a> {
     /// RFC 3550 6.6: the connection is closing, so every local SSRC says BYE. Called before
     /// the transports are torn down, while the BYE can still be routed.
     pub(crate) fn request_goodbye(&mut self, now: Instant) {
-        if self.ctx.is_dtls_handshake_complete {
+        if self.ctx.is_dtls_handshake_complete
+            && (!self.rtp_transceivers.is_empty() || !self.ctx.rtcp_joined.is_empty())
+        {
             let _ = self
                 .interceptor
                 .handle_write(RtcpSessionControl::Leave.into_packet(now));

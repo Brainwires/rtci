@@ -77,6 +77,12 @@ impl Transcript {
     pub(crate) fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
+
+    /// Releases the buffered handshake transcript bytes and their heap capacity once the
+    /// handshake is established and post-handshake authentication is not negotiated.
+    pub(crate) fn release(&mut self) {
+        self.bytes = Vec::new();
+    }
 }
 
 /// The secrets of one handshake, derived stage by stage as RFC 8446 section 7.1 draws them.

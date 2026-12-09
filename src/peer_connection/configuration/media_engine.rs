@@ -701,8 +701,8 @@ pub struct MediaEngine {
     /// formats as this endpoint registered them, not as the offer does.
     pub(crate) own_payload_types_in_answers: bool,
 
-    pub(crate) video_codecs: Vec<RTCRtpCodecParameters>,
-    pub(crate) audio_codecs: Vec<RTCRtpCodecParameters>,
+    pub(crate) video_codecs: std::sync::Arc<Vec<RTCRtpCodecParameters>>,
+    pub(crate) audio_codecs: std::sync::Arc<Vec<RTCRtpCodecParameters>>,
     pub(crate) application_codecs: Vec<RTCRtpCodecParameters>,
     pub(crate) negotiated_video_codecs: Vec<RTCRtpCodecParameters>,
     pub(crate) negotiated_audio_codecs: Vec<RTCRtpCodecParameters>,
@@ -723,7 +723,7 @@ pub struct MediaEngine {
     /// sections" of one BUNDLE group), so the lists hold a format once per numbering.
     pub(crate) sframe_payload_types: Vec<PayloadType>,
 
-    pub(crate) header_extensions: Vec<MediaEngineHeaderExtension>,
+    pub(crate) header_extensions: std::sync::Arc<Vec<MediaEngineHeaderExtension>>,
     pub(crate) negotiated_header_extensions:
         std::collections::BTreeMap<u16, MediaEngineHeaderExtension>,
     /// The header extension mappings (id, URI) of this endpoint's pending offer (RFC 9429
@@ -786,15 +786,15 @@ impl MediaEngine {
             negotiated_audio: Default::default(),
             negotiated_application: Default::default(),
             negotiate_multi_codecs: Default::default(),
-            video_codecs: Default::default(),
-            audio_codecs: Default::default(),
+            video_codecs: Self::empty_codecs(),
+            audio_codecs: Self::empty_codecs(),
             application_codecs: Default::default(),
             negotiated_video_codecs: Default::default(),
             negotiated_audio_codecs: Default::default(),
             negotiated_application_codecs: Default::default(),
             payload_type_history: Default::default(),
             sframe_payload_types: Default::default(),
-            header_extensions: Default::default(),
+            header_extensions: Self::empty_header_extensions(),
             negotiated_header_extensions: Default::default(),
             flexfec_with_retransmission: Default::default(),
             vp9_receiver_limits: Default::default(),
@@ -892,8 +892,63 @@ impl MediaEngine {
     /// # Errors
     ///
     /// Returns an error if one of the default codecs cannot be registered; with an unmodified
+    fn empty_codecs() -> std::sync::Arc<Vec<RTCRtpCodecParameters>> {
+        static EMPTY: std::sync::OnceLock<std::sync::Arc<Vec<RTCRtpCodecParameters>>> =
+            std::sync::OnceLock::new();
+        EMPTY
+            .get_or_init(|| std::sync::Arc::new(Vec::new()))
+            .clone()
+    }
+
+    fn empty_header_extensions() -> std::sync::Arc<Vec<MediaEngineHeaderExtension>> {
+        static EMPTY: std::sync::OnceLock<std::sync::Arc<Vec<MediaEngineHeaderExtension>>> =
+            std::sync::OnceLock::new();
+        EMPTY
+            .get_or_init(|| std::sync::Arc::new(Vec::new()))
+            .clone()
+    }
+
+    fn default_codecs_cached() -> &'static (
+        std::sync::Arc<Vec<RTCRtpCodecParameters>>,
+        std::sync::Arc<Vec<RTCRtpCodecParameters>>,
+    ) {
+        type DefaultCodecPair = (
+            std::sync::Arc<Vec<RTCRtpCodecParameters>>,
+            std::sync::Arc<Vec<RTCRtpCodecParameters>>,
+        );
+        static DEFAULT: std::sync::OnceLock<DefaultCodecPair> = std::sync::OnceLock::new();
+        DEFAULT.get_or_init(|| {
+            let mut m = MediaEngine::rfc_base();
+            m.register_default_codecs_inner()
+                .expect("default codec registration never fails");
+            (m.audio_codecs, m.video_codecs)
+        })
+    }
+
+    /// Whether this `MediaEngine` holds the exact unmodified default codec lists with no header
+    /// extensions yet registered (so `register_default_interceptors_with_options` can swap in
+    /// its cached CoW `Arc` tables in O(1)).
+    pub(crate) fn is_unmodified_default_codecs(&self) -> bool {
+        let (audio, video) = Self::default_codecs_cached();
+        !self.vp9_receiver_limits
+            && self.header_extensions.is_empty()
+            && std::sync::Arc::ptr_eq(&self.audio_codecs, audio)
+            && std::sync::Arc::ptr_eq(&self.video_codecs, video)
+    }
+
     /// `MediaEngine` this does not happen.
     pub fn register_default_codecs(&mut self) -> Result<()> {
+        if self.audio_codecs.is_empty() && self.video_codecs.is_empty() && !self.vp9_receiver_limits
+        {
+            let (audio, video) = Self::default_codecs_cached();
+            self.audio_codecs = audio.clone();
+            self.video_codecs = video.clone();
+            return Ok(());
+        }
+        self.register_default_codecs_inner()
+    }
+
+    fn register_default_codecs_inner(&mut self) -> Result<()> {
         // Default Audio Codecs
         for codec in [
             RTCRtpCodecParameters {
@@ -1357,11 +1412,11 @@ impl MediaEngine {
         }
         match typ {
             RtpCodecKind::Audio => {
-                MediaEngine::add_codec(&mut self.audio_codecs, codec);
+                MediaEngine::add_codec(std::sync::Arc::make_mut(&mut self.audio_codecs), codec);
                 Ok(())
             }
             RtpCodecKind::Video => {
-                MediaEngine::add_codec(&mut self.video_codecs, codec);
+                MediaEngine::add_codec(std::sync::Arc::make_mut(&mut self.video_codecs), codec);
                 Ok(())
             }
             RtpCodecKind::Application => {
@@ -1421,23 +1476,22 @@ impl MediaEngine {
             )));
         }
 
+        let header_extensions = std::sync::Arc::make_mut(&mut self.header_extensions);
         let ext = {
-            match self
-                .header_extensions
+            match header_extensions
                 .iter_mut()
                 .find(|ext| ext.uri == extension.uri)
             {
                 Some(ext) => ext,
                 None => {
                     // We have registered too many extensions
-                    if self.header_extensions.len() >= MAX_HEADER_EXTENSIONS {
+                    if header_extensions.len() >= MAX_HEADER_EXTENSIONS {
                         return Err(Error::ErrRegisterHeaderExtensionNoFreeID);
                     }
-                    self.header_extensions
-                        .push(MediaEngineHeaderExtension::default());
+                    header_extensions.push(MediaEngineHeaderExtension::default());
 
                     // Unwrap is fine because we just pushed
-                    self.header_extensions.last_mut().unwrap()
+                    header_extensions.last_mut().unwrap()
                 }
             }
         };
@@ -1477,8 +1531,7 @@ impl MediaEngine {
         uri: &str,
         encryption: RTCRtpHeaderExtensionEncryption,
     ) -> Result<()> {
-        let ext = self
-            .header_extensions
+        let ext = std::sync::Arc::make_mut(&mut self.header_extensions)
             .iter_mut()
             .find(|ext| ext.uri == uri)
             .ok_or(Error::ErrUnknownType)?;
@@ -1491,8 +1544,8 @@ impl MediaEngine {
     /// Registering the same mechanism twice is a no-op the second time.
     pub fn register_feedback(&mut self, feedback: RTCPFeedback, typ: RtpCodecKind) {
         let codecs = match typ {
-            RtpCodecKind::Video => &mut self.video_codecs,
-            RtpCodecKind::Audio => &mut self.audio_codecs,
+            RtpCodecKind::Video => std::sync::Arc::make_mut(&mut self.video_codecs),
+            RtpCodecKind::Audio => std::sync::Arc::make_mut(&mut self.audio_codecs),
             _ => return,
         };
 
@@ -1663,7 +1716,10 @@ impl MediaEngine {
     /// registered by [`register_default_codecs`](Self::register_default_codecs).
     pub fn set_vp9_receiver_limits(&mut self, stated: bool) {
         self.vp9_receiver_limits = stated;
-        for codec in self.video_codecs.iter_mut() {
+        if self.video_codecs.is_empty() {
+            return;
+        }
+        for codec in std::sync::Arc::make_mut(&mut self.video_codecs).iter_mut() {
             if !codec
                 .rtp_codec
                 .mime_type
@@ -1750,14 +1806,14 @@ impl MediaEngine {
             }
         }
         if !self.negotiated_video {
-            for codec in &self.video_codecs {
+            for codec in self.video_codecs.iter() {
                 if codec.payload_type == payload_type {
                     return Some((codec, RtpCodecKind::Video));
                 }
             }
         }
         if !self.negotiated_audio {
-            for codec in &self.audio_codecs {
+            for codec in self.audio_codecs.iter() {
                 if codec.payload_type == payload_type {
                     return Some((codec, RtpCodecKind::Audio));
                 }
@@ -1791,7 +1847,7 @@ impl MediaEngine {
         exact_matches: &[RTCRtpCodecParameters],
         partial_matches: &[RTCRtpCodecParameters],
     ) -> Result<(RTCRtpCodecParameters, CodecMatch)> {
-        let codecs = match typ {
+        let codecs: &[RTCRtpCodecParameters] = match typ {
             RtpCodecKind::Audio => &self.audio_codecs,
             RtpCodecKind::Video => &self.video_codecs,
             RtpCodecKind::Application => &self.application_codecs,
@@ -1923,7 +1979,7 @@ impl MediaEngine {
         mapping: &SectionExtension,
     ) {
         let id = mapping.id;
-        for local_extension in &self.header_extensions {
+        for local_extension in self.header_extensions.iter() {
             if local_extension.uri == extension {
                 let mut negotiated = self
                     .negotiated_header_extensions
@@ -2091,7 +2147,7 @@ impl MediaEngine {
         let reserved: std::collections::HashSet<PayloadType> = self
             .audio_codecs
             .iter()
-            .chain(&self.video_codecs)
+            .chain(self.video_codecs.iter())
             .map(|codec| codec.payload_type)
             .collect();
         // RFC 3264 section 8.3.2: a number an earlier description of the session gave a format
@@ -2178,10 +2234,10 @@ impl MediaEngine {
     /// the registration and the negotiated lists are.
     pub(crate) fn sframe_numbering(&self, kind: RtpCodecKind) -> Vec<RTCRtpCodecParameters> {
         let taken: std::collections::HashSet<PayloadType> = [
-            &self.audio_codecs,
-            &self.video_codecs,
-            &self.negotiated_audio_codecs,
-            &self.negotiated_video_codecs,
+            self.audio_codecs.as_slice(),
+            self.video_codecs.as_slice(),
+            self.negotiated_audio_codecs.as_slice(),
+            self.negotiated_video_codecs.as_slice(),
         ]
         .into_iter()
         .flatten()
@@ -2780,13 +2836,13 @@ impl MediaEngine {
             if self.negotiated_video {
                 self.negotiated_video_codecs.clone()
             } else {
-                self.video_codecs.clone()
+                (*self.video_codecs).clone()
             }
         } else if typ == RtpCodecKind::Audio {
             if self.negotiated_audio {
                 self.negotiated_audio_codecs.clone()
             } else {
-                self.audio_codecs.clone()
+                (*self.audio_codecs).clone()
             }
         } else if typ == RtpCodecKind::Application {
             if self.negotiated_application {
@@ -2808,7 +2864,7 @@ impl MediaEngine {
         direction: RTCRtpTransceiverDirection,
     ) -> Vec<String> {
         let mut uris: Vec<String> = vec![];
-        for e in &self.header_extensions {
+        for e in self.header_extensions.iter() {
             if e.is_matching_direction(direction)
                 && (e.is_audio && typ == RtpCodecKind::Audio
                     || e.is_video && typ == RtpCodecKind::Video)
@@ -2853,7 +2909,7 @@ impl MediaEngine {
             // Each registered extension in each form its encryption setting offers (RFC 6904
             // section 4.1), with the id it was negotiated with or the first free one.
             let mut assigned: Vec<(u16, &MediaEngineHeaderExtension, bool)> = vec![];
-            for ext in &self.header_extensions {
+            for ext in self.header_extensions.iter() {
                 let forms: &[bool] = match ext.encryption {
                     RTCRtpHeaderExtensionEncryption::Clear => &[false],
                     RTCRtpHeaderExtensionEncryption::BestEffort => &[false, true],
@@ -3436,7 +3492,7 @@ mod default_rtx_codec_test {
 
         let mut primary_payload_types = vec![];
         let mut rtx_apts = vec![];
-        for codec in &me.video_codecs {
+        for codec in me.video_codecs.iter() {
             if UniCase::new(codec.rtp_codec.mime_type.as_str()) == UniCase::new(MIME_TYPE_RTX) {
                 let apt = parse_rtx_apt(&codec.rtp_codec.sdp_fmtp_line)
                     .expect("rtx codec must carry an apt= parameter");
@@ -3471,7 +3527,7 @@ mod default_rtx_codec_test {
         me.register_default_codecs().unwrap();
 
         let mut seen = std::collections::HashSet::new();
-        for codec in &me.video_codecs {
+        for codec in me.video_codecs.iter() {
             assert!(
                 seen.insert(codec.payload_type),
                 "duplicate video payload type {} ({})",

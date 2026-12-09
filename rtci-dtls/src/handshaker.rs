@@ -72,7 +72,7 @@ pub(crate) fn srv_cli_str(is_client: bool) -> String {
     "server".to_owned()
 }
 
-impl DTLSConn {
+impl crate::conn::DTLSConnInner {
     /// Advances the handshake state machine as far as it can go now.
     ///
     /// A handshake that errors has given up: a flight failed to parse or generate (a fatal alert

@@ -298,61 +298,70 @@ impl<E: BandwidthEstimator> CongestionControlBuilder<E> {
     /// Build the interceptor and the handle the application reads the estimate from and gives
     /// the negotiated limits to.
     pub fn build_with_handle(self) -> (CongestionControlInterceptor<E>, CongestionControlHandle) {
-        let shared = Arc::new(Mutex::new(Shared {
-            target: self.estimator.target_bitrate(),
-            stats: self.estimator.stats(),
-            ..Shared::default()
-        }));
+        let handle = CongestionControlHandle::with_initial(
+            self.estimator.target_bitrate(),
+            self.estimator.stats(),
+        );
+        let interceptor = self.build_with_existing_handle(&handle);
+        (interceptor, handle)
+    }
+
+    /// Build the interceptor wired to an existing [`CongestionControlHandle`].
+    ///
+    /// Used when the handle is handed out before the first RTP session materializes (for
+    /// example behind a lazy [`PerRtpSession`](crate::PerRtpSession)): any limits applied to
+    /// `handle` beforehand are picked up on the interceptor's first pass.
+    pub fn build_with_existing_handle(
+        self,
+        handle: &CongestionControlHandle,
+    ) -> CongestionControlInterceptor<E> {
         let probing = self.bandwidth_probing.then(|| {
             ProbeController::new(self.estimator.target_bitrate(), f64::INFINITY)
                 .with_after_drop_probe(self.after_drop_probe)
                 .with_recovery_probing(self.recovery_probing)
         });
-        (
-            CongestionControlInterceptor {
-                tmmbn_owed: false,
-                tmmbn_from: BTreeSet::new(),
-                tmmbr_ssrc: None,
-                ecn_counters: BTreeMap::new(),
-                tmmbr_requests: TmmbrRequester::default(),
-                receiver_ssrc: crate::rfc8888::sender::random_ssrc(),
-                path: None,
-                path_candidate: None,
-                probing,
-                probe_packets: BTreeMap::new(),
-                probe_clusters: BTreeMap::new(),
-                probe_asked: None,
-                probe_marked: None,
-                probe_unanswered: false,
-                probe_chain_changed: false,
-                probe_senders: std::collections::BTreeSet::new(),
-                sent: SentWindow::default(),
-                last_target: None,
-                send_rate_told_to_rtcp: self.send_rate_told_to_rtcp,
-                told_rate: None,
-                leap_second_window: self.leap_second_window,
-                wall_clock: self.wall_clock,
-                estimator: self.estimator,
-                prune_horizon: self.prune_horizon,
-                history: History::new(),
-                timeline: FeedbackTimeline::new(),
-                streams: BTreeMap::new(),
-                local_ssrcs: Vec::new(),
-                tmmbr: BTreeMap::new(),
-                remb: None,
-                round_trip_time: None,
-                departures: VecDeque::new(),
-                never_sent: BTreeMap::new(),
-                per_packet_feedback: false,
-                applied_max: None,
-                unnegotiated_tmmbr: self.unnegotiated_tmmbr,
-                circuit_breaker: self.circuit_breaker,
-                shared: shared.clone(),
-                read_queue: VecDeque::new(),
-                write_queue: VecDeque::new(),
-            },
-            CongestionControlHandle { shared },
-        )
+        CongestionControlInterceptor {
+            tmmbn_owed: false,
+            tmmbn_from: BTreeSet::new(),
+            tmmbr_ssrc: None,
+            ecn_counters: BTreeMap::new(),
+            tmmbr_requests: TmmbrRequester::default(),
+            receiver_ssrc: crate::rfc8888::sender::random_ssrc(),
+            path: None,
+            path_candidate: None,
+            probing,
+            probe_packets: BTreeMap::new(),
+            probe_clusters: BTreeMap::new(),
+            probe_asked: None,
+            probe_marked: None,
+            probe_unanswered: false,
+            probe_chain_changed: false,
+            probe_senders: std::collections::BTreeSet::new(),
+            sent: SentWindow::default(),
+            last_target: None,
+            send_rate_told_to_rtcp: self.send_rate_told_to_rtcp,
+            told_rate: None,
+            leap_second_window: self.leap_second_window,
+            wall_clock: self.wall_clock,
+            estimator: self.estimator,
+            prune_horizon: self.prune_horizon,
+            history: History::new(),
+            timeline: FeedbackTimeline::new(),
+            streams: BTreeMap::new(),
+            local_ssrcs: Vec::new(),
+            tmmbr: BTreeMap::new(),
+            remb: None,
+            round_trip_time: None,
+            departures: VecDeque::new(),
+            never_sent: BTreeMap::new(),
+            per_packet_feedback: false,
+            applied_max: None,
+            unnegotiated_tmmbr: self.unnegotiated_tmmbr,
+            circuit_breaker: self.circuit_breaker,
+            shared: handle.shared.clone(),
+            read_queue: VecDeque::new(),
+            write_queue: VecDeque::new(),
+        }
     }
 }
 
@@ -399,6 +408,19 @@ pub struct CongestionControlHandle {
 }
 
 impl CongestionControlHandle {
+    /// Creates a handle seeded with an estimator's initial target bitrate and stats, to be
+    /// wired into [`CongestionControlBuilder::build_with_existing_handle`] when the first RTP
+    /// session materializes.
+    pub fn with_initial(target_bitrate: f64, stats: EstimatorStats) -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(Shared {
+                target: target_bitrate,
+                stats,
+                ..Shared::default()
+            })),
+        }
+    }
+
     /// The current target, in bits per second.
     ///
     /// Before any feedback ([`has_feedback`](Self::has_feedback) `false`) this is the

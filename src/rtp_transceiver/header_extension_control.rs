@@ -52,7 +52,7 @@ pub(crate) fn default_to_negotiate(
     kind: RtpCodecKind,
 ) -> Vec<RTCRtpHeaderExtensionToNegotiate> {
     let mut list: Vec<RTCRtpHeaderExtensionToNegotiate> = vec![];
-    for extension in &media_engine.header_extensions {
+    for extension in media_engine.header_extensions.iter() {
         let of_kind = match kind {
             RtpCodecKind::Audio => extension.is_audio,
             RtpCodecKind::Video => extension.is_video,

@@ -175,7 +175,7 @@ impl Agent {
                 .is_none()
         {
             let now = msg.now;
-            if let Some(mdns_conn) = &mut self.mdns {
+            if let Some(mdns_conn) = self.ensure_query_mdns(now) {
                 match destination {
                     Some(destination) => mdns_conn.handle_datagram(msg, destination)?,
                     None => mdns_conn.handle_read(msg)?,

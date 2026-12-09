@@ -2687,10 +2687,18 @@ impl Conn13 {
     pub(crate) fn establish(&mut self) -> Result<()> {
         self.established = true;
         self.state = HandshakeState::Established;
+        if !(self.is_client && self.cfg.post_handshake_auth)
+            && !(!self.is_client && self.post_handshake_auth_offered())
+        {
+            self.transcript.release();
+        }
+        self.early_records = VecDeque::new();
         self.incoming.extend(self.held_application_data.drain(..));
+        self.held_application_data = VecDeque::new();
         while let Some(data) = self.queued_writes.pop_front() {
             self.write_application_data(&data)?;
         }
+        self.queued_writes = VecDeque::new();
         Ok(())
     }
 
