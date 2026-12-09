@@ -308,7 +308,7 @@ impl InboundReassembly {
         &mut self,
         ch: AssociationHandle,
         id: StreamId,
-        part: &MessagePart,
+        part: MessagePart,
         limits: ReceiveLimits,
     ) -> PartOutcome {
         let key = (ch, id);
@@ -319,9 +319,11 @@ impl InboundReassembly {
         }
         let len = part.chunks.len();
         if part.first && part.end_of_record && !self.messages.contains_key(&key) {
-            // Whole in one part: nothing is held here.
-            return match part.chunks.to_payload(limits.message) {
-                Ok(payload) => PartOutcome::Complete(part.chunks.ppi, payload),
+            // Whole in one part: nothing is held here; reuse the single chunk's buffer
+            // directly when uniquely owned.
+            let ppi = part.chunks.ppi;
+            return match part.chunks.into_payload(limits.message) {
+                Ok(payload) => PartOutcome::Complete(ppi, payload),
                 Err(_) => PartOutcome::TooLarge,
             };
         }
@@ -532,7 +534,7 @@ impl<'a> SctpHandler<'a> {
             {
                 let _ = stream.set_reliability_params(true, reliability_type, reliability_value);
             }
-            let (ppi, payload) = match reassembly.add(ch, id, &part, limits) {
+            let (ppi, payload) = match reassembly.add(ch, id, part, limits) {
                 PartOutcome::Complete(ppi, payload) => (ppi, payload),
                 PartOutcome::Incomplete | PartOutcome::Dropped { close: false } => continue,
                 PartOutcome::Dropped { close: true } => {

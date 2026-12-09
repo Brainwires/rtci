@@ -3,6 +3,8 @@ use crate::association::{
     stats::AssociationStats,
 };
 use crate::chunk::chunk_header::CHUNK_HEADER_SIZE;
+#[cfg(test)]
+use crate::chunk::chunk_i_forward_tsn::ChunkIForwardTsn;
 use crate::chunk::{
     COOKIE_RECEIVED_WHILE_SHUTTING_DOWN, Chunk, ErrorCause, INVALID_MANDATORY_PARAMETER,
     INVALID_STREAM_IDENTIFIER, MISSING_MANDATORY_PARAMETER, NO_USER_DATA, PROTOCOL_VIOLATION,
@@ -16,7 +18,6 @@ use crate::chunk::{
     chunk_forward_tsn::ChunkForwardTsnStream,
     chunk_heartbeat::ChunkHeartbeat,
     chunk_heartbeat_ack::ChunkHeartbeatAck,
-    chunk_i_forward_tsn::ChunkIForwardTsn,
     chunk_init::ChunkInit,
     chunk_init::ChunkInitAck,
     chunk_padding::ChunkPadding,
@@ -32,7 +33,7 @@ use crate::chunk::{
 };
 use crate::config::{COMMON_HEADER_SIZE, DATA_CHUNK_HEADER_SIZE, ServerConfig, TransportConfig};
 use crate::cookie::{CookieFields, CookieSigner};
-use crate::packet::{CommonHeader, Packet};
+use crate::packet::{CommonHeader, Packet, PacketChunk, PacketChunks};
 use crate::param::{
     Param, UNRECOGNIZED_PARAMETER,
     param_forward_tsn_supported::ParamForwardTsnSupported,
@@ -1838,10 +1839,10 @@ impl Association {
                 source_port: self.source_port,
                 destination_port: self.destination_port,
             },
-            chunks: vec![Box::new(ChunkAbort {
+            chunks: PacketChunks::single(ChunkAbort {
                 error_causes: causes,
                 tag_reflected: reflected,
-            })],
+            }),
         }
     }
 
@@ -2108,7 +2109,7 @@ impl Association {
                     destination_port: self.destination_port,
                     verification_tag: self.peer_verification_tag,
                 },
-                chunks: vec![Box::new(stored_init.clone())],
+                chunks: PacketChunks::single(stored_init.clone()),
             };
 
             self.control_queue.push_back(outbound);
@@ -2131,7 +2132,7 @@ impl Association {
                     destination_port: self.destination_port,
                     verification_tag: self.peer_verification_tag,
                 },
-                chunks: vec![Box::new(stored_cookie_echo.clone())],
+                chunks: PacketChunks::single(stored_cookie_echo.clone()),
             };
 
             self.control_queue.push_back(outbound);
@@ -2166,7 +2167,10 @@ impl Association {
         if matches!(
             self.state(),
             AssociationState::CookieWait | AssociationState::CookieEchoed
-        ) && p.chunks.iter().any(|c| c.as_any().is::<ChunkShutdownAck>())
+        ) && p
+            .chunks
+            .iter()
+            .any(|c| matches!(c, PacketChunk::ShutdownAck(_)))
         {
             let packet = Packet {
                 common_header: CommonHeader {
@@ -2174,9 +2178,9 @@ impl Association {
                     source_port: self.source_port,
                     destination_port: self.destination_port,
                 },
-                chunks: vec![Box::new(ChunkShutdownComplete {
+                chunks: PacketChunks::single(ChunkShutdownComplete {
                     tag_reflected: true,
-                })],
+                }),
             };
             self.control_queue.push_back(packet);
             self.awake_write_loop();
@@ -2196,8 +2200,21 @@ impl Association {
 
         // RFC 9260 9.1: a packet that carries an ABORT is not answered. The ABORT is taken
         // first, so nothing queued for the chunks bundled before it goes out.
-        if let Some(abort) = p.chunks.iter().find(|c| c.as_any().is::<ChunkAbort>()) {
-            self.handle_chunk(&p, abort, now)?;
+        let Packet {
+            common_header,
+            chunks,
+        } = p;
+        let header_pkt = Packet {
+            common_header,
+            chunks: PacketChunks::new(),
+        };
+        if chunks.iter().any(|c| matches!(c, PacketChunk::Abort(_))) {
+            for c in chunks {
+                if matches!(c, PacketChunk::Abort(_)) {
+                    self.handle_chunk(&header_pkt, c, now)?;
+                    return Ok(());
+                }
+            }
             return Ok(());
         }
 
@@ -2213,10 +2230,11 @@ impl Association {
             }
         }
 
-        for c in &p.chunks {
+        for c in chunks {
             // `false`: the rest of the packet is discarded. An association that a chunk ended
             // processes none of the chunks after it either.
-            if !self.handle_chunk(&p, c, now)? || self.ended || self.discard_rest_of_packet {
+            if !self.handle_chunk(&header_pkt, c, now)? || self.ended || self.discard_rest_of_packet
+            {
                 break;
             }
         }
@@ -2239,30 +2257,27 @@ impl Association {
         // RFC 9260 8.5.1 D: the receiver of a COOKIE ECHO follows section 5, which compares
         // the tag with the one in the cookie (`handle_cookie_echo`): the cookie of a restart
         // (5.2.4) carries a new tag of this side's.
-        if p.chunks
-            .first()
-            .is_some_and(|chunk| chunk.as_any().is::<ChunkCookieEcho>())
-        {
+        if matches!(p.chunks.first(), Some(PacketChunk::CookieEcho(_))) {
             return true;
         }
         for chunk in &p.chunks {
-            let any = chunk.as_any();
-            if any.downcast_ref::<ChunkInit>().is_some_and(|c| !c.is_ack) {
-                return tag == 0;
-            }
-            let reflected = any
-                .downcast_ref::<ChunkAbort>()
-                .map(|c| c.tag_reflected)
-                .or_else(|| {
-                    any.downcast_ref::<ChunkShutdownComplete>()
-                        .map(|c| c.tag_reflected)
-                });
-            if let Some(reflected) = reflected {
-                return if reflected {
-                    tag != 0 && tag == self.peer_verification_tag
-                } else {
-                    tag == self.my_verification_tag
-                };
+            match chunk {
+                PacketChunk::Init(c) if !c.is_ack => return tag == 0,
+                PacketChunk::Abort(c) => {
+                    return if c.tag_reflected {
+                        tag != 0 && tag == self.peer_verification_tag
+                    } else {
+                        tag == self.my_verification_tag
+                    };
+                }
+                PacketChunk::ShutdownComplete(c) => {
+                    return if c.tag_reflected {
+                        tag != 0 && tag == self.peer_verification_tag
+                    } else {
+                        tag == self.my_verification_tag
+                    };
+                }
+                _ => {}
             }
         }
         tag == self.my_verification_tag
@@ -2309,9 +2324,9 @@ impl Association {
             causes.push(cause);
         }
         if !causes.is_empty() {
-            let packet = self.create_packet(vec![Box::new(ChunkError {
+            let packet = self.create_packet(PacketChunks::single(ChunkError {
                 error_causes: causes,
-            })]);
+            }));
             self.control_queue.push_back(packet);
             self.awake_write_loop();
         }
@@ -2332,74 +2347,25 @@ impl Association {
 
     /// Handles one chunk. `Ok(false)` stops the processing of its packet: the chunks that
     /// follow are discarded.
-    #[allow(clippy::borrowed_box)]
-    fn handle_chunk(&mut self, p: &Packet, chunk: &Box<dyn Chunk>, now: Instant) -> Result<bool> {
+    fn handle_chunk(&mut self, p: &Packet, chunk: PacketChunk, now: Instant) -> Result<bool> {
         // A chunk that is not valid in itself (an INIT with a zero Initiate Tag, an a_rwnd
         // below the minimum) is discarded with the rest of its packet. It is no reason to
         // close an association: anyone who can reach this endpoint can send one.
         if let Err(err) = chunk.check() {
             warn!("[{}] discarding an invalid chunk: {}", self.side, err);
-            if let Some(c) = chunk.as_any().downcast_ref::<ChunkInit>() {
+            if let PacketChunk::Init(c) = &chunk {
                 self.refuse_invalid_init(p, c, &err);
             }
             return Ok(false);
         }
-        let chunk_any = chunk.as_any();
         // Anything but the handshake's own chunks comes from a peer past COOKIE-ECHOED
         // (RFC 9260 5.1 C: it sends nothing else until the COOKIE ACK arrives).
-        if !chunk_any.is::<ChunkInit>() && !chunk_any.is::<ChunkCookieEcho>() {
+        if !matches!(chunk, PacketChunk::Init(_) | PacketChunk::CookieEcho(_)) {
             self.peer_awaits_cookie_ack = false;
         }
-        let packets = if let Some(c) = chunk_any.downcast_ref::<ChunkInit>() {
-            if c.is_ack {
-                self.handle_init_ack(p, c, now)?
-            } else {
-                self.handle_init(p, c, now)?
-            }
-        } else if let Some(c) = chunk_any.downcast_ref::<ChunkAbort>() {
-            if let Some(cause) = c.error_causes.first() {
-                self.abort_cause_code.get_or_insert(cause.code.0);
-            }
-            let mut err_str = String::new();
-            for e in &c.error_causes {
-                if matches!(e.code, USER_INITIATED_ABORT) {
-                    debug!("User initiated abort received");
-                    self.peer_abort_reason = Some(e.raw.clone());
-                    // The peer aborted the association: its streams are lost with it, which
-                    // is not the stream reset `Reset` reports for a channel's own close.
-                    let _ = self.close(AssociationError::AssociationClosed);
-                    return Ok(false);
-                }
-                err_str += &format!("({})", e);
-            }
-            return Err(Error::ErrAbortChunk(err_str));
-        } else if let Some(c) = chunk_any.downcast_ref::<ChunkError>() {
-            self.handle_error(c, now);
-            // RFC 9260 §3.3.10 (RFC 4960 §3.3.10): "An Operation Error is not considered fatal
-            // in and of itself". Only an ABORT ends the association, so report the causes and
-            // carry on with the rest of the packet.
-            let mut err_str = String::new();
-            for e in &c.error_causes {
-                err_str += &format!("({})", e);
-            }
-            warn!(
-                "[{}] received ERROR chunk, with following errors: {}",
-                self.side, err_str
-            );
-            vec![]
-        } else if let Some(c) = chunk_any.downcast_ref::<ChunkHeartbeat>() {
-            self.handle_heartbeat(c)?
-        } else if let Some(c) = chunk_any.downcast_ref::<ChunkHeartbeatAck>() {
-            self.handle_heartbeat_ack(c, now);
-            vec![]
-        } else if let Some(c) = chunk_any.downcast_ref::<ChunkCookieEcho>() {
-            self.handle_cookie_echo(p, c, now)?
-        } else if chunk_any.downcast_ref::<ChunkCookieAck>().is_some() {
-            self.handle_cookie_ack(now)?
-        } else if let Some(c) = chunk_any.downcast_ref::<ChunkPayloadData>() {
-            self.handle_data(c)?
-        } else if let Some(c) = chunk_any.downcast_ref::<ChunkSelectiveAck>() {
-            match self.handle_sack(c, now) {
+        let packets = match chunk {
+            PacketChunk::PayloadData(c) => self.handle_data(&c)?,
+            PacketChunk::SelectiveAck(c) => match self.handle_sack(&c, now) {
                 Ok(packets) => packets,
                 Err(err) => {
                     // RFC 9260 6.2.1, 12.4: a SACK that acknowledges a TSN this side never
@@ -2414,27 +2380,66 @@ impl Association {
                     )?;
                     return Ok(false);
                 }
+            },
+            PacketChunk::Init(c) => {
+                if c.is_ack {
+                    self.handle_init_ack(p, &c, now)?
+                } else {
+                    self.handle_init(p, &c, now)?
+                }
             }
-        } else if let Some(c) = chunk_any.downcast_ref::<ChunkReconfig>() {
-            self.handle_reconfig(c)?
-        } else if let Some(c) = chunk_any.downcast_ref::<ChunkForwardTsn>() {
-            self.handle_forward_tsn(c)?
-        } else if let Some(c) = chunk_any.downcast_ref::<ChunkIForwardTsn>() {
-            self.handle_i_forward_tsn(c)?
-        } else if let Some(c) = chunk_any.downcast_ref::<ChunkShutdown>() {
-            self.handle_shutdown(c, now)?
-        } else if let Some(c) = chunk_any.downcast_ref::<ChunkShutdownAck>() {
-            self.handle_shutdown_ack(c)?
-        } else if let Some(c) = chunk_any.downcast_ref::<ChunkShutdownComplete>() {
-            self.handle_shutdown_complete(c)?
-        } else if chunk_any.downcast_ref::<ChunkPadding>().is_some() {
-            // RFC 4820 section 3: the PAD chunk is discarded, and the rest of the packet is
-            // processed.
-            vec![]
-        } else if let Some(c) = chunk_any.downcast_ref::<ChunkUnknown>() {
-            return Ok(self.handle_unknown_chunk(c));
-        } else {
-            return Err(Error::ErrChunkTypeUnhandled);
+            PacketChunk::Abort(c) => {
+                if let Some(cause) = c.error_causes.first() {
+                    self.abort_cause_code.get_or_insert(cause.code.0);
+                }
+                let mut err_str = String::new();
+                for e in &c.error_causes {
+                    if matches!(e.code, USER_INITIATED_ABORT) {
+                        debug!("User initiated abort received");
+                        self.peer_abort_reason = Some(e.raw.clone());
+                        // The peer aborted the association: its streams are lost with it, which
+                        // is not the stream reset `Reset` reports for a channel's own close.
+                        let _ = self.close(AssociationError::AssociationClosed);
+                        return Ok(false);
+                    }
+                    err_str += &format!("({})", e);
+                }
+                return Err(Error::ErrAbortChunk(err_str));
+            }
+            PacketChunk::Error(c) => {
+                self.handle_error(&c, now);
+                // RFC 9260 §3.3.10 (RFC 4960 §3.3.10): "An Operation Error is not considered fatal
+                // in and of itself". Only an ABORT ends the association, so report the causes and
+                // carry on with the rest of the packet.
+                let mut err_str = String::new();
+                for e in &c.error_causes {
+                    err_str += &format!("({})", e);
+                }
+                warn!(
+                    "[{}] received ERROR chunk, with following errors: {}",
+                    self.side, err_str
+                );
+                vec![]
+            }
+            PacketChunk::Heartbeat(c) => self.handle_heartbeat(&c)?,
+            PacketChunk::HeartbeatAck(c) => {
+                self.handle_heartbeat_ack(&c, now);
+                vec![]
+            }
+            PacketChunk::CookieEcho(c) => self.handle_cookie_echo(p, &c, now)?,
+            PacketChunk::CookieAck(_) => self.handle_cookie_ack(now)?,
+            PacketChunk::Reconfig(c) => self.handle_reconfig(&c)?,
+            PacketChunk::ForwardTsn(c) => self.handle_forward_tsn(&c)?,
+            PacketChunk::IForwardTsn(c) => self.handle_i_forward_tsn(&c)?,
+            PacketChunk::Shutdown(c) => self.handle_shutdown(&c, now)?,
+            PacketChunk::ShutdownAck(c) => self.handle_shutdown_ack(&c)?,
+            PacketChunk::ShutdownComplete(c) => self.handle_shutdown_complete(&c)?,
+            PacketChunk::Padding(_) => {
+                // RFC 4820 section 3: the PAD chunk is discarded, and the rest of the packet is
+                // processed.
+                vec![]
+            }
+            PacketChunk::Unknown(c) => return Ok(self.handle_unknown_chunk(&c)),
         };
 
         if !packets.is_empty() {
@@ -2814,7 +2819,7 @@ impl Association {
                 source_port,
                 destination_port,
             },
-            chunks: vec![Box::new(init_ack)],
+            chunks: PacketChunks::single(init_ack),
         }])
     }
 
@@ -2876,16 +2881,12 @@ impl Association {
     fn marshal_packet(&self, p: &Packet) -> Result<Bytes> {
         let zero = self.send_zero_checksum
             && p.common_header.verification_tag == self.peer_verification_tag
-            && p.chunks.iter().all(|c| {
-                let any = c.as_any();
-                !any.is::<ChunkCookieEcho>()
-                    && any.downcast_ref::<ChunkInit>().is_none_or(|i| i.is_ack)
-                    && any
-                        .downcast_ref::<ChunkAbort>()
-                        .is_none_or(|a| !a.tag_reflected)
-                    && any
-                        .downcast_ref::<ChunkShutdownComplete>()
-                        .is_none_or(|s| !s.tag_reflected)
+            && p.chunks.iter().all(|c| match c {
+                PacketChunk::CookieEcho(_) => false,
+                PacketChunk::Init(i) => i.is_ack,
+                PacketChunk::Abort(a) => !a.tag_reflected,
+                PacketChunk::ShutdownComplete(s) => !s.tag_reflected,
+                _ => true,
             });
         p.marshal_with(zero)
     }
@@ -3033,7 +3034,7 @@ impl Association {
                 source_port: self.source_port,
                 destination_port: self.destination_port,
             },
-            chunks: vec![Box::new(init_ack)],
+            chunks: PacketChunks::single(init_ack),
         }
     }
 
@@ -3100,13 +3101,13 @@ impl Association {
             self.discard_rest_of_packet = true;
             return Ok(vec![]);
         }
-        let to_peer = |chunk: Box<dyn Chunk + Send + Sync>| Packet {
+        let to_peer = |chunk: PacketChunk| Packet {
             common_header: CommonHeader {
                 verification_tag: fields.peer_tag,
                 source_port: fields.source_port,
                 destination_port: fields.destination_port,
             },
-            chunks: vec![chunk],
+            chunks: PacketChunks::single(chunk),
         };
         // 5.2.4 3): a stale restart cookie (its tags are not the association's) is refused
         // with an ERROR "Stale Cookie".
@@ -3115,7 +3116,7 @@ impl Association {
             let staleness =
                 u32::try_from((age - self.valid_cookie_life).as_micros()).unwrap_or(u32::MAX);
             self.discard_rest_of_packet = true;
-            return Ok(vec![to_peer(Box::new(ChunkError {
+            return Ok(vec![to_peer(PacketChunk::Error(ChunkError {
                 error_causes: vec![ErrorCause {
                     code: STALE_COOKIE_ERROR,
                     raw: Bytes::copy_from_slice(&staleness.to_be_bytes()),
@@ -3130,7 +3131,7 @@ impl Association {
             self.discard_rest_of_packet = true;
             self.will_send_shutdown_ack = true;
             self.awake_write_loop();
-            return Ok(vec![to_peer(Box::new(ChunkError {
+            return Ok(vec![to_peer(PacketChunk::Error(ChunkError {
                 error_causes: vec![ErrorCause {
                     code: COOKIE_RECEIVED_WHILE_SHUTTING_DOWN,
                     raw: Bytes::new(),
@@ -3147,7 +3148,7 @@ impl Association {
                 source_port: self.source_port,
                 destination_port: self.destination_port,
             },
-            chunks: vec![Box::new(ChunkCookieAck {})],
+            chunks: PacketChunks::single(ChunkCookieAck {}),
         }])
     }
 
@@ -3374,7 +3375,10 @@ impl Association {
                 .stored_cookie_echo
                 .clone()
                 .ok_or(Error::ErrCookieEchoNotStoredToSend)?;
-            let packet = self.create_packet(vec![Box::new(cookie_echo), Box::new(error)]);
+            let packet = self.create_packet(PacketChunks::Two(
+                PacketChunk::CookieEcho(cookie_echo),
+                PacketChunk::Error(error),
+            ));
             self.control_queue.push_back(packet);
             self.awake_write_loop();
         }
@@ -3428,11 +3432,11 @@ impl Association {
                         source_port: self.source_port,
                         destination_port: self.destination_port,
                     },
-                    chunks: vec![Box::new(ChunkHeartbeatAck {
+                    chunks: PacketChunks::single(ChunkHeartbeatAck {
                         params: vec![Box::new(ParamHeartbeatInfo {
                             heartbeat_information: hbi.heartbeat_information.clone(),
                         })],
-                    })],
+                    }),
                 }]);
             } else {
                 warn!(
@@ -3518,12 +3522,12 @@ impl Association {
                             source_port: tcb.source_port,
                             destination_port: tcb.destination_port,
                         },
-                        chunks: vec![Box::new(ChunkError {
+                        chunks: PacketChunks::single(ChunkError {
                             error_causes: vec![ErrorCause {
                                 code: STALE_COOKIE_ERROR,
                                 raw: Bytes::copy_from_slice(&staleness.to_be_bytes()),
                             }],
-                        })],
+                        }),
                     }]);
                 }
 
@@ -3552,9 +3556,9 @@ impl Association {
             // RFC 9260 5.2.4 D, and case E of 5.2: the cookie of the association that exists
             // (the COOKIE ACK was lost) is acknowledged again, whatever its age.
             AssociationState::Established => {
-                let mut chunks: Vec<Box<dyn Chunk>> = vec![Box::new(ChunkCookieAck {})];
+                let mut chunks = PacketChunks::single(ChunkCookieAck {});
                 for data in self.outstanding_data_after_a_cookie_ack(now)? {
-                    chunks.push(Box::new(data));
+                    chunks.push(data);
                 }
                 return Ok(vec![Packet {
                     common_header: CommonHeader {
@@ -3574,7 +3578,7 @@ impl Association {
                 source_port: self.source_port,
                 destination_port: self.destination_port,
             },
-            chunks: vec![Box::new(ChunkCookieAck {})],
+            chunks: PacketChunks::single(ChunkCookieAck {}),
         }])
     }
 
@@ -3756,11 +3760,11 @@ impl Association {
         let mut info = BytesMut::with_capacity(16);
         info.extend_from_slice(&sent_ms.to_be_bytes());
         info.extend_from_slice(&nonce.to_be_bytes());
-        let packet = self.create_packet(vec![Box::new(ChunkHeartbeat {
+        let packet = self.create_packet(PacketChunks::single(ChunkHeartbeat {
             params: vec![Box::new(ParamHeartbeatInfo {
                 heartbeat_information: info.freeze(),
             })],
-        })]);
+        }));
         self.control_queue.push_back(packet);
         self.awake_write_loop();
         self.heartbeat_outstanding = Some((nonce, now));
@@ -3810,14 +3814,14 @@ impl Association {
         info.extend_from_slice(&sent_ms.to_be_bytes());
         info.extend_from_slice(&nonce.to_be_bytes());
         let padding_length = size.saturating_sub(pmtud::PROBE_OVERHEAD) as usize;
-        let packet = self.create_packet(vec![
-            Box::new(ChunkHeartbeat {
+        let packet = self.create_packet(PacketChunks::Two(
+            PacketChunk::Heartbeat(ChunkHeartbeat {
                 params: vec![Box::new(ParamHeartbeatInfo {
                     heartbeat_information: info.freeze(),
                 })],
             }),
-            Box::new(ChunkPadding { padding_length }),
-        ]);
+            PacketChunk::Padding(ChunkPadding { padding_length }),
+        ));
         match self.marshal_packet(&packet) {
             Ok(raw) => {
                 debug!("[{}] path MTU probe of {} bytes", self.side, raw.len());
@@ -4019,7 +4023,7 @@ impl Association {
                 }],
                 ..Default::default()
             };
-            let packet = self.create_packet(vec![Box::new(abort)]);
+            let packet = self.create_packet(PacketChunks::single(abort));
             self.control_queue.push_back(packet);
             self.awake_write_loop();
             self.close(AssociationError::TransportError)?;
@@ -5515,14 +5519,14 @@ impl Association {
 
     /// create_packet wraps chunks in a packet.
     /// The caller should hold the read lock.
-    pub(crate) fn create_packet(&self, chunks: Vec<Box<dyn Chunk>>) -> Packet {
+    pub(crate) fn create_packet(&self, chunks: impl Into<PacketChunks>) -> Packet {
         Packet {
             common_header: CommonHeader {
                 verification_tag: self.peer_verification_tag,
                 source_port: self.source_port,
                 destination_port: self.destination_port,
             },
-            chunks,
+            chunks: chunks.into(),
         }
     }
 
@@ -6003,7 +6007,7 @@ impl Association {
                 self.reconfigs.len()
             );
             for c in self.reconfigs.values() {
-                let p = self.create_packet(vec![Box::new(c.clone())]);
+                let p = self.create_packet(PacketChunks::single(c.clone()));
                 if let Ok(raw) = self.marshal_packet(&p) {
                     raw_packets.push(raw);
                 } else {
@@ -6270,11 +6274,11 @@ impl Association {
             // indicate any gaps in the received TSNs", which the SHUTDOWN's Cumulative TSN Ack
             // cannot report: the peer then knows what arrived beyond it and need not send it
             // again.
-            let mut chunks: Vec<Box<dyn Chunk>> = vec![];
+            let mut chunks = PacketChunks::new();
             if self.payload_queue.has_gap_ack_blocks() {
-                chunks.push(Box::new(self.create_selective_ack_chunk()));
+                chunks.push(self.create_selective_ack_chunk());
             }
-            chunks.push(Box::new(shutdown));
+            chunks.push(shutdown);
 
             if let Ok(raw) = self.marshal_packet(&self.create_packet(chunks)) {
                 self.timers
@@ -6289,7 +6293,8 @@ impl Association {
 
             let shutdown_ack = ChunkShutdownAck {};
 
-            if let Ok(raw) = self.marshal_packet(&self.create_packet(vec![Box::new(shutdown_ack)]))
+            if let Ok(raw) =
+                self.marshal_packet(&self.create_packet(PacketChunks::single(shutdown_ack)))
             {
                 self.timers
                     .start(Timer::T2Shutdown, now, self.rto_mgr.get_rto());
@@ -6303,7 +6308,7 @@ impl Association {
             let shutdown_complete = ChunkShutdownComplete::default();
 
             if let Ok(raw) =
-                self.marshal_packet(&self.create_packet(vec![Box::new(shutdown_complete)]))
+                self.marshal_packet(&self.create_packet(PacketChunks::single(shutdown_complete)))
             {
                 raw_packets.push(raw);
                 ok = false;
@@ -7628,9 +7633,9 @@ impl Association {
                 if self.peer_awaits_cookie_ack && self.state() == AssociationState::Established {
                     match self.outstanding_data_after_a_cookie_ack(now) {
                         Ok(chunks) => {
-                            let mut packet: Vec<Box<dyn Chunk>> = vec![Box::new(ChunkCookieAck {})];
+                            let mut packet = PacketChunks::single(ChunkCookieAck {});
                             for chunk in chunks {
-                                packet.push(Box::new(chunk));
+                                packet.push(chunk);
                             }
                             self.control_queue.push_back(Packet {
                                 common_header: CommonHeader {

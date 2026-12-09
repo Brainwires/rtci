@@ -22,7 +22,442 @@ use crate::util::*;
 use shared::error::{Error, Result};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use std::any::Any;
 use std::fmt;
+use std::ops::Index;
+
+/// Concrete SCTP chunk enum stored inline inside [`Packet`], avoiding per-chunk heap
+/// allocations (`Box<dyn Chunk>`) and dynamic `Any` downcasting on the hot DATA/SACK paths.
+/// Only the two rare, large control chunks (`Init` and `Reconfig`) are boxed so the enum
+/// stays compact.
+#[derive(Debug)]
+pub(crate) enum PacketChunk {
+    PayloadData(ChunkPayloadData),
+    SelectiveAck(ChunkSelectiveAck),
+    Init(Box<ChunkInit>),
+    Abort(ChunkAbort),
+    CookieEcho(ChunkCookieEcho),
+    CookieAck(ChunkCookieAck),
+    Heartbeat(ChunkHeartbeat),
+    HeartbeatAck(ChunkHeartbeatAck),
+    Reconfig(Box<ChunkReconfig>),
+    Padding(ChunkPadding),
+    ForwardTsn(ChunkForwardTsn),
+    IForwardTsn(ChunkIForwardTsn),
+    Error(ChunkError),
+    Shutdown(ChunkShutdown),
+    ShutdownAck(ChunkShutdownAck),
+    ShutdownComplete(ChunkShutdownComplete),
+    Unknown(ChunkUnknown),
+}
+
+impl PacketChunk {
+    pub(crate) fn header(&self) -> ChunkHeader {
+        match self {
+            Self::PayloadData(c) => c.header(),
+            Self::SelectiveAck(c) => c.header(),
+            Self::Init(c) => c.header(),
+            Self::Abort(c) => c.header(),
+            Self::CookieEcho(c) => c.header(),
+            Self::CookieAck(c) => c.header(),
+            Self::Heartbeat(c) => c.header(),
+            Self::HeartbeatAck(c) => c.header(),
+            Self::Reconfig(c) => c.header(),
+            Self::Padding(c) => c.header(),
+            Self::ForwardTsn(c) => c.header(),
+            Self::IForwardTsn(c) => c.header(),
+            Self::Error(c) => c.header(),
+            Self::Shutdown(c) => c.header(),
+            Self::ShutdownAck(c) => c.header(),
+            Self::ShutdownComplete(c) => c.header(),
+            Self::Unknown(c) => c.header(),
+        }
+    }
+
+    pub(crate) fn marshal_to(&self, buf: &mut BytesMut) -> Result<usize> {
+        match self {
+            Self::PayloadData(c) => c.marshal_to(buf),
+            Self::SelectiveAck(c) => c.marshal_to(buf),
+            Self::Init(c) => c.marshal_to(buf),
+            Self::Abort(c) => c.marshal_to(buf),
+            Self::CookieEcho(c) => c.marshal_to(buf),
+            Self::CookieAck(c) => c.marshal_to(buf),
+            Self::Heartbeat(c) => c.marshal_to(buf),
+            Self::HeartbeatAck(c) => c.marshal_to(buf),
+            Self::Reconfig(c) => c.marshal_to(buf),
+            Self::Padding(c) => c.marshal_to(buf),
+            Self::ForwardTsn(c) => c.marshal_to(buf),
+            Self::IForwardTsn(c) => c.marshal_to(buf),
+            Self::Error(c) => c.marshal_to(buf),
+            Self::Shutdown(c) => c.marshal_to(buf),
+            Self::ShutdownAck(c) => c.marshal_to(buf),
+            Self::ShutdownComplete(c) => c.marshal_to(buf),
+            Self::Unknown(c) => c.marshal_to(buf),
+        }
+    }
+
+    #[cfg(any(fuzzing, test))]
+    pub(crate) fn marshal(&self) -> Result<Bytes> {
+        let capacity = CHUNK_HEADER_SIZE + self.value_length();
+        let mut buf = BytesMut::with_capacity(capacity);
+        self.marshal_to(&mut buf)?;
+        Ok(buf.freeze())
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        match self {
+            Self::PayloadData(c) => c.check(),
+            Self::SelectiveAck(c) => c.check(),
+            Self::Init(c) => c.check(),
+            Self::Abort(c) => c.check(),
+            Self::CookieEcho(c) => c.check(),
+            Self::CookieAck(c) => c.check(),
+            Self::Heartbeat(c) => c.check(),
+            Self::HeartbeatAck(c) => c.check(),
+            Self::Reconfig(c) => c.check(),
+            Self::Padding(c) => c.check(),
+            Self::ForwardTsn(c) => c.check(),
+            Self::IForwardTsn(c) => c.check(),
+            Self::Error(c) => c.check(),
+            Self::Shutdown(c) => c.check(),
+            Self::ShutdownAck(c) => c.check(),
+            Self::ShutdownComplete(c) => c.check(),
+            Self::Unknown(c) => c.check(),
+        }
+    }
+
+    pub(crate) fn value_length(&self) -> usize {
+        match self {
+            Self::PayloadData(c) => c.value_length(),
+            Self::SelectiveAck(c) => c.value_length(),
+            Self::Init(c) => c.value_length(),
+            Self::Abort(c) => c.value_length(),
+            Self::CookieEcho(c) => c.value_length(),
+            Self::CookieAck(c) => c.value_length(),
+            Self::Heartbeat(c) => c.value_length(),
+            Self::HeartbeatAck(c) => c.value_length(),
+            Self::Reconfig(c) => c.value_length(),
+            Self::Padding(c) => c.value_length(),
+            Self::ForwardTsn(c) => c.value_length(),
+            Self::IForwardTsn(c) => c.value_length(),
+            Self::Error(c) => c.value_length(),
+            Self::Shutdown(c) => c.value_length(),
+            Self::ShutdownAck(c) => c.value_length(),
+            Self::ShutdownComplete(c) => c.value_length(),
+            Self::Unknown(c) => c.value_length(),
+        }
+    }
+
+    /// Borrow the underlying concrete chunk as `&dyn Any` (used by unit tests and diagnostic
+    /// helpers; production hot paths match on [`PacketChunk`] directly).
+    pub(crate) fn as_any(&self) -> &dyn Any {
+        match self {
+            Self::PayloadData(c) => c,
+            Self::SelectiveAck(c) => c,
+            Self::Init(c) => c.as_ref(),
+            Self::Abort(c) => c,
+            Self::CookieEcho(c) => c,
+            Self::CookieAck(c) => c,
+            Self::Heartbeat(c) => c,
+            Self::HeartbeatAck(c) => c,
+            Self::Reconfig(c) => c.as_ref(),
+            Self::Padding(c) => c,
+            Self::ForwardTsn(c) => c,
+            Self::IForwardTsn(c) => c,
+            Self::Error(c) => c,
+            Self::Shutdown(c) => c,
+            Self::ShutdownAck(c) => c,
+            Self::ShutdownComplete(c) => c,
+            Self::Unknown(c) => c,
+        }
+    }
+}
+
+impl fmt::Display for PacketChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PayloadData(c) => write!(f, "{c}"),
+            Self::SelectiveAck(c) => write!(f, "{c}"),
+            Self::Init(c) => write!(f, "{c}"),
+            Self::Abort(c) => write!(f, "{c}"),
+            Self::CookieEcho(c) => write!(f, "{c}"),
+            Self::CookieAck(c) => write!(f, "{c}"),
+            Self::Heartbeat(c) => write!(f, "{c}"),
+            Self::HeartbeatAck(c) => write!(f, "{c}"),
+            Self::Reconfig(c) => write!(f, "{c}"),
+            Self::Padding(c) => write!(f, "{c}"),
+            Self::ForwardTsn(c) => write!(f, "{c}"),
+            Self::IForwardTsn(c) => write!(f, "{c}"),
+            Self::Error(c) => write!(f, "{c}"),
+            Self::Shutdown(c) => write!(f, "{c}"),
+            Self::ShutdownAck(c) => write!(f, "{c}"),
+            Self::ShutdownComplete(c) => write!(f, "{c}"),
+            Self::Unknown(c) => write!(f, "{c}"),
+        }
+    }
+}
+
+impl From<ChunkPayloadData> for PacketChunk {
+    fn from(c: ChunkPayloadData) -> Self {
+        Self::PayloadData(c)
+    }
+}
+impl From<ChunkSelectiveAck> for PacketChunk {
+    fn from(c: ChunkSelectiveAck) -> Self {
+        Self::SelectiveAck(c)
+    }
+}
+impl From<ChunkInit> for PacketChunk {
+    fn from(c: ChunkInit) -> Self {
+        Self::Init(Box::new(c))
+    }
+}
+impl From<ChunkAbort> for PacketChunk {
+    fn from(c: ChunkAbort) -> Self {
+        Self::Abort(c)
+    }
+}
+impl From<ChunkCookieEcho> for PacketChunk {
+    fn from(c: ChunkCookieEcho) -> Self {
+        Self::CookieEcho(c)
+    }
+}
+impl From<ChunkCookieAck> for PacketChunk {
+    fn from(c: ChunkCookieAck) -> Self {
+        Self::CookieAck(c)
+    }
+}
+impl From<ChunkHeartbeat> for PacketChunk {
+    fn from(c: ChunkHeartbeat) -> Self {
+        Self::Heartbeat(c)
+    }
+}
+impl From<ChunkHeartbeatAck> for PacketChunk {
+    fn from(c: ChunkHeartbeatAck) -> Self {
+        Self::HeartbeatAck(c)
+    }
+}
+impl From<ChunkReconfig> for PacketChunk {
+    fn from(c: ChunkReconfig) -> Self {
+        Self::Reconfig(Box::new(c))
+    }
+}
+impl From<ChunkPadding> for PacketChunk {
+    fn from(c: ChunkPadding) -> Self {
+        Self::Padding(c)
+    }
+}
+impl From<ChunkForwardTsn> for PacketChunk {
+    fn from(c: ChunkForwardTsn) -> Self {
+        Self::ForwardTsn(c)
+    }
+}
+impl From<ChunkIForwardTsn> for PacketChunk {
+    fn from(c: ChunkIForwardTsn) -> Self {
+        Self::IForwardTsn(c)
+    }
+}
+impl From<ChunkError> for PacketChunk {
+    fn from(c: ChunkError) -> Self {
+        Self::Error(c)
+    }
+}
+impl From<ChunkShutdown> for PacketChunk {
+    fn from(c: ChunkShutdown) -> Self {
+        Self::Shutdown(c)
+    }
+}
+impl From<ChunkShutdownAck> for PacketChunk {
+    fn from(c: ChunkShutdownAck) -> Self {
+        Self::ShutdownAck(c)
+    }
+}
+impl From<ChunkShutdownComplete> for PacketChunk {
+    fn from(c: ChunkShutdownComplete) -> Self {
+        Self::ShutdownComplete(c)
+    }
+}
+impl From<ChunkUnknown> for PacketChunk {
+    fn from(c: ChunkUnknown) -> Self {
+        Self::Unknown(c)
+    }
+}
+
+/// Inline storage for the chunks of an SCTP [`Packet`]: avoids heap allocation for the
+/// common 1-chunk (DATA, SACK) and 2-chunk (DATA+SACK) packets, spilling to `Vec` for 3+.
+#[derive(Default, Debug)]
+pub(crate) enum PacketChunks {
+    #[default]
+    Empty,
+    One(PacketChunk),
+    Two(PacketChunk, PacketChunk),
+    Many(Vec<PacketChunk>),
+}
+
+impl PacketChunks {
+    pub(crate) fn new() -> Self {
+        Self::Empty
+    }
+
+    pub(crate) fn single(chunk: impl Into<PacketChunk>) -> Self {
+        Self::One(chunk.into())
+    }
+
+    pub(crate) fn push(&mut self, chunk: impl Into<PacketChunk>) {
+        let chunk = chunk.into();
+        match std::mem::take(self) {
+            Self::Empty => *self = Self::One(chunk),
+            Self::One(a) => *self = Self::Two(a, chunk),
+            Self::Two(a, b) => *self = Self::Many(vec![a, b, chunk]),
+            Self::Many(mut v) => {
+                v.push(chunk);
+                *self = Self::Many(v);
+            }
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Two(_, _) => 2,
+            Self::Many(v) => v.len(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    pub(crate) fn first(&self) -> Option<&PacketChunk> {
+        match self {
+            Self::Empty => None,
+            Self::One(a) | Self::Two(a, _) => Some(a),
+            Self::Many(v) => v.first(),
+        }
+    }
+
+    pub(crate) fn iter(&self) -> PacketChunksIter<'_> {
+        PacketChunksIter {
+            chunks: self,
+            index: 0,
+        }
+    }
+}
+
+impl Index<usize> for PacketChunks {
+    type Output = PacketChunk;
+
+    fn index(&self, idx: usize) -> &Self::Output {
+        match (self, idx) {
+            (Self::One(a), 0) => a,
+            (Self::Two(a, _), 0) => a,
+            (Self::Two(_, b), 1) => b,
+            (Self::Many(v), i) => &v[i],
+            _ => panic!("PacketChunks index out of bounds: {idx} >= {}", self.len()),
+        }
+    }
+}
+
+pub(crate) struct PacketChunksIter<'a> {
+    chunks: &'a PacketChunks,
+    index: usize,
+}
+
+impl<'a> Iterator for PacketChunksIter<'a> {
+    type Item = &'a PacketChunk;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let len = self.chunks.len();
+        if self.index >= len {
+            return None;
+        }
+        let item = &self.chunks[self.index];
+        self.index += 1;
+        Some(item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.chunks.len().saturating_sub(self.index);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for PacketChunksIter<'_> {}
+
+impl<'a> IntoIterator for &'a PacketChunks {
+    type Item = &'a PacketChunk;
+    type IntoIter = PacketChunksIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+pub(crate) enum PacketChunksIntoIter {
+    Empty,
+    One(Option<PacketChunk>),
+    Two(Option<PacketChunk>, Option<PacketChunk>),
+    Many(std::vec::IntoIter<PacketChunk>),
+}
+
+impl Iterator for PacketChunksIntoIter {
+    type Item = PacketChunk;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(a) => a.take(),
+            Self::Two(a, b) => a.take().or_else(|| b.take()),
+            Self::Many(it) => it.next(),
+        }
+    }
+}
+
+impl IntoIterator for PacketChunks {
+    type Item = PacketChunk;
+    type IntoIter = PacketChunksIntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => PacketChunksIntoIter::Empty,
+            Self::One(a) => PacketChunksIntoIter::One(Some(a)),
+            Self::Two(a, b) => PacketChunksIntoIter::Two(Some(a), Some(b)),
+            Self::Many(v) => PacketChunksIntoIter::Many(v.into_iter()),
+        }
+    }
+}
+
+impl Extend<PacketChunk> for PacketChunks {
+    fn extend<T: IntoIterator<Item = PacketChunk>>(&mut self, iter: T) {
+        for c in iter {
+            self.push(c);
+        }
+    }
+}
+
+impl FromIterator<PacketChunk> for PacketChunks {
+    fn from_iter<T: IntoIterator<Item = PacketChunk>>(iter: T) -> Self {
+        let mut out = Self::Empty;
+        out.extend(iter);
+        out
+    }
+}
+
+impl From<Vec<PacketChunk>> for PacketChunks {
+    fn from(mut v: Vec<PacketChunk>) -> Self {
+        match v.len() {
+            0 => Self::Empty,
+            1 => Self::One(v.pop().unwrap()),
+            2 => {
+                let b = v.pop().unwrap();
+                let a = v.pop().unwrap();
+                Self::Two(a, b)
+            }
+            _ => Self::Many(v),
+        }
+    }
+}
 
 ///Packet represents an SCTP packet, defined in https://tools.ietf.org/html/rfc4960#section-3
 ///An SCTP packet is composed of a common header and chunks.  A chunk
@@ -56,7 +491,7 @@ use std::fmt;
 ///+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 pub(crate) const PACKET_HEADER_SIZE: usize = 12;
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone, Copy)]
 pub(crate) struct CommonHeader {
     pub(crate) source_port: u16,
     pub(crate) destination_port: u16,
@@ -179,8 +614,8 @@ impl PartialDecode {
 /// A partial chunk at the end (one the packet is too short to hold) is dropped and the chunks
 /// before it stand (RFC 9260 6.10). A chunk of a known type that does not parse fails the
 /// packet.
-fn parse_chunks(raw: &Bytes, mut offset: usize) -> Result<Vec<Box<dyn Chunk>>> {
-    let mut chunks: Vec<Box<dyn Chunk>> = vec![];
+fn parse_chunks(raw: &Bytes, mut offset: usize) -> Result<PacketChunks> {
+    let mut chunks = PacketChunks::new();
     while offset + CHUNK_HEADER_SIZE <= raw.len() {
         let chunk_length = u16::from_be_bytes([raw[offset + 2], raw[offset + 3]]) as usize;
         if chunk_length < CHUNK_HEADER_SIZE {
@@ -194,25 +629,30 @@ fn parse_chunks(raw: &Bytes, mut offset: usize) -> Result<Vec<Box<dyn Chunk>>> {
             break;
         }
         let chunk_buf = raw.slice(offset..offset + chunk_length);
-        let c: Box<dyn Chunk> = match ChunkType(raw[offset]) {
-            CT_INIT => Box::new(ChunkInit::unmarshal(&chunk_buf)?),
-            CT_INIT_ACK => Box::new(ChunkInit::unmarshal(&chunk_buf)?),
-            CT_ABORT => Box::new(ChunkAbort::unmarshal(&chunk_buf)?),
-            CT_COOKIE_ECHO => Box::new(ChunkCookieEcho::unmarshal(&chunk_buf)?),
-            CT_COOKIE_ACK => Box::new(ChunkCookieAck::unmarshal(&chunk_buf)?),
-            CT_HEARTBEAT => Box::new(ChunkHeartbeat::unmarshal(&chunk_buf)?),
-            CT_HEARTBEAT_ACK => Box::new(ChunkHeartbeatAck::unmarshal(&chunk_buf)?),
-            CT_PAYLOAD_DATA | CT_I_DATA => Box::new(ChunkPayloadData::unmarshal(&chunk_buf)?),
-            CT_SACK => Box::new(ChunkSelectiveAck::unmarshal(&chunk_buf)?),
-            CT_RECONFIG => Box::new(ChunkReconfig::unmarshal(&chunk_buf)?),
-            CT_PAD => Box::new(ChunkPadding::unmarshal(&chunk_buf)?),
-            CT_FORWARD_TSN => Box::new(ChunkForwardTsn::unmarshal(&chunk_buf)?),
-            CT_I_FORWARD_TSN => Box::new(ChunkIForwardTsn::unmarshal(&chunk_buf)?),
-            CT_ERROR => Box::new(ChunkError::unmarshal(&chunk_buf)?),
-            CT_SHUTDOWN => Box::new(ChunkShutdown::unmarshal(&chunk_buf)?),
-            CT_SHUTDOWN_ACK => Box::new(ChunkShutdownAck::unmarshal(&chunk_buf)?),
-            CT_SHUTDOWN_COMPLETE => Box::new(ChunkShutdownComplete::unmarshal(&chunk_buf)?),
-            _ => Box::new(ChunkUnknown::unmarshal(&chunk_buf)?),
+        let c = match ChunkType(raw[offset]) {
+            CT_PAYLOAD_DATA | CT_I_DATA => {
+                PacketChunk::PayloadData(ChunkPayloadData::unmarshal(&chunk_buf)?)
+            }
+            CT_SACK => PacketChunk::SelectiveAck(ChunkSelectiveAck::unmarshal(&chunk_buf)?),
+            CT_INIT | CT_INIT_ACK => PacketChunk::Init(Box::new(ChunkInit::unmarshal(&chunk_buf)?)),
+            CT_ABORT => PacketChunk::Abort(ChunkAbort::unmarshal(&chunk_buf)?),
+            CT_COOKIE_ECHO => PacketChunk::CookieEcho(ChunkCookieEcho::unmarshal(&chunk_buf)?),
+            CT_COOKIE_ACK => PacketChunk::CookieAck(ChunkCookieAck::unmarshal(&chunk_buf)?),
+            CT_HEARTBEAT => PacketChunk::Heartbeat(ChunkHeartbeat::unmarshal(&chunk_buf)?),
+            CT_HEARTBEAT_ACK => {
+                PacketChunk::HeartbeatAck(ChunkHeartbeatAck::unmarshal(&chunk_buf)?)
+            }
+            CT_RECONFIG => PacketChunk::Reconfig(Box::new(ChunkReconfig::unmarshal(&chunk_buf)?)),
+            CT_PAD => PacketChunk::Padding(ChunkPadding::unmarshal(&chunk_buf)?),
+            CT_FORWARD_TSN => PacketChunk::ForwardTsn(ChunkForwardTsn::unmarshal(&chunk_buf)?),
+            CT_I_FORWARD_TSN => PacketChunk::IForwardTsn(ChunkIForwardTsn::unmarshal(&chunk_buf)?),
+            CT_ERROR => PacketChunk::Error(ChunkError::unmarshal(&chunk_buf)?),
+            CT_SHUTDOWN => PacketChunk::Shutdown(ChunkShutdown::unmarshal(&chunk_buf)?),
+            CT_SHUTDOWN_ACK => PacketChunk::ShutdownAck(ChunkShutdownAck::unmarshal(&chunk_buf)?),
+            CT_SHUTDOWN_COMPLETE => {
+                PacketChunk::ShutdownComplete(ChunkShutdownComplete::unmarshal(&chunk_buf)?)
+            }
+            _ => PacketChunk::Unknown(ChunkUnknown::unmarshal(&chunk_buf)?),
         };
         // By the length on the wire, not the one the parsed chunk would be written with.
         offset += chunk_length + get_padding_size(chunk_length);
@@ -224,7 +664,7 @@ fn parse_chunks(raw: &Bytes, mut offset: usize) -> Result<Vec<Box<dyn Chunk>>> {
 #[derive(Default, Debug)]
 pub(crate) struct Packet {
     pub(crate) common_header: CommonHeader,
-    pub(crate) chunks: Vec<Box<dyn Chunk>>,
+    pub(crate) chunks: PacketChunks,
 }
 
 /// makes packet printable
@@ -297,20 +737,16 @@ impl Packet {
         // caller that passed an undersized buffer gets its single growth here;
         // `marshal` pre-sizes, so it skips this path entirely.
         writer.reserve(self.marshaled_len());
-        Self::write_framed(
-            &self.common_header,
-            self.chunks.iter().map(|c| &**c as &dyn Chunk),
-            writer,
-        )
+        Self::write_framed_packet_chunks(&self.common_header, self.chunks.iter(), writer, false)
     }
 
     /// As [`marshal`](Self::marshal), with the checksum field left zero when `zero_checksum`
     /// is set (RFC 9653 5.2: for a peer that announced it takes that).
     pub(crate) fn marshal_with(&self, zero_checksum: bool) -> Result<Bytes> {
         let mut buf = BytesMut::with_capacity(self.marshaled_len());
-        Self::write_framed_with(
+        Self::write_framed_packet_chunks(
             &self.common_header,
-            self.chunks.iter().map(|c| &**c as &dyn Chunk),
+            self.chunks.iter(),
             &mut buf,
             zero_checksum,
         )
@@ -320,17 +756,38 @@ impl Packet {
     pub(crate) fn marshal(&self) -> Result<Bytes> {
         // Allocate the exact packet length once, up front. `with_capacity` is a
         // cheaper direct allocation than growing an empty `BytesMut` via
-        // `reserve`, and `write_framed` needs no further sizing.
+        // `reserve`, and `write_framed_packet_chunks` needs no further sizing.
         let mut buf = BytesMut::with_capacity(self.marshaled_len());
-        // `.map`, not `?; Ok(..)`: the result is transformed, not inspected, so
-        // there is no separate error-return branch to leave untested (`write_framed`
-        // only fails if a chunk's own `marshal_to` does). Identical codegen.
-        Self::write_framed(
-            &self.common_header,
-            self.chunks.iter().map(|c| &**c as &dyn Chunk),
-            &mut buf,
-        )
-        .map(|_| buf.freeze())
+        Self::write_framed_packet_chunks(&self.common_header, self.chunks.iter(), &mut buf, false)
+            .map(|_| buf.freeze())
+    }
+
+    fn write_framed_packet_chunks<'a>(
+        common_header: &CommonHeader,
+        chunks: impl Iterator<Item = &'a PacketChunk>,
+        writer: &mut BytesMut,
+        zero_checksum: bool,
+    ) -> Result<usize> {
+        let start = writer.len();
+        writer.put_u16(common_header.source_port);
+        writer.put_u16(common_header.destination_port);
+        writer.put_u32(common_header.verification_tag);
+        let checksum_offset = writer.len();
+        writer.put_u32(0);
+
+        let chunks_start = writer.len();
+        for c in chunks {
+            c.marshal_to(writer)?;
+            let padding_needed = get_padding_size(writer.len() - chunks_start);
+            if padding_needed != 0 {
+                writer.put_bytes(0, padding_needed);
+            }
+        }
+        if !zero_checksum {
+            let checksum = crc32c::crc32c(&writer[start..]);
+            writer[checksum_offset..checksum_offset + 4].copy_from_slice(&checksum.to_le_bytes());
+        }
+        Ok(writer.len())
     }
 
     /// Serialize the common header, every chunk (with trailing padding) and the
@@ -554,11 +1011,7 @@ mod test {
 
             let pkt = Packet {
                 common_header: mk_common(),
-                chunks: chunks
-                    .iter()
-                    .cloned()
-                    .map(|c| Box::new(c) as Box<dyn Chunk>)
-                    .collect(),
+                chunks: chunks.iter().cloned().map(PacketChunk::from).collect(),
             };
             assert_eq!(
                 direct,
@@ -655,28 +1108,28 @@ mod test {
                 destination_port: 5000,
                 verification_tag: 0xdeadbeef,
             },
-            chunks: vec![
-                Box::new(ChunkForwardTsn {
+            chunks: PacketChunks::from(vec![
+                PacketChunk::from(ChunkForwardTsn {
                     new_cumulative_tsn: 3,
                     streams: vec![],
                 }),
-                Box::new(ChunkAbort {
+                PacketChunk::from(ChunkAbort {
                     error_causes: vec![ErrorCause {
                         code: PROTOCOL_VIOLATION,
                         ..Default::default()
                     }],
                     tag_reflected: false,
                 }),
-                Box::new(ChunkError {
+                PacketChunk::from(ChunkError {
                     error_causes: vec![ErrorCause {
                         code: UNRECOGNIZED_CHUNK_TYPE,
                         raw: Bytes::from_static(&[0xc0, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x03]),
                     }],
                 }),
-                Box::new(ChunkShutdown {
+                PacketChunk::from(ChunkShutdown {
                     cumulative_tsn_ack: 0x12345678,
                 }),
-                Box::new(ChunkPayloadData {
+                PacketChunk::from(ChunkPayloadData {
                     unordered: true,
                     beginning_fragment: true,
                     ending_fragment: true,
@@ -686,7 +1139,7 @@ mod test {
                     user_data: Bytes::from_static(&[0xaa, 0xbb, 0xcc, 0xdd]),
                     ..Default::default()
                 }),
-            ],
+            ]),
         };
         let raw = original.marshal()?;
         let parsed = Packet::unmarshal(&raw)?;

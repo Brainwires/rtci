@@ -71,6 +71,11 @@ pub(crate) struct DtlsHandlerContext {
     /// The remotes `handle_timeout` runs the timers of, kept between timeouts (empty) so that
     /// one does not allocate the list again.
     pub(crate) timeout_remotes: Vec<SocketAddr>,
+
+    /// Reusable scratch buffer for [`dtls::endpoint::Endpoint::read_into_events`].
+    pub(crate) events_scratch: Vec<EndpointEvent>,
+    /// Reusable scratch buffer for application payloads extracted during one read.
+    pub(crate) messages_scratch: Vec<bytes::BytesMut>,
 }
 
 impl DtlsHandlerContext {
@@ -96,6 +101,8 @@ impl DtlsHandlerContext {
             first_flight_due: None,
             reported_path_mtu: None,
             timeout_remotes: Vec::new(),
+            events_scratch: Vec::new(),
+            messages_scratch: Vec::new(),
         }
     }
 }
@@ -625,7 +632,8 @@ impl<'a>
                 return Ok(());
             }
 
-            let mut messages = vec![];
+            let mut messages = std::mem::take(&mut self.ctx.messages_scratch);
+            messages.clear();
             let mut peer_closed = false;
             // `Some` once the handshake completed: the SRTP contexts it keyed, or `None` for an
             // association without `use_srtp`.
@@ -650,6 +658,8 @@ impl<'a>
                 group.observe(msg.now);
             }
             let srtp_required = self.ctx.dtls_transport.srtp_required;
+            let mut events = std::mem::take(&mut self.ctx.events_scratch);
+            events.clear();
             let dtls_endpoint = self
                 .ctx
                 .dtls_transport
@@ -660,17 +670,21 @@ impl<'a>
             // The read's error is returned only after the datagrams the endpoint queued (the
             // fatal alert that answers a failed handshake, say) have been taken and a failure has
             // been recorded: the pipeline logs that error and goes on.
-            let (events, read_error) = match dtls_endpoint.read(
+            let read_error = match dtls_endpoint.read_into_events(
                 msg.now,
                 msg.transport.peer_addr,
                 msg.transport.ecn,
                 dtls_message,
+                &mut events,
             ) {
-                Ok(events) => (events, None),
-                Err(err) => (vec![], Some(err)),
+                Ok(()) => None,
+                Err(err) => {
+                    events.clear();
+                    Some(err)
+                }
             };
             let failed = dtls_endpoint.is_connection_failed(&msg.transport.peer_addr);
-            for message in events {
+            for message in events.drain(..) {
                 match message {
                     EndpointEvent::HandshakeComplete => {
                         if let Some(state) =
@@ -761,8 +775,11 @@ impl<'a>
                     message: RTCMessageInternal::Dtls(DTLSMessage::Raw(transmit.message)),
                 });
             }
+            self.ctx.events_scratch = events;
 
             if let Some(err) = handshake_error {
+                messages.clear();
+                self.ctx.messages_scratch = messages;
                 self.fail_transport(msg.now);
                 return Err(err);
             }
@@ -844,7 +861,7 @@ impl<'a>
                 )?;
             }
 
-            for message in messages {
+            for message in messages.drain(..) {
                 debug!("recv dtls application RAW {:?}", msg.transport.peer_addr);
                 self.ctx.read_outs.push_back(TaggedRTCMessageInternal {
                     now: msg.now,
@@ -852,6 +869,7 @@ impl<'a>
                     message: RTCMessageInternal::Dtls(DTLSMessage::Raw(message)),
                 });
             }
+            self.ctx.messages_scratch = messages;
 
             // The peer closed the transport (close_notify). Its reply is already queued above.
             // The SCTP association and every data channel run over this transport, so they end

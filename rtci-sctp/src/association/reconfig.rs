@@ -586,7 +586,7 @@ impl Association {
         self.timers.stop(Timer::Reconfig);
         self.timers
             .start(Timer::Reconfig, now, self.rto_mgr.get_rto());
-        Some(self.create_packet(vec![Box::new(chunk)]))
+        Some(self.create_packet(PacketChunks::single(chunk)))
     }
 
     /// Builds the parameter of `request`, with the next request sequence number (RFC 6525
@@ -825,7 +825,7 @@ impl Association {
         let mut packets: Vec<Packet> = answer
             .repeats
             .into_iter()
-            .map(|chunk| self.create_packet(vec![Box::new(chunk)]))
+            .map(|chunk| self.create_packet(PacketChunks::single(chunk)))
             .collect();
 
         let mut bundled: Option<(u32, OwnRequest, Box<dyn Param>)> = None;
@@ -886,7 +886,7 @@ impl Association {
             self.reconfig_in_flight = Some(own);
             self.reconfig_in_progress = false;
         }
-        packets.push(self.create_packet(vec![Box::new(chunk)]));
+        packets.push(self.create_packet(PacketChunks::single(chunk)));
         packets
     }
 
@@ -1911,7 +1911,7 @@ impl Association {
                 local_next_tsn: sender_next_tsn,
                 remote_next_tsn: receiver_next_tsn,
             }));
-        packets.push(self.create_packet(vec![Box::new(chunk)]));
+        packets.push(self.create_packet(PacketChunks::single(chunk)));
         self.awake_write_loop();
         packets
     }

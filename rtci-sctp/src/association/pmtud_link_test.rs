@@ -259,14 +259,14 @@ fn a_pad_chunk_is_skipped_and_the_rest_of_the_packet_processed() {
     link.connect();
     let now = link.now;
     let server = link.server.conn();
-    let packet = server.create_packet(vec![
-        Box::new(ChunkPadding { padding_length: 40 }),
-        Box::new(ChunkHeartbeat {
+    let packet = server.create_packet(PacketChunks::Two(
+        PacketChunk::Padding(ChunkPadding { padding_length: 40 }),
+        PacketChunk::Heartbeat(ChunkHeartbeat {
             params: vec![Box::new(ParamHeartbeatInfo {
                 heartbeat_information: Bytes::from_static(b"padded heartbeat"),
             })],
         }),
-    ]);
+    ));
     let raw = server.marshal_packet(&packet).expect("marshal");
     let client = link.client.conn();
     inject(client, now, raw);

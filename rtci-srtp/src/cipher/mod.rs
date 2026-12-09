@@ -15,6 +15,59 @@ use crate::header_extension::EncryptedHeaderExtensions;
 use crate::key_derivation::Prf;
 use crate::keying::KeyDerivationRate;
 use shared::error::{Error, Result};
+use shared::marshal::MarshalSize;
+
+/// The three RTP header fields SRTP/SRTCP key derivation, IV/counter construction and AAD
+/// framing need, parsed directly from the wire without allocating CSRC or extension lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RtpHeaderMeta {
+    pub(crate) ssrc: u32,
+    pub(crate) sequence_number: u16,
+    pub(crate) header_len: usize,
+}
+
+impl RtpHeaderMeta {
+    pub(crate) fn from_header(header: &rtp::Header) -> Self {
+        Self {
+            ssrc: header.ssrc,
+            sequence_number: header.sequence_number,
+            header_len: header.marshal_size(),
+        }
+    }
+
+    pub(crate) fn parse(raw: &[u8]) -> Result<Self> {
+        if raw.len() < 12 {
+            return Err(Error::ErrHeaderSizeInsufficient);
+        }
+        let b0 = raw[0];
+        if (b0 >> 6) & 0x03 != 2 {
+            return Err(Error::BadVersion);
+        }
+        let extension = (b0 & 0x10) != 0;
+        let cc = (b0 & 0x0f) as usize;
+        let mut header_len = 12 + cc * 4;
+        if raw.len() < header_len {
+            return Err(Error::ErrHeaderSizeInsufficient);
+        }
+        if extension {
+            if raw.len() < header_len + 4 {
+                return Err(Error::ErrHeaderSizeInsufficientForExtension);
+            }
+            let ext_words = u16::from_be_bytes([raw[header_len + 2], raw[header_len + 3]]) as usize;
+            header_len += 4 + ext_words * 4;
+            if raw.len() < header_len {
+                return Err(Error::ErrHeaderSizeInsufficientForExtension);
+            }
+        }
+        let sequence_number = u16::from_be_bytes([raw[2], raw[3]]);
+        let ssrc = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        Ok(Self {
+            ssrc,
+            sequence_number,
+            header_len,
+        })
+    }
+}
 
 pub(crate) fn crypto_error(error: CryptoError) -> Error {
     Error::Crypto(error.to_string())
@@ -214,19 +267,37 @@ pub(crate) trait Cipher: Send {
     fn encrypt_rtp(
         &mut self,
         payload: &[u8],
-        header: &rtp::Header,
+        header: RtpHeaderMeta,
         roc: u32,
         options: PacketOptions<'_>,
     ) -> Result<BytesMut>;
+
+    /// Encrypt RTP payload directly in `buf`, appending the authentication tag (and MKI).
+    fn encrypt_rtp_in_place(
+        &mut self,
+        buf: &mut BytesMut,
+        header: RtpHeaderMeta,
+        roc: u32,
+        options: PacketOptions<'_>,
+    ) -> Result<()>;
 
     /// Decrypt RTP payload.
     fn decrypt_rtp(
         &mut self,
         payload: &[u8],
-        header: &rtp::Header,
+        header: RtpHeaderMeta,
         roc: u32,
         options: PacketOptions<'_>,
     ) -> Result<BytesMut>;
+
+    /// Decrypt RTP payload directly in `buf`, truncating off the authentication tag (and MKI).
+    fn decrypt_rtp_in_place(
+        &mut self,
+        buf: &mut BytesMut,
+        header: RtpHeaderMeta,
+        roc: u32,
+        options: PacketOptions<'_>,
+    ) -> Result<()>;
 
     /// Encrypt an RTP packet with Cryptex (RFC 9335 section 6.2): the CSRCs, the header
     /// extension data and the payload, as one plaintext. `packet` already carries the
@@ -234,7 +305,7 @@ pub(crate) trait Cipher: Send {
     fn encrypt_rtp_cryptex(
         &mut self,
         packet: &[u8],
-        header: &rtp::Header,
+        header: RtpHeaderMeta,
         roc: u32,
         layout: CryptexLayout,
         options: PacketOptions<'_>,
@@ -245,7 +316,7 @@ pub(crate) trait Cipher: Send {
     fn decrypt_rtp_cryptex(
         &mut self,
         packet: &[u8],
-        header: &rtp::Header,
+        header: RtpHeaderMeta,
         roc: u32,
         layout: CryptexLayout,
         options: PacketOptions<'_>,

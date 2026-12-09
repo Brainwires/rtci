@@ -69,11 +69,11 @@ pub fn packet_marshal(data: &[u8]) -> Result<Vec<u8>> {
 #[doc(hidden)]
 pub fn sample_data_packet(payload_len: usize, num_chunks: usize) -> Vec<u8> {
     use crate::chunk::chunk_payload_data::PayloadProtocolIdentifier;
-    use crate::packet::CommonHeader;
+    use crate::packet::{CommonHeader, PacketChunk, PacketChunks};
 
-    let chunks: Vec<Box<dyn Chunk>> = (0..num_chunks)
+    let chunks: PacketChunks = (0..num_chunks)
         .map(|i| {
-            Box::new(ChunkPayloadData {
+            PacketChunk::PayloadData(ChunkPayloadData {
                 beginning_fragment: true,
                 ending_fragment: true,
                 tsn: i as u32 + 1,
@@ -82,7 +82,7 @@ pub fn sample_data_packet(payload_len: usize, num_chunks: usize) -> Vec<u8> {
                 payload_type: PayloadProtocolIdentifier::Binary,
                 user_data: Bytes::from(vec![0x42u8; payload_len]),
                 ..Default::default()
-            }) as Box<dyn Chunk>
+            })
         })
         .collect();
 

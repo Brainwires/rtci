@@ -8,9 +8,8 @@
 
 use bytes::Bytes;
 
-use crate::chunk::Chunk;
 use crate::chunk::chunk_header::CHUNK_HEADER_SIZE;
-use crate::packet::{PACKET_HEADER_SIZE, Packet};
+use crate::packet::{PACKET_HEADER_SIZE, Packet, PacketChunks};
 use crate::util::get_padding_size;
 
 /// Rewrites the CRC-32C field (bytes 8..12) of a raw SCTP packet so it verifies.
@@ -38,7 +37,7 @@ pub fn packet_unmarshal_fixed_checksum(data: &[u8]) {
 /// `marshaled_len` and the bundling of chunks into one MTU rely on) plus the 4-octet header,
 /// and the Chunk Length field it writes says the same (RFC 9260 3.2: the length counts the
 /// header and value, not the trailing padding).
-fn chunk_sizes_are_what_is_written(chunks: &[Box<dyn Chunk>]) {
+fn chunk_sizes_are_what_is_written(chunks: &PacketChunks) {
     for chunk in chunks {
         let Ok(written) = chunk.marshal() else {
             continue;

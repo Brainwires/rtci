@@ -35,11 +35,11 @@ use crate::chunk::chunk_type::{
     CT_ABORT, CT_COOKIE_ACK, CT_COOKIE_ECHO, CT_ERROR, CT_INIT, CT_SHUTDOWN_ACK,
     CT_SHUTDOWN_COMPLETE,
 };
-use crate::chunk::{Chunk, ErrorCause, OUT_OF_RESOURCE, STALE_COOKIE_ERROR};
+use crate::chunk::{ErrorCause, OUT_OF_RESOURCE, STALE_COOKIE_ERROR};
 use crate::config::{ClientConfig, EndpointConfig, ServerConfig, TransportConfig};
 use crate::cookie::{CookieSigner, cookie_key_id};
 use crate::packet::PartialDecode;
-use crate::packet::{CommonHeader, Packet};
+use crate::packet::{CommonHeader, Packet, PacketChunk, PacketChunks};
 use crate::shared::{
     AssociationEvent, AssociationEventInner, AssociationId, EndpointEvent, EndpointEventInner,
 };
@@ -423,7 +423,7 @@ impl Endpoint {
                     remote,
                     &common_header,
                     tag,
-                    Box::new(ChunkAbort {
+                    PacketChunk::Abort(ChunkAbort {
                         error_causes: vec![ErrorCause {
                             code: OUT_OF_RESOURCE,
                             ..Default::default()
@@ -504,7 +504,7 @@ impl Endpoint {
                     remote,
                     &received,
                     initiate_tag,
-                    Box::new(ChunkAbort {
+                    PacketChunk::Abort(ChunkAbort {
                         error_causes: vec![ErrorCause {
                             code: OUT_OF_RESOURCE,
                             ..Default::default()
@@ -611,7 +611,7 @@ impl Endpoint {
                 remote,
                 &received,
                 fields.peer_tag,
-                Box::new(crate::chunk::chunk_error::ChunkError {
+                PacketChunk::Error(crate::chunk::chunk_error::ChunkError {
                     error_causes: vec![ErrorCause {
                         code: STALE_COOKIE_ERROR,
                         raw: Bytes::copy_from_slice(&staleness.to_be_bytes()),
@@ -629,7 +629,7 @@ impl Endpoint {
                 remote,
                 &received,
                 fields.peer_tag,
-                Box::new(ChunkAbort {
+                PacketChunk::Abort(ChunkAbort {
                     error_causes: vec![ErrorCause {
                         code: OUT_OF_RESOURCE,
                         ..Default::default()
@@ -698,14 +698,14 @@ impl Endpoint {
         if partial_decode.first_chunk_type == CT_COOKIE_ECHO {
             return;
         }
-        let response: Box<dyn Chunk> = if has(CT_SHUTDOWN_ACK) {
-            Box::new(ChunkShutdownComplete {
+        let response = if has(CT_SHUTDOWN_ACK) {
+            PacketChunk::ShutdownComplete(ChunkShutdownComplete {
                 tag_reflected: true,
             })
         } else if has(CT_SHUTDOWN_COMPLETE) || has(CT_COOKIE_ACK) || stale_cookie {
             return;
         } else {
-            Box::new(ChunkAbort {
+            PacketChunk::Abort(ChunkAbort {
                 error_causes: vec![],
                 tag_reflected: true,
             })
@@ -722,7 +722,7 @@ impl Endpoint {
         remote: SocketAddr,
         received: &CommonHeader,
         tag: u32,
-        chunk: Box<dyn Chunk>,
+        chunk: PacketChunk,
     ) {
         if self.transmits.len() >= MAX_QUEUED_OOTB_RESPONSES {
             trace!("too many answers to out-of-the-blue packets queued; not answering");
@@ -734,7 +734,7 @@ impl Endpoint {
                 destination_port: received.source_port,
                 verification_tag: tag,
             },
-            chunks: vec![chunk],
+            chunks: PacketChunks::single(chunk),
         };
         let Ok(raw) = packet.marshal() else {
             return;

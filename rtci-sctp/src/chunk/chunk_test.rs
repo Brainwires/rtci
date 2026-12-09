@@ -4,6 +4,7 @@ use super::*;
 //chunk_type_test
 ///////////////////////////////////////////////////////////////////
 use super::chunk_type::*;
+use crate::packet::PacketChunks;
 
 #[test]
 fn test_chunk_type_string() -> Result<()> {
@@ -616,7 +617,7 @@ fn test_init_marshal_unmarshal() -> Result<()> {
             source_port: 1,
             verification_tag: 123,
         },
-        chunks: vec![],
+        chunks: PacketChunks::new(),
     };
 
     let mut init_ack = ChunkInit {
@@ -632,7 +633,7 @@ fn test_init_marshal_unmarshal() -> Result<()> {
     let cookie = Box::new(ParamStateCookie::new());
     init_ack.params.push(cookie);
 
-    p.chunks.push(Box::new(init_ack));
+    p.chunks.push(init_ack);
 
     let raw_pkt = p.marshal()?;
     let pkt = Packet::unmarshal(&raw_pkt)?;
@@ -682,7 +683,7 @@ fn test_init_unmarshal_trailing_forward_tsn_supported() -> Result<()> {
             source_port: 1,
             verification_tag: 123,
         },
-        chunks: vec![],
+        chunks: PacketChunks::new(),
     };
 
     let mut init_ack = ChunkInit {
@@ -699,7 +700,7 @@ fn test_init_unmarshal_trailing_forward_tsn_supported() -> Result<()> {
     init_ack.params.push(Box::new(ParamStateCookie::new()));
     init_ack.params.push(Box::new(ParamForwardTsnSupported));
 
-    p.chunks.push(Box::new(init_ack));
+    p.chunks.push(init_ack);
 
     let raw_pkt = p.marshal()?;
     let pkt = Packet::unmarshal(&raw_pkt)?;

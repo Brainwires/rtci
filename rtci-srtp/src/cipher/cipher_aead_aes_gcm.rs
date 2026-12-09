@@ -3,16 +3,13 @@ use std::sync::Arc;
 use bytes::BytesMut;
 use crypto::{AeadAlgorithm, AeadCipher, RTCCrypto, RTCCryptoProvider, SecretVec};
 
-use super::{Cipher, Epochs, KeySource, PacketOptions, crypto_error};
+use super::{Cipher, Epochs, KeySource, PacketOptions, RtpHeaderMeta, crypto_error};
 use crate::cryptex::CryptexLayout;
 use crate::header_extension::HeaderExtensionKeys;
 use crate::key_derivation::*;
 use crate::keying::KeyDerivationRate;
 use crate::protection_profile::ProtectionProfile;
-use shared::{
-    error::{Error, Result},
-    marshal::*,
-};
+use shared::error::{Error, Result};
 
 pub const CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN: usize = 16;
 
@@ -122,7 +119,7 @@ impl SrtpKeys {
     /// value is then XORed to the 12-octet salt to form the 12-octet IV.
     ///
     /// https://tools.ietf.org/html/rfc7714#section-8.1
-    fn iv(&self, header: &rtp::Header, roc: u32) -> [u8; IV_LEN] {
+    fn iv(&self, header: RtpHeaderMeta, roc: u32) -> [u8; IV_LEN] {
         let mut iv = [0u8; IV_LEN];
         iv[2..6].copy_from_slice(&header.ssrc.to_be_bytes());
         iv[6..10].copy_from_slice(&roc.to_be_bytes());
@@ -225,28 +222,36 @@ impl Cipher for CipherAeadAesGcm {
     fn encrypt_rtp(
         &mut self,
         payload: &[u8],
-        header: &rtp::Header,
+        header: RtpHeaderMeta,
         roc: u32,
         options: PacketOptions<'_>,
     ) -> Result<BytesMut> {
-        // Copy the whole packet once, then encrypt the payload region in place
-        // with the header region as AAD and a detached tag appended afterwards.
-        let header_len = header.marshal_size();
-        if payload.len() < header_len {
+        let mut writer = BytesMut::with_capacity(
+            payload.len() + CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN + options.mki.len(),
+        );
+        writer.extend_from_slice(payload);
+        self.encrypt_rtp_in_place(&mut writer, header, roc, options)?;
+        Ok(writer)
+    }
+
+    fn encrypt_rtp_in_place(
+        &mut self,
+        buf: &mut BytesMut,
+        header: RtpHeaderMeta,
+        roc: u32,
+        options: PacketOptions<'_>,
+    ) -> Result<()> {
+        let header_len = header.header_len;
+        if buf.len() < header_len {
             return Err(Error::ErrTooShortRtp);
         }
         let keys = self.srtp_keys(header, roc)?;
         let nonce = keys.iv(header, roc);
 
-        let mut writer = BytesMut::with_capacity(
-            payload.len() + CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN + options.mki.len(),
-        );
-        writer.extend_from_slice(payload);
-
         // RFC 7714 section 8.3: header extension encryption (RFC 6904) comes before the AEAD,
         // which takes the header, encrypted elements included, as associated data.
         keys.header.apply(
-            &mut writer,
+            buf,
             header_len,
             header.sequence_number,
             roc,
@@ -254,27 +259,28 @@ impl Cipher for CipherAeadAesGcm {
             options.header_extensions,
         )?;
 
-        let (aad, plaintext) = writer.split_at_mut(header_len);
+        let (aad, plaintext) = buf.split_at_mut(header_len);
         let mut tag = [0; CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN];
         keys.aead
             .seal_in_place(&nonce, aad, plaintext, &mut tag)
             .map_err(crypto_error)?;
 
-        writer.extend_from_slice(&tag);
+        buf.reserve(CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN + options.mki.len());
+        buf.extend_from_slice(&tag);
         // The MKI is raw data after the cipher (RFC 7714 section 8.2).
-        writer.extend_from_slice(options.mki);
-        Ok(writer)
+        buf.extend_from_slice(options.mki);
+        Ok(())
     }
 
     fn decrypt_rtp(
         &mut self,
         ciphertext: &[u8],
-        header: &rtp::Header,
+        header: RtpHeaderMeta,
         roc: u32,
         options: PacketOptions<'_>,
     ) -> Result<BytesMut> {
         let trailer_len = CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN + options.mki.len();
-        let payload_offset = header.marshal_size();
+        let payload_offset = header.header_len;
         if ciphertext.len() < payload_offset + trailer_len {
             // Too short to hold header + tag; the AEAD would reject it and the
             // slice split below would panic.
@@ -306,10 +312,48 @@ impl Cipher for CipherAeadAesGcm {
         Ok(writer)
     }
 
+    fn decrypt_rtp_in_place(
+        &mut self,
+        buf: &mut BytesMut,
+        header: RtpHeaderMeta,
+        roc: u32,
+        options: PacketOptions<'_>,
+    ) -> Result<()> {
+        let trailer_len = CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN + options.mki.len();
+        let payload_offset = header.header_len;
+        if buf.len() < payload_offset + trailer_len {
+            return Err(Error::ErrFailedToVerifyAuthTag);
+        }
+        let keys = self.srtp_keys(header, roc)?;
+        let nonce = keys.iv(header, roc);
+
+        let tag_offset = buf.len() - trailer_len;
+        let mut tag = [0u8; CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN];
+        tag.copy_from_slice(&buf[tag_offset..tag_offset + CIPHER_AEAD_AES_GCM_AUTH_TAG_LEN]);
+
+        let (aad, encrypted_payload) = buf[..tag_offset].split_at_mut(payload_offset);
+        keys.aead
+            .open_in_place(&nonce, aad, encrypted_payload, &tag)
+            .map_err(|_| Error::ErrFailedToVerifyAuthTag)?;
+
+        buf.truncate(tag_offset);
+        // RFC 6904 section 3: header extensions are decrypted only once the packet is
+        // authenticated.
+        keys.header.apply(
+            buf,
+            payload_offset,
+            header.sequence_number,
+            roc,
+            header.ssrc,
+            options.header_extensions,
+        )?;
+        Ok(())
+    }
+
     fn encrypt_rtp_cryptex(
         &mut self,
         packet: &[u8],
-        header: &rtp::Header,
+        header: RtpHeaderMeta,
         roc: u32,
         layout: CryptexLayout,
         options: PacketOptions<'_>,
@@ -341,7 +385,7 @@ impl Cipher for CipherAeadAesGcm {
     fn decrypt_rtp_cryptex(
         &mut self,
         ciphertext: &[u8],
-        header: &rtp::Header,
+        header: RtpHeaderMeta,
         roc: u32,
         layout: CryptexLayout,
         options: PacketOptions<'_>,
@@ -532,7 +576,7 @@ impl CipherAeadAesGcm {
     }
 
     /// The SRTP keys for packet index `roc || sequence_number`.
-    fn srtp_keys(&mut self, header: &rtp::Header, roc: u32) -> Result<&mut SrtpKeys> {
+    fn srtp_keys(&mut self, header: RtpHeaderMeta, roc: u32) -> Result<&mut SrtpKeys> {
         let index = ((roc as u64) << 16) | header.sequence_number as u64;
         let (profile, source) = (self.profile, &self.source);
         self.srtp.get(source.rate.epoch(index), |epoch| {
@@ -578,15 +622,26 @@ mod tests {
             ..Default::default()
         };
 
+        let meta = RtpHeaderMeta::from_header(&header);
         let payload = vec![0u8; 100];
         let encrypted = cipher
-            .encrypt_rtp(&payload, &header, 0, PacketOptions::NONE)
+            .encrypt_rtp(&payload, meta, 0, PacketOptions::NONE)
             .unwrap();
 
         let decrypted = cipher
-            .decrypt_rtp(&encrypted, &header, 0, PacketOptions::NONE)
+            .decrypt_rtp(&encrypted, meta, 0, PacketOptions::NONE)
             .unwrap();
         assert_eq!(&decrypted[..], &payload[..]);
+
+        let mut in_place = BytesMut::from(&payload[..]);
+        cipher
+            .encrypt_rtp_in_place(&mut in_place, meta, 0, PacketOptions::NONE)
+            .unwrap();
+        assert_eq!(&in_place[..], &encrypted[..]);
+        cipher
+            .decrypt_rtp_in_place(&mut in_place, meta, 0, PacketOptions::NONE)
+            .unwrap();
+        assert_eq!(&in_place[..], &payload[..]);
     }
 
     /// Inputs long enough to pass the tag-length check but too short to hold
@@ -616,7 +671,12 @@ mod tests {
         // 20 bytes: >= the 16-byte tag, but < 12-byte header + 16-byte tag.
         assert!(
             cipher
-                .decrypt_rtp(&[0u8; 20], &header, 0, PacketOptions::NONE)
+                .decrypt_rtp(
+                    &[0u8; 20],
+                    RtpHeaderMeta::from_header(&header),
+                    0,
+                    PacketOptions::NONE
+                )
                 .is_err()
         );
 
@@ -647,14 +707,25 @@ mod tests {
             ..Default::default()
         };
 
+        let meta = RtpHeaderMeta::from_header(&header);
         let payload = vec![0u8; 100];
         let encrypted = cipher
-            .encrypt_rtp(&payload, &header, 0, PacketOptions::NONE)
+            .encrypt_rtp(&payload, meta, 0, PacketOptions::NONE)
             .unwrap();
 
         let decrypted = cipher
-            .decrypt_rtp(&encrypted, &header, 0, PacketOptions::NONE)
+            .decrypt_rtp(&encrypted, meta, 0, PacketOptions::NONE)
             .unwrap();
         assert_eq!(&decrypted[..], &payload[..]);
+
+        let mut in_place = BytesMut::from(&payload[..]);
+        cipher
+            .encrypt_rtp_in_place(&mut in_place, meta, 0, PacketOptions::NONE)
+            .unwrap();
+        assert_eq!(&in_place[..], &encrypted[..]);
+        cipher
+            .decrypt_rtp_in_place(&mut in_place, meta, 0, PacketOptions::NONE)
+            .unwrap();
+        assert_eq!(&in_place[..], &payload[..]);
     }
 }
