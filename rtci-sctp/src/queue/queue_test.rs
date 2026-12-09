@@ -792,7 +792,7 @@ fn test_reassembly_queue_ignores_chunk_with_wrong_si() -> Result<()> {
 #[test]
 fn test_reassembly_queue_ignores_chunk_with_stale_ssn() -> Result<()> {
     let mut rq = ReassemblyQueue::new(0);
-    rq.next_ssn = 7; // forcibly set expected SSN to 7
+    rq.set_next_ssn(7); // forcibly set expected SSN to 7
 
     let org_ppi = PayloadProtocolIdentifier::Binary;
 
@@ -1242,7 +1242,7 @@ fn unordered_fragment(tsn: u32, beginning: bool, ending: bool) -> ChunkPayloadDa
 /// runners (S11: 200,000 ordered fragments took 5.133 s against 5 s under coverage).
 fn queue_work(rq: &ReassemblyQueue) -> [usize; 4] {
     [
-        rq.placement_work,
+        rq.placement_work(),
         super::reassembly_queue::fragments_walked(),
         super::reassembly_queue::index_writes(),
         super::aug_tree::visits(),

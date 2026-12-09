@@ -30,7 +30,7 @@ enum Kind {
 
 fn queue(kind: Kind) -> ReassemblyQueue {
     let mut q = ReassemblyQueue::new(0);
-    q.interleaved = matches!(kind, Kind::Interleaved);
+    q.set_interleaved(matches!(kind, Kind::Interleaved));
     q
 }
 

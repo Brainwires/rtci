@@ -601,7 +601,7 @@ pub fn reassembly_reverse_fragments(n: u32, unordered: bool) -> usize {
 pub fn reassembly_part_candidate(n: u32, kind: &str, many: bool, threshold: usize) -> usize {
     let interleaved = kind == "idata";
     let mut queue = crate::queue::reassembly_queue::ReassemblyQueue::new(0);
-    queue.interleaved = interleaved;
+    queue.set_interleaved(interleaved);
     for i in 0..n {
         let (tsn, sequence, position) = if many {
             (1000u32.wrapping_add(2 * i), i, 0)

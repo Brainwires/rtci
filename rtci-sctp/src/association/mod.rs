@@ -4447,13 +4447,13 @@ impl Association {
             }
             self.events.push_back(Event::DatagramReceived);
             let bytes_before = s.get_num_bytes_in_reassembly_queue();
-            let orphans_before = s.reassembly_queue.orphans_dropped;
+            let orphans_before = s.reassembly_queue.orphans_dropped();
             if s.handle_received(d, cumulative_tsn) && s.reassembly_queue.is_readable() {
                 self.events.push_back(Event::Stream(StreamEvent::Readable {
                     id: s.stream_identifier,
                 }));
             }
-            let dropped = s.reassembly_queue.orphans_dropped - orphans_before;
+            let dropped = s.reassembly_queue.orphans_dropped() - orphans_before;
             self.reindex_stream(d.stream_identifier, bytes_before);
             if dropped == 0 {
                 // Nothing dropped.
@@ -4493,8 +4493,8 @@ impl Association {
                      messages, {} unordered fragments, in partial delivery: {}",
                     q.get_num_bytes(),
                     q.ordered_summary(),
-                    q.next_ssn,
-                    q.next_mid,
+                    q.next_ssn(),
+                    q.next_mid(),
                     q.unordered_len(),
                     q.unordered_chunks_len(),
                     q.in_partial_delivery(),
@@ -5681,7 +5681,7 @@ impl Association {
         s.generation = self.next_stream_generation;
         self.next_stream_generation = self.next_stream_generation.wrapping_add(1);
         self.closed_stream_bytes_dequeued.remove(&stream_identifier);
-        s.reassembly_queue.interleaved = self.use_interleaving;
+        s.reassembly_queue.set_interleaved(self.use_interleaving);
         // A FORWARD TSN / I-FORWARD-TSN skipped messages of this stream before it existed:
         // it starts after them.
         for unordered in [false, true] {

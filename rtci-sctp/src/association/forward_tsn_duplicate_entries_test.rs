@@ -77,8 +77,8 @@ fn outcome(a: &mut Association, stream: u16) -> Outcome {
         peer_last_tsn: a.peer_last_tsn,
         delivered,
         held_bytes: s.get_num_bytes_in_reassembly_queue(),
-        next_ssn: s.reassembly_queue.next_ssn,
-        next_mid: s.reassembly_queue.next_mid,
+        next_ssn: s.reassembly_queue.next_ssn(),
+        next_mid: s.reassembly_queue.next_mid(),
         skipped_on_absent_streams: skipped,
     }
 }
@@ -143,13 +143,13 @@ fn a_forward_tsn_naming_a_stream_many_times_is_applied_once_as_its_largest_entry
             read_all(&mut a, 3).is_empty(),
             "precondition: SSN 0 is missing"
         );
-        let passes_before = a.streams[&3].reassembly_queue.forward_passes;
+        let passes_before = a.streams[&3].reassembly_queue.forward_passes();
         a.handle_forward_tsn(&ChunkForwardTsn {
             new_cumulative_tsn: base.wrapping_add(3),
             streams,
         })?;
         assert_eq!(
-            a.streams[&3].reassembly_queue.forward_passes - passes_before,
+            a.streams[&3].reassembly_queue.forward_passes() - passes_before,
             passes,
             "passes over stream 3's reassembly queue for one chunk"
         );
@@ -239,13 +239,13 @@ fn an_i_forward_tsn_naming_a_stream_many_times_is_applied_once_per_stream_and_fl
             read_all(&mut a, 7).is_empty(),
             "precondition: MID 0 is missing"
         );
-        let passes_before = a.streams[&7].reassembly_queue.forward_passes;
+        let passes_before = a.streams[&7].reassembly_queue.forward_passes();
         a.handle_i_forward_tsn(&ChunkIForwardTsn {
             new_cumulative_tsn: base.wrapping_add(4),
             streams,
         })?;
         assert_eq!(
-            a.streams[&7].reassembly_queue.forward_passes - passes_before,
+            a.streams[&7].reassembly_queue.forward_passes() - passes_before,
             2,
             "passes over stream 7's reassembly queue for one chunk"
         );

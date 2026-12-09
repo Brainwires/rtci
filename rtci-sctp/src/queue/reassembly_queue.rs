@@ -2774,13 +2774,13 @@ impl ReassemblyQueueCore {
 #[derive(Debug, Default)]
 pub(crate) struct ReassemblyQueue {
     pub(crate) si: StreamId,
-    pub(crate) next_ssn: u16,
-    pub(crate) interleaved: bool,
-    pub(crate) next_mid: u32,
-    pub(crate) n_bytes: usize,
-    pub(crate) orphans_dropped: usize,
-    pub(crate) forward_passes: usize,
-    pub(crate) placement_work: usize,
+    next_ssn: u16,
+    interleaved: bool,
+    next_mid: u32,
+    n_bytes: usize,
+    orphans_dropped: usize,
+    forward_passes: usize,
+    placement_work: usize,
     ready_ordered: VecDeque<(u64, ChunkPayloadData)>,
     next_arrival: u64,
     core: Option<Box<ReassemblyQueueCore>>,
@@ -2804,55 +2804,105 @@ impl ReassemblyQueue {
     }
 
     #[inline]
-    fn sync_from_core(&mut self) {
-        if let Some(c) = self.core.as_deref() {
-            self.next_ssn = c.next_ssn;
-            self.next_mid = c.next_mid;
-            self.n_bytes = c.n_bytes;
-            self.orphans_dropped = c.orphans_dropped;
-            self.forward_passes = c.forward_passes;
-            self.placement_work = c.placement_work;
-            self.next_arrival = c.next_arrival;
+    pub(crate) fn is_interleaved(&self) -> bool {
+        match self.core.as_deref() {
+            Some(c) => c.interleaved,
+            None => self.interleaved,
         }
     }
 
     #[inline]
-    fn ensure_core(&mut self) -> &mut ReassemblyQueueCore {
-        let si = self.si;
-        let next_ssn = self.next_ssn;
-        let interleaved = self.interleaved;
-        let next_mid = self.next_mid;
-        let n_bytes = self.n_bytes;
-        let orphans_dropped = self.orphans_dropped;
-        let forward_passes = self.forward_passes;
-        let placement_work = self.placement_work;
-        let next_arrival = self.next_arrival;
-        if self.core.is_none() {
-            let mut c = Box::new(ReassemblyQueueCore::new(si));
-            c.next_ssn = next_ssn;
+    pub(crate) fn set_interleaved(&mut self, interleaved: bool) {
+        self.interleaved = interleaved;
+        if let Some(c) = self.core.as_deref_mut() {
             c.interleaved = interleaved;
-            c.next_mid = next_mid;
-            c.n_bytes = n_bytes;
-            c.orphans_dropped = orphans_dropped;
-            c.forward_passes = forward_passes;
-            c.placement_work = placement_work;
-            c.next_arrival = next_arrival;
-            c.ready_ordered = std::mem::take(&mut self.ready_ordered);
-            self.core = Some(c);
-        } else if let Some(c) = self.core.as_deref_mut() {
-            c.si = si;
-            c.interleaved = interleaved;
-            c.next_ssn = next_ssn;
-            c.next_mid = next_mid;
         }
-        self.core.as_deref_mut().expect("core materialized")
     }
 
     #[inline]
-    fn with_core<R>(&mut self, f: impl FnOnce(&mut ReassemblyQueueCore) -> R) -> R {
-        let res = f(self.ensure_core());
-        self.sync_from_core();
-        res
+    pub(crate) fn orphans_dropped(&self) -> usize {
+        match self.core.as_deref() {
+            Some(c) => c.orphans_dropped,
+            None => self.orphans_dropped,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn next_ssn(&self) -> u16 {
+        match self.core.as_deref() {
+            Some(c) => c.next_ssn,
+            None => self.next_ssn,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn set_next_ssn(&mut self, next_ssn: u16) {
+        self.next_ssn = next_ssn;
+        if let Some(c) = self.core.as_deref_mut() {
+            c.next_ssn = next_ssn;
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn next_mid(&self) -> u32 {
+        match self.core.as_deref() {
+            Some(c) => c.next_mid,
+            None => self.next_mid,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn set_next_mid(&mut self, next_mid: u32) {
+        self.next_mid = next_mid;
+        if let Some(c) = self.core.as_deref_mut() {
+            c.next_mid = next_mid;
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn forward_passes(&self) -> usize {
+        match self.core.as_deref() {
+            Some(c) => c.forward_passes,
+            None => self.forward_passes,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn placement_work(&self) -> usize {
+        match self.core.as_deref() {
+            Some(c) => c.placement_work,
+            None => self.placement_work,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn materialize_core(&mut self) -> &mut ReassemblyQueueCore {
+        let mut c = Box::new(ReassemblyQueueCore::new(self.si));
+        c.next_ssn = self.next_ssn;
+        c.interleaved = self.interleaved;
+        c.next_mid = self.next_mid;
+        c.n_bytes = self.n_bytes;
+        c.orphans_dropped = self.orphans_dropped;
+        c.forward_passes = self.forward_passes;
+        c.placement_work = self.placement_work;
+        c.next_arrival = self.next_arrival;
+        c.ready_ordered = std::mem::take(&mut self.ready_ordered);
+        self.core.insert(c)
+    }
+
+    #[inline]
+    fn core_mut(&mut self) -> &mut ReassemblyQueueCore {
+        if self.core.is_some() {
+            return self.core.as_deref_mut().expect("core materialized");
+        }
+        self.materialize_core()
     }
 
     pub(crate) fn shrink_idle(&mut self) {
@@ -2862,29 +2912,37 @@ impl ReassemblyQueue {
         if let Some(c) = self.core.as_deref_mut() {
             c.shrink_idle();
             if c.is_empty() && c.partial_aborted.is_none() {
-                self.sync_from_core();
+                self.next_ssn = c.next_ssn;
+                self.interleaved = c.interleaved;
+                self.next_mid = c.next_mid;
+                self.n_bytes = c.n_bytes;
+                self.orphans_dropped = c.orphans_dropped;
+                self.forward_passes = c.forward_passes;
+                self.placement_work = c.placement_work;
+                self.next_arrival = c.next_arrival;
                 self.core = None;
             }
         }
     }
 
+    #[inline]
     pub(crate) fn push(&mut self, chunk: ChunkPayloadData) -> bool {
         self.push_received(chunk, None)
     }
 
+    #[inline]
     pub(crate) fn push_received(
         &mut self,
         chunk: ChunkPayloadData,
         cumulative_tsn: Option<u32>,
     ) -> bool {
+        if let Some(c) = self.core.as_deref_mut() {
+            return c.push_received(chunk, cumulative_tsn);
+        }
         if chunk.stream_identifier != self.si {
             return false;
         }
-        if self.core.is_none()
-            && !chunk.unordered
-            && chunk.beginning_fragment
-            && chunk.ending_fragment
-        {
+        if !chunk.unordered && chunk.beginning_fragment && chunk.ending_fragment {
             if self.interleaved {
                 if sna32lt(chunk.mid, self.next_mid) {
                     return false;
@@ -2913,7 +2971,7 @@ impl ReassemblyQueue {
                 }
             }
         }
-        self.with_core(|c| c.push_received(chunk, cumulative_tsn))
+        self.materialize_core().push_received(chunk, cumulative_tsn)
     }
 
     pub(crate) fn is_readable(&self) -> bool {
@@ -2924,86 +2982,94 @@ impl ReassemblyQueue {
     }
 
     pub(crate) fn read(&mut self) -> Option<Chunks> {
-        if self.core.is_none() {
-            let (arrival, chunk) = self.ready_ordered.pop_front()?;
-            let len = chunk.user_data.len();
-            if self.interleaved {
-                self.next_mid = chunk.mid.wrapping_add(1);
-            } else {
-                self.next_ssn = chunk.stream_sequence_number.wrapping_add(1);
-            }
-            self.subtract_num_bytes(len);
-            return Some(ReassemblyQueueCore::chunk_into_chunks(arrival, chunk));
+        if let Some(c) = self.core.as_deref_mut() {
+            return c.read();
         }
-        self.with_core(|c| c.read())
+        let (arrival, chunk) = self.ready_ordered.pop_front()?;
+        let len = chunk.user_data.len();
+        if self.interleaved {
+            self.next_mid = chunk.mid.wrapping_add(1);
+        } else {
+            self.next_ssn = chunk.stream_sequence_number.wrapping_add(1);
+        }
+        self.subtract_num_bytes(len);
+        Some(ReassemblyQueueCore::chunk_into_chunks(arrival, chunk))
     }
 
     pub(crate) fn read_part_payload(&mut self, threshold: usize) -> Option<ReadyMessagePart> {
-        if self.core.is_none() {
-            let (_, chunk) = self.ready_ordered.pop_front()?;
-            let len = chunk.user_data.len();
-            if self.interleaved {
-                self.next_mid = chunk.mid.wrapping_add(1);
-            } else {
-                self.next_ssn = chunk.stream_sequence_number.wrapping_add(1);
-            }
-            self.subtract_num_bytes(len);
-            let ppid = chunk.ppid();
-            return Some(ReadyMessagePart::Whole {
-                ppi: chunk.payload_type,
-                ppid,
-                unordered: false,
-                payload: chunk.user_data,
-            });
+        if let Some(c) = self.core.as_deref_mut() {
+            return c.read_part_payload(threshold);
         }
-        self.with_core(|c| c.read_part_payload(threshold))
+        let (_, chunk) = self.ready_ordered.pop_front()?;
+        let len = chunk.user_data.len();
+        if self.interleaved {
+            self.next_mid = chunk.mid.wrapping_add(1);
+        } else {
+            self.next_ssn = chunk.stream_sequence_number.wrapping_add(1);
+        }
+        self.subtract_num_bytes(len);
+        let ppid = chunk.ppid();
+        Some(ReadyMessagePart::Whole {
+            ppi: chunk.payload_type,
+            ppid,
+            unordered: false,
+            payload: chunk.user_data,
+        })
     }
 
     pub(crate) fn read_part(&mut self, threshold: usize) -> Option<MessagePart> {
-        if self.core.is_none() {
-            let chunks = self.read()?;
-            return Some(MessagePart {
-                chunks,
-                unordered: false,
-                first: true,
-                end_of_record: true,
-            });
+        if let Some(c) = self.core.as_deref_mut() {
+            return c.read_part(threshold);
         }
-        self.with_core(|c| c.read_part(threshold))
+        let chunks = self.read()?;
+        Some(MessagePart {
+            chunks,
+            unordered: false,
+            first: true,
+            end_of_record: true,
+        })
     }
 
+    #[inline]
     pub(crate) fn part_readable(&mut self, threshold: usize) -> bool {
-        if self.core.is_none() {
-            return !self.ready_ordered.is_empty();
+        match self.core.as_deref_mut() {
+            Some(c) => c.part_readable(threshold),
+            None => !self.ready_ordered.is_empty(),
         }
-        self.with_core(|c| c.part_readable(threshold))
     }
 
     pub(crate) fn forward_mid(&mut self, unordered: bool, mid: u32) {
-        if self.core.is_none() && self.ready_ordered.is_empty() {
+        if let Some(c) = self.core.as_deref_mut() {
+            c.forward_mid(unordered, mid);
+            return;
+        }
+        if self.ready_ordered.is_empty() {
             if !unordered && sna32lte(self.next_mid, mid) {
                 self.next_mid = mid.wrapping_add(1);
             }
             return;
         }
-        self.with_core(|c| c.forward_mid(unordered, mid));
+        self.materialize_core().forward_mid(unordered, mid);
     }
 
     pub(crate) fn forward_tsn_for_ordered(&mut self, last_ssn: u16) {
-        if self.core.is_none() && self.ready_ordered.is_empty() {
+        if let Some(c) = self.core.as_deref_mut() {
+            c.forward_tsn_for_ordered(last_ssn);
+            return;
+        }
+        if self.ready_ordered.is_empty() {
             if sna16lte(self.next_ssn, last_ssn) {
                 self.next_ssn = last_ssn.wrapping_add(1);
             }
             return;
         }
-        self.with_core(|c| c.forward_tsn_for_ordered(last_ssn));
+        self.materialize_core().forward_tsn_for_ordered(last_ssn);
     }
 
     pub(crate) fn forward_tsn_for_unordered(&mut self, new_cumulative_tsn: u32) {
-        if self.core.is_none() {
-            return;
+        if let Some(c) = self.core.as_deref_mut() {
+            c.forward_tsn_for_unordered(new_cumulative_tsn);
         }
-        self.with_core(|c| c.forward_tsn_for_unordered(new_cumulative_tsn));
     }
 
     pub(crate) fn reset_changes_held_data(&self) -> bool {
@@ -3014,19 +3080,23 @@ impl ReassemblyQueue {
     }
 
     pub(crate) fn reset_sequence_numbers(&mut self) {
-        if self.core.is_none() && self.ready_ordered.is_empty() {
+        if let Some(c) = self.core.as_deref_mut() {
+            c.reset_sequence_numbers();
+            return;
+        }
+        if self.ready_ordered.is_empty() {
             self.next_ssn = 0;
             self.next_mid = 0;
             return;
         }
-        self.with_core(|c| c.reset_sequence_numbers());
+        self.materialize_core().reset_sequence_numbers();
     }
 
     pub(crate) fn discard_orphans(&mut self, cumulative_tsn: u32) -> usize {
-        if self.core.is_none() {
-            return 0;
+        match self.core.as_deref_mut() {
+            Some(c) => c.discard_orphans(cumulative_tsn),
+            None => 0,
         }
-        self.with_core(|c| c.discard_orphans(cumulative_tsn))
     }
 
     pub(crate) fn max_held_tsn(&self) -> Option<u32> {
@@ -3056,15 +3126,18 @@ impl ReassemblyQueue {
     }
 
     pub(crate) fn remove_held(&mut self, tsn: u32) -> Option<usize> {
-        if self.core.is_none() && !self.ready_ordered.iter().any(|(_, c)| c.tsn == tsn) {
+        if let Some(c) = self.core.as_deref_mut() {
+            return c.remove_held(tsn);
+        }
+        if !self.ready_ordered.iter().any(|(_, c)| c.tsn == tsn) {
             return None;
         }
-        self.with_core(|c| c.remove_held(tsn))
+        self.core_mut().remove_held(tsn)
     }
 
     pub(crate) fn subtract_num_bytes(&mut self, n_bytes: usize) {
-        if self.core.is_some() {
-            self.with_core(|c| c.subtract_num_bytes(n_bytes));
+        if let Some(c) = self.core.as_deref_mut() {
+            c.subtract_num_bytes(n_bytes);
             return;
         }
         if self.n_bytes >= n_bytes {
@@ -3074,13 +3147,18 @@ impl ReassemblyQueue {
         }
     }
 
+    #[inline]
     pub(crate) fn get_num_bytes(&self) -> usize {
-        self.n_bytes
+        match self.core.as_deref() {
+            Some(c) => c.n_bytes,
+            None => self.n_bytes,
+        }
     }
 
     pub(crate) fn take_partial_abort(&mut self) -> Option<PartialAbort> {
-        self.core.as_ref()?;
-        self.with_core(|c| c.take_partial_abort())
+        self.core
+            .as_deref_mut()
+            .and_then(|c| c.take_partial_abort())
     }
 
     pub(crate) fn in_partial_delivery(&self) -> bool {

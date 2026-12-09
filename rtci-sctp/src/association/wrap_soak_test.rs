@@ -70,8 +70,10 @@ fn soak(interleaving: bool, seed: u64) {
             let stream = conn.streams.get_mut(&id).unwrap();
             stream.sequence_number = (65_536 - before) as u16;
             stream.ordered_mid = before.wrapping_neg();
-            stream.reassembly_queue.next_ssn = (65_536 - before) as u16;
-            stream.reassembly_queue.next_mid = before.wrapping_neg();
+            stream
+                .reassembly_queue
+                .set_next_ssn((65_536 - before) as u16);
+            stream.reassembly_queue.set_next_mid(before.wrapping_neg());
         }
     }
     link.client

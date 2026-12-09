@@ -514,7 +514,7 @@ impl Stream<'_> {
             return;
         }
         let mut emptied = ReassemblyQueue::new(id);
-        emptied.interleaved = s.reassembly_queue.interleaved;
+        emptied.set_interleaved(s.reassembly_queue.is_interleaved());
         s.reassembly_queue = emptied;
         self.association.reindex_stream(id, bytes_before);
         self.association.on_receive_buffer_drained();

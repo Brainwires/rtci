@@ -135,14 +135,14 @@ pub struct Extension {
 
 /// Inline capacity of [`Extensions`] before spilling to the heap.
 ///
-/// Three slots hold the steady-state WebRTC extension set (TWCC, abs-send-time)
-/// plus an additional MID or rapid-sync NTP timestamp extension without any heap
-/// allocation per RTP packet while keeping `rtp::Packet` compact.
-const INLINE_EXTENSIONS_CAP: usize = 3;
+/// One slot holds the steady-state WebRTC extension (e.g. `abs-send-time`) without any
+/// heap allocation per RTP packet while keeping `size_of::<Extensions>()` at just 40 bytes
+/// (niche-optimized over `Bytes`'s non-null vtable pointer) and avoiding empty-slot drops.
+const INLINE_EXTENSIONS_CAP: usize = 1;
 
 /// Inline-first collection of RTP header extensions ([RFC 8285]).
 ///
-/// Holds up to two [`Extension`] entries inline without heap allocation and
+/// Holds a single [`Extension`] entry inline without heap allocation and
 /// spills seamlessly to a `Vec<Extension>` when more are present.
 ///
 /// [RFC 8285]: https://datatracker.ietf.org/doc/html/rfc8285
@@ -151,10 +151,8 @@ pub struct Extensions(ExtensionsInner);
 
 #[derive(Debug, Clone)]
 enum ExtensionsInner {
-    Inline {
-        len: u8,
-        items: [Extension; INLINE_EXTENSIONS_CAP],
-    },
+    Empty,
+    One([Extension; 1]),
     Heap(Vec<Extension>),
 }
 
@@ -169,17 +167,15 @@ impl Extensions {
     /// Creates an empty extension list with no heap allocation.
     #[inline]
     pub fn new() -> Self {
-        Self(ExtensionsInner::Inline {
-            len: 0,
-            items: Default::default(),
-        })
+        Self(ExtensionsInner::Empty)
     }
 
     /// Returns the extensions as a slice.
     #[inline]
     pub fn as_slice(&self) -> &[Extension] {
         match &self.0 {
-            ExtensionsInner::Inline { len, items } => &items[..*len as usize],
+            ExtensionsInner::Empty => &[],
+            ExtensionsInner::One(items) => items,
             ExtensionsInner::Heap(vec) => vec.as_slice(),
         }
     }
@@ -188,30 +184,29 @@ impl Extensions {
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [Extension] {
         match &mut self.0 {
-            ExtensionsInner::Inline { len, items } => &mut items[..*len as usize],
+            ExtensionsInner::Empty => &mut [],
+            ExtensionsInner::One(items) => items,
             ExtensionsInner::Heap(vec) => vec.as_mut_slice(),
         }
     }
 
-    /// Appends an extension, spilling to the heap only if more than four are stored.
+    /// Appends an extension, spilling to the heap only if more than one is stored.
     #[inline]
     pub fn push(&mut self, ext: Extension) {
-        match &mut self.0 {
-            ExtensionsInner::Inline { len, items } => {
-                let idx = *len as usize;
-                if idx < INLINE_EXTENSIONS_CAP {
-                    items[idx] = ext;
-                    *len += 1;
-                } else {
-                    let mut vec = Vec::with_capacity(INLINE_EXTENSIONS_CAP + 4);
-                    for item in items.iter_mut() {
-                        vec.push(std::mem::take(item));
-                    }
-                    vec.push(ext);
-                    self.0 = ExtensionsInner::Heap(vec);
-                }
+        match std::mem::replace(&mut self.0, ExtensionsInner::Empty) {
+            ExtensionsInner::Empty => {
+                self.0 = ExtensionsInner::One([ext]);
             }
-            ExtensionsInner::Heap(vec) => vec.push(ext),
+            ExtensionsInner::One([a]) => {
+                let mut vec = Vec::with_capacity(4);
+                vec.push(a);
+                vec.push(ext);
+                self.0 = ExtensionsInner::Heap(vec);
+            }
+            ExtensionsInner::Heap(mut vec) => {
+                vec.push(ext);
+                self.0 = ExtensionsInner::Heap(vec);
+            }
         }
     }
 
@@ -219,55 +214,42 @@ impl Extensions {
     #[inline]
     pub fn clear(&mut self) {
         match &mut self.0 {
-            ExtensionsInner::Inline { len, items } => {
-                for item in &mut items[..*len as usize] {
-                    *item = Extension::default();
-                }
-                *len = 0;
-            }
             ExtensionsInner::Heap(vec) => vec.clear(),
+            _ => self.0 = ExtensionsInner::Empty,
         }
     }
 
     /// Removes and returns the extension at `index`, preserving order.
     pub fn remove(&mut self, index: usize) -> Extension {
-        match &mut self.0 {
-            ExtensionsInner::Inline { len, items } => {
-                let count = *len as usize;
-                assert!(
-                    index < count,
-                    "removal index {index} out of bounds ({count})"
-                );
-                let removed = std::mem::take(&mut items[index]);
-                for i in index..count - 1 {
-                    items[i] = std::mem::take(&mut items[i + 1]);
-                }
-                *len -= 1;
+        match std::mem::replace(&mut self.0, ExtensionsInner::Empty) {
+            ExtensionsInner::Empty => {
+                panic!("removal index {index} out of bounds (0)");
+            }
+            ExtensionsInner::One([a]) => {
+                assert!(index == 0, "removal index {index} out of bounds (1)");
+                a
+            }
+            ExtensionsInner::Heap(mut vec) => {
+                let removed = vec.remove(index);
+                self.0 = ExtensionsInner::Heap(vec);
                 removed
             }
-            ExtensionsInner::Heap(vec) => vec.remove(index),
         }
     }
 
     /// Retains only the extensions specified by the predicate.
     pub fn retain<F: FnMut(&Extension) -> bool>(&mut self, mut f: F) {
-        match &mut self.0 {
-            ExtensionsInner::Inline { len, items } => {
-                let count = *len as usize;
-                let mut write = 0;
-                for read in 0..count {
-                    if f(&items[read]) {
-                        if write != read {
-                            items[write] = std::mem::take(&mut items[read]);
-                        }
-                        write += 1;
-                    } else {
-                        items[read] = Extension::default();
-                    }
+        match std::mem::replace(&mut self.0, ExtensionsInner::Empty) {
+            ExtensionsInner::Empty => {}
+            ExtensionsInner::One([a]) => {
+                if f(&a) {
+                    self.0 = ExtensionsInner::One([a]);
                 }
-                *len = write as u8;
             }
-            ExtensionsInner::Heap(vec) => vec.retain(f),
+            ExtensionsInner::Heap(mut vec) => {
+                vec.retain(f);
+                self.0 = ExtensionsInner::Heap(vec);
+            }
         }
     }
 
@@ -368,11 +350,8 @@ impl IntoIterator for Extensions {
 
     fn into_iter(self) -> Self::IntoIter {
         match self.0 {
-            ExtensionsInner::Inline { len, items } => items
-                .into_iter()
-                .take(len as usize)
-                .collect::<Vec<_>>()
-                .into_iter(),
+            ExtensionsInner::Empty => Vec::new().into_iter(),
+            ExtensionsInner::One([a]) => vec![a].into_iter(),
             ExtensionsInner::Heap(vec) => vec.into_iter(),
         }
     }
@@ -507,7 +486,9 @@ impl Unmarshal for Header {
             // The whole extension block is consumed here, whatever its items say, so the
             // payload starts where the header says it does and `marshal_size()` matches the
             // wire: each item is bounded by the block, not by the rest of the packet.
-            let mut block = raw_packet.copy_to_bytes(extension_length);
+            // Use `take` instead of slicing an intermediate `Bytes` block to avoid an extra
+            // refcount increment/decrement on every packet with extensions.
+            let mut block = raw_packet.take(extension_length);
             let mut extensions = Extensions::new();
             match ExtensionForm::of_profile(extension_profile) {
                 // RFC 8285 RTP One Byte Header Extension
@@ -528,7 +509,9 @@ impl Unmarshal for Header {
                             // the block is ignored. Section 4.1.2: the same for ID 0 with a
                             // non-zero length, whose length is ignored. The elements before it
                             // are kept, and the rest is still part of the header.
-                            extensions_padding += 1 + block.remaining();
+                            let rem = block.limit();
+                            extensions_padding += 1 + rem;
+                            block.advance(rem);
                             break;
                         }
 
@@ -572,9 +555,10 @@ impl Unmarshal for Header {
                 }
                 // RFC3550 Extension
                 ExtensionForm::Rfc3550 => {
+                    let rem = block.limit();
                     extensions.push(Extension {
                         id: 0,
-                        payload: block,
+                        payload: block.copy_to_bytes(rem),
                     });
                 }
             };

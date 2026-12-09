@@ -62,7 +62,7 @@ impl Association {
         self.pending_queue.set_interleaving(interleaving);
         walk_streams(self.streams.len());
         for s in self.streams.values_mut() {
-            s.reassembly_queue.interleaved = interleaving;
+            s.reassembly_queue.set_interleaved(interleaving);
         }
     }
 
