@@ -293,11 +293,15 @@ impl std::fmt::Debug for Interest {
     }
 }
 
+/// A control message on the chain's work queue, boxed (from boxes the chain keeps) so that an
+/// item of the queue is a pointer whatever it holds: a packet's walk moves it several times.
+pub(crate) type ControlBox = Box<Option<ControlMsg>>;
+
 /// What travels a chain's work queue.
 pub(crate) enum Item {
     Rtp(PacketBox<RtpPacket>),
     Rtcp(PacketBox<RtcpCompound>),
-    Control(ControlMsg),
+    Control(ControlBox),
 }
 
 /// One item on its way along `leg`. On the read leg, `bound` is the first interceptor it is
@@ -342,6 +346,13 @@ impl<T> PacketPool<T> {
     }
 
     /// Keeps `packet`'s box, its content dropped now (the payload's buffer is not held).
+    /// Keeps `packet`'s box, which holds nothing the pool must drop (its content was taken).
+    pub(crate) fn keep(&mut self, packet: PacketBox<T>) {
+        if self.free.len() < POOL_LIMIT {
+            self.free.push(packet);
+        }
+    }
+
     pub(crate) fn recycle(&mut self, mut packet: PacketBox<T>, blank: T) {
         if self.free.len() < POOL_LIMIT {
             *packet = blank;
@@ -512,6 +523,8 @@ pub(crate) struct Emissions {
     pub(crate) events: std::collections::VecDeque<ChainEvent>,
     /// The interceptors to call back (`external_input`) once the work queue is empty.
     pub(crate) deferred: Vec<usize>,
+    /// Boxes for control messages on the work queue, kept empty for the next.
+    pub(crate) control_pool: Vec<ControlBox>,
 }
 
 impl Emissions {
@@ -540,18 +553,37 @@ impl Emissions {
         }
     }
 
+    /// `msg` as an item of the work queue, in a kept box when there is one.
+    pub(crate) fn control_item(&mut self, msg: ControlMsg) -> Item {
+        match self.control_pool.pop() {
+            Some(mut slot) => {
+                *slot = Some(msg);
+                Item::Control(slot)
+            }
+            None => Item::Control(Box::new(Some(msg))),
+        }
+    }
+
+    /// Keeps an emptied control message box for the next.
+    pub(crate) fn keep_control(&mut self, mut slot: ControlBox) {
+        if self.control_pool.len() < POOL_LIMIT {
+            *slot = None;
+            self.control_pool.push(slot);
+        }
+    }
+
     /// `item` as a TaggedPacket, its box kept.
     pub(crate) fn unbox(&mut self, out: crate::ChainOut) -> TaggedPacket {
         match out {
+            // Taking the packet out leaves the box blank: it is kept as it is.
             crate::ChainOut::Rtp(mut packet) => {
                 let tagged = packet.take_tagged();
-                self.rtp_pool.recycle(packet, RtpPacket::blank(tagged.now));
+                self.rtp_pool.keep(packet);
                 tagged
             }
             crate::ChainOut::Rtcp(mut packet) => {
                 let tagged = packet.take_tagged();
-                self.rtcp_pool
-                    .recycle(packet, RtcpCompound::blank(tagged.now));
+                self.rtcp_pool.keep(packet);
                 tagged
             }
         }
@@ -673,7 +705,8 @@ impl<'a> Context<'a> {
 
     /// Hands a control message on along `leg`.
     pub fn emit_control(&mut self, leg: Leg, msg: ControlMsg) {
-        self.emit(leg, Item::Control(msg));
+        let item = self.out.control_item(msg);
+        self.emit(leg, item);
     }
 
     /// As [`emit_read_rtp`](Self::emit_read_rtp), ahead of the item visited.
@@ -698,7 +731,8 @@ impl<'a> Context<'a> {
 
     /// As [`emit_control`](Self::emit_control), ahead of the item visited.
     pub fn emit_control_ahead(&mut self, leg: Leg, msg: ControlMsg) {
-        self.emit_ahead(leg, Item::Control(msg));
+        let item = self.out.control_item(msg);
+        self.emit_ahead(leg, item);
     }
 
     /// Hands the application an event at once, past the interceptors still ahead on the read
