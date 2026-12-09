@@ -219,8 +219,6 @@ pub struct BatchIoState {
     send_names: Vec<libc::sockaddr_storage>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     gso_buf: BytesMut,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    last_recv_count: usize,
 }
 
 impl Default for BatchIoState {
@@ -250,7 +248,6 @@ impl BatchIoState {
                 send_iovs: vec![zero_iov; MAX_BATCH],
                 send_names: vec![zero_name; MAX_BATCH],
                 gso_buf: BytesMut::new(),
-                last_recv_count: 8,
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]

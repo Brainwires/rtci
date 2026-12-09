@@ -498,9 +498,7 @@ fn start_pair(
 ) -> Result<([ShardPeerId; 2], [Arc<Status>; 2]), BoxError> {
     let status_a = Arc::new(Status::default());
     let status_b = Arc::new(Status::default());
-    let cfg = ShardPeerConfig::on(vec![LOOPBACK])
-        .with_gso(true)
-        .with_gro(built.video.is_some());
+    let cfg = ShardPeerConfig::on(vec![LOOPBACK]).with_gso(true);
     let rx_a = pool.shard(shard_a).start_add_peer(
         built.pc_a,
         cfg.clone(),
@@ -812,8 +810,7 @@ fn main() {
         .map(usize::from)
         .unwrap_or(1)
         .max(2);
-    let use_gro = matches!(args.scenario, Scenario::Media | Scenario::Forward);
-    let outcome = match ShardPool::with_gro(shards, use_gro) {
+    let outcome = match ShardPool::new(shards) {
         Err(e) => Err(Failure::from(e)),
         Ok(pool) => match args.scenario {
             Scenario::Throughput => throughput(&args, &pool),
