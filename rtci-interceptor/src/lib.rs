@@ -236,6 +236,7 @@ pub(crate) fn enqueue<T>(queue: &mut std::collections::VecDeque<T>, item: T) {
 }
 
 pub(crate) mod chain;
+pub(crate) mod default_chain;
 pub(crate) mod noop;
 pub(crate) mod pass_through;
 pub(crate) mod registry;
@@ -259,6 +260,7 @@ pub(crate) mod ntp_timestamp;
 pub(crate) mod pacing;
 pub(crate) mod packet;
 pub(crate) mod pause_resume;
+pub(crate) mod remote_bitrate_limit;
 pub(crate) mod report;
 pub(crate) mod rfc8888;
 pub(crate) mod rtcp_session;
@@ -311,6 +313,7 @@ pub use circuit_breaker::{
     DEFAULT_RTCP_INTERVAL as CIRCUIT_BREAKER_RTCP_INTERVAL, MediaUsability,
     PacketSize as CircuitBreakerPacketSize,
 };
+pub use default_chain::{DefaultMediaChainConfig, DefaultRedAudioConfig};
 pub use fec_sent::FecSent;
 pub use fec_session::FecSessionSsrcMap;
 pub use flexfec::bit_array::BitArray;
@@ -433,6 +436,9 @@ pub use pause_resume::{
     PauseResumeInterceptor, PauseState, RTCP_FB_CCM_PAUSE, RemotePauseState, pause_config_answer,
 };
 pub use registry::{Registry, Slot};
+pub use remote_bitrate_limit::{
+    REMOTE_BITRATE_LIMIT_SLOT, RemoteBitrateLimit, RemoteBitrateLimitInterceptor,
+};
 pub use report::receiver::{RTCP_FB_RRTR, ReceiverReportBuilder, ReceiverReportInterceptor};
 pub use report::sender::{SenderReportBuilder, SenderReportInterceptor};
 pub use rfc8888::ecn::{
@@ -599,6 +605,20 @@ pub trait Interceptor:
     fn write_quiescent(&self) -> bool {
         false
     }
+
+    /// Like [`Protocol::handle_read`](sansio::Protocol::handle_read), carrying the RTP session
+    /// index out of band so chains that route sessions natively avoid allocating a per-packet
+    /// [`RtpSession`] attribute.
+    fn handle_read_session(
+        &mut self,
+        session: Option<usize>,
+        mut msg: TaggedPacket,
+    ) -> Result<(), shared::error::Error> {
+        if let Some(session) = session {
+            msg.message.add(RtpSession(session).attribute());
+        }
+        self.handle_read(msg)
+    }
 }
 
 /// An interceptor whose concrete type has been erased.
@@ -638,6 +658,14 @@ impl<P: Interceptor + ?Sized> Interceptor for Box<P> {
 
     fn write_quiescent(&self) -> bool {
         (**self).write_quiescent()
+    }
+
+    fn handle_read_session(
+        &mut self,
+        session: Option<usize>,
+        msg: TaggedPacket,
+    ) -> Result<(), shared::error::Error> {
+        (**self).handle_read_session(session, msg)
     }
 }
 
@@ -682,6 +710,14 @@ impl<P: Interceptor + ?Sized> Interceptor for &mut P {
 
     fn write_quiescent(&self) -> bool {
         (**self).write_quiescent()
+    }
+
+    fn handle_read_session(
+        &mut self,
+        session: Option<usize>,
+        msg: TaggedPacket,
+    ) -> Result<(), shared::error::Error> {
+        (**self).handle_read_session(session, msg)
     }
 }
 

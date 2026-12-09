@@ -1,6 +1,7 @@
 //! Building a chain.
 
 use crate::chain::Chain;
+use crate::default_chain::{DefaultMediaChainConfig, DefaultRedAudioConfig, LazyDefaultChain};
 use crate::noop::NoopInterceptor;
 use crate::{BoxedInterceptor, Interceptor};
 use log::warn;
@@ -392,6 +393,10 @@ pub struct Registry {
     /// Stored as a zero-allocation function pointer so registering slots never formats type
     /// names unless [`slots`](Self::slots) or a replacement log asks for them.
     names: BTreeMap<Slot, fn() -> String>,
+    /// When set, [`build`](Self::build) compiles the standard chain into the concrete
+    /// [`LazyDefaultChain`] instead of a generic `Vec<Box<dyn Interceptor>>`. Cleared whenever
+    /// any custom slot is added or replaced via `with*`.
+    default_chain: Option<Box<DefaultMediaChainConfig>>,
 }
 
 enum RegistryEntry {
@@ -548,6 +553,137 @@ impl Interceptor for LazyChain {
     }
 }
 
+enum BuiltChain {
+    Generic(LazyChain),
+    Default(LazyDefaultChain),
+}
+
+impl sansio::Protocol<crate::TaggedPacket, crate::TaggedPacket, ()> for BuiltChain {
+    type Rout = crate::TaggedPacket;
+    type Wout = crate::TaggedPacket;
+    type Eout = ();
+    type Error = shared::error::Error;
+    type Time = std::time::Instant;
+
+    fn handle_read(&mut self, msg: crate::TaggedPacket) -> Result<(), Self::Error> {
+        match self {
+            Self::Generic(c) => c.handle_read(msg),
+            Self::Default(c) => c.handle_read(msg),
+        }
+    }
+
+    fn poll_read(&mut self) -> Option<Self::Rout> {
+        match self {
+            Self::Generic(c) => c.poll_read(),
+            Self::Default(c) => c.poll_read(),
+        }
+    }
+
+    fn handle_write(&mut self, msg: crate::TaggedPacket) -> Result<(), Self::Error> {
+        match self {
+            Self::Generic(c) => c.handle_write(msg),
+            Self::Default(c) => c.handle_write(msg),
+        }
+    }
+
+    fn poll_write(&mut self) -> Option<Self::Wout> {
+        match self {
+            Self::Generic(c) => c.poll_write(),
+            Self::Default(c) => c.poll_write(),
+        }
+    }
+
+    fn handle_timeout(&mut self, now: Self::Time) -> Result<(), Self::Error> {
+        match self {
+            Self::Generic(c) => c.handle_timeout(now),
+            Self::Default(c) => c.handle_timeout(now),
+        }
+    }
+
+    fn poll_timeout(&mut self) -> Option<Self::Time> {
+        match self {
+            Self::Generic(c) => c.poll_timeout(),
+            Self::Default(c) => c.poll_timeout(),
+        }
+    }
+
+    fn close(&mut self) -> Result<(), Self::Error> {
+        match self {
+            Self::Generic(c) => c.close(),
+            Self::Default(c) => c.close(),
+        }
+    }
+}
+
+impl Interceptor for BuiltChain {
+    fn idle_until_called(&self) -> bool {
+        match self {
+            Self::Generic(c) => c.idle_until_called(),
+            Self::Default(c) => c.idle_until_called(),
+        }
+    }
+
+    fn read_quiescent(&self) -> bool {
+        match self {
+            Self::Generic(c) => c.read_quiescent(),
+            Self::Default(c) => c.read_quiescent(),
+        }
+    }
+
+    fn write_quiescent(&self) -> bool {
+        match self {
+            Self::Generic(c) => c.write_quiescent(),
+            Self::Default(c) => c.write_quiescent(),
+        }
+    }
+
+    fn handle_read_session(
+        &mut self,
+        session: Option<usize>,
+        msg: crate::TaggedPacket,
+    ) -> Result<(), shared::error::Error> {
+        match self {
+            Self::Generic(c) => c.handle_read_session(session, msg),
+            Self::Default(c) => c.handle_read_session(session, msg),
+        }
+    }
+
+    fn bind_local_stream(&mut self, info: &crate::stream_info::StreamInfo) {
+        match self {
+            Self::Generic(c) => c.bind_local_stream(info),
+            Self::Default(c) => c.bind_local_stream(info),
+        }
+    }
+
+    fn unbind_local_stream(&mut self, info: &crate::stream_info::StreamInfo) {
+        match self {
+            Self::Generic(c) => c.unbind_local_stream(info),
+            Self::Default(c) => c.unbind_local_stream(info),
+        }
+    }
+
+    fn move_local_stream_out(&mut self, info: &crate::stream_info::StreamInfo) {
+        match self {
+            Self::Generic(c) => c.move_local_stream_out(info),
+            Self::Default(c) => c.move_local_stream_out(info),
+        }
+    }
+
+    fn bind_remote_stream(&mut self, info: &crate::stream_info::StreamInfo) {
+        match self {
+            Self::Generic(c) => c.bind_remote_stream(info),
+            Self::Default(c) => c.bind_remote_stream(info),
+        }
+    }
+
+    fn unbind_remote_stream(&mut self, info: &crate::stream_info::StreamInfo) {
+        match self {
+            Self::Generic(c) => c.unbind_remote_stream(info),
+            Self::Default(c) => c.unbind_remote_stream(info),
+        }
+    }
+}
+
 /// A type's name without its module paths — `TwccSenderInterceptor`, not
 /// `rtci_interceptor::twcc::sender::TwccSenderInterceptor`.
 ///
@@ -594,6 +730,7 @@ impl Registry {
     /// Call order does not matter: the slot decides the position. A slot holds one interceptor, so
     /// adding a second at the same position replaces the first and says so in the log.
     pub fn with<T: Interceptor + 'static>(mut self, slot: Slot, interceptor: T) -> Self {
+        self.default_chain = None;
         let name_fn: fn() -> String = short_type_name::<T>;
 
         // One interceptor per slot: the map key is the position. Replacing rather than stacking is
@@ -624,6 +761,7 @@ impl Registry {
         idle_until_called: bool,
         factory: impl FnOnce() -> T + Send + Sync + 'static,
     ) -> Self {
+        self.default_chain = None;
         let name_fn: fn() -> String = short_type_name::<T>;
         if let Some(displaced) = self.names.insert(slot, name_fn) {
             warn!(
@@ -651,6 +789,7 @@ impl Registry {
         slot: Slot,
         interceptor: crate::PerRtpSession<T>,
     ) -> Self {
+        self.default_chain = None;
         let name_fn: fn() -> String = short_type_name::<T>;
         if let Some(displaced) = self.names.insert(slot, name_fn) {
             warn!(
@@ -672,6 +811,7 @@ impl Registry {
         idle_until_called: bool,
         factory: impl FnOnce() -> crate::PerRtpSession<T> + Send + Sync + 'static,
     ) -> Self {
+        self.default_chain = None;
         let name_fn: fn() -> String = short_type_name::<T>;
         if let Some(displaced) = self.names.insert(slot, name_fn) {
             warn!(
@@ -710,6 +850,47 @@ impl Registry {
         self.names.contains_key(&slot)
     }
 
+    /// Whether no interceptor has been added to this registry yet.
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool {
+        self.interceptors.is_empty()
+    }
+
+    /// Attaches the concrete default-chain blueprint built by `register_default_interceptors*`.
+    #[doc(hidden)]
+    pub fn with_default_media_chain_config(mut self, config: DefaultMediaChainConfig) -> Self {
+        self.default_chain = Some(Box::new(config));
+        self
+    }
+
+    /// Installs the default audio RED interceptor at [`Slot::Redundancy`] while preserving
+    /// any attached default-chain blueprint.
+    #[doc(hidden)]
+    pub fn with_default_audio_redundancy(
+        mut self,
+        audio_redundancy: crate::AudioRedundancy,
+        depth: usize,
+        on_loss: bool,
+    ) -> Self {
+        let saved = self.default_chain.take();
+        self = self.with_lazy(Slot::Redundancy, true, move || {
+            crate::RedAudioBuilder::new()
+                .with_audio_redundancy(audio_redundancy)
+                .with_redundancy(depth)
+                .with_redundancy_on_loss(on_loss)
+                .build()
+        });
+        if let Some(mut config) = saved {
+            config.red_audio = Some(DefaultRedAudioConfig {
+                audio_redundancy,
+                depth,
+                on_loss,
+            });
+            self.default_chain = Some(config);
+        }
+        self
+    }
+
     /// Assemble the interceptor chain.
     ///
     /// [`NoopInterceptor`] is appended last, so every chain ends the inbound RTCP path. That is a
@@ -722,6 +903,9 @@ impl Registry {
     /// vouches for — the component that knows which packets an application can act on is the one
     /// that makes the call, rather than a switch here that could only say "all of it or none".
     pub fn build(self) -> impl Interceptor {
+        if let Some(config) = self.default_chain {
+            return BuiltChain::Default(LazyDefaultChain::new(*config));
+        }
         // No sort: a `BTreeMap` is already in key order, and `Slot` orders by distance from the
         // wire, which is the order the chain runs in.
         let entries: Vec<RegistryEntry> = self.interceptors.into_values().collect();
@@ -730,18 +914,18 @@ impl Registry {
             .any(|e| matches!(e, RegistryEntry::Lazy { .. }));
         let all_idle = entries.iter().all(RegistryEntry::is_idle_until_called);
         if any_lazy && all_idle {
-            LazyChain {
+            BuiltChain::Generic(LazyChain {
                 state: LazyChainState::Pending(entries),
-            }
+            })
         } else {
             let mut interceptors: Vec<BoxedInterceptor> = Vec::with_capacity(entries.len() + 1);
             for entry in entries {
                 interceptors.push(entry.into_boxed());
             }
             interceptors.push(Box::new(NoopInterceptor::new()));
-            LazyChain {
+            BuiltChain::Generic(LazyChain {
                 state: LazyChainState::Built(Chain::new(interceptors)),
-            }
+            })
         }
     }
 }

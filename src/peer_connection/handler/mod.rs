@@ -142,9 +142,13 @@ pub(crate) struct PipelineContext {
     /// that a pass does not allocate them again.
     pub(crate) scratch: PipelineScratch,
 
-    /// Set after connection / data-channel open and on connected idle timeouts so
+    /// Set after connection / data-channel open and on connected idle wakes so
     /// `shrink_empty_queues()` runs once outbound transmits have fully drained.
     pub(crate) shrink_on_idle: bool,
+
+    /// Most recent instant of application data/media read or write; used to avoid shrinking
+    /// queues during active traffic while shrinking both peers promptly once idle.
+    pub(crate) last_app_activity: Option<Instant>,
 }
 
 /// The queues of [`PipelineContext::scratch`]. Each is taken for a pass and given back empty;
@@ -208,6 +212,7 @@ impl PipelineContext {
             shrink_deque(&mut bundle.ice_handler_context.read_outs);
             shrink_deque(&mut bundle.ice_handler_context.write_outs);
             shrink_deque(&mut bundle.ice_handler_context.event_outs);
+            bundle.ice_handler_context.ice_transport.agent.shrink_idle();
 
             shrink_deque(&mut bundle.dtls_handler_context.read_outs);
             shrink_deque(&mut bundle.dtls_handler_context.write_outs);
@@ -215,6 +220,14 @@ impl PipelineContext {
             shrink_vec(&mut bundle.dtls_handler_context.timeout_remotes);
             shrink_vec(&mut bundle.dtls_handler_context.events_scratch);
             shrink_vec(&mut bundle.dtls_handler_context.messages_scratch);
+            if let Some(ep) = bundle
+                .dtls_handler_context
+                .dtls_transport
+                .dtls_endpoint
+                .as_mut()
+            {
+                ep.shrink_idle();
+            }
 
             shrink_deque(&mut bundle.srtp_handler_context.read_outs);
             shrink_deque(&mut bundle.srtp_handler_context.write_outs);
@@ -230,6 +243,14 @@ impl PipelineContext {
         shrink_deque(&mut self.sctp_handler_context.write_outs);
         shrink_deque(&mut self.sctp_handler_context.event_outs);
         shrink_vec(&mut self.sctp_handler_context.messages_scratch);
+        for assoc in self
+            .sctp_handler_context
+            .sctp_transport
+            .sctp_associations
+            .values_mut()
+        {
+            assoc.shrink_idle();
+        }
 
         shrink_deque(&mut self.datachannel_handler_context.read_outs);
         shrink_deque(&mut self.datachannel_handler_context.pending_writes);
@@ -2021,7 +2042,22 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
             .transports
             .route(&msg.transport, &msg.message)
         {
+            let now = msg.now;
             self.read_on_transport(transport, msg);
+            if self.connection_state() == RTCPeerConnectionState::Connected
+                && self.pipeline_context.data_read_outs.is_empty()
+                && self.pipeline_context.media_read_outs.is_empty()
+                && self
+                    .pipeline_context
+                    .datachannel_handler_context
+                    .pending_writes
+                    .is_empty()
+                && self.pipeline_context.last_app_activity.is_none_or(|at| {
+                    now.saturating_duration_since(at) >= std::time::Duration::from_millis(500)
+                })
+            {
+                self.pipeline_context.shrink_on_idle = true;
+            }
         }
         Ok(())
     }
@@ -2030,7 +2066,7 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         crate::observability::enter_connection_span!(self);
         self.pump_reads(None);
 
-        if let (Some(data), Some(media)) = (
+        let out = if let (Some(data), Some(media)) = (
             self.pipeline_context.data_read_outs.front(),
             self.pipeline_context.media_read_outs.front(),
         ) {
@@ -2043,13 +2079,18 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
             self.pipeline_context.data_read_outs.pop_front()
         } else {
             self.pipeline_context.media_read_outs.pop_front()
+        };
+        if let Some(ref msg) = out {
+            self.pipeline_context.last_app_activity = Some(msg.now);
         }
+        out
     }
 
     fn handle_write(&mut self, msg: TaggedRTCMessage) -> Result<(), Self::Error> {
         crate::observability::enter_connection_span!(self);
         let now = msg.now;
         self.pipeline_context.observe(now);
+        self.pipeline_context.last_app_activity = Some(now);
         match msg.message {
             RTCMessage::DataChannelMessage(data_channel_id, data_channel_message) => {
                 // Route data-channel writes straight to DataChannelHandler, bypassing Endpoint,
@@ -2228,7 +2269,11 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         self.turn_handle_timeout(now);
         self.srflx_handle_timeout(now);
         self.end_srtp_rekeying_waits(now);
-        if self.connection_state() == RTCPeerConnectionState::Connected {
+        if self.connection_state() == RTCPeerConnectionState::Connected
+            && self.pipeline_context.last_app_activity.is_none_or(|at| {
+                now.saturating_duration_since(at) >= std::time::Duration::from_millis(500)
+            })
+        {
             self.pipeline_context.shrink_on_idle = true;
         }
         Ok(())

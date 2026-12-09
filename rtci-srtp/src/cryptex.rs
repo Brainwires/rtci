@@ -131,6 +131,37 @@ pub(crate) fn sender_packet(packet: &[u8]) -> Option<(Vec<u8>, CryptexLayout)> {
     }
 }
 
+/// RFC 9335 section 5.1: transforms `buf` in place for Cryptex encryption, returning its
+/// [`CryptexLayout`] without allocating when `buf` already has headroom (e.g. from `send_slab`).
+/// Returns `None` when Cryptex does not apply to `buf`.
+pub(crate) fn sender_packet_in_place(buf: &mut bytes::BytesMut) -> Option<CryptexLayout> {
+    let (extension, csrc_end) = csrc_end_of(buf)?;
+    let layout = CryptexLayout { csrc_end };
+    if extension {
+        let replacement = match profile_at(buf, csrc_end)? {
+            PROFILE_ONE_BYTE => PROFILE_CRYPTEX_ONE_BYTE,
+            PROFILE_TWO_BYTE => PROFILE_CRYPTEX_TWO_BYTE,
+            _ => return None,
+        };
+        if buf.len() < layout.ext_data_start() {
+            return None;
+        }
+        buf[csrc_end..csrc_end + 2].copy_from_slice(&replacement.to_be_bytes());
+        Some(layout)
+    } else if csrc_end > RTP_FIXED_HEADER_LEN {
+        let old_len = buf.len();
+        buf.resize(old_len + 4, 0);
+        buf.copy_within(csrc_end..old_len, csrc_end + 4);
+        buf[csrc_end..csrc_end + 2].copy_from_slice(&PROFILE_CRYPTEX_ONE_BYTE.to_be_bytes());
+        buf[csrc_end + 2] = 0;
+        buf[csrc_end + 3] = 0;
+        buf[0] |= 0x10;
+        Some(layout)
+    } else {
+        None
+    }
+}
+
 /// Whether a raw RTP packet has anything Cryptex is there to protect: a CSRC list or a header
 /// extension, of whatever kind.
 pub(crate) fn carries_csrcs_or_extension(packet: &[u8]) -> bool {

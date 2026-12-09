@@ -3476,6 +3476,23 @@ impl Agent {
         !self.event_outs.is_empty()
     }
 
+    /// Releases idle scratch capacity in empty queues on quiescent agents.
+    pub fn shrink_idle(&mut self) {
+        if self.write_outs.is_empty() && self.write_outs.capacity() > 0 {
+            self.write_outs = VecDeque::new();
+        }
+        if self.event_outs.is_empty() && self.event_outs.capacity() > 0 {
+            self.event_outs = VecDeque::new();
+        }
+        if self.pending_binding_requests.is_empty() && self.pending_binding_requests.capacity() > 0
+        {
+            self.pending_binding_requests = Vec::new();
+        }
+        if self.triggered_queue.is_empty() && self.triggered_queue.capacity() > 0 {
+            self.triggered_queue = VecDeque::new();
+        }
+    }
+
     /// Returns the selected pair (local_candidate, remote_candidate) or none
     ///
     /// Before a pair is selected, with [`AgentConfig::send_data_before_nomination`], the pair

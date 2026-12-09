@@ -254,6 +254,65 @@ impl TwccReceiverInterceptor {
     }
 }
 
+impl TwccReceiverInterceptor {
+    /// Direct fast path for a steady-state inbound RTP packet with empty attributes.
+    ///
+    /// Returns `true` if any feedback was queued into `self.write_queue`.
+    pub(crate) fn on_read_rtp_direct(
+        &mut self,
+        now: Instant,
+        rtp_packet: &rtp::Packet,
+        wire_len: usize,
+    ) -> bool {
+        if self.streams.is_empty() && self.transport_hdr_ext_id.is_none() {
+            return false;
+        }
+        let frame_ended = self
+            .cadence
+            .on_rtp_direct(now, &rtp_packet.header, wire_len);
+        if let (Some(due), Some(next)) = (self.cadence.stretched_deadline(now), self.next_timeout)
+            && due < next
+        {
+            self.next_timeout = Some(due.max(now));
+        }
+        if !self.rfc8888_ssrcs.contains(&rtp_packet.header.ssrc) {
+            let hdr_ext_id = self
+                .streams
+                .get(&rtp_packet.header.ssrc)
+                .map(|stream| stream.hdr_ext_id)
+                .or(self.transport_hdr_ext_id);
+            if let Some(hdr_ext_id) = hdr_ext_id
+                && let Some(ext_data) = rtp_packet.header.get_extension(hdr_ext_id)
+                && let Ok(tcc) =
+                    rtp::extension::transport_cc_extension::TransportCcExtension::unmarshal(
+                        &mut ext_data.as_ref(),
+                    )
+            {
+                if self.recorder.is_none() {
+                    self.recorder = Some(
+                        Recorder::new(shared::random::random())
+                            .with_rereport_received(self.rereport_received),
+                    );
+                    self.start_time = Some(now);
+                    self.next_timeout = Some(now + self.cadence.interval(now));
+                }
+                let arrival_time = self
+                    .start_time
+                    .map(|start| now.duration_since(start).as_micros() as i64)
+                    .unwrap_or(0);
+                if let Some(recorder) = self.recorder.as_mut() {
+                    recorder.record(rtp_packet.header.ssrc, tcc.transport_sequence, arrival_time);
+                }
+                if frame_ended {
+                    self.generate_feedback(now);
+                    self.next_timeout = Some(now + self.cadence.interval(now));
+                }
+            }
+        }
+        !self.write_queue.is_empty()
+    }
+}
+
 impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccReceiverInterceptor {
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;

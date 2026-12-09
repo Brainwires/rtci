@@ -859,22 +859,15 @@ fn receipt_times_block(
     }
 }
 
-impl Protocol<TaggedPacket, TaggedPacket, ()> for XrReportInterceptor {
-    type Rout = TaggedPacket;
-    type Wout = TaggedPacket;
-    type Eout = ();
-    type Error = Error;
-    type Time = Instant;
+impl XrReportInterceptor {
+    /// Returns `true` when no remote stream negotiated RTCP XR.
+    pub(crate) fn streams_is_empty(&self) -> bool {
+        self.streams.is_empty()
+    }
 
-    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        if let Some(RtcpSessionEvent::RoundTripTime { rtt, .. }) =
-            msg.message.custom::<RtcpSessionEvent>()
-        {
-            self.round_trip = Some(*rtt);
-        }
-        if let Packet::Rtp(packet) = &msg.message.packet
-            && let Some(stream) = self.streams.get_mut(&packet.header.ssrc)
-        {
+    /// Direct in-place inbound RTP path.
+    pub(crate) fn on_read_rtp_direct(&mut self, now: Instant, packet: &rtp::Packet) {
+        if let Some(stream) = self.streams.get_mut(&packet.header.ssrc) {
             if let Some(level) = stream
                 .audio_level_id
                 .and_then(|id| packet.header.get_extension(id))
@@ -888,12 +881,27 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for XrReportInterceptor {
             {
                 stream.on_audio_level(level.level, level.voice);
             }
-            stream.on_packet(
-                msg.now,
-                packet.header.sequence_number,
-                packet.header.timestamp,
-            );
-            self.arm(msg.now);
+            stream.on_packet(now, packet.header.sequence_number, packet.header.timestamp);
+            self.arm(now);
+        }
+    }
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for XrReportInterceptor {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = Error;
+    type Time = Instant;
+
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        if let Some(RtcpSessionEvent::RoundTripTime { rtt, .. }) =
+            msg.message.custom::<RtcpSessionEvent>()
+        {
+            self.round_trip = Some(*rtt);
+        }
+        if let Packet::Rtp(packet) = &msg.message.packet {
+            self.on_read_rtp_direct(msg.now, packet);
         }
         crate::enqueue(&mut self.read_queue, msg);
         Ok(())

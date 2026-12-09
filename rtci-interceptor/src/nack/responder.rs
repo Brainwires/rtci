@@ -2740,6 +2740,59 @@ fn padding_packet(
     packet
 }
 
+impl NackResponderInterceptor {
+    /// Direct fast path for a steady-state outbound RTP packet with empty attributes.
+    ///
+    /// Returns `false` if FlexFEC repair numbering or pending NACK retransmission release
+    /// requires the full `handle_write` path.
+    pub(crate) fn on_write_rtp_direct(
+        &mut self,
+        now: Instant,
+        rtp_packet: &rtp::Packet,
+        wire_len: usize,
+    ) -> bool {
+        if !self.flexfec_repair.is_empty()
+            || !self.pending.is_empty()
+            || self.announced_reserve > 0.0
+        {
+            return false;
+        }
+        self.originals.expire(now);
+        self.originals.add(now, wire_len);
+        if let Some(stream) = self.streams.get_mut(&rtp_packet.header.ssrc) {
+            if !rtp_packet.header.extensions.is_empty() {
+                for id in [stream.mid_extension_id, stream.rid_extension_id]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(value) = rtp_packet.header.get_extension(id) {
+                        match stream
+                            .identifiers
+                            .iter_mut()
+                            .find(|(known, _)| *known == id)
+                        {
+                            Some(entry) => entry.1 = value,
+                            None => stream.identifiers.push((id, value)),
+                        }
+                    }
+                }
+            }
+            stream.send_buffer.add_cloned(rtp_packet);
+            stream.last_sent = Some((rtp_packet.header.sequence_number, now));
+            stream.written += 1;
+            let slot = usize::from(rtp_packet.header.sequence_number) % stream.sent_at.len();
+            if let Some((held, _, serial)) = stream.sent_at[slot] {
+                stream.repairs.written_over(held, serial);
+            }
+            stream.sent_at[slot] = Some((rtp_packet.header.sequence_number, now, stream.written));
+            stream.retransmit_budget =
+                (stream.retransmit_budget + 1).min(stream.retransmit_budget_max);
+        }
+        self.release_at = None;
+        true
+    }
+}
+
 impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;

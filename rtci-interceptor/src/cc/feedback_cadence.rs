@@ -354,6 +354,42 @@ impl FeedbackCadence {
             })
     }
 
+    /// Direct fast path for an inbound RTP packet with empty attributes and precomputed `wire_len`.
+    pub(crate) fn on_rtp_direct(
+        &mut self,
+        now: Instant,
+        header: &rtp::header::Header,
+        wire_len: usize,
+    ) -> bool {
+        if self.stability_stretch {
+            self.on_arrival(now, header);
+        }
+        let frame_ended = header.marker && self.streams.get(&header.ssrc).copied() == Some(true);
+        let octets = wire_len as u64;
+        self.first_media.get_or_insert(now);
+        match self.buckets.back_mut() {
+            Some((start, sum)) if now.saturating_duration_since(*start) < RATE_BUCKET => {
+                *sum += octets;
+            }
+            _ => self.buckets.push_back((now, octets)),
+        }
+        while self
+            .buckets
+            .front()
+            .is_some_and(|(start, _)| now.saturating_duration_since(*start) > RATE_WINDOW)
+        {
+            self.buckets.pop_front();
+        }
+        self.adaptive
+            && !self.floor.is_zero()
+            && self.form == CongestionFeedbackCadence::PerFrame
+            && frame_ended
+            && self.single_video_stream()
+            && self.last_feedback.is_none_or(|last| {
+                now.saturating_duration_since(last) >= self.share_interval().unwrap_or_default()
+            })
+    }
+
     /// Feedback was built at `now` (or there was nothing to report then).
     pub(crate) fn reported(&mut self, now: Instant) {
         self.last_feedback = Some(now);

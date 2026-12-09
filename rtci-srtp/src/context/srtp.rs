@@ -115,9 +115,8 @@ impl Context {
         let cipher = &mut self.keys[key].cipher;
         match cryptex::received(buf) {
             cryptex::Received::Cryptex(layout) => {
-                let mut dst = cipher.decrypt_rtp_cryptex(buf, header, roc, layout, options)?;
-                cryptex::restore_profile(&mut dst, layout);
-                *buf = dst;
+                cipher.decrypt_rtp_cryptex_in_place(buf, header, roc, layout, options)?;
+                cryptex::restore_profile(buf, layout);
             }
             cryptex::Received::Clear if self.cryptex.require => {
                 cipher.decrypt_rtp(buf, header, roc, options)?;
@@ -134,11 +133,15 @@ impl Context {
             }
             _ => cipher.decrypt_rtp_in_place(buf, header, roc, options)?,
         }
-        {
-            let is_new = !self.srtp_ssrc_states.contains_key(&header.ssrc);
+        if let Some(state) = self.srtp_ssrc_states.get_mut(&header.ssrc) {
+            if let Some(replay_detector) = &mut state.replay_detector {
+                replay_detector.accept();
+            }
+            state.update_rollover_count(header.sequence_number, diff);
+        } else {
             let state = self.get_srtp_ssrc_state(header.ssrc)?;
             if let Some(replay_detector) = &mut state.replay_detector
-                && (!is_new || replay_detector.check(header.sequence_number as u64))
+                && replay_detector.check(header.sequence_number as u64)
             {
                 replay_detector.accept();
             }
@@ -322,12 +325,13 @@ impl Context {
             }
         }
 
-        let cryptex_packet = self
-            .cryptex
-            .send
-            .then(|| cryptex::sender_packet(buf))
-            .flatten();
-        if cryptex_packet.is_none()
+        let cryptex_layout = if again.is_none() && self.cryptex.send {
+            cryptex::sender_packet_in_place(buf)
+        } else {
+            None
+        };
+        if cryptex_layout.is_none()
+            && again.is_none()
             && self.cryptex.require
             && cryptex::carries_csrcs_or_extension(buf)
         {
@@ -347,11 +351,11 @@ impl Context {
                     mki: &master_key.mki,
                     header_extensions: &header_extensions,
                 };
-                match cryptex_packet {
-                    Some((packet, layout)) => {
-                        *buf = master_key
+                match cryptex_layout {
+                    Some(layout) => {
+                        master_key
                             .cipher
-                            .encrypt_rtp_cryptex(&packet, header, roc, layout, options)?;
+                            .encrypt_rtp_cryptex_in_place(buf, header, roc, layout, options)?;
                     }
                     None => {
                         master_key

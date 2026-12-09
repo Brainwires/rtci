@@ -210,19 +210,19 @@ impl FrameRecords {
         capture: (Option<f64>, Option<f64>),
         descriptor: Option<&[u8]>,
     ) {
-        match self
-            .arrivals
-            .iter_mut()
-            .rev()
-            .find(|a| a.ssrc == header.ssrc && a.rtp_timestamp == header.timestamp)
+        let mut matched = false;
+        if let Some(back) = self.arrivals.back_mut()
+            && back.ssrc == header.ssrc
         {
-            Some(arrival) => {
-                arrival.last_receive = now;
-                if arrival.capture_time.is_none() {
-                    (arrival.capture_time, arrival.sender_capture_time_offset) = capture;
+            if back.rtp_timestamp == header.timestamp {
+                back.last_receive = now;
+                if back.capture_time.is_none() {
+                    (back.capture_time, back.sender_capture_time_offset) = capture;
                 }
-            }
-            None => {
+                matched = true;
+            } else if header.timestamp.wrapping_sub(back.rtp_timestamp) < 0x8000_0000 {
+                // Monotonically advancing timestamp on the active SSRC: cannot match an older
+                // entry, so avoid scanning all 512 arrivals on every steady-state packet.
                 if self.arrivals.len() >= MAX_FRAME_RECORDS {
                     self.arrivals.pop_front();
                 }
@@ -233,6 +233,34 @@ impl FrameRecords {
                     capture_time: capture.0,
                     sender_capture_time_offset: capture.1,
                 });
+                matched = true;
+            }
+        }
+        if !matched {
+            match self
+                .arrivals
+                .iter_mut()
+                .rev()
+                .find(|a| a.ssrc == header.ssrc && a.rtp_timestamp == header.timestamp)
+            {
+                Some(arrival) => {
+                    arrival.last_receive = now;
+                    if arrival.capture_time.is_none() {
+                        (arrival.capture_time, arrival.sender_capture_time_offset) = capture;
+                    }
+                }
+                None => {
+                    if self.arrivals.len() >= MAX_FRAME_RECORDS {
+                        self.arrivals.pop_front();
+                    }
+                    self.arrivals.push_back(FrameArrival {
+                        ssrc: header.ssrc,
+                        rtp_timestamp: header.timestamp,
+                        last_receive: now,
+                        capture_time: capture.0,
+                        sender_capture_time_offset: capture.1,
+                    });
+                }
             }
         }
         if let Some(data) = descriptor {

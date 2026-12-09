@@ -760,6 +760,48 @@ impl RtcpSessionBuilder {
         crate::PerRtpSession::lazy(move || make(&template).build()).with_idle_until_called(true)
     }
 
+    /// Turns this builder into a reusable per-session factory sharing one CNAME and RNG.
+    pub(crate) fn into_factory(
+        mut self,
+    ) -> Box<dyn FnMut() -> RtcpSessionInterceptor + Send + Sync> {
+        let cname = self
+            .cname
+            .take()
+            .unwrap_or_else(|| generate_cname(self.random.as_mut()));
+        let random = SharedRandom(Arc::new(std::sync::Mutex::new(std::mem::replace(
+            &mut self.random,
+            Box::new(ThreadRandom),
+        ))));
+        let template = RtcpSessionBuilder {
+            cname: Some(cname),
+            random: Box::new(random.clone()),
+            ..self
+        };
+        let make = move |template: &RtcpSessionBuilder| RtcpSessionBuilder {
+            profile: template.profile,
+            t_rr_interval: template.t_rr_interval,
+            bandwidth: template.bandwidth,
+            rtcp_fraction: template.rtcp_fraction,
+            reduced_minimum: template.reduced_minimum,
+            reduced_size: template.reduced_size,
+            mtu: template.mtu,
+            cname: template.cname.clone(),
+            point_to_point: template.point_to_point,
+            report_from_every_ssrc: template.report_from_every_ssrc,
+            report_aggregation_limit: template.report_aggregation_limit,
+            immediate_congestion_feedback: template.immediate_congestion_feedback,
+            congestion_feedback_in_budget: template.congestion_feedback_in_budget,
+            minimum_session_bandwidth: template.minimum_session_bandwidth,
+            share_follows_send_rate: template.share_follows_send_rate,
+            max_feedback_delay: template.max_feedback_delay,
+            joins_on_start: template.joins_on_start,
+            first_report_at_join: template.first_report_at_join,
+            random: Box::new(random.clone()),
+            wall_clock: template.wall_clock,
+        };
+        Box::new(move || make(&template).build())
+    }
+
     /// Builds the interceptor.
     pub fn build(mut self) -> RtcpSessionInterceptor {
         let cname = self
@@ -775,6 +817,7 @@ impl RtcpSessionBuilder {
             reduced_minimum: self.reduced_minimum,
             reduced_size: self.reduced_size,
             mtu: self.mtu,
+            cname_bytes: bytes::Bytes::from(cname.clone()),
             cname,
             point_to_point: self.point_to_point,
             report_from_every_ssrc: self.report_from_every_ssrc,
@@ -1059,6 +1102,7 @@ pub struct RtcpSessionInterceptor {
     reduced_size: bool,
     mtu: usize,
     cname: String,
+    cname_bytes: bytes::Bytes,
     point_to_point: Option<bool>,
     report_from_every_ssrc: bool,
     /// [`RtcpSessionBuilder::with_report_aggregation_limit`]: at least one.
@@ -1203,18 +1247,35 @@ fn wire_size(packets: &[Box<dyn rtcp::Packet>]) -> usize {
 /// The number of SSRCs reporting in a compound packet (RFC 8108 5.3.1): the distinct sources
 /// of its SR and RR packets, one for a packet without any.
 fn reporting_ssrcs(packets: &[Box<dyn rtcp::Packet>]) -> usize {
-    let mut sources: Vec<u32> = packets
-        .iter()
-        .filter_map(|packet| {
-            let any = packet.as_any();
-            any.downcast_ref::<SenderReport>()
-                .map(|sr| sr.ssrc)
-                .or_else(|| any.downcast_ref::<ReceiverReport>().map(|rr| rr.ssrc))
-        })
-        .collect();
-    sources.sort_unstable();
-    sources.dedup();
-    sources.len().max(1)
+    let mut stack = [0u32; 8];
+    let mut stack_len = 0usize;
+    let mut overflow: Option<Vec<u32>> = None;
+    for packet in packets {
+        let any = packet.as_any();
+        let ssrc = any
+            .downcast_ref::<SenderReport>()
+            .map(|sr| sr.ssrc)
+            .or_else(|| any.downcast_ref::<ReceiverReport>().map(|rr| rr.ssrc));
+        let Some(ssrc) = ssrc else {
+            continue;
+        };
+        if let Some(vec) = overflow.as_mut() {
+            if !vec.contains(&ssrc) {
+                vec.push(ssrc);
+            }
+        } else if !stack[..stack_len].contains(&ssrc) {
+            if stack_len < stack.len() {
+                stack[stack_len] = ssrc;
+                stack_len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(16);
+                vec.extend_from_slice(&stack);
+                vec.push(ssrc);
+                overflow = Some(vec);
+            }
+        }
+    }
+    overflow.map_or(stack_len, |v| v.len()).max(1)
 }
 
 /// A NACK, PLI or FIR: the feedback that `T_max_fb_delay` can make useless
@@ -2111,23 +2172,24 @@ impl RtcpSessionInterceptor {
                         continue;
                     }
                     self.heard(now, chunk.source, false);
-                    let cname = chunk
+                    if let Some(item) = chunk
                         .items
                         .iter()
                         .find(|item| item.sdes_type == SdesType::SdesCname)
-                        .map(|item| String::from_utf8_lossy(&item.text).into_owned());
-                    if let Some(cname) = cname
                         && let Some(member) = self.members.get_mut(&chunk.source)
-                        && member.cname.as_deref() != Some(cname.as_str())
+                        && member.cname.as_deref().map(str::as_bytes) != Some(item.text.as_ref())
                     {
-                        member.cname = Some(cname.clone());
-                        self.emit(
-                            now,
-                            RtcpSessionEvent::RemoteCname {
-                                ssrc: chunk.source,
-                                cname,
-                            },
-                        );
+                        let cname = String::from_utf8_lossy(&item.text).into_owned();
+                        if member.cname.as_deref() != Some(cname.as_str()) {
+                            member.cname = Some(cname.clone());
+                            self.emit(
+                                now,
+                                RtcpSessionEvent::RemoteCname {
+                                    ssrc: chunk.source,
+                                    cname,
+                                },
+                            );
+                        }
                     }
                 }
                 continue;
@@ -2517,7 +2579,7 @@ impl RtcpSessionInterceptor {
     fn sdes_chunk(&self, ssrc: u32, identifiers: bool) -> SourceDescriptionChunk {
         let mut items = vec![SourceDescriptionItem {
             sdes_type: SdesType::SdesCname,
-            text: self.cname.clone().into(),
+            text: self.cname_bytes.clone(),
         }];
         if identifiers && let Some(identifiers) = self.identifiers.get(&ssrc) {
             items.extend(identifiers.iter().cloned());
@@ -2526,6 +2588,18 @@ impl RtcpSessionInterceptor {
             source: ssrc,
             items,
         }
+    }
+
+    /// Wire size of [`Self::sdes_chunk`] without constructing a temporary chunk or cloning items.
+    fn sdes_chunk_size(&self, ssrc: u32, identifiers: bool) -> usize {
+        // 4-byte SSRC + CNAME item (2-byte header + text) + optional identifiers + 1-byte END.
+        let mut len = 4 + 2 + self.cname.len() + 1;
+        if identifiers && let Some(identifiers) = self.identifiers.get(&ssrc) {
+            for item in identifiers {
+                len += item.marshal_size();
+            }
+        }
+        (len + 3) & !3
     }
 
     /// Whether the regular report about to go carries the stream identifiers of `ssrc`: in
@@ -2910,9 +2984,9 @@ impl RtcpSessionInterceptor {
         let chunk = self
             .locals
             .iter()
-            .map(|local| self.sdes_chunk(local.ssrc, full).marshal_size())
+            .map(|local| self.sdes_chunk_size(local.ssrc, full))
             .max()
-            .unwrap_or_else(|| self.sdes_chunk(0, full).marshal_size());
+            .unwrap_or_else(|| self.sdes_chunk_size(0, full));
         let block = 24;
 
         let reporter = self.reporter();
@@ -3469,7 +3543,10 @@ impl RtcpSessionInterceptor {
                 }
                 self.start_given = true;
             }
-            RtcpSessionControl::Cname(cname) => self.cname = cname.clone(),
+            RtcpSessionControl::Cname(cname) => {
+                self.cname = cname.clone();
+                self.cname_bytes = bytes::Bytes::from(cname.clone());
+            }
             RtcpSessionControl::Bandwidth(bandwidth) => self.bandwidth = *bandwidth,
             RtcpSessionControl::SendRate(bits_per_second) => {
                 self.send_rate = Some(*bits_per_second as f64);
@@ -3562,6 +3639,89 @@ impl RtcpSessionInterceptor {
             }
         }
         self.sync(now);
+    }
+}
+
+impl RtcpSessionInterceptor {
+    /// Direct fast path for a steady-state outbound RTP packet with empty attributes.
+    pub(crate) fn on_write_rtp_direct(
+        &mut self,
+        now: Instant,
+        packet: &rtp::Packet,
+        wire_len: usize,
+    ) {
+        if self.left || !self.may_join() {
+            return;
+        }
+        self.sync(now);
+        if let Some(index) = self.local_index(packet.header.ssrc) {
+            let local = &mut self.locals[index];
+            local.stream.process_rtp(now, packet);
+            local.last_rtp = Some(now);
+            local.rtp_sent = true;
+            let padding = if packet.header.padding {
+                usize::from(packet.header.padding_size)
+            } else {
+                0
+            };
+            self.rate.add(
+                now,
+                LOWER_LAYER_OVERHEAD + wire_len.saturating_sub(padding) + self.srtp_overhead,
+            );
+            self.sync(now);
+        }
+    }
+
+    /// Direct fast path for a steady-state inbound RTP packet with empty attributes.
+    ///
+    /// Returns `true` if the packet passes through, `false` if dropped (SSRC collision).
+    pub(crate) fn on_read_rtp_direct(
+        &mut self,
+        now: Instant,
+        packet: &rtp::Packet,
+        wire_len: usize,
+        ecn: Option<shared::EcnCodepoint>,
+    ) -> bool {
+        self.sync(now);
+        let header = &packet.header;
+        let ssrc = header.ssrc;
+        if self.local_index(ssrc).is_some() {
+            self.collision(now, ssrc);
+            return false;
+        }
+        let padding = if header.padding {
+            usize::from(header.padding_size)
+        } else {
+            0
+        };
+        self.rate.add(
+            now,
+            LOWER_LAYER_OVERHEAD + wire_len.saturating_sub(padding) + self.srtp_overhead,
+        );
+        self.heard(now, ssrc, true);
+        for &csrc in &header.csrc {
+            self.heard(now, csrc, false);
+        }
+        self.observe_ecn(now, ssrc, header.sequence_number, ecn);
+        if let Some(remote) = self.remotes.get_mut(&ssrc) {
+            remote.stream.process_rtp(now, packet);
+        }
+        if let Some((awaited_ssrc, sequence_numbers)) = &self.awaited
+            && *awaited_ssrc == ssrc
+            && sequence_numbers.contains(&header.sequence_number)
+        {
+            self.awaited = None;
+            self.unanswered_reduced_nacks = 0;
+        }
+        true
+    }
+
+    pub(crate) fn has_pending_write(&self) -> bool {
+        !self.write_queue.is_empty()
+    }
+
+    pub(crate) fn has_pending_read(&self) -> bool {
+        !self.read_queue.is_empty()
     }
 }
 

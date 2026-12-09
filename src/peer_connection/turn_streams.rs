@@ -957,6 +957,10 @@ impl RTCPeerConnection {
     /// pooled transport's while the ICE candidate pool is open: `candidate_pool`), and
     /// announces the relayed candidates again for a new ICE generation.
     pub(crate) fn start_turn_links(&mut self) {
+        // Fast path: nothing to start or retire when no TURN servers or links exist.
+        if self.streams.turn.servers.is_empty() && self.streams.turn.links.is_empty() {
+            return;
+        }
         // Called on every timer (`turn_handle_timeout`): whether there is a local description
         // is read without building it (`has_local_description`).
         let pre_gathering = self.pre_gathering();

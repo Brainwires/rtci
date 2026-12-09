@@ -57,16 +57,24 @@ impl RTCStatsAccumulator {
         for packet in packets {
             if let Some(sdes) = packet.as_any().downcast_ref::<SourceDescription>() {
                 for chunk in &sdes.chunks {
-                    let cname = chunk
+                    if let Some(item) = chunk
                         .items
                         .iter()
                         .find(|item| item.sdes_type == SdesType::SdesCname)
-                        .map(|item| String::from_utf8_lossy(&item.text).into_owned());
-                    if let Some(cname) = cname
-                        && (self.remote_cname_of.len() < 1024
-                            || self.remote_cname_of.contains_key(&chunk.source))
                     {
-                        self.remote_cname_of.insert(chunk.source, cname);
+                        if let Some(existing) = self.remote_cname_of.get(&chunk.source)
+                            && existing.as_bytes() == item.text.as_ref()
+                        {
+                            continue;
+                        }
+                        if self.remote_cname_of.len() < 1024
+                            || self.remote_cname_of.contains_key(&chunk.source)
+                        {
+                            self.remote_cname_of.insert(
+                                chunk.source,
+                                String::from_utf8_lossy(&item.text).into_owned(),
+                            );
+                        }
                     }
                 }
             }
@@ -75,30 +83,39 @@ impl RTCStatsAccumulator {
         // report on a stream (or reports everything lost) shows no reception of it; the
         // stream's validation waits for a second such report in a row. A report that is full
         // (31 blocks) may have left the stream for the next one, and says nothing.
-        let reports: Vec<&dyn rtcp::Packet> = packets
+        let report_count = packets
             .iter()
-            .map(|packet| packet.as_ref())
             .filter(|packet| {
                 let any = packet.as_any();
                 (any.is::<ReceiverReport>() || any.is::<SenderReport>())
-                    && reception_reports(*packet).len() < 31
+                    && reception_reports(packet.as_ref()).len() < 31
             })
-            .collect();
-        if !reports.is_empty() {
+            .count();
+        if report_count > 0 {
             let transport = self.active_transport();
-            *self.reception_report_packets.entry(transport).or_default() += reports.len() as u64;
-            let received: Vec<u32> = reports
-                .iter()
-                .flat_map(|packet| reception_reports(*packet))
-                .filter(|report| report.fraction_lost < 255)
-                .map(|report| report.ssrc)
-                .collect();
-            for (ssrc, stream) in self.outbound_rtp_streams.iter_mut() {
-                if let Some(validation) = stream.ecn_validation.as_deref_mut() {
-                    if received.contains(ssrc) {
-                        validation.on_reception_reported();
-                    } else {
-                        validation.on_report_without_reception(now);
+            *self.reception_report_packets.entry(transport).or_default() += report_count as u64;
+            if self
+                .outbound_rtp_streams
+                .values()
+                .any(|stream| stream.ecn_validation.is_some())
+            {
+                for (ssrc, stream) in self.outbound_rtp_streams.iter_mut() {
+                    if let Some(validation) = stream.ecn_validation.as_deref_mut() {
+                        let was_reported = packets.iter().any(|packet| {
+                            let any = packet.as_any();
+                            (any.is::<ReceiverReport>() || any.is::<SenderReport>()) && {
+                                let blocks = reception_reports(packet.as_ref());
+                                blocks.len() < 31
+                                    && blocks
+                                        .iter()
+                                        .any(|r| r.fraction_lost < 255 && r.ssrc == *ssrc)
+                            }
+                        });
+                        if was_reported {
+                            validation.on_reception_reported();
+                        } else {
+                            validation.on_report_without_reception(now);
+                        }
                     }
                 }
             }
@@ -168,10 +185,13 @@ impl RTCStatsAccumulator {
             }
 
             if let Some(ccfb) = packet.as_any().downcast_ref::<CcFeedbackReport>() {
-                let reporter = self.remote_cname_of.get(&ccfb.sender_ssrc).cloned();
+                let reporter = self
+                    .remote_cname_of
+                    .get(&ccfb.sender_ssrc)
+                    .map(String::as_str);
                 for block in &ccfb.report_blocks {
                     if let Some(stream) = self.outbound_rtp_streams.get_mut(&block.media_ssrc) {
-                        stream.on_ccfb_block_received(block, now, reporter.as_deref());
+                        stream.on_ccfb_block_received(block, now, reporter);
                     }
                 }
             }
@@ -211,18 +231,24 @@ impl RTCStatsAccumulator {
             // outbound streams. An XR ECN Summary Report carries no sequence number; the
             // reception report about the same SSRC in the compound packet gives it.
             if let Some(feedback) = packet.as_any().downcast_ref::<EcnFeedback>() {
-                let reporter = self.remote_cname_of.get(&feedback.sender_ssrc).cloned();
+                let reporter = self
+                    .remote_cname_of
+                    .get(&feedback.sender_ssrc)
+                    .map(String::as_str);
                 if let Some(stream) = self.outbound_rtp_streams.get_mut(&feedback.media_ssrc) {
                     stream.on_ecn_counters_received(
                         feedback.extended_highest_sequence_number,
                         feedback.counters,
                         now,
-                        reporter.as_deref(),
+                        reporter,
                     );
                 }
             }
             if let Some(xr) = packet.as_any().downcast_ref::<ExtendedReport>() {
-                let reporter = self.remote_cname_of.get(&xr.sender_ssrc).cloned();
+                let reporter = self
+                    .remote_cname_of
+                    .get(&xr.sender_ssrc)
+                    .map(String::as_str);
                 let summaries = xr
                     .reports
                     .iter()
@@ -237,12 +263,7 @@ impl RTCStatsAccumulator {
                     if let Some(highest) = highest
                         && let Some(stream) = self.outbound_rtp_streams.get_mut(&summary.ssrc)
                     {
-                        stream.on_ecn_counters_received(
-                            highest,
-                            summary.counters,
-                            now,
-                            reporter.as_deref(),
-                        );
+                        stream.on_ecn_counters_received(highest, summary.counters, now, reporter);
                     }
                 }
             }

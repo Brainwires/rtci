@@ -1183,6 +1183,30 @@ impl RTCRtpSender<'_> {
             &mut self.peer_connection.media_engine,
         );
 
+        // Look up the sending encoding once for all rate/restriction checks.
+        let (max_framerate_enc, max_pps, max_fps, max_bitrate) = sender
+            .send_encodings()
+            .iter()
+            .find(|e| e.rtp_coding_parameters.ssrc == Some(packet.header.ssrc))
+            .map_or((None, None, None, 0), |e| {
+                let restrictions = &e.rtp_coding_parameters.rid_restrictions;
+                let rid_max = restrictions
+                    .max_br
+                    .and_then(|br| u32::try_from(br).ok())
+                    .filter(|br| *br > 0);
+                let max_br = match (e.max_bitrate, rid_max) {
+                    (0, Some(rid)) => rid,
+                    (own, Some(rid)) => own.min(rid),
+                    (own, None) => own,
+                };
+                (
+                    e.max_framerate,
+                    restrictions.max_pps,
+                    restrictions.max_fps,
+                    max_br,
+                )
+            });
+
         // W3C webrtc 5.2.5 maxFramerate (video): frames above the encoding's maximum rate are
         // dropped whole.
         if sender.kind() == RtpCodecKind::Video {
@@ -1190,99 +1214,51 @@ impl RTCRtpSender<'_> {
             // a larger size") and RFC 9628 section 6 (VP9: "SHOULD NOT"): the receiver's
             // `max-fr` and `max-fs` on the negotiated format.
             use crate::peer_connection::configuration::media_engine::{
-                MIME_TYPE_VP8, MIME_TYPE_VP9,
+                MIME_TYPE_AV1, MIME_TYPE_VP8, MIME_TYPE_VP9,
             };
-            let limits = sender
+            let (is_vp8, is_vp9, is_av1, max_fr, max_fs) = sender
                 .get_send_codecs()
                 .iter()
                 .find(|codec| codec.payload_type == packet.header.payload_type)
-                .and_then(|codec| {
+                .map_or((false, false, false, None, None), |codec| {
                     let mime = &codec.rtp_codec.mime_type;
                     let vp8 = mime.eq_ignore_ascii_case(MIME_TYPE_VP8);
-                    (vp8 || mime.eq_ignore_ascii_case(MIME_TYPE_VP9)).then(|| {
+                    let vp9 = !vp8 && mime.eq_ignore_ascii_case(MIME_TYPE_VP9);
+                    let av1 = !vp8 && !vp9 && mime.eq_ignore_ascii_case(MIME_TYPE_AV1);
+                    let (fr, fs) = if (vp8 || vp9) && !codec.rtp_codec.sdp_fmtp_line.is_empty() {
                         let fmtp = &codec.rtp_codec.sdp_fmtp_line;
                         (
-                            vp8,
                             internal::fmtp_number(fmtp, "max-fr").filter(|rate| *rate > 0),
                             internal::fmtp_number(fmtp, "max-fs").filter(|size| *size > 0),
                         )
-                    })
+                    } else {
+                        (None, None)
+                    };
+                    (vp8, vp9, av1, fr, fs)
                 });
-            let (max_fr, max_fs) = limits.map_or((None, None), |(_, fr, fs)| (fr, fs));
-            let key_size = match limits {
-                Some((true, _, Some(_))) => internal::vp8_key_frame_size(&packet.payload),
-                Some((false, _, Some(_))) => internal::vp9_key_picture_size(&packet.payload),
-                _ => None,
+            let key_dims = if is_vp8 {
+                internal::vp8_key_frame_size(&packet.payload)
+            } else if is_vp9 {
+                internal::vp9_key_picture_size(&packet.payload)
+            } else {
+                None
             };
-            if !sender.admit_under_max_fs(packet.header.ssrc, key_size, max_fs) {
+            if max_fs.is_some() && !sender.admit_under_max_fs(packet.header.ssrc, key_dims, max_fs)
+            {
                 trace!(
                     "rtp_sender {:?} drops RTP ssrc {} ts {}: the frame is larger than max-fs {:?}",
                     self.id, packet.header.ssrc, packet.header.timestamp, max_fs
                 );
                 return Ok(());
             }
-            let max_framerate = sender
-                .send_encodings()
-                .iter()
-                .find(|e| e.rtp_coding_parameters.ssrc == Some(packet.header.ssrc))
-                .and_then(|e| e.max_framerate);
-            let max_framerate = match (max_framerate, max_fr) {
-                (Some(encoding), Some(codec)) => Some(encoding.min(f64::from(codec))),
-                (encoding, codec) => encoding.or(codec.map(f64::from)),
-            };
-            // RFC 8851 section 5, the rid's restrictions: "the time between any two
-            // consecutive frames SHOULD NOT be less than 1/max-fps seconds", and max-pps
-            // "SHOULD be handled identically to max-fps, after performing the following
-            // conversion: max-fps = max-pps / (width * height)", the size being the last key
-            // frame's (VP8, VP9: the engine reads it from the payload), else the one the
-            // application's encoder reported (`update_encoder_stats`).
-            let vp8_or_vp9 = sender
-                .get_send_codecs()
-                .iter()
-                .find(|codec| codec.payload_type == packet.header.payload_type)
-                .map(|codec| {
-                    let mime = &codec.rtp_codec.mime_type;
-                    (
-                        mime.eq_ignore_ascii_case(MIME_TYPE_VP8),
-                        mime.eq_ignore_ascii_case(MIME_TYPE_VP9),
-                    )
-                });
-            let key_dims = match vp8_or_vp9 {
-                Some((true, _)) => internal::vp8_key_frame_size(&packet.payload),
-                Some((_, true)) => internal::vp9_key_picture_size(&packet.payload),
-                _ => None,
-            };
             if let Some(dims) = key_dims {
                 sender.note_frame_size(packet.header.ssrc, dims);
             }
-            // AV1 RTP section 7.2.2: applied to AV1 the restrictions "MUST have the following
-            // interpretation": max-fps is "maximum number of temporal units per second" (the
-            // frame bound below counts RTP timestamps, one per temporal unit), max-br the
-            // stream's bit rate (bounded below, whole packets counted), and max-pps "maximum
-            // decode rate in units of samples per second" (AV1's MaxDecodeRate), which counts
-            // every frame of a temporal unit (spatial layers too). The conversion above
-            // divides by one frame's size per timestamp and would let a layered stream
-            // decode more: for AV1, max-pps is left to the encoder, which knows the frames
-            // it codes (`send_restrictions`).
-            let av1 = sender
-                .get_send_codecs()
-                .iter()
-                .find(|codec| codec.payload_type == packet.header.payload_type)
-                .is_some_and(|codec| {
-                    codec.rtp_codec.mime_type.eq_ignore_ascii_case(
-                        crate::peer_connection::configuration::media_engine::MIME_TYPE_AV1,
-                    )
-                });
-            let (max_pps, max_fps) = sender
-                .send_encodings()
-                .iter()
-                .find(|e| e.rtp_coding_parameters.ssrc == Some(packet.header.ssrc))
-                .map(|e| {
-                    let restrictions = &e.rtp_coding_parameters.rid_restrictions;
-                    (restrictions.max_pps, restrictions.max_fps)
-                })
-                .unwrap_or_default();
-            let pps_fps = max_pps.filter(|_| !av1).and_then(|pps| {
+            let max_framerate = match (max_framerate_enc, max_fr) {
+                (Some(encoding), Some(codec)) => Some(encoding.min(f64::from(codec))),
+                (encoding, codec) => encoding.or(codec.map(f64::from)),
+            };
+            let pps_fps = max_pps.filter(|_| !is_av1).and_then(|pps| {
                 let (width, height) = sender
                     .frame_size(packet.header.ssrc)
                     .map(|(w, h)| (u32::from(w), u32::from(h)))
@@ -1294,11 +1270,13 @@ impl RTCRtpSender<'_> {
                 .into_iter()
                 .flatten()
                 .reduce(f64::min);
-            if !sender.admit_under_max_framerate(
-                packet.header.ssrc,
-                packet.header.timestamp,
-                max_framerate,
-            ) {
+            if max_framerate.is_some()
+                && !sender.admit_under_max_framerate(
+                    packet.header.ssrc,
+                    packet.header.timestamp,
+                    max_framerate,
+                )
+            {
                 trace!(
                     "rtp_sender {:?} drops RTP ssrc {} ts {}: above maxFramerate {:?}",
                     self.id, packet.header.ssrc, packet.header.timestamp, max_framerate
@@ -1309,42 +1287,24 @@ impl RTCRtpSender<'_> {
 
         // W3C webrtc 5.2.5 maxBitrate: the encoding's frames are dropped while they would
         // take it above its maximum (one frame always goes).
-        // RFC 8851 section 5: with the rid's `max-br`, "the total number of bits in the
-        // payload portion of RTP SHOULD NOT exceed the value specified" over a second: the
-        // smaller of the two applies (whole packets are counted, a little stricter).
-        let max_bitrate = sender
-            .send_encodings()
-            .iter()
-            .find(|e| e.rtp_coding_parameters.ssrc == Some(packet.header.ssrc))
-            .map_or(0, |e| {
-                let rid_max = e
-                    .rtp_coding_parameters
-                    .rid_restrictions
-                    .max_br
-                    .and_then(|br| u32::try_from(br).ok())
-                    .filter(|br| *br > 0);
-                match (e.max_bitrate, rid_max) {
-                    (0, Some(rid)) => rid,
-                    (own, Some(rid)) => own.min(rid),
-                    (own, None) => own,
-                }
-            });
-        let bits = {
-            use shared::marshal::MarshalSize;
-            (packet.marshal_size() * 8) as f64
-        };
-        if !sender.admit_under_max_bitrate(
-            now,
-            packet.header.ssrc,
-            packet.header.timestamp,
-            bits,
-            max_bitrate,
-        ) {
-            trace!(
-                "rtp_sender {:?} drops RTP ssrc {} ts {}: the frame would exceed maxBitrate {}",
-                self.id, packet.header.ssrc, packet.header.timestamp, max_bitrate
-            );
-            return Ok(());
+        if max_bitrate > 0 {
+            let bits = {
+                use shared::marshal::MarshalSize;
+                (packet.marshal_size() * 8) as f64
+            };
+            if !sender.admit_under_max_bitrate(
+                now,
+                packet.header.ssrc,
+                packet.header.timestamp,
+                bits,
+                max_bitrate,
+            ) {
+                trace!(
+                    "rtp_sender {:?} drops RTP ssrc {} ts {}: the frame would exceed maxBitrate {}",
+                    self.id, packet.header.ssrc, packet.header.timestamp, max_bitrate
+                );
+                return Ok(());
+            }
         }
         let mixed = sender.extmap_allow_mixed();
         let two_byte_stream = sender.is_two_byte_stream(packet.header.ssrc);
@@ -1481,52 +1441,18 @@ impl RTCRtpSender<'_> {
             }
         }
 
-        // RFC 9143 sections 9.1 and 15: the offerer and answerer identify the m= section an
-        // RTP stream belongs to with the MID header extension, and RFC 8852 section 3.3 / RFC
-        // 8853 section 5.5 the encoding of a simulcast stream with RtpStreamId. Both go into
-        // every packet the sender writes when the extension is negotiated: a receiver that
-        // was not told the SSRC (the engine's descriptions name none for simulcast, and RFC
-        // 9143 makes `a=ssrc` optional) needs one to associate the stream, at any time it
-        // starts to listen or the SSRC changes. A value the application put there itself is
-        // left alone. The NACK responder turns the RtpStreamId of a packet it retransmits
-        // into RepairedRtpStreamId.
-        let sdes_ids = {
-            let id = |uri: &str| {
-                parameters
-                    .rtp_parameters
-                    .header_extensions
-                    .iter()
-                    .find(|negotiated| negotiated.uri == uri)
-                    .and_then(|negotiated| u8::try_from(negotiated.id).ok())
-                    .unwrap_or(0)
-            };
-            crate::peer_connection::handler::sdes_send_policy::SdesExtensionIds {
-                mid: id(::sdp::extmap::SDES_MID_URI),
-                rid: id(::sdp::extmap::SDES_RTP_STREAM_ID_URI),
-                rrid: id(::sdp::extmap::SDES_REPAIR_RTP_STREAM_ID_URI),
-            }
-        };
-
-        let app_set_sdes = (sdes_ids.mid != 0
-            && packet.header.get_extension(sdes_ids.mid).is_some())
-            || (sdes_ids.rid != 0 && packet.header.get_extension(sdes_ids.rid).is_some())
-            || (sdes_ids.rrid != 0 && packet.header.get_extension(sdes_ids.rrid).is_some());
-
-        // RFC 8285 sections 4.1.2 and 6: without `a=extmap-allow-mixed` on both sides, a
-        // stream is all one-byte or all two-byte. It is two-byte throughout when the session
-        // negotiated an id above 14 for it (section 4.1.2: a transmitter that intends the
-        // two-byte form "SHOULD negotiate the use of IDs above 14"), and from the first packet
-        // that needed the two-byte form on. With mixing, each packet takes the smallest form
-        // its elements fit.
+        // Use precomputed SDES extension IDs & two-byte flag cached inside `get_parameters()`.
         let in_dtmf_stream = encodings
             .first()
             .is_some_and(|first| first.rtp_coding_parameters.ssrc == Some(packet.header.ssrc));
-        let two_byte_ids = !mixed
-            && parameters
-                .rtp_parameters
-                .header_extensions
-                .iter()
-                .any(|negotiated| negotiated.id > 14);
+        let sdes_ids = sender.cached_sdes_ids();
+        let two_byte_ids = !mixed && sender.cached_has_two_byte_ids();
+
+        let app_set_sdes = !packet.header.extensions.is_empty()
+            && ((sdes_ids.mid != 0 && packet.header.get_extension(sdes_ids.mid).is_some())
+                || (sdes_ids.rid != 0 && packet.header.get_extension(sdes_ids.rid).is_some())
+                || (sdes_ids.rrid != 0 && packet.header.get_extension(sdes_ids.rrid).is_some()));
+
         // RFC 4733 section 2.5.1.2: DTMF events share the stream's sequence numbers. The
         // first encoding's stream carries them; the application's packets there move past
         // the event packets sent before them.
@@ -1536,13 +1462,13 @@ impl RTCRtpSender<'_> {
 
         // Fast path: borrow mid & rid directly from the transceiver without cloning, and if
         // the receiver has already acknowledged these exact MID/RID values, skip stamping +
-        // stripping completely.
+        // stripping completely. When stamping MID, clone the pre-promoted shared `Bytes` (0
+        // heap allocations).
         let transceiver = &self.peer_connection.rtp_transceivers[self.id.0];
-        let mid_bytes = transceiver
-            .mid()
-            .as_deref()
-            .filter(|v| !v.is_empty() && sdes_ids.mid != 0)
-            .map(str::as_bytes);
+        let mid_shared = transceiver
+            .mid_bytes()
+            .filter(|b| !b.is_empty() && sdes_ids.mid != 0);
+        let mid_bytes = mid_shared.map(|b| b.as_ref());
         let rid_bytes = (sdes_ids.rid != 0)
             .then(|| {
                 transceiver.sender().as_ref().and_then(|s| {
@@ -1567,24 +1493,20 @@ impl RTCRtpSender<'_> {
                     mid_bytes,
                     rid_bytes,
                 );
-        if !sdes_already_acked {
-            let mid_to_stamp = (!app_set_sdes)
-                .then_some(mid_bytes)
-                .flatten()
-                .map(|b| (sdes_ids.mid, b));
-            let rid_to_stamp = (!app_set_sdes)
-                .then_some(rid_bytes)
-                .flatten()
-                .map(|b| (sdes_ids.rid, b));
-            for (id, value) in [mid_to_stamp, rid_to_stamp].into_iter().flatten() {
-                if packet.header.get_extension(id).is_none() {
-                    // The element may need the two-byte form (an id above 14, a value over 16
-                    // bytes): the packet takes it. It is on every packet of the stream, so the
-                    // stream stays in one form without mixing too (RFC 8285 section 4.1.2).
-                    packet
-                        .header
-                        .set_extension_upgrading(id, bytes::Bytes::copy_from_slice(value))?;
-                }
+        if !sdes_already_acked && !app_set_sdes {
+            if let Some(mid) = mid_shared
+                && packet.header.get_extension(sdes_ids.mid).is_none()
+            {
+                packet
+                    .header
+                    .set_extension_upgrading(sdes_ids.mid, mid.clone())?;
+            }
+            if let Some(rid) = rid_bytes
+                && packet.header.get_extension(sdes_ids.rid).is_none()
+            {
+                packet
+                    .header
+                    .set_extension_upgrading(sdes_ids.rid, bytes::Bytes::copy_from_slice(rid))?;
             }
         }
 

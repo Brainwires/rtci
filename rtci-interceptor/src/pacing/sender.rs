@@ -2010,6 +2010,38 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
 }
 
 impl PacerInterceptor {
+    /// Direct fast path for a steady-state outbound non-padding RTP packet with empty attributes.
+    ///
+    /// Returns `true` if the packet was immediately released within budget (skipping all queue
+    /// and probe machinery). Returns `false` if the caller must run the full `handle_write` path.
+    pub(crate) fn try_write_rtp_immediate(
+        &mut self,
+        now: Instant,
+        rtp: &rtp::Packet,
+        wire_len: usize,
+    ) -> bool {
+        if !self.immediate_release
+            || !self.queue.is_empty()
+            || !self.held_audio.is_empty()
+            || !self.padding.is_empty()
+            || self.probe.is_some()
+            || !self.not_sending.is_empty()
+            || !self.ceased.is_empty()
+            || !self.discarded_frame.is_empty()
+            || self.paused
+            || !self.departed.is_empty()
+            || !self.retransmissions_dropped.is_empty()
+            || self.raised_from.is_some()
+            || (rtp.header.padding && rtp.payload.is_empty())
+            || self.audio.contains(&rtp.header.ssrc)
+        {
+            return false;
+        }
+        self.refill(now);
+        let bits = (wire_len * 8) as f64;
+        self.try_spend(bits)
+    }
+
     /// A packet written: released, queued, or discarded; whether it carried a
     /// [`StreamsNotSending`] notice (applied first, see [`Self::stop_streams`]).
     fn enqueue(&mut self, msg: TaggedPacket) -> Result<bool, Error> {

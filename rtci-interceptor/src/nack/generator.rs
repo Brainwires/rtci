@@ -502,6 +502,42 @@ struct Request {
     asked: u16,
 }
 
+impl NackGeneratorInterceptor {
+    /// Direct fast path for a steady-state inbound RTP packet with empty attributes.
+    ///
+    /// Returns `true` if a NACK was queued into `self.write_queue`.
+    pub(crate) fn on_read_rtp_direct(&mut self, now: Instant, rtp_packet: &rtp::Packet) -> bool {
+        let mut gap_found = None;
+        if let Some(receive_log) = self.receive_logs.get_mut(&rtp_packet.header.ssrc) {
+            receive_log.add(rtp_packet.header.sequence_number);
+            let ssrc = rtp_packet.header.ssrc;
+            let seq = rtp_packet.header.sequence_number;
+            let was_asked_for = self
+                .asked_for
+                .get_mut(&ssrc)
+                .is_some_and(|asked_for| asked_for.remove(&seq));
+            let rtx_payload_type = self.rtx_payload_types.get(&ssrc).copied();
+            let repair = (was_asked_for && rtx_payload_type.is_none())
+                || rtx_payload_type == Some(rtp_packet.header.payload_type);
+            let advanced = self
+                .reordering
+                .entry(ssrc)
+                .or_default()
+                .on_packet(now, seq, repair);
+            if advanced.is_some_and(|gap| gap || self.skip_last_n > 0) {
+                gap_found = Some(ssrc);
+            }
+            if self.next_timeout.is_none() {
+                self.next_timeout = Some(now + self.interval);
+            }
+        }
+        if let Some(ssrc) = gap_found {
+            self.generate_nacks(now, Pass::FirstRequests, Some(ssrc));
+        }
+        !self.write_queue.is_empty()
+    }
+}
+
 impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;

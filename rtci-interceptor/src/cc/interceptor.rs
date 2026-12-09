@@ -1439,6 +1439,104 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
             bits_per_second: target,
         })
     }
+
+    /// Direct fast path for a steady-state outbound RTP packet with empty attributes.
+    ///
+    /// Returns `true` if any side-output was queued into `self.read_queue` (e.g. a probe request).
+    pub(crate) fn on_write_rtp_direct(
+        &mut self,
+        now: Instant,
+        rtp_packet: &rtp::Packet,
+        wire_len: usize,
+    ) -> bool {
+        let twcc_sequence_number = self.twcc_sequence_number(rtp_packet);
+        if let Some(has_feedback) = self
+            .streams
+            .get(&rtp_packet.header.ssrc)
+            .map(|stream| stream.feedback.is_some())
+        {
+            self.history.add_outgoing(
+                rtp_packet.header.ssrc,
+                rtp_packet.header.sequence_number,
+                twcc_sequence_number.is_some(),
+                twcc_sequence_number.unwrap_or_default(),
+                wire_len,
+                now,
+            );
+            if !self.per_packet_feedback {
+                self.never_sent
+                    .entry(rtp_packet.header.ssrc)
+                    .or_default()
+                    .on_sent(rtp_packet.header.sequence_number);
+            }
+            self.departures.push_back(now);
+            if self.departures.len() > 4096 {
+                self.departures.pop_front();
+            }
+            if has_feedback {
+                self.estimator.on_packet_sent(now, wire_len);
+            } else {
+                self.estimator.on_unreported_packet_sent(now, wire_len);
+            }
+            if self.probing.is_some() {
+                if self.probe_senders.insert(rtp_packet.header.ssrc) {
+                    self.probe_unanswered = false;
+                    self.probe_chain_changed = true;
+                    if self.local_ssrcs.contains(&rtp_packet.header.ssrc) {
+                        let target = self.estimator.target_bitrate();
+                        if let Some(probing) = self.probing.as_mut() {
+                            probing.on_new_flow(target);
+                        }
+                    }
+                }
+                self.sent.push(now, wire_len);
+            }
+        }
+        self.poll_probe(now);
+        !self.read_queue.is_empty()
+    }
+
+    /// Direct fast path for a steady-state inbound RTP packet with empty attributes.
+    ///
+    /// If the target bitrate needs to be published on this packet, attaches the attributes to
+    /// `attributes` and returns `true` so the caller can finish the read walk through the
+    /// application-ward stages that inspect `TargetBitrateChanged`.
+    pub(crate) fn on_read_rtp_direct(
+        &mut self,
+        now: Instant,
+        transport: &shared::TransportContext,
+        rtp_packet: &rtp::Packet,
+        wire_len: usize,
+        attributes: &mut Vec<Attribute>,
+    ) -> bool {
+        self.observe_path(now, transport);
+        self.tmmbr_requests.on_rtp(
+            rtp_packet.header.ssrc,
+            wire_len.saturating_sub(rtp_packet.payload.len()),
+            transport.peer_addr.is_ipv6(),
+        );
+        if self.tmmbn_owed {
+            let named = std::mem::take(&mut self.tmmbn_from);
+            self.tmmbn_owed = false;
+            self.send_tmmbn(now, named);
+        }
+        self.send_tmmbr(now);
+        self.apply_bounds(now);
+        self.tell_rtcp(now);
+        if let Some(attribute) = self.publish() {
+            attributes.push(attribute);
+            attributes.push(self.estimate_attribute());
+            if let Some(minimum) = self.minimum_attribute() {
+                attributes.push(minimum);
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn has_pending_write(&self) -> bool {
+        !self.write_queue.is_empty()
+    }
 }
 
 impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>

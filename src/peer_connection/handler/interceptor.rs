@@ -422,6 +422,21 @@ impl<'a> InterceptorHandler<'a> {
             self.rtp_transceivers,
             receiver_declares_ssrc,
         );
+        // Fast path: steady-state packet on an already-established single-transceiver (or
+        // extension-less) stream needs no RED/RTX/MID re-binding scan.
+        if let Some(id) = known
+            && (!rtp_header.extension || self.rtp_transceivers.len() <= 1)
+            && self.rtp_transceivers[id]
+                .receiver()
+                .as_ref()
+                .is_some_and(|r| {
+                    r.track()
+                        .get_codec_by_ssrc(rtp_header.ssrc)
+                        .is_some_and(|codec| !codec.mime_type.is_empty())
+                })
+        {
+            return;
+        }
         let (ssrc, payload_type) = if known.is_some() {
             (rtp_header.ssrc, rtp_header.payload_type)
         } else {
@@ -2626,14 +2641,16 @@ impl<'a> InterceptorHandler<'a> {
         // element is read. Before the section's first answer it has no such list and the
         // engine's mapping is used.
         let negotiated = self.rtp_transceivers[id].negotiated_header_extensions();
+        let is_audio = self.rtp_transceivers[id].kind()
+            == crate::rtp_transceiver::rtp_sender::RtpCodecKind::Audio;
         let signalled = |uri: &str| {
             negotiated.is_empty()
                 || negotiated
                     .iter()
                     .any(|extension| extension.uri == uri && extension.direction.has_recv())
         };
-        let extension = |uri: &str| {
-            if !header.extension || !signalled(uri) {
+        let audio_extension = |uri: &str| {
+            if !is_audio || !header.extension || !signalled(uri) {
                 return None;
             }
             let (extension_id, audio, _) = self.media_engine.header_extension_id(uri);
@@ -2642,11 +2659,11 @@ impl<'a> InterceptorHandler<'a> {
                 .flatten()
         };
         // RFC 6464: one octet, the voice activity flag and the level in -dBov.
-        let audio_level =
-            extension(::sdp::extmap::AUDIO_LEVEL_URI).and_then(|payload| payload.first().copied());
+        let audio_level = audio_extension(::sdp::extmap::AUDIO_LEVEL_URI)
+            .and_then(|payload| payload.first().copied());
         // RFC 6465: one level per CSRC.
         let csrc_levels =
-            extension(crate::rtp_transceiver::rtp_receiver::internal::CSRC_AUDIO_LEVEL_URI)
+            audio_extension(crate::rtp_transceiver::rtp_receiver::internal::CSRC_AUDIO_LEVEL_URI)
                 .and_then(|payload| {
                     use shared::marshal::Unmarshal;
                     rtp::extension::csrc_audio_level_extension::CsrcAudioLevelExtension::unmarshal(
@@ -2678,7 +2695,8 @@ impl<'a> InterceptorHandler<'a> {
             .filter(|capture| !shared::time::near_leap_second(capture.timestamp));
         // The AV1 RTP specification's Dependency Descriptor (appendix A), on video: what
         // places the frame in the stream's frame numbering (webrtc-encoded-transform 4.2).
-        let dependency_descriptor = (header.extension
+        let dependency_descriptor = (!is_audio
+            && header.extension
             && signalled(rtp::codec::dependency_descriptor::DEPENDENCY_DESCRIPTOR_URI))
         .then(|| {
             let (extension_id, _, video) = self
@@ -2689,38 +2707,48 @@ impl<'a> InterceptorHandler<'a> {
                 .flatten()
         })
         .flatten();
-        // The format's clock rate: the engine's, or, for a format only this endpoint's
-        // pending offer lists for the section, the offer's.
-        let clock_rate = self
-            .media_engine
-            .codec_by_payload(header.payload_type)
-            .map(|(codec, _)| codec.rtp_codec.clock_rate)
-            .or_else(|| {
-                self.rtp_transceivers[id]
-                    .receiver()
-                    .as_ref()
-                    .and_then(|receiver| {
-                        receiver
-                            .receivable_codecs()
-                            .find(|codec| codec.payload_type == header.payload_type)
-                            .map(|codec| codec.rtp_codec.clock_rate)
-                    })
-            });
+        // The format's clock rate is only needed when interpolating or updating abs-capture-time.
+        let clock_rate = if capture.is_some()
+            || self.rtp_transceivers[id]
+                .receiver()
+                .as_ref()
+                .is_some_and(|r| r.has_capture_time(header.ssrc))
+        {
+            self.media_engine
+                .codec_by_payload(header.payload_type)
+                .map(|(codec, _)| codec.rtp_codec.clock_rate)
+                .or_else(|| {
+                    self.rtp_transceivers[id]
+                        .receiver()
+                        .as_ref()
+                        .and_then(|receiver| {
+                            receiver
+                                .receivable_codecs()
+                                .find(|codec| codec.payload_type == header.payload_type)
+                                .map(|codec| codec.rtp_codec.clock_rate)
+                        })
+                })
+        } else {
+            None
+        };
         let wall_clock = *self
             .ctx
             .wall_clock
             .get_or_insert_with(|| SystemInstant::now(now));
         // RFC 6464 section 4: the V bit is in use unless the extension was negotiated with
-        // `vad=off` (no attribute is `vad=on`).
-        let vad = self
-            .media_engine
-            .negotiated_header_extensions
-            .values()
-            .find(|e| e.is_audio && e.uri == ::sdp::extmap::AUDIO_LEVEL_URI)
-            .is_none_or(|e| {
-                rtp::extension::audio_level_extension::parse_vad_attribute(e.attributes.as_deref())
+        // `vad=off` (no attribute is `vad=on`). Only read when an audio level was present.
+        let vad = audio_level.is_some()
+            && self
+                .media_engine
+                .negotiated_header_extensions
+                .values()
+                .find(|e| e.is_audio && e.uri == ::sdp::extmap::AUDIO_LEVEL_URI)
+                .is_none_or(|e| {
+                    rtp::extension::audio_level_extension::parse_vad_attribute(
+                        e.attributes.as_deref(),
+                    )
                     .unwrap_or(true)
-            });
+                });
         let receptive = self.rtp_transceivers[id].receptive();
         let Some((ssrc_changed, csrc_changed)) = self.rtp_transceivers[id]
             .receiver_mut()
@@ -3131,14 +3159,14 @@ impl<'a>
                     sequence_number,
                 });
             }
-            if let Some(session) = self.rtp_session {
-                message.add(interceptor::RtpSession(session).attribute());
-            }
-            self.interceptor.handle_read(TaggedPacket {
-                now: msg.now,
-                transport: msg.transport,
-                message,
-            })?;
+            self.interceptor.handle_read_session(
+                self.rtp_session,
+                TaggedPacket {
+                    now: msg.now,
+                    transport: msg.transport,
+                    message,
+                },
+            )?;
         } else {
             debug!("interceptor read bypass {:?}", msg.transport.peer_addr);
             self.ctx.read_outs.push_back(msg);

@@ -1548,6 +1548,36 @@ impl CircuitBreakerInterceptor {
     }
 }
 
+impl CircuitBreakerInterceptor {
+    /// Direct fast path for a steady-state outbound RTP packet with empty attributes.
+    ///
+    /// Returns `true` if the packet passes through, `false` if dropped because its flow ceased.
+    pub(crate) fn on_write_rtp_direct(
+        &mut self,
+        now: Instant,
+        rtp_packet: &rtp::Packet,
+        wire_len: usize,
+    ) -> bool {
+        self.apply_restarts(now);
+        let frames_kept = 4 * self.config.frame_group_size as usize;
+        if let Some(flow) = self.flows.get_mut(&rtp_packet.header.ssrc) {
+            if flow.is_ceased() {
+                lock(&self.shared).dropped += 1;
+                return false;
+            }
+            flow.on_departure(
+                now,
+                rtp_packet.header.sequence_number,
+                rtp_packet.header.timestamp,
+                wire_len,
+                frames_kept,
+            );
+            self.awaiting_rtcp_since.get_or_insert(now);
+        }
+        true
+    }
+}
+
 impl Protocol<TaggedPacket, TaggedPacket, ()> for CircuitBreakerInterceptor {
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;
@@ -1561,8 +1591,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for CircuitBreakerInterceptor {
             self.calculated_interval = Some(*interval);
         }
         if let Packet::Rtcp(packets) = &msg.message.packet {
-            let packets: Vec<_> = packets.to_vec();
-            self.on_rtcp(msg.now, &packets);
+            self.on_rtcp(msg.now, packets);
         }
         crate::enqueue(&mut self.read_queue, msg);
         Ok(())

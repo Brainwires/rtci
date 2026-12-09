@@ -34,6 +34,9 @@ use unicase::UniCase;
 #[derive(Default, Clone)]
 pub(crate) struct RTCRtpTransceiverInternal {
     mid: Option<String>,
+    /// Shared `Bytes` view of `mid` (pre-promoted once in `set_mid`) so SDES MID stamping
+    /// clones in O(1) with zero heap allocations.
+    mid_bytes: Option<bytes::Bytes>,
     kind: RtpCodecKind,
     sender: Option<RTCRtpSenderInternal>,
     receiver: Option<RTCRtpReceiverInternal>,
@@ -257,6 +260,7 @@ impl RTCRtpTransceiverInternal {
     ) -> Self {
         Self {
             mid: None,
+            mid_bytes: None,
             kind,
             sender: Some(match track {
                 Some(track) => {
@@ -868,8 +872,17 @@ impl RTCRtpTransceiverInternal {
             return Err(Error::ErrRTPTransceiverCannotChangeMid);
         }
 
+        let shared = bytes::Bytes::from(mid.as_bytes().to_vec());
+        // Pre-promote from `PROMOTABLE_EVEN` to `SHARED` once here so subsequent `.clone()`
+        // calls on the packet hot path never allocate a `Shared` control block.
+        let _ = shared.clone();
+        self.mid_bytes = Some(shared);
         self.mid = Some(mid);
         Ok(())
+    }
+
+    pub(crate) fn mid_bytes(&self) -> Option<&bytes::Bytes> {
+        self.mid_bytes.as_ref()
     }
 
     /// Whether the transceiver is stopping or stopped: an offer rejects its m= section, and
@@ -951,6 +964,7 @@ impl RTCRtpTransceiverInternal {
     /// reset so the transceiver can be re-associated by a subsequent offer/answer exchange.
     pub(crate) fn disassociate(&mut self) {
         self.mid = None;
+        self.mid_bytes = None;
         self.current_direction = RTCRtpTransceiverDirection::Unspecified;
     }
 

@@ -471,6 +471,13 @@ impl DTLSConn {
         self.inner.handshake_retransmissions()
     }
 
+    /// Releases idle scratch capacity held by this association (e.g. outbound record slab).
+    pub(crate) fn shrink_idle(&mut self) {
+        if let Some(v13) = self.v13.as_deref_mut() {
+            v13.shrink_idle();
+        }
+    }
+
     pub(crate) fn is_address_verified(&self) -> bool {
         self.inner.is_address_verified()
     }

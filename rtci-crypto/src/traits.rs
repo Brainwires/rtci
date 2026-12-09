@@ -141,6 +141,15 @@ pub trait RTCCrypto: Send + Sync {
         Ok((share, secret))
     }
 
+    /// Reports whether this implementation explicitly implements [`Self::key_exchange_respond`]
+    /// for a hybrid KEM group so callers need not run a live round-trip self-test per handshake.
+    ///
+    /// Returns `false` by default so custom wrappers that pass [`Self::supports`] through without
+    /// overriding [`Self::key_exchange_respond`] are still probed safely.
+    fn verified_hybrid_key_exchange(&self, _algorithm: KeyExchangeAlgorithm) -> bool {
+        false
+    }
+
     /// Generates an exportable signing key.
     fn generate_signing_key(
         &self,

@@ -312,24 +312,22 @@ impl<'a> IceHandler<'a> {
     /// restart the agent has none and the path is the previous pair's, which the cache still
     /// names.)
     fn count_on_pair_in_use(&mut self, count: impl FnOnce(&mut IceCandidatePairAccumulator)) {
-        let cached = self
-            .ctx
-            .selected_pair_key
-            .as_ref()
-            .is_some_and(|key| self.stats.ice_candidate_pairs.contains_key(key));
-        if !cached
-            && let Some((local, remote)) =
-                self.ctx.ice_transport.agent.get_selected_candidate_pair()
-        {
-            let (local_id, remote_id) = (local.id().to_owned(), remote.id().to_owned());
-            self.stats
-                .get_or_create_candidate_pair(&local_id, &remote_id);
-            self.ctx.selected_pair_key = Some(candidate_pair_stats_id(&local_id, &remote_id));
-        }
         if let Some(key) = &self.ctx.selected_pair_key
             && let Some(pair) = self.stats.ice_candidate_pairs.get_mut(key)
         {
             count(pair);
+            return;
+        }
+        if let Some((local, remote)) = self.ctx.ice_transport.agent.get_selected_candidate_pair() {
+            let (local_id, remote_id) = (local.id().to_owned(), remote.id().to_owned());
+            self.stats
+                .get_or_create_candidate_pair(&local_id, &remote_id);
+            self.ctx.selected_pair_key = Some(candidate_pair_stats_id(&local_id, &remote_id));
+            if let Some(key) = &self.ctx.selected_pair_key
+                && let Some(pair) = self.stats.ice_candidate_pairs.get_mut(key)
+            {
+                count(pair);
+            }
         }
     }
 }

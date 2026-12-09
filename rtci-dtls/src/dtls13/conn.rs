@@ -563,8 +563,9 @@ pub(crate) struct Conn13 {
     queued_writes: VecDeque<Vec<u8>>,
     pending_datagram: BytesMut,
     /// Reusable outbound record slab carved via `split()` for steady-state application data
-    /// records (lazily allocated on first post-handshake write so idle connections keep 0 B).
+    /// records (grows geometrically from 1 KiB to 64 KiB on active bursts; freed on idle).
     send_slab: BytesMut,
+    send_slab_target: usize,
     datagrams: VecDeque<BytesMut>,
     pub(crate) established: bool,
     established_at: Option<Instant>,
@@ -708,6 +709,7 @@ impl Conn13 {
             queued_writes: VecDeque::new(),
             pending_datagram: BytesMut::new(),
             send_slab: BytesMut::new(),
+            send_slab_target: 0,
             datagrams: VecDeque::new(),
             established: false,
             established_at: None,
@@ -951,9 +953,18 @@ impl Conn13 {
             && content_type == CONTENT_TYPE_APPLICATION_DATA
             && self.pending_datagram.is_empty()
         {
-            const SEND_SLAB_BYTES: usize = 64 * 1024;
+            const SEND_SLAB_MIN: usize = 1024;
+            const SEND_SLAB_MAX: usize = 64 * 1024;
             if self.send_slab.capacity() < wire_len {
-                self.send_slab = BytesMut::with_capacity(wire_len.max(SEND_SLAB_BYTES));
+                let target = if self.send_slab_target == 0 {
+                    self.send_slab_target = SEND_SLAB_MIN * 2;
+                    SEND_SLAB_MIN
+                } else {
+                    let cur = self.send_slab_target;
+                    self.send_slab_target = (cur * 2).min(SEND_SLAB_MAX);
+                    cur
+                };
+                self.send_slab = BytesMut::with_capacity(wire_len.max(target));
             }
             write.keys.seal_into(
                 number,
@@ -2740,6 +2751,30 @@ impl Conn13 {
         }
         self.queued_writes = VecDeque::new();
         Ok(())
+    }
+
+    /// Releases idle scratch capacity (including the outbound record slab and empty queues) so
+    /// quiescent associations do not hold heap memory or pin allocator arenas.
+    pub(crate) fn shrink_idle(&mut self) {
+        if self.send_slab.is_empty() && self.send_slab.capacity() > 0 {
+            self.send_slab = BytesMut::new();
+            self.send_slab_target = 0;
+        }
+        if self.pending_datagram.is_empty() && self.pending_datagram.capacity() > 0 {
+            self.pending_datagram = BytesMut::new();
+        }
+        if self.datagrams.is_empty() && self.datagrams.capacity() > 0 {
+            self.datagrams = VecDeque::new();
+        }
+        if self.incoming.is_empty() && self.incoming.capacity() > 0 {
+            self.incoming = VecDeque::new();
+        }
+        if self.received_records.is_empty() && self.received_records.capacity() > 0 {
+            self.received_records = Vec::new();
+        }
+        if self.post_handshake.is_empty() && self.post_handshake.capacity() > 0 {
+            self.post_handshake = Vec::new();
+        }
     }
 
     // ------------------------------------------------------------------------------------

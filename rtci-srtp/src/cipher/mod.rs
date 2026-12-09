@@ -355,6 +355,20 @@ pub(crate) trait Cipher: Send {
         options: PacketOptions<'_>,
     ) -> Result<BytesMut>;
 
+    /// Encrypt an RTP packet with Cryptex directly in `buf`, appending the authentication tag
+    /// (and MKI). Defaults to [`Self::encrypt_rtp_cryptex`].
+    fn encrypt_rtp_cryptex_in_place(
+        &mut self,
+        buf: &mut BytesMut,
+        header: RtpHeaderMeta,
+        roc: u32,
+        layout: CryptexLayout,
+        options: PacketOptions<'_>,
+    ) -> Result<()> {
+        *buf = self.encrypt_rtp_cryptex(buf, header, roc, layout, options)?;
+        Ok(())
+    }
+
     /// Decrypt an RTP packet protected with Cryptex (RFC 9335 section 6.3). The result
     /// still carries the Cryptex profile.
     fn decrypt_rtp_cryptex(
@@ -365,6 +379,20 @@ pub(crate) trait Cipher: Send {
         layout: CryptexLayout,
         options: PacketOptions<'_>,
     ) -> Result<BytesMut>;
+
+    /// Decrypt an RTP packet protected with Cryptex directly in `buf`, truncating off the
+    /// authentication tag (and MKI). Defaults to [`Self::decrypt_rtp_cryptex`].
+    fn decrypt_rtp_cryptex_in_place(
+        &mut self,
+        buf: &mut BytesMut,
+        header: RtpHeaderMeta,
+        roc: u32,
+        layout: CryptexLayout,
+        options: PacketOptions<'_>,
+    ) -> Result<()> {
+        *buf = self.decrypt_rtp_cryptex(buf, header, roc, layout, options)?;
+        Ok(())
+    }
 
     /// Protect an RTCP packet. With `encrypt` false it is authenticated and sent with the E
     /// flag clear (RFC 3711 section 3.4, RFC 7714 section 9.3).

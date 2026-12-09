@@ -47,8 +47,34 @@ use ice::CandidatePairStats;
 use sctp::StreamId;
 use shared::time::SystemInstant;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::OnceLock;
 use std::time::Instant;
+
+/// Fast non-cryptographic hasher for internal `u32` SSRC keys.
+#[derive(Debug, Default)]
+pub(crate) struct FastSsrcHasher(u64);
+
+impl Hasher for FastSsrcHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+pub(crate) type FastSsrcMap<V> = HashMap<SSRC, V, BuildHasherDefault<FastSsrcHasher>>;
 
 /// Master statistics accumulator for a peer connection.
 ///
@@ -106,10 +132,10 @@ pub(crate) struct RTCStatsAccumulator {
     pub(crate) closed_data_channels: std::collections::VecDeque<RTCDataChannelId>,
 
     /// Inbound RTP stream accumulators keyed by SSRC.
-    pub(crate) inbound_rtp_streams: HashMap<SSRC, InboundRtpStreamAccumulator>,
+    pub(crate) inbound_rtp_streams: FastSsrcMap<InboundRtpStreamAccumulator>,
 
     /// Outbound RTP stream accumulators keyed by SSRC.
-    pub(crate) outbound_rtp_streams: HashMap<SSRC, OutboundRtpStreamAccumulator>,
+    pub(crate) outbound_rtp_streams: FastSsrcMap<OutboundRtpStreamAccumulator>,
     /// The outbound streams whose `target_bitrate` is a share the connection allocated them
     /// (`on_target_bitrate`), reported whatever the number of streams.
     pub(crate) allocated_ssrcs: std::collections::HashSet<SSRC>,
@@ -127,14 +153,14 @@ pub(crate) struct RTCStatsAccumulator {
     // stream: an entry goes when its stream goes, or when the stream is given another RTX / FEC
     // SSRC.
     /// Maps an inbound RTX SSRC to its primary SSRC.
-    inbound_rtx_ssrc_to_primary: HashMap<SSRC, SSRC>,
+    inbound_rtx_ssrc_to_primary: FastSsrcMap<SSRC>,
 
     /// Maps an outbound RTX SSRC to its primary SSRC. Kept apart from the inbound map: the
     /// remote's SSRCs and ours are chosen independently and may coincide.
-    outbound_rtx_ssrc_to_primary: HashMap<SSRC, SSRC>,
+    outbound_rtx_ssrc_to_primary: FastSsrcMap<SSRC>,
 
     /// Maps an inbound FEC SSRC to its primary SSRC.
-    fec_ssrc_to_primary: HashMap<SSRC, SSRC>,
+    fec_ssrc_to_primary: FastSsrcMap<SSRC>,
 
     /// The application's socket layer carries ECN (`SettingEngineBuilder::with_ecn`): RTP
     /// streams report their ECN counts.
@@ -1917,7 +1943,7 @@ impl RTCStatsAccumulator {
 /// `primary` had before: a stream has one RTX (or FEC) SSRC at a time, so the map holds no more
 /// entries than there are streams.
 fn associate(
-    map: &mut HashMap<SSRC, SSRC>,
+    map: &mut FastSsrcMap<SSRC>,
     previous: Option<SSRC>,
     repair_ssrc: SSRC,
     primary: SSRC,
@@ -1931,7 +1957,7 @@ fn associate(
 }
 
 /// Drops `repair_ssrc`'s entry if it still names `primary`.
-fn dissociate(map: &mut HashMap<SSRC, SSRC>, repair_ssrc: Option<SSRC>, primary: SSRC) {
+fn dissociate(map: &mut FastSsrcMap<SSRC>, repair_ssrc: Option<SSRC>, primary: SSRC) {
     if let Some(repair_ssrc) = repair_ssrc
         && map.get(&repair_ssrc) == Some(&primary)
     {

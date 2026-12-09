@@ -846,8 +846,9 @@ pub struct Association {
     pub(crate) ack_mode: AckMode,
 
     /// Reusable wire slab backing marshalled outbound DATA and SACK/FORWARD-TSN
-    /// datagrams (lazy 64 KiB on first send, 0 bytes on idle associations).
+    /// datagrams (grows geometrically from 1 KiB to 64 KiB on active bursts; freed on idle).
     send_slab: BytesMut,
+    send_slab_target: usize,
     /// Reusable scratch storing `(start, end)` chunk bundle ranges during DATA packing.
     send_bundles_scratch: Vec<(usize, usize)>,
     /// Reusable scratch holding chunks popped from `pending_queue` for one send pass.
@@ -1080,6 +1081,7 @@ impl Default for Association {
             // for testing
             ack_mode: AckMode::default(),
             send_slab: BytesMut::new(),
+            send_slab_target: 0,
             send_bundles_scratch: Vec::new(),
             send_chunks_scratch: Vec::new(),
         }
@@ -5550,6 +5552,48 @@ impl Association {
         }
     }
 
+    /// Ensures `self.send_slab` has at least `needed` bytes of capacity, growing geometrically
+    /// from 1 KiB up to 64 KiB on sustained bursts so idle associations do not retain 64 KiB slabs.
+    fn ensure_send_slab(&mut self, needed: usize) {
+        const SEND_SLAB_MIN: usize = 1024;
+        const SEND_SLAB_MAX: usize = 64 * 1024;
+        if self.send_slab.capacity() < needed {
+            let target = if self.send_slab_target == 0 {
+                self.send_slab_target = SEND_SLAB_MIN * 2;
+                SEND_SLAB_MIN
+            } else {
+                let cur = self.send_slab_target;
+                self.send_slab_target = (cur * 2).min(SEND_SLAB_MAX);
+                cur
+            };
+            self.send_slab = BytesMut::with_capacity(needed.max(target));
+        }
+    }
+
+    /// Releases idle scratch capacity (outbound wire slab and empty queues) on quiescent
+    /// associations so idle peers do not retain large heap buffers or pin allocator arenas.
+    pub fn shrink_idle(&mut self) {
+        if self.send_slab.is_empty() && self.send_slab.capacity() > 0 {
+            self.send_slab = BytesMut::new();
+            self.send_slab_target = 0;
+        }
+        if self.send_bundles_scratch.is_empty() && self.send_bundles_scratch.capacity() > 0 {
+            self.send_bundles_scratch = Vec::new();
+        }
+        if self.send_chunks_scratch.is_empty() && self.send_chunks_scratch.capacity() > 0 {
+            self.send_chunks_scratch = Vec::new();
+        }
+        if self.control_queue.is_empty() && self.control_queue.capacity() > 0 {
+            self.control_queue = VecDeque::new();
+        }
+        if self.events.is_empty() && self.events.capacity() > 0 {
+            self.events = VecDeque::new();
+        }
+        if self.endpoint_events.is_empty() && self.endpoint_events.capacity() > 0 {
+            self.endpoint_events = VecDeque::new();
+        }
+    }
+
     /// create_packet wraps chunks in a packet.
     /// The caller should hold the read lock.
     pub(crate) fn create_packet(&self, chunks: impl Into<PacketChunks>) -> Packet {
@@ -5577,10 +5621,7 @@ impl Association {
         };
         // common header + chunk header + value + up to 3 bytes of trailing padding.
         let needed = COMMON_HEADER_SIZE as usize + CHUNK_HEADER_SIZE + chunk.value_length() + 3;
-        const SEND_SLAB_BYTES: usize = 64 * 1024;
-        if self.send_slab.capacity() < needed {
-            self.send_slab = BytesMut::with_capacity(needed.max(SEND_SLAB_BYTES));
-        }
+        self.ensure_send_slab(needed);
         self.send_slab.clear();
         Packet::write_framed_with(
             &common_header,
@@ -7151,10 +7192,7 @@ impl Association {
         total_len += bundle_len;
 
         // Second pass: marshal each datagram into the reusable wire slab.
-        const SEND_SLAB_BYTES: usize = 64 * 1024;
-        if self.send_slab.capacity() < total_len {
-            self.send_slab = BytesMut::with_capacity(total_len.max(SEND_SLAB_BYTES));
-        }
+        self.ensure_send_slab(total_len);
         self.send_slab.clear();
         for &(start, end) in &self.send_bundles_scratch {
             match Packet::write_framed_with(

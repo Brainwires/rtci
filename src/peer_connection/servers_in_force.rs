@@ -35,6 +35,10 @@ impl ServersInForce {
         self.latest = urls;
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.latest.is_empty() && self.taken.is_empty() && self.previous.is_empty()
+    }
+
     /// The list the generation `ufrag` of `transport` gathers from, and whether it took it
     /// just now (its first call: a new gathering phase).
     pub(crate) fn for_generation(

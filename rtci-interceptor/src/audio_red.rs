@@ -569,6 +569,16 @@ impl RedAudioInterceptor {
     }
 }
 
+impl RedAudioInterceptor {
+    pub(crate) fn senders_is_empty(&self) -> bool {
+        self.senders.is_empty()
+    }
+
+    pub(crate) fn receivers_is_empty(&self) -> bool {
+        self.receivers.is_empty()
+    }
+}
+
 impl Protocol<TaggedPacket, TaggedPacket, ()> for RedAudioInterceptor {
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;

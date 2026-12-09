@@ -70,6 +70,10 @@ pub(crate) struct RTCRtpSenderInternal {
 
     /// Cached parameters returned by get_parameters()
     last_returned_parameters: Option<RTCRtpSendParameters>,
+    /// Cached SDES extension IDs (`mid`, `rid`, `rrid`) derived from `last_returned_parameters`.
+    cached_sdes_ids: crate::peer_connection::handler::sdes_send_policy::SdesExtensionIds,
+    /// Whether `last_returned_parameters` has any negotiated header extension ID > 14.
+    cached_has_two_byte_ids: bool,
 
     /// Whether SDP negotiation has occurred for this sender
     negotiated: bool,
@@ -948,6 +952,24 @@ impl RTCRtpSenderInternal {
             // RFC 7022 / RFC 8834 section 4.9: one CNAME for every stream of the connection.
             rtp_parameters.rtcp.cname = media_engine.rtcp_cname.clone();
 
+            let ext_id = |uri: &str| {
+                rtp_parameters
+                    .header_extensions
+                    .iter()
+                    .find(|negotiated| negotiated.uri == uri)
+                    .and_then(|negotiated| u8::try_from(negotiated.id).ok())
+                    .unwrap_or(0)
+            };
+            self.cached_sdes_ids =
+                crate::peer_connection::handler::sdes_send_policy::SdesExtensionIds {
+                    mid: ext_id(::sdp::extmap::SDES_MID_URI),
+                    rid: ext_id(::sdp::extmap::SDES_RTP_STREAM_ID_URI),
+                    rrid: ext_id(::sdp::extmap::SDES_REPAIR_RTP_STREAM_ID_URI),
+                };
+            self.cached_has_two_byte_ids = rtp_parameters
+                .header_extensions
+                .iter()
+                .any(|negotiated| negotiated.id > 14);
             self.last_returned_parameters = Some(RTCRtpSendParameters {
                 rtp_parameters,
                 transaction_id: math_rand_alpha(16),
@@ -956,6 +978,18 @@ impl RTCRtpSenderInternal {
         }
 
         self.last_returned_parameters.as_ref().unwrap()
+    }
+
+    #[inline]
+    pub(crate) fn cached_sdes_ids(
+        &self,
+    ) -> crate::peer_connection::handler::sdes_send_policy::SdesExtensionIds {
+        self.cached_sdes_ids
+    }
+
+    #[inline]
+    pub(crate) fn cached_has_two_byte_ids(&self) -> bool {
+        self.cached_has_two_byte_ids
     }
 
     /// Replaces the track the sender sends with another of the same kind, without

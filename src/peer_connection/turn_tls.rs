@@ -178,6 +178,12 @@ impl TurnTlsConfig {
         prefer_post_quantum_1024: bool,
         require_post_quantum: bool,
     ) -> Result<Option<Arc<rustls::ClientConfig>>> {
+        if self.verifier.is_none()
+            && self.roots.is_none()
+            && (!self.webpki_roots || !cfg!(feature = "turn-tls-webpki-roots"))
+        {
+            return Ok(None);
+        }
         let Some(provider) = rustls_provider_with(prefer_post_quantum_1024, require_post_quantum)
         else {
             return Ok(None);

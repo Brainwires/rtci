@@ -35,6 +35,7 @@ use crate::{Attribute, Interceptor, Packet, TaggedPacket};
 use rtp::extension::ntp_timestamp_extension::{NTP_56_URI, NTP_64_URI};
 use sansio::Protocol;
 use shared::error::Error;
+use shared::marshal::MarshalSize;
 use shared::time::{SystemInstant, near_leap_second};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -145,6 +146,43 @@ impl NtpTimestampInterceptor {
         NtpTimestampBuilder::new().build()
     }
 
+    /// Direct fast path for a steady-state outbound RTP packet (not a retransmission).
+    pub(crate) fn on_write_rtp_direct(
+        &mut self,
+        now: Instant,
+        packet: &mut rtp::Packet,
+        wire_len: &mut usize,
+    ) {
+        if let Some(mut stream) = self.streams.get(&packet.header.ssrc).copied() {
+            let (ssrc, sequence_number) = (packet.header.ssrc, packet.header.sequence_number);
+            let mut written = None;
+            let ntp = self
+                .wall_clock
+                .unwrap_or_else(|| SystemInstant::shared(now))
+                .ntp(now);
+            if !near_leap_second(ntp) && self.wanted(&mut stream, packet.header.timestamp, now) {
+                let be = ntp.to_be_bytes();
+                let slice: &[u8] = if stream.short { &be[1..8] } else { &be[..] };
+                if self.ext_slab.capacity() < slice.len() {
+                    self.ext_slab = bytes::BytesMut::with_capacity(4096);
+                }
+                self.ext_slab.extend_from_slice(slice);
+                let value = self.ext_slab.split().freeze();
+                let before_hdr = packet.header.marshal_size();
+                let _ = packet
+                    .header
+                    .set_extension_upgrading(stream.id, value.clone());
+                let after_hdr = packet.header.marshal_size();
+                *wire_len = (*wire_len + after_hdr).saturating_sub(before_hdr);
+                written = Some(value);
+            }
+            self.first.remember(ssrc, sequence_number, written);
+            if let Some(slot) = self.streams.get_mut(&ssrc) {
+                *slot = stream;
+            }
+        }
+    }
+
     /// Whether the packet of RTP timestamp `timestamp` of `stream` sent at `now` carries it.
     fn wanted(&self, stream: &mut Stamped, timestamp: u32, now: Instant) -> bool {
         let first = *stream.first_packet.get_or_insert(now);
@@ -233,7 +271,9 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NtpTimestampInterceptor {
                     written = Some(value);
                 }
                 self.first.remember(ssrc, sequence_number, written);
-                self.streams.insert(ssrc, stream);
+                if let Some(slot) = self.streams.get_mut(&ssrc) {
+                    *slot = stream;
+                }
             }
         }
         crate::enqueue(&mut self.write_queue, msg);

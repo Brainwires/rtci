@@ -470,7 +470,9 @@ impl RTCRtpReceiverInternal {
             None => (true, !header.csrc.is_empty()),
             Some((ssrc, csrcs)) => (*ssrc != header.ssrc, *csrcs != header.csrc),
         };
-        self.last_frame_sources = Some((header.ssrc, header.csrc.clone()));
+        if self.last_frame_sources.is_none() || changes.0 || changes.1 {
+            self.last_frame_sources = Some((header.ssrc, header.csrc.clone()));
+        }
         let timestamp = wall_clock.unix(now);
         let live = |source: &RTCRtpContributingSource| {
             timestamp.saturating_sub(source.timestamp) < SOURCE_LIFETIME
@@ -487,8 +489,6 @@ impl RTCRtpReceiverInternal {
         let (capture_timestamp, sender_capture_time_offset) =
             self.capture_time_of(header, capture, clock_rate);
 
-        self.synchronization_sources
-            .retain(|source| source.source != header.ssrc && live(source));
         let mut synchronization = RTCRtpContributingSource {
             // RFC 6464 section 3: the V bit is the level octet's high bit.
             voice_activity_flag: audio_level.filter(|_| vad).map(|level| level & 0x80 != 0),
@@ -502,26 +502,40 @@ impl RTCRtpReceiverInternal {
             (capture_timestamp, sender_capture_time_offset),
             dependency_descriptor,
         );
-        self.synchronization_sources.push(synchronization);
-        let csrc_levels = csrc_levels.filter(|levels| levels.len() == header.csrc.len());
+        if self.synchronization_sources.len() == 1
+            && self.synchronization_sources[0].source == header.ssrc
+        {
+            self.synchronization_sources[0] = synchronization;
+        } else {
+            self.synchronization_sources
+                .retain(|source| source.source != header.ssrc && live(source));
+            self.synchronization_sources.push(synchronization);
+        }
+        if !header.csrc.is_empty() || !self.contributing_sources.is_empty() {
+            let csrc_levels = csrc_levels.filter(|levels| levels.len() == header.csrc.len());
 
-        self.contributing_sources
-            .retain(|source| !header.csrc.contains(&source.source) && live(source));
-        for (n, &csrc) in header.csrc.iter().enumerate() {
-            if !self
-                .contributing_sources
-                .iter()
-                .any(|source| source.source == csrc)
-            {
-                let level = csrc_levels.map(|levels| linear_audio_level(levels[n]));
-                self.contributing_sources.push(entry(csrc, level));
+            self.contributing_sources
+                .retain(|source| !header.csrc.contains(&source.source) && live(source));
+            for (n, &csrc) in header.csrc.iter().enumerate() {
+                if !self
+                    .contributing_sources
+                    .iter()
+                    .any(|source| source.source == csrc)
+                {
+                    let level = csrc_levels.map(|levels| linear_audio_level(levels[n]));
+                    self.contributing_sources.push(entry(csrc, level));
+                }
+            }
+            if self.contributing_sources.len() > MAX_CONTRIBUTING_SOURCES {
+                let excess = self.contributing_sources.len() - MAX_CONTRIBUTING_SOURCES;
+                self.contributing_sources.drain(..excess);
             }
         }
-        if self.contributing_sources.len() > MAX_CONTRIBUTING_SOURCES {
-            let excess = self.contributing_sources.len() - MAX_CONTRIBUTING_SOURCES;
-            self.contributing_sources.drain(..excess);
-        }
         changes
+    }
+
+    pub(crate) fn has_capture_time(&self, ssrc: SSRC) -> bool {
+        self.capture_references.iter().any(|r| r.ssrc == ssrc)
     }
 
     /// webrtc-extensions 8: the capture time and the sender's clock offset of a packet of
