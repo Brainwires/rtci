@@ -693,7 +693,14 @@ impl ShardInner {
         let enable_gro = slot.config.enable_gro;
         let enable_gso = slot.config.enable_gso;
 
-        let _ = enable_ecn_receive(SockRef::from(&std_sock), local.is_ipv6());
+        let sock_ref = SockRef::from(&std_sock);
+        // Raise UDP send/receive buffers (best-effort, capped by OS rmem_max/wmem_max) so
+        // `sendmmsg` bursts at multi-Gbit/s rates do not overflow small default buffers; kernel
+        // skbs are allocated lazily so idle sockets consume 0 extra RSS.
+        const UDP_BUF_BYTES: usize = 2 * 1024 * 1024;
+        let _ = sock_ref.set_recv_buffer_size(UDP_BUF_BYTES);
+        let _ = sock_ref.set_send_buffer_size(UDP_BUF_BYTES);
+        let _ = enable_ecn_receive(sock_ref, local.is_ipv6());
         if enable_gro {
             let _ = enable_udp_gro(SockRef::from(&std_sock));
         }

@@ -2520,10 +2520,10 @@ mod handler_test {
 
         let queued = pc
             .pipeline_context
-            .endpoint_handler_context
-            .write_outs
+            .datachannel_handler_context
+            .pending_writes
             .front()
-            .expect("the message reaches the endpoint handler");
+            .expect("the message reaches the data channel handler");
 
         assert_eq!(
             queued.now,

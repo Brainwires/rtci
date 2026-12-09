@@ -260,6 +260,10 @@ impl Interceptor for NtpTimestampInterceptor {
         true
     }
 
+    fn write_quiescent(&self) -> bool {
+        self.write_queue.is_empty()
+    }
+
     fn bind_local_stream(&mut self, info: &StreamInfo) {
         let id = |uri: &str| {
             info.rtp_header_extensions
