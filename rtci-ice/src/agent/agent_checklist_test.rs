@@ -648,9 +648,9 @@ fn test_candidates_of_another_component_are_ignored() {
     };
     let mut a = bare_agent(Instant::now(), cfg);
     a.add_remote_candidate(named(2)).unwrap();
-    assert!(a.mdns_queries.is_empty());
+    assert!(!a.has_pending_mdns_queries());
     a.add_remote_candidate(named(1)).unwrap();
-    assert_eq!(a.mdns_queries.len(), 1);
+    assert_eq!(a.pending_mdns_candidates().count(), 1);
 }
 
 /// Section 6.1.2.5: the checklist holds 100 pairs by default, the limit is configurable, and
@@ -2521,7 +2521,7 @@ fn a_peer_reached_only_by_its_own_checks_keeps_the_empty_checklist_running_and_c
         // Three seconds of nothing (the query, when there is one, timed out at one).
         silent(&mut a, start, Duration::ZERO, Duration::from_secs(3));
         assert!(a.candidate_pairs.is_empty(), "{only:?}");
-        assert!(a.mdns_queries.is_empty(), "{only:?}");
+        assert!(!a.has_pending_mdns_queries(), "{only:?}");
         assert_eq!(a.state(), ConnectionState::Checking, "{only:?}");
         assert_eq!(a.checklist_state(), ChecklistState::Running, "{only:?}");
 

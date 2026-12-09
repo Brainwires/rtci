@@ -99,8 +99,9 @@ impl Flight for Flight0 {
         cfg: &HandshakeConfig,
     ) -> Result<Vec<Packet>, (Option<Alert>, Option<Error>)> {
         // Initialize
-        state.cookie = vec![0; COOKIE_LENGTH];
-        if let Err(error) = cfg.provider().random().fill(state.cookie.as_mut_slice()) {
+        let cookie = &mut state.v12_hs_mut().cookie;
+        *cookie = vec![0; COOKIE_LENGTH];
+        if let Err(error) = cfg.provider().random().fill(cookie.as_mut_slice()) {
             return Err((None, Some(Error::Crypto(error.to_string()))));
         }
 
@@ -153,7 +154,9 @@ pub(crate) fn negotiate_client_hello(
     state.secure_renegotiation = false;
     state.remote_offered_point_formats = false;
     state.local_signature_scheme = None;
-    state.server_name.clear();
+    if let Some(hs) = &mut state.v12_hs {
+        hs.server_name.clear();
+    }
     // RFC 9146 section 3: what this ClientHello says, not an earlier one's. (The server's
     // own id, once chosen in flight 4, is kept: a repeated ClientHello gets the same.)
     state.remote_connection_id = None;
@@ -189,7 +192,7 @@ pub(crate) fn negotiate_client_hello(
                 state.extended_master_secret = true;
             }
             Extension::ServerName(e) => {
-                state.server_name.clone_from(&e.server_name); // remote server name
+                state.v12_hs_mut().server_name.clone_from(&e.server_name); // remote server name
             }
             // RFC 9146 section 3: the connection id the client wants in the records it
             // receives. A server configured for connection ids answers with its own
@@ -241,7 +244,7 @@ pub(crate) fn negotiate_client_hello(
     }
 
     // RFC 5246 7.4.1.4.1: without the extension the client accepts the SHA-1 defaults only.
-    state.remote_signature_schemes =
+    state.v12_hs_mut().remote_signature_schemes =
         client_signature_schemes.unwrap_or_else(default_remote_signature_schemes);
 
     // What a certificate (ECDHE) suite needs besides the suite itself. RFC 8422 5.1: a curve
@@ -255,16 +258,17 @@ pub(crate) fn negotiate_client_hello(
             .find(|curve| cfg.local_named_curves.contains(curve))
             .copied(),
     };
+    let remote_schemes = state
+        .v12_hs()
+        .map_or(&[][..], |hs| hs.remote_signature_schemes.as_slice());
     let signature_scheme = cfg
         .get_certificate(&cfg.server_name)
         .ok()
-        .filter(|certificate| {
-            certificates_signed_within(&certificate.certificate, &state.remote_signature_schemes)
-        })
+        .filter(|certificate| certificates_signed_within(&certificate.certificate, remote_schemes))
         .and_then(|certificate| {
             select_common_signature_scheme(
                 &cfg.local_signature_schemes,
-                &state.remote_signature_schemes,
+                remote_schemes,
                 &certificate.private_key,
             )
             .ok()
@@ -350,11 +354,11 @@ pub(crate) fn ensure_local_keypair(
     cfg: &HandshakeConfig,
 ) -> Result<(), (Option<Alert>, Option<Error>)> {
     let keypair_matches_curve = state
-        .local_keypair
-        .as_ref()
+        .v12_hs()
+        .and_then(|hs| hs.local_keypair.as_ref())
         .is_some_and(|keypair| keypair.curve == state.named_curve);
     if !keypair_matches_curve {
-        state.local_keypair = match state
+        let keypair = match state
             .named_curve
             .generate_keypair_with_crypto(cfg.provider().crypto())
         {
@@ -369,6 +373,7 @@ pub(crate) fn ensure_local_keypair(
                 ));
             }
         };
+        state.v12_hs_mut().local_keypair = keypair;
     }
     Ok(())
 }

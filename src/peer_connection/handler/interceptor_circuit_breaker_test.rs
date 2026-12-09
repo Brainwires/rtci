@@ -193,6 +193,7 @@ fn connection() -> (
     let voice = add(RtpCodecKind::Audio, vec![encoding("", VOICE, None)]);
     pc.pipeline_context
         .interceptor_handler_context
+        .cold_mut()
         .transport_targets
         .insert(0, 900_000.0);
     pc.reallocate_target_bitrate();
@@ -320,6 +321,7 @@ fn a_ceased_encoding_takes_no_share_of_the_target_until_it_is_restarted() {
     // A later target is divided the same way.
     pc.pipeline_context
         .interceptor_handler_context
+        .cold_mut()
         .transport_targets
         .insert(0, 600_000.0);
     pc.reallocate_target_bitrate();
@@ -345,8 +347,9 @@ fn a_flow_ceasing_while_the_source_is_paused_leaves_the_estimate_alone() {
     let estimate = |pc: &crate::peer_connection::RTCPeerConnection| {
         pc.pipeline_context
             .stats
-            .outgoing_estimates
-            .get(&0)
+            .media_cold
+            .as_ref()
+            .and_then(|m| m.outgoing_estimates.get(&0))
             .copied()
     };
     // The pacer's pause as the chain hands it over: a target of zero, the estimate with it.
@@ -366,8 +369,9 @@ fn a_flow_ceasing_while_the_source_is_paused_leaves_the_estimate_alone() {
         Some(&0.0),
         pc.pipeline_context
             .interceptor_handler_context
-            .transport_targets
-            .get(&0),
+            .cold
+            .as_ref()
+            .and_then(|c| c.transport_targets.get(&0)),
         "the streams are paused"
     );
     assert_eq!(Some(250_000.0), estimate(&pc));
@@ -415,8 +419,9 @@ fn dividing_the_target_again_while_the_source_is_paused_leaves_the_estimate_alon
         Some(250_000.0),
         pc.pipeline_context
             .stats
-            .outgoing_estimates
-            .get(&0)
+            .media_cold
+            .as_ref()
+            .and_then(|m| m.outgoing_estimates.get(&0))
             .copied()
     );
 }

@@ -125,10 +125,15 @@ fn what_a_forward_tsn_skips_on_unseen_streams_is_bounded_by_the_stream_count() -
     assert_eq!(base.wrapping_add(3), a.peer_last_tsn);
     assert_eq!(
         vec![((3, false), 2)],
-        a.skipped_on_absent_streams
-            .iter()
-            .map(|(k, v)| (*k, *v))
-            .collect::<Vec<_>>(),
+        a.recovery
+            .as_ref()
+            .map(|r| {
+                r.skipped_on_absent_streams
+                    .iter()
+                    .map(|(k, v)| (*k, *v))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
         "streams 16 and 1000 are beyond the 16 negotiated"
     );
     assert!(a.streams.is_empty(), "no stream was opened");
@@ -136,7 +141,9 @@ fn what_a_forward_tsn_skips_on_unseen_streams_is_bounded_by_the_stream_count() -
     a.handle_data(&ordered(base.wrapping_add(4), 3, 3, b"ssn 3"))?;
     assert_eq!(vec![Bytes::from_static(b"ssn 3")], read_all(&mut a, 3));
     assert!(
-        a.skipped_on_absent_streams.is_empty(),
+        a.recovery
+            .as_ref()
+            .is_none_or(|r| r.skipped_on_absent_streams.is_empty()),
         "taken by the stream"
     );
     Ok(())

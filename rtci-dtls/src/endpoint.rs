@@ -333,7 +333,9 @@ impl Endpoint {
         if let Vacant(e) = self.connections.entry(remote) {
             let mut conn = DTLSConn::new(client_config, true, initial_state);
             conn.share_reassembly_total(self.reassembly_total.clone());
-            conn.state.early_data = early_data.to_vec();
+            if !early_data.is_empty() {
+                conn.state.v12_hs_mut().early_data = early_data.to_vec();
+            }
             conn.handshake(now)?;
             Self::queue_transmits(
                 &mut self.transmits,
@@ -2575,6 +2577,8 @@ mod tests {
             optional: false,
         }];
         let before = client.connections[&server_addr()]
+            .v12()
+            .unwrap()
             .cache
             .pull_and_merge(&rules);
         assert!(
@@ -2597,6 +2601,8 @@ mod tests {
         }
         assert_eq!(
             client.connections[&server_addr()]
+                .v12()
+                .unwrap()
                 .cache
                 .pull_and_merge(&rules),
             before

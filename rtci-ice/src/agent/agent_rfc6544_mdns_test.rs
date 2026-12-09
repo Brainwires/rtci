@@ -154,7 +154,7 @@ fn test_relay_only_agent_does_not_resolve_mdns_candidates() {
         while a.poll_write().is_some() {
             sent += 1;
         }
-        (sent, a.mdns_queries.len())
+        (sent, a.pending_mdns_candidates().count())
     };
     assert_eq!(queries(vec![CandidateType::Relay]), (0, 0));
     let (sent, pending) = queries(vec![]);

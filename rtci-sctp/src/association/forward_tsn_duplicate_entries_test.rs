@@ -68,10 +68,15 @@ fn outcome(a: &mut Association, stream: u16) -> Outcome {
     let delivered = read_all(a, stream);
     let s = &a.streams[&stream];
     let mut skipped: Vec<_> = a
-        .skipped_on_absent_streams
-        .iter()
-        .map(|(k, v)| (*k, *v))
-        .collect();
+        .recovery
+        .as_ref()
+        .map(|r| {
+            r.skipped_on_absent_streams
+                .iter()
+                .map(|(k, v)| (*k, *v))
+                .collect()
+        })
+        .unwrap_or_default();
     skipped.sort_unstable();
     Outcome {
         peer_last_tsn: a.peer_last_tsn,

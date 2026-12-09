@@ -239,6 +239,7 @@ impl RTCPeerConnection {
         *self
             .pipeline_context
             .interceptor_handler_context
+            .cold_mut()
             .fec_session_map
             .get_or_insert_with(interceptor::FecSessionSsrcMap::random)
     }
@@ -423,7 +424,9 @@ impl RTCPeerConnection {
         let map = self
             .pipeline_context
             .interceptor_handler_context
-            .fec_session_map;
+            .cold
+            .as_ref()
+            .and_then(|c| c.fec_session_map);
         let mut transports = std::collections::HashMap::new();
         let mut bindings: Vec<Option<FecSessionBinding>> = vec![None; self.rtp_transceivers.len()];
         if let Some(map) = map {
@@ -481,14 +484,19 @@ impl RTCPeerConnection {
         }
         let ctx = &mut self.pipeline_context.interceptor_handler_context;
         // The FEC streams read on a transport that carries a session no more leave the chain.
-        let gone: Vec<interceptor::StreamInfo> = {
-            let (kept, gone) = std::mem::take(&mut ctx.fec_session_remote_streams)
+        let gone: Vec<interceptor::StreamInfo> = if let Some(cold) = ctx.cold.as_mut() {
+            let (kept, gone) = std::mem::take(&mut cold.fec_session_remote_streams)
                 .into_iter()
                 .partition(|(transport, _)| transports.contains_key(transport));
-            ctx.fec_session_remote_streams = kept;
+            cold.fec_session_remote_streams = kept;
+            cold.fec_session_transports = transports;
             gone.into_iter().map(|(_, info)| info).collect()
+        } else {
+            if !transports.is_empty() {
+                ctx.cold_mut().fec_session_transports = transports;
+            }
+            vec![]
         };
-        ctx.fec_session_transports = transports;
         for info in gone {
             self.interceptor.unbind_remote_stream(&info);
         }
@@ -500,7 +508,9 @@ impl RTCPeerConnection {
         let Some(map) = self
             .pipeline_context
             .interceptor_handler_context
-            .fec_session_map
+            .cold
+            .as_ref()
+            .and_then(|c| c.fec_session_map)
         else {
             return vec![];
         };
@@ -530,7 +540,9 @@ impl RTCPeerConnection {
     pub(crate) fn fec_session_transport_of_ssrc(&self, ssrc: SSRC) -> Option<TransportId> {
         self.pipeline_context
             .interceptor_handler_context
-            .fec_session_map?;
+            .cold
+            .as_ref()
+            .and_then(|c| c.fec_session_map)?;
         (0..self.rtp_transceivers.len()).find_map(|index| {
             let transceiver = &self.rtp_transceivers[index];
             if transceiver.stopped() || transceiver.fec_session().is_none() {

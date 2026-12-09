@@ -41,7 +41,7 @@ fn authenticated(pair: &Pair) -> usize {
 
 /// The messages of the latest post-handshake flight of `conn`, of the kind given.
 fn last_flight(conn: &Conn13, kind: FlightKind) -> Vec<(u8, Vec<u8>)> {
-    conn.post_handshake
+    conn.post_handshake_flights()
         .iter()
         .rev()
         .find(|flight| flight.kind == kind)
@@ -64,7 +64,7 @@ fn a_server_asks_for_the_client_certificate_after_the_handshake() -> Result<()> 
     )?
     .complete();
     assert!(
-        pair.server_conn().peer_certificates.is_empty(),
+        pair.server_conn().peer_certificates().is_empty(),
         "no certificate in the handshake"
     );
     assert!(pair.server_conn().post_handshake_auth_offered());
@@ -138,7 +138,7 @@ fn a_client_without_a_certificate_declines_with_an_empty_one() -> Result<()> {
         .request_client_certificate(pair.now, client_addr())?;
     pair.run();
     assert_eq!(authenticated(&pair), 1);
-    assert!(pair.server_conn().peer_certificates.is_empty());
+    assert!(pair.server_conn().peer_certificates().is_empty());
     assert!(!pair.server.is_connection_failed(&client_addr()));
     assert_eq!(pair.server_sends(b"still"), vec![b"still".to_vec()]);
     Ok(())
@@ -265,7 +265,13 @@ fn each_step_of_the_answer_is_checked() -> Result<()> {
     )?
     .complete();
     pair.server_conn().request_client_certificate()?;
-    let context = pair.server_conn().pending_certificate_requests[0].0.clone();
+    let context = pair
+        .server_conn()
+        .cold()
+        .unwrap()
+        .pending_certificate_requests[0]
+        .0
+        .clone();
     assert_eq!(
         alert_of(pair.server_conn().on_post_handshake_authentication(
             CERTIFICATE,
@@ -334,6 +340,8 @@ fn several_certificate_requests_go_out_at_once_and_are_answered() -> Result<()> 
     }
     let contexts: Vec<Vec<u8>> = pair
         .server_conn()
+        .cold()
+        .unwrap()
         .pending_certificate_requests
         .iter()
         .map(|(context, _)| context.clone())
@@ -353,7 +361,7 @@ fn several_certificate_requests_go_out_at_once_and_are_answered() -> Result<()> 
         pair.server_conn().post_handshake_authentications,
         super::handshake::MAX_PENDING_CERTIFICATE_REQUESTS as u64
     );
-    assert!(pair.server_conn().pending_certificate_requests.is_empty());
+    assert!(pair.server_conn().pending_certificate_requests_is_empty());
     Ok(())
 }
 

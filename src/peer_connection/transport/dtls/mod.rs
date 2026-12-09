@@ -158,9 +158,9 @@ pub(crate) struct DtlsTransport {
     pub(crate) alpn: bool,
     /// The application protocol the association's handshake selected (RFC 7301).
     pub(crate) application_protocol: Option<String>,
-    /// The ICE selected pair the association last sent on, to tell a new path (RFC 9147
-    /// section 9) from the first selection.
-    pub(crate) selected_pair_id: Option<String>,
+    /// Hash of the ICE selected pair the association last sent on, to tell a new path (RFC 9147
+    /// section 9) from the first selection without retaining a duplicate pair-id String.
+    pub(crate) selected_pair_hash: Option<u64>,
     /// The association a new one replaced, kept while the new one's handshake runs (RFC 8842
     /// section 5.5).
     pub(crate) previous_association: PreviousAssociation,
@@ -409,7 +409,7 @@ impl DtlsTransport {
             connection_id_length: None,
             alpn: true,
             application_protocol: None,
-            selected_pair_id: None,
+            selected_pair_hash: None,
             previous_association: PreviousAssociation::None,
             remote_certificates: vec![],
             remote_dtls_parameters: None,

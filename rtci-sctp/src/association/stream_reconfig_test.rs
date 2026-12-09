@@ -59,7 +59,11 @@ fn the_reset_sent_in_answer_to_a_reset_is_retransmitted() {
         "the peer's reset of its own direction never arrived"
     );
     assert!(
-        link.server.conn().reconfigs.is_empty(),
+        link.server
+            .conn()
+            .reconfig
+            .as_ref()
+            .is_none_or(|r| r.reconfigs.is_empty()),
         "the answering reset is still waiting for its response"
     );
 }
@@ -86,7 +90,11 @@ fn a_reset_request_is_retransmitted_until_it_is_answered() -> Result<()> {
         },
         now,
     )?;
-    let rsn = *a.reconfigs.keys().next().expect("a request outstanding");
+    let rsn = *a
+        .reconfig
+        .as_ref()
+        .and_then(|r| r.reconfigs.keys().next())
+        .expect("a request outstanding");
 
     // Twelve expiries, each answered "In progress".
     let mut retransmissions = 0;
@@ -109,7 +117,11 @@ fn a_reset_request_is_retransmitted_until_it_is_answered() -> Result<()> {
             param_b: None,
         })?;
         let _ = a.gather_outbound(now);
-        assert!(a.reconfigs.contains_key(&rsn));
+        assert!(
+            a.reconfig
+                .as_ref()
+                .is_some_and(|r| r.reconfigs.contains_key(&rsn))
+        );
     }
     assert_eq!(12, retransmissions);
 
@@ -138,7 +150,7 @@ fn a_reset_request_is_retransmitted_until_it_is_answered() -> Result<()> {
         param_b: None,
     })?;
     let _ = a.gather_outbound(now);
-    assert!(a.reconfigs.is_empty());
+    assert!(a.reconfig.as_ref().is_none_or(|r| r.reconfigs.is_empty()));
     assert!(
         a.timers.get(Timer::Reconfig).is_none(),
         "answered: the timer stops"

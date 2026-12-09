@@ -474,8 +474,9 @@ impl RTCPeerConnection {
     /// Whether the engine gathers server-reflexive candidates at all: servers are configured,
     /// it is asked to, and the policy allows them.
     fn srflx_wanted(&self) -> bool {
-        self.streams.srflx.servers.any()
-            && self.streams.srflx.mode == ReflexiveGathering::Engine
+        self.streams
+            .inner()
+            .is_some_and(|s| s.srflx.servers.any() && s.srflx.mode == ReflexiveGathering::Engine)
             && !self.setting_engine.candidates.ice_lite
             && self.configuration.ice_transport_policy
                 != crate::peer_connection::configuration::RTCIceTransportPolicy::Relay
@@ -495,8 +496,11 @@ impl RTCPeerConnection {
         base: SocketAddr,
         server: SocketAddr,
     ) {
-        if self.streams.srflx.mode != ReflexiveGathering::Engine
-            || self.streams.srflx.application_bases.contains(&base)
+        let Some(inner) = self.streams.inner() else {
+            return;
+        };
+        if inner.srflx.mode != ReflexiveGathering::Engine
+            || inner.srflx.application_bases.contains(&base)
         {
             return;
         }
@@ -508,13 +512,16 @@ impl RTCPeerConnection {
             return;
         };
         let ufrag = self.ice_username_fragment_of(transport);
-        if self.streams.srflx.probes.iter().any(|p| {
+        let Some(inner) = self.streams.inner_mut() else {
+            return;
+        };
+        if inner.srflx.probes.iter().any(|p| {
             p.transport == transport && p.base == base && same_url(&p.url, &url) && p.ufrag == ufrag
         }) {
             return;
         }
         debug!("{server}: no resources for an allocation; a Binding request from {base}");
-        self.streams.srflx.probes.push(Probe {
+        inner.srflx.probes.push(Probe {
             transport,
             base,
             kind: Base::Udp,
@@ -554,17 +561,17 @@ impl RTCPeerConnection {
         match candidate.candidate_type() {
             ice::candidate::CandidateType::ServerReflexive => {
                 // The engine's own, coming back through a transport's path.
-                let own = self
-                    .streams
-                    .srflx
-                    .announced
-                    .iter()
-                    .any(|(_, mapped, _, _)| *mapped == candidate.addr());
+                let own = self.streams.inner().is_some_and(|s| {
+                    s.srflx
+                        .announced
+                        .iter()
+                        .any(|(_, mapped, _, _)| *mapped == candidate.addr())
+                });
                 if !own
                     && let Some(related) = candidate.related_address()
                     && let Ok(ip) = related.address.parse::<IpAddr>()
                 {
-                    self.streams
+                    self.streams_inner_mut()
                         .srflx
                         .application_gathers(SocketAddr::new(ip, related.port));
                 }
@@ -597,7 +604,12 @@ impl RTCPeerConnection {
                 .any(|c| c.addr() == base && !c.network_type().is_tcp());
         if accepted {
             let ufrag = self.ice_username_fragment_of(on);
-            for (mapped, url) in self.streams.srflx.add(on, base, Base::Udp, &ufrag) {
+            let found = self
+                .streams
+                .inner_mut()
+                .map(|s| s.srflx.add(on, base, Base::Udp, &ufrag))
+                .unwrap_or_default();
+            for (mapped, url) in found {
                 self.announce_srflx(on, base, Base::Udp, mapped, &url);
             }
             self.drive_srflx(self.pipeline_context.now);
@@ -610,7 +622,12 @@ impl RTCPeerConnection {
     /// used), once per server URL while gathering (`report_ice_candidate_error`).
     fn report_rejected_srflx_servers_after(&mut self, gather: impl FnOnce(&mut Self)) {
         gather(self);
-        for url in std::mem::take(&mut self.streams.srflx.rejected) {
+        let rejected = self
+            .streams
+            .inner_mut()
+            .map(|s| std::mem::take(&mut s.srflx.rejected))
+            .unwrap_or_default();
+        for url in rejected {
             let error = crate::peer_connection::event::RTCPeerConnectionIceErrorEvent {
                 url,
                 error_code: crate::peer_connection::event::ICE_SERVER_UNREACHABLE,
@@ -629,10 +646,15 @@ impl RTCPeerConnection {
     /// `IceTransport::previous_association_addresses`): the engine's probes from them end
     /// ([`EngineSrflx::forget_bases`]).
     pub(crate) fn forget_srflx_of_refused_bases(&mut self) {
+        if self.streams.inner.is_none() {
+            return;
+        }
         let on = self.pipeline_context.transports.active_id();
         let bases = self.ice_transport().previous_association_addresses.clone();
-        if !bases.is_empty() {
-            self.streams.srflx.forget_bases(on, &bases);
+        if !bases.is_empty()
+            && let Some(inner) = self.streams.inner_mut()
+        {
+            inner.srflx.forget_bases(on, &bases);
         }
     }
 
@@ -643,9 +665,12 @@ impl RTCPeerConnection {
         &mut self,
         transport: TransportId,
     ) -> Vec<(SocketAddr, bool)> {
-        let (streams, announced) = self.streams.srflx.forget_transport(transport);
+        let Some(inner) = self.streams.inner_mut() else {
+            return vec![];
+        };
+        let (streams, announced) = inner.srflx.forget_transport(transport);
         for id in streams {
-            self.streams.table.close(id);
+            inner.table.close(id);
         }
         announced
     }
@@ -691,11 +716,12 @@ impl RTCPeerConnection {
         }
         self.report_rejected_srflx_servers_after(|pc| {
             let ufrag = pc.ice_username_fragment_of(transport);
-            for (mapped, url) in pc
+            let found = pc
                 .streams
-                .srflx
-                .add(transport, base, Base::Tcp(tcp_type), &ufrag)
-            {
+                .inner_mut()
+                .map(|s| s.srflx.add(transport, base, Base::Tcp(tcp_type), &ufrag))
+                .unwrap_or_default();
+            for (mapped, url) in found {
                 pc.announce_tcp_srflx(transport, base, tcp_type, mapped, &url);
             }
             pc.drive_srflx(pc.pipeline_context.now);
@@ -704,27 +730,28 @@ impl RTCPeerConnection {
 
     /// Starts what is due: names to resolve, races to start, transactions at most one per Ta.
     pub(crate) fn drive_srflx(&mut self, now: Instant) {
-        let ids = self.pipeline_context.transports.ids();
-        let gone: Vec<StreamId> = self
-            .streams
-            .srflx
-            .probes
-            .iter()
-            .filter(|p| !ids.contains(&p.transport))
-            .flat_map(|p| {
-                p.attempts
-                    .iter()
-                    .filter_map(|a| a.stream)
-                    .chain(p.kept.map(|(id, _)| id))
-            })
-            .collect();
-        for id in gone {
-            self.streams.table.close(id);
+        if self.streams.inner.is_none() {
+            return;
         }
-        self.streams
-            .srflx
-            .probes
-            .retain(|p| ids.contains(&p.transport));
+        let ids = self.pipeline_context.transports.ids();
+        if let Some(inner) = self.streams.inner_mut() {
+            let gone: Vec<StreamId> = inner
+                .srflx
+                .probes
+                .iter()
+                .filter(|p| !ids.contains(&p.transport))
+                .flat_map(|p| {
+                    p.attempts
+                        .iter()
+                        .filter_map(|a| a.stream)
+                        .chain(p.kept.map(|(id, _)| id))
+                })
+                .collect();
+            for id in gone {
+                inner.table.close(id);
+            }
+            inner.srflx.probes.retain(|p| ids.contains(&p.transport));
+        }
         // RFC 9429 sections 4.1.1 and 3.5.4: nothing goes to a server before the first local
         // description unless the application asked (`early_candidates`); the probes wait and
         // start with the description.
@@ -732,22 +759,31 @@ impl RTCPeerConnection {
             self.finish_deferred_gathering();
             return;
         }
-        for index in 0..self.streams.srflx.probes.len() {
-            let probe = &mut self.streams.srflx.probes[index];
-            if probe.state != ProbeState::Pending {
+        let probe_len = self.streams.inner().map_or(0, |s| s.srflx.probes.len());
+        for index in 0..probe_len {
+            let inner = self.streams.inner_mut().expect("streams inner initialized");
+            if inner.srflx.probes[index].state != ProbeState::Pending {
                 continue;
             }
-            match probe.url.host.parse::<IpAddr>() {
+            let (host_str, port, explicit_port, kind, tls) = {
+                let probe = &inner.srflx.probes[index];
+                (
+                    probe.url.host.clone(),
+                    probe.url.port,
+                    probe.url.explicit_port,
+                    probe.kind,
+                    probe.tls,
+                )
+            };
+            match host_str.parse::<IpAddr>() {
                 // An IPv4 address on an IPv6-only host waits for the NAT64 prefix (RFC 8305
                 // section 7.1, RFC 8445 section 5.1.1.2).
-                Ok(IpAddr::V4(_)) if self.streams.nat64.waiting() => {}
+                Ok(IpAddr::V4(_)) if inner.nat64.waiting() => {}
                 Ok(ip) => {
                     // With a NAT64 prefix, the synthesized IPv6 addresses first (RFC 8305
                     // section 7.1): from an IPv6 base the IPv4 one cannot be reached.
-                    let addresses = self
-                        .streams
-                        .nat64
-                        .addresses_for(SocketAddr::new(ip, probe.url.port));
+                    let addresses = inner.nat64.addresses_for(SocketAddr::new(ip, port));
+                    let probe = &mut inner.srflx.probes[index];
                     probe.race = Some(HappyEyeballs::new(
                         sort_addresses_ranked(&addresses, true, |_| Default::default()),
                         CONNECTION_ATTEMPT_DELAY,
@@ -755,85 +791,99 @@ impl RTCPeerConnection {
                     probe.state = ProbeState::Racing;
                 }
                 // RFC 8489 section 8 / RFC 7064 section 3.2: without a port, SRV finds it.
-                Err(_) if !probe.url.explicit_port => {
-                    let srv = match (probe.kind, probe.tls) {
+                Err(_) if !explicit_port => {
+                    let srv = match (kind, tls) {
                         (Base::Udp, _) => "_stun._udp",
                         (_, false) => "_stun._tcp",
                         (_, true) => "_stuns._tcp",
                     };
                     let discovery = crate::peer_connection::dns_discovery::Discovery::new(
-                        &probe.url.host,
-                        probe.url.port,
-                        None,
-                        srv,
+                        &host_str, port, None, srv,
                     );
                     let first = discovery.start();
-                    probe.discovery = Some(discovery);
+                    inner.srflx.probes[index].discovery = Some(discovery);
                     self.srflx_discovery_next(index, first, now);
                 }
                 Err(_) => {
-                    let (host, port) = (probe.url.host.clone(), probe.url.port);
-                    let query = self.streams.table.resolve(host, port);
-                    let probe = &mut self.streams.srflx.probes[index];
+                    let query = inner.table.resolve(host_str, port);
+                    let probe = &mut inner.srflx.probes[index];
                     probe.state = ProbeState::Resolving(query);
                     probe.query = Some(query);
                 }
             }
         }
-        for index in 0..self.streams.srflx.probes.len() {
-            if self.streams.srflx.probes[index].state != ProbeState::Racing {
+        let probe_len = self.streams.inner().map_or(0, |s| s.srflx.probes.len());
+        for index in 0..probe_len {
+            if self
+                .streams
+                .inner()
+                .is_none_or(|s| s.srflx.probes[index].state != ProbeState::Racing)
+            {
                 continue;
             }
             loop {
-                if self
-                    .streams
-                    .srflx
-                    .last_start
-                    .is_some_and(|last| now < last + TA)
-                {
-                    break;
-                }
-                let base_ip = self.streams.srflx.probes[index].base.ip();
-                let Some(server) = self.streams.srflx.probes[index]
-                    .race
-                    .as_mut()
-                    .and_then(|r| r.next_attempt(now))
-                else {
-                    break;
+                let (base_ip, server) = {
+                    let inner = self.streams.inner_mut().expect("streams inner initialized");
+                    if inner.srflx.last_start.is_some_and(|last| now < last + TA) {
+                        break;
+                    }
+                    let probe = &mut inner.srflx.probes[index];
+                    let base_ip = probe.base.ip();
+                    let Some(server) = probe.race.as_mut().and_then(|r| r.next_attempt(now)) else {
+                        break;
+                    };
+                    (base_ip, server)
                 };
                 // A server of the other family cannot be reached from this base; one the
                 // embedder's address policy refuses is never sent anything.
                 if server.is_ipv4() != base_ip.is_ipv4()
                     || !self.address_allowed(server, ice::AddressPurpose::StunTurnServer)
                 {
-                    if let Some(r) = self.streams.srflx.probes[index].race.as_mut() {
+                    if let Some(r) = self
+                        .streams
+                        .inner_mut()
+                        .and_then(|s| s.srflx.probes[index].race.as_mut())
+                    {
                         r.failed();
                     }
                     continue;
                 }
-                self.streams.srflx.last_start = Some(now);
+                if let Some(inner) = self.streams.inner_mut() {
+                    inner.srflx.last_start = Some(now);
+                }
                 self.start_srflx_attempt(now, index, server);
             }
-            let probe = &mut self.streams.srflx.probes[index];
-            if probe.race.as_ref().is_some_and(HappyEyeballs::exhausted) {
-                // The next SRV target, when there is one (RFC 2782).
+            let exhausted = self.streams.inner_mut().and_then(|inner| {
+                let probe = &mut inner.srflx.probes[index];
+                if !probe.race.as_ref().is_some_and(HappyEyeballs::exhausted) {
+                    return None;
+                }
                 if let Some(next) = probe.discovery.as_mut().map(|d| d.next_target()) {
-                    self.srflx_discovery_next(index, next, now);
-                } else {
-                    debug!(
-                        "{}: no server-reflexive address from {}",
-                        probe.url, probe.base
-                    );
-                    probe.state = ProbeState::Done;
-                    // W3C webrtc-pc 4.8.3: the server's error code, or 701 when no address
-                    // of it answered.
-                    let (code, text) = probe.error.clone().unwrap_or((
-                        crate::peer_connection::event::ICE_SERVER_UNREACHABLE,
-                        "no address of the server answered".to_owned(),
-                    ));
-                    let (transport, base, url) = (probe.transport, probe.base, probe.url_string());
+                    return Some(Ok(next));
+                }
+                debug!(
+                    "{}: no server-reflexive address from {}",
+                    probe.url, probe.base
+                );
+                probe.state = ProbeState::Done;
+                let (code, text) = probe.error.clone().unwrap_or((
+                    crate::peer_connection::event::ICE_SERVER_UNREACHABLE,
+                    "no address of the server answered".to_owned(),
+                ));
+                Some(Err((
+                    probe.transport,
+                    probe.base,
+                    probe.url_string(),
+                    code,
+                    text,
+                )))
+            });
+            match exhausted {
+                Some(Ok(next)) => self.srflx_discovery_next(index, next, now),
+                Some(Err((transport, base, url, code, text))) => {
                     self.report_engine_gathering_error(transport, Some(base), url, code, text);
                 }
+                None => {}
             }
         }
         self.finish_deferred_gathering();
@@ -852,20 +902,24 @@ impl RTCPeerConnection {
     /// judges ICE completed for a Binding connection over TCP, whose binding lives with the
     /// connection). A refresh that fails ends the refreshes of that binding.
     fn refresh_srflx_bindings(&mut self, now: Instant) {
-        for index in 0..self.streams.srflx.probes.len() {
-            let probe = &self.streams.srflx.probes[index];
-            let Some((server, at)) = probe.refresh else {
-                continue;
+        let probe_len = self.streams.inner().map_or(0, |s| s.srflx.probes.len());
+        for index in 0..probe_len {
+            let (server, transport, base) = {
+                let inner = self.streams.inner_mut().expect("streams inner initialized");
+                let probe = &mut inner.srflx.probes[index];
+                let Some((server, at)) = probe.refresh else {
+                    continue;
+                };
+                if at > now {
+                    continue;
+                }
+                if probe.attempts.iter().any(|a| a.refresh) {
+                    // The previous keepalive is still being retransmitted: the next one waits.
+                    probe.refresh = Some((server, now + SRFLX_REFRESH));
+                    continue;
+                }
+                (server, probe.transport, probe.base)
             };
-            if at > now {
-                continue;
-            }
-            if probe.attempts.iter().any(|a| a.refresh) {
-                // The previous keepalive is still being retransmitted: the next one waits.
-                self.streams.srflx.probes[index].refresh = Some((server, now + SRFLX_REFRESH));
-                continue;
-            }
-            let (transport, base) = (probe.transport, probe.base);
             let completed = self
                 .pipeline_context
                 .transports
@@ -879,12 +933,15 @@ impl RTCPeerConnection {
                     .get_nominated_candidate_pair()
                     .is_some();
             if completed || self.is_closed() {
-                self.streams.srflx.probes[index].refresh = None;
+                if let Some(inner) = self.streams.inner_mut() {
+                    inner.srflx.probes[index].refresh = None;
+                }
                 continue;
             }
             match self.binding_client(now, base, server, TransportProtocol::UDP) {
                 Ok((client, transaction)) => {
-                    let probe = &mut self.streams.srflx.probes[index];
+                    let inner = self.streams.inner_mut().expect("streams inner initialized");
+                    let probe = &mut inner.srflx.probes[index];
                     probe.refresh = Some((server, now + SRFLX_REFRESH));
                     probe.attempts.push(Attempt {
                         server,
@@ -901,7 +958,9 @@ impl RTCPeerConnection {
                 }
                 Err(err) => {
                     debug!("keepalive Binding request to {server} from {base}: {err}");
-                    self.streams.srflx.probes[index].refresh = None;
+                    if let Some(inner) = self.streams.inner_mut() {
+                        inner.srflx.probes[index].refresh = None;
+                    }
                 }
             }
         }
@@ -918,24 +977,25 @@ impl RTCPeerConnection {
         server: SocketAddr,
         retried: bool,
     ) {
-        let (base, kind, tls, host) = {
-            let p = &self.streams.srflx.probes[index];
-            (p.base, p.kind, p.tls, p.url.host.clone())
-        };
-        // The connection an earlier answer left open, when it is to this server and open.
-        let reuse = match self.streams.srflx.probes[index].kept {
-            Some((id, to))
-                if to == server
-                    && self
-                        .streams
-                        .table
-                        .info(id)
-                        .is_some_and(|c| c.state == shared::stream::StreamState::Open) =>
-            {
-                self.streams.srflx.probes[index].kept = None;
-                Some(id)
-            }
-            _ => None,
+        let (base, kind, tls, host, reuse) = {
+            let inner = self.streams.inner_mut().expect("streams inner initialized");
+            let p = &inner.srflx.probes[index];
+            let (base, kind, tls, host) = (p.base, p.kind, p.tls, p.url.host.clone());
+            // The connection an earlier answer left open, when it is to this server and open.
+            let reuse = match p.kept {
+                Some((id, to))
+                    if to == server
+                        && inner
+                            .table
+                            .info(id)
+                            .is_some_and(|c| c.state == shared::stream::StreamState::Open) =>
+                {
+                    inner.srflx.probes[index].kept = None;
+                    Some(id)
+                }
+                _ => None,
+            };
+            (base, kind, tls, host, reuse)
         };
         let protocol = if kind == Base::Udp {
             TransportProtocol::UDP
@@ -949,8 +1009,9 @@ impl RTCPeerConnection {
             } else if let Some(id) = reuse {
                 Some(id)
             } else {
+                let inner = self.streams.inner_mut().expect("streams inner initialized");
                 let layer: Option<Box<dyn StreamLayer>> = if tls {
-                    let config = self.streams.srflx.tls_config.clone().ok_or_else(|| {
+                    let config = inner.srflx.tls_config.clone().ok_or_else(|| {
                         shared::error::Error::Other(
                             "stuns: server without roots or a verifier to check it".to_owned(),
                         )
@@ -961,7 +1022,7 @@ impl RTCPeerConnection {
                 };
                 // RFC 6544 Appendix B: from the candidate's own port, beside its listener.
                 Some(
-                    self.streams
+                    inner
                         .table
                         .connect(base, server, Framing::Turn, SRFLX, true, layer)?,
                 )
@@ -979,16 +1040,18 @@ impl RTCPeerConnection {
         })();
         match started {
             Ok(attempt) => {
-                self.streams.srflx.probes[index].attempts.push(attempt);
-                self.pump_srflx_attempt(
-                    now,
-                    index,
-                    self.streams.srflx.probes[index].attempts.len() - 1,
-                );
+                let inner = self.streams.inner_mut().expect("streams inner initialized");
+                inner.srflx.probes[index].attempts.push(attempt);
+                let attempt_index = inner.srflx.probes[index].attempts.len() - 1;
+                self.pump_srflx_attempt(now, index, attempt_index);
             }
             Err(err) => {
                 debug!("Binding request to {server} from {base}: {err}");
-                if let Some(r) = self.streams.srflx.probes[index].race.as_mut() {
+                if let Some(r) = self
+                    .streams
+                    .inner_mut()
+                    .and_then(|s| s.srflx.probes[index].race.as_mut())
+                {
                     r.failed();
                 }
             }
@@ -1000,7 +1063,10 @@ impl RTCPeerConnection {
     /// Num-Of-Cands being the server-reflexive and relay candidates: here the engine's
     /// server-reflexive probes and TURN links, one candidate each at least.
     pub(crate) fn gathering_rto(&self) -> Duration {
-        let candidates = self.streams.srflx.probes.len() + self.streams.turn.link_count();
+        let candidates = self
+            .streams
+            .inner()
+            .map_or(0, |s| s.srflx.probes.len() + s.turn.link_count());
         Duration::from_millis(500).max(TA * u32::try_from(candidates).unwrap_or(u32::MAX))
     }
 
@@ -1031,7 +1097,12 @@ impl RTCPeerConnection {
     /// same base to the same server address (over TCP / TLS on the same connection).
     fn resend_srflx_attempt(&mut self, now: Instant, index: usize, attempt: usize) {
         let (base, kind, server) = {
-            let p = &self.streams.srflx.probes[index];
+            let p = &self
+                .streams
+                .inner()
+                .expect("streams inner initialized")
+                .srflx
+                .probes[index];
             (p.base, p.kind, p.attempts[attempt].server)
         };
         let protocol = if kind == Base::Udp {
@@ -1041,7 +1112,8 @@ impl RTCPeerConnection {
         };
         match self.binding_client(now, base, server, protocol) {
             Ok((client, transaction)) => {
-                let a = &mut self.streams.srflx.probes[index].attempts[attempt];
+                let inner = self.streams.inner_mut().expect("streams inner initialized");
+                let a = &mut inner.srflx.probes[index].attempts[attempt];
                 a.client = client;
                 a.transaction = transaction;
                 a.resend_at = None;
@@ -1059,13 +1131,14 @@ impl RTCPeerConnection {
         let mut outcome: Option<Outcome> = None;
         let resends = self.setting_engine.stun_server_error_resends;
         {
-            let probe = &mut self.streams.srflx.probes[index];
+            let inner = self.streams.inner_mut().expect("streams inner initialized");
+            let probe = &mut inner.srflx.probes[index];
             let a = &mut probe.attempts[attempt];
             while let Some(transmit) = a.client.poll_write() {
                 match a.stream {
                     None => self.pipeline_context.write_outs.push_back(transmit),
                     Some(id) => {
-                        let _ = self.streams.table.send(id, &transmit.message);
+                        let _ = inner.table.send(id, &transmit.message);
                     }
                 }
             }
@@ -1111,13 +1184,18 @@ impl RTCPeerConnection {
                 });
             }
         }
-        if outcome.is_some() && self.streams.srflx.probes[index].attempts[attempt].refresh {
+        let is_refresh = self
+            .streams
+            .inner()
+            .is_some_and(|s| s.srflx.probes[index].attempts[attempt].refresh);
+        if outcome.is_some() && is_refresh {
             // A keepalive's answer: the binding lives on (the next refresh is already due at
             // its time); a failed one ends the refreshes. Nothing is announced either way.
-            let a = self.streams.srflx.probes[index].attempts.remove(attempt);
+            let inner = self.streams.inner_mut().expect("streams inner initialized");
+            let a = inner.srflx.probes[index].attempts.remove(attempt);
             match outcome {
                 Some(Outcome::Mapped(mapped)) => {
-                    let probe = &self.streams.srflx.probes[index];
+                    let probe = &inner.srflx.probes[index];
                     if probe.mapped != Some(mapped) {
                         debug!(
                             "{}: the binding of {} now maps to {mapped} (was {:?})",
@@ -1127,7 +1205,7 @@ impl RTCPeerConnection {
                 }
                 _ => {
                     debug!("{}: keepalive Binding transaction failed", a.server);
-                    self.streams.srflx.probes[index].refresh = None;
+                    inner.srflx.probes[index].refresh = None;
                 }
             }
             return;
@@ -1138,7 +1216,8 @@ impl RTCPeerConnection {
             Some(Outcome::TimedOut) => self.srflx_attempt_timed_out(now, index, attempt),
             Some(Outcome::Failed) => self.srflx_attempt_failed(now, index, attempt),
             Some(Outcome::Resend(wait)) => {
-                let a = &mut self.streams.srflx.probes[index].attempts[attempt];
+                let inner = self.streams.inner_mut().expect("streams inner initialized");
+                let a = &mut inner.srflx.probes[index].attempts[attempt];
                 debug!(
                     "{}: server error; Binding request sent again in {wait:?} (resend {})",
                     a.server, a.server_errors
@@ -1152,27 +1231,29 @@ impl RTCPeerConnection {
     /// any more is answered with a RST and a new connection, once; over UDP (and on the new
     /// connection) the attempt has failed.
     fn srflx_attempt_timed_out(&mut self, now: Instant, index: usize, attempt: usize) {
-        let a = &self.streams.srflx.probes[index].attempts[attempt];
+        let inner = self.streams.inner_mut().expect("streams inner initialized");
+        let a = &inner.srflx.probes[index].attempts[attempt];
         let Some(id) = a.stream.filter(|_| !a.retried) else {
             return self.srflx_attempt_failed(now, index, attempt);
         };
         let server = a.server;
-        self.streams.srflx.probes[index].attempts.remove(attempt);
+        inner.srflx.probes[index].attempts.remove(attempt);
         debug!("{server}: no answer on the Binding connection: RST and a new connection");
-        self.streams.table.reset(id);
+        inner.table.reset(id);
         self.start_srflx_attempt_on(now, index, server, true);
     }
 
     /// An attempt failed: its connection is closed and the race goes on with the server's
     /// next address (or its next SRV target).
     fn srflx_attempt_failed(&mut self, now: Instant, index: usize, attempt: usize) {
-        let a = self.streams.srflx.probes[index].attempts.remove(attempt);
+        let inner = self.streams.inner_mut().expect("streams inner initialized");
+        let a = inner.srflx.probes[index].attempts.remove(attempt);
         if let Some(id) = a.stream {
-            self.streams.table.close(id);
+            inner.table.close(id);
         }
-        let base = self.streams.srflx.probes[index].base.ip();
-        self.streams.history.failed(base, a.server);
-        if let Some(r) = self.streams.srflx.probes[index].race.as_mut() {
+        let base = inner.srflx.probes[index].base.ip();
+        inner.history.failed(base, a.server);
+        if let Some(r) = inner.srflx.probes[index].race.as_mut() {
             r.failed();
         }
         self.drive_srflx(now);
@@ -1180,41 +1261,44 @@ impl RTCPeerConnection {
 
     /// The first answer: the race is over, the candidate is announced.
     fn srflx_won(&mut self, now: Instant, index: usize, attempt: usize, mapped: SocketAddr) {
-        let probe = &mut self.streams.srflx.probes[index];
-        if let Some(server) = probe.attempts.get(attempt).map(|a| a.server) {
-            let started = probe.race.as_ref().and_then(|r| r.started_at(server));
-            self.streams.history.succeeded(
-                probe.base.ip(),
-                server,
-                started.map_or(Duration::ZERO, |at| now.saturating_duration_since(at)),
-            );
-        }
-        if let Some(r) = probe.race.as_mut() {
-            r.succeeded();
-        }
-        probe.state = ProbeState::Done;
-        probe.mapped = Some(mapped);
-        let winner = probe.attempts.remove(attempt);
-        if probe.kind == Base::Udp {
-            probe.refresh = Some((winner.server, now + SRFLX_REFRESH));
-        }
-        let losers: Vec<Attempt> = std::mem::take(&mut probe.attempts);
-        let (transport, base, kind, url) =
-            (probe.transport, probe.base, probe.kind, probe.url_string());
-        // RFC 8489 section 6.2.2: the client keeps the connection open while it may use the
-        // mapped address learned over it (the NAT binding lives as long as the connection),
-        // so the winner's stays open until ICE of its transport has completed
-        // (`close_settled_srflx_connections`); the others are done.
-        let previous = probe.kept.take();
-        probe.kept = winner.stream.map(|id| (id, winner.server));
-        for id in losers
-            .iter()
-            .filter_map(|a| a.stream)
-            .chain(previous.map(|(id, _)| id))
-            .filter(|id| Some(*id) != winner.stream)
-        {
-            self.streams.table.close(id);
-        }
+        let (transport, base, kind, url) = {
+            let inner = self.streams.inner_mut().expect("streams inner initialized");
+            let probe = &mut inner.srflx.probes[index];
+            if let Some(server) = probe.attempts.get(attempt).map(|a| a.server) {
+                let started = probe.race.as_ref().and_then(|r| r.started_at(server));
+                inner.history.succeeded(
+                    probe.base.ip(),
+                    server,
+                    started.map_or(Duration::ZERO, |at| now.saturating_duration_since(at)),
+                );
+            }
+            if let Some(r) = probe.race.as_mut() {
+                r.succeeded();
+            }
+            probe.state = ProbeState::Done;
+            probe.mapped = Some(mapped);
+            let winner = probe.attempts.remove(attempt);
+            if probe.kind == Base::Udp {
+                probe.refresh = Some((winner.server, now + SRFLX_REFRESH));
+            }
+            let losers: Vec<Attempt> = std::mem::take(&mut probe.attempts);
+            let info = (probe.transport, probe.base, probe.kind, probe.url_string());
+            // RFC 8489 section 6.2.2: the client keeps the connection open while it may use the
+            // mapped address learned over it (the NAT binding lives as long as the connection),
+            // so the winner's stays open until ICE of its transport has completed
+            // (`close_settled_srflx_connections`); the others are done.
+            let previous = probe.kept.take();
+            probe.kept = winner.stream.map(|id| (id, winner.server));
+            for id in losers
+                .iter()
+                .filter_map(|a| a.stream)
+                .chain(previous.map(|(id, _)| id))
+                .filter(|id| Some(*id) != winner.stream)
+            {
+                inner.table.close(id);
+            }
+            info
+        };
         match kind {
             Base::Udp => self.announce_srflx(transport, base, kind, mapped, &url),
             Base::Tcp(tcp_type) => self.announce_tcp_srflx(transport, base, tcp_type, mapped, &url),
@@ -1235,14 +1319,13 @@ impl RTCPeerConnection {
         abandoned: &str,
         restored: &str,
     ) {
+        let Some(inner) = self.streams.inner_mut() else {
+            return;
+        };
         // The servers the restored generation took, not the abandoned one's.
-        self.streams
-            .srflx
-            .servers
-            .revert(transport, abandoned, restored);
+        inner.srflx.servers.revert(transport, abandoned, restored);
         let mut ended = vec![];
-        for p in self
-            .streams
+        for p in inner
             .srflx
             .probes
             .iter_mut()
@@ -1272,7 +1355,7 @@ impl RTCPeerConnection {
             ended.extend(p.attempts.drain(..).filter_map(|a| a.stream));
         }
         for id in ended {
-            self.streams.table.close(id);
+            inner.table.close(id);
         }
     }
 
@@ -1286,8 +1369,11 @@ impl RTCPeerConnection {
         base: SocketAddr,
         address_gone: &[TransportId],
     ) {
+        let Some(inner) = self.streams.inner_mut() else {
+            return;
+        };
         let mut ended = vec![];
-        self.streams.srflx.probes.retain(|p| {
+        inner.srflx.probes.retain(|p| {
             let lost = match p.kind {
                 Base::Udp => p.base == base,
                 Base::Tcp(_) => address_gone.contains(&p.transport) && p.base.ip() == base.ip(),
@@ -1299,7 +1385,7 @@ impl RTCPeerConnection {
             !lost
         });
         for id in ended {
-            self.streams.table.close(id);
+            inner.table.close(id);
         }
     }
 
@@ -1307,22 +1393,19 @@ impl RTCPeerConnection {
     /// announced and the servers its generation took: the gathering of a rolled-back first
     /// local offer is discarded (RFC 9429 section 5.7).
     pub(crate) fn end_srflx_of(&mut self, on: TransportId) {
+        let Some(inner) = self.streams.inner_mut() else {
+            return;
+        };
         let mut ended = vec![];
-        for p in self
-            .streams
-            .srflx
-            .probes
-            .iter_mut()
-            .filter(|p| p.transport == on)
-        {
+        for p in inner.srflx.probes.iter_mut().filter(|p| p.transport == on) {
             ended.extend(p.attempts.drain(..).filter_map(|a| a.stream));
             ended.extend(p.kept.take().map(|(id, _)| id));
         }
-        self.streams.srflx.probes.retain(|p| p.transport != on);
-        self.streams.srflx.announced.retain(|(t, _, _, _)| *t != on);
-        self.streams.srflx.servers.forget(on);
+        inner.srflx.probes.retain(|p| p.transport != on);
+        inner.srflx.announced.retain(|(t, _, _, _)| *t != on);
+        inner.srflx.servers.forget(on);
         for id in ended {
-            self.streams.table.close(id);
+            inner.table.close(id);
         }
     }
 
@@ -1376,10 +1459,11 @@ impl RTCPeerConnection {
         // one is discarded only when "mDNS obfuscation is not enabled").
         let hidden_base =
             self.setting_engine.multicast_dns.mode == ice::mdns::MulticastDnsMode::QueryAndGather;
-        if (mapped == base && !hidden_base) || self.streams.srflx.announced.contains(&key) {
+        let inner = self.streams.inner_mut().expect("streams inner initialized");
+        if (mapped == base && !hidden_base) || inner.srflx.announced.contains(&key) {
             return;
         }
-        self.streams.srflx.announced.push(key);
+        inner.srflx.announced.push(key);
         let network = if kind == Base::Udp { "udp" } else { "tcp" };
         let candidate = CandidateServerReflexiveConfig {
             base_config: CandidateConfig {
@@ -1423,13 +1507,18 @@ impl RTCPeerConnection {
         if msg.transport.transport_protocol != TransportProtocol::UDP
             || msg.message.len() < 20
             || msg.message[0] & 0xc0 != 0
-            || self.streams.srflx.probes.is_empty()
+            || self
+                .streams
+                .inner()
+                .is_none_or(|s| s.srflx.probes.is_empty())
         {
             return Some(msg);
         }
         let (local, peer) = (msg.transport.local_addr, msg.transport.peer_addr);
         let found = self
             .streams
+            .inner()
+            .expect("streams inner initialized")
             .srflx
             .probes
             .iter()
@@ -1451,7 +1540,13 @@ impl RTCPeerConnection {
             return Some(msg);
         };
         let now = msg.now;
-        let a = &mut self.streams.srflx.probes[index].attempts[attempt];
+        let a = &mut self
+            .streams
+            .inner_mut()
+            .expect("streams inner initialized")
+            .srflx
+            .probes[index]
+            .attempts[attempt];
         if let Err(err) = a.client.handle_read(msg) {
             debug!("Binding response from {peer}: {err}");
         }
@@ -1461,11 +1556,21 @@ impl RTCPeerConnection {
 
     /// Messages read on a Binding connection.
     pub(crate) fn srflx_messages(&mut self, now: Instant, id: StreamId, messages: Vec<Vec<u8>>) {
-        let Some((index, attempt)) = self.streams.srflx.probe_of_stream(id) else {
+        let Some((index, attempt)) = self
+            .streams
+            .inner()
+            .and_then(|s| s.srflx.probe_of_stream(id))
+        else {
             return;
         };
         {
-            let a = &mut self.streams.srflx.probes[index].attempts[attempt];
+            let a = &mut self
+                .streams
+                .inner_mut()
+                .expect("streams inner initialized")
+                .srflx
+                .probes[index]
+                .attempts[attempt];
             let context = tcp_context(a.client.local_addr(), a.server);
             for message in messages {
                 if let Err(err) = a.client.handle_read(TaggedBytesMut {
@@ -1483,13 +1588,16 @@ impl RTCPeerConnection {
     /// A Binding connection could not be made or ended before its answer (the race goes on
     /// with the server's next address), or a connection kept open after its answer ended.
     pub(crate) fn srflx_connection_ended(&mut self, now: Instant, id: StreamId) {
-        for p in self.streams.srflx.probes.iter_mut() {
+        let Some(inner) = self.streams.inner_mut() else {
+            return;
+        };
+        for p in inner.srflx.probes.iter_mut() {
             if p.kept.is_some_and(|(kept, _)| kept == id) {
                 p.kept = None;
             }
         }
-        if let Some((index, attempt)) = self.streams.srflx.probe_of_stream(id) {
-            self.streams.srflx.probes[index].attempts[attempt].stream = None;
+        if let Some((index, attempt)) = inner.srflx.probe_of_stream(id) {
+            inner.srflx.probes[index].attempts[attempt].stream = None;
             self.srflx_attempt_failed(now, index, attempt);
         }
     }
@@ -1498,9 +1606,21 @@ impl RTCPeerConnection {
     /// longer needed: ICE of their transport has completed (a pair is selected: the mapped
     /// address has been used with the peer or will not be), or the connection is closing.
     pub(crate) fn close_settled_srflx_connections(&mut self) {
+        let Some(kept) = self.streams.inner().map(|s| s.srflx.kept_streams()) else {
+            return;
+        };
+        if kept.is_empty() {
+            return;
+        }
         let closed = self.is_closed();
-        for (index, id) in self.streams.srflx.kept_streams() {
-            let transport = self.streams.srflx.probes[index].transport;
+        for (index, id) in kept {
+            let transport = self
+                .streams
+                .inner()
+                .expect("streams inner initialized")
+                .srflx
+                .probes[index]
+                .transport;
             let settled = closed
                 || self
                     .pipeline_context
@@ -1514,9 +1634,9 @@ impl RTCPeerConnection {
                     // is kept until ICE has completed.
                     .get_nominated_candidate_pair()
                     .is_some();
-            if settled {
-                self.streams.srflx.probes[index].kept = None;
-                self.streams.table.close(id);
+            if settled && let Some(inner) = self.streams.inner_mut() {
+                inner.srflx.probes[index].kept = None;
+                inner.table.close(id);
             }
         }
     }
@@ -1529,9 +1649,13 @@ impl RTCPeerConnection {
         ipv6: Option<bool>,
         addresses: &[SocketAddr],
     ) -> bool {
+        let Some(inner) = self.streams.inner_mut() else {
+            return false;
+        };
         let now = self.pipeline_context.now;
         let mut ours = false;
-        for probe in self.streams.srflx.probes.iter_mut() {
+        let history = &inner.history;
+        for probe in inner.srflx.probes.iter_mut() {
             let waiting = probe.query == Some(query)
                 && (probe.state == ProbeState::Resolving(query)
                     || (probe.state == ProbeState::Racing
@@ -1541,7 +1665,6 @@ impl RTCPeerConnection {
             }
             ours = true;
             // RFC 8305 section 4: what earlier attempts from this base came to.
-            let history = &self.streams.history;
             let local = probe.base.ip();
             let rank = |a: &SocketAddr| history.rank(local, *a);
             match ipv6 {
@@ -1573,10 +1696,11 @@ impl RTCPeerConnection {
         now: Instant,
     ) {
         use crate::peer_connection::dns_discovery::Next;
+        let inner = self.streams.inner_mut().expect("streams inner initialized");
         match next {
             Next::Records { name, kind } => {
-                let query = self.streams.table.resolve_records(name, kind);
-                let probe = &mut self.streams.srflx.probes[index];
+                let query = inner.table.resolve_records(name, kind);
+                let probe = &mut inner.srflx.probes[index];
                 probe.state = ProbeState::Discovering(query);
                 if let Some(d) = probe.discovery.as_mut() {
                     d.asked(query, now);
@@ -1584,7 +1708,7 @@ impl RTCPeerConnection {
             }
             Next::Address { host, port } => match host.parse::<IpAddr>() {
                 Ok(ip) => {
-                    let probe = &mut self.streams.srflx.probes[index];
+                    let probe = &mut inner.srflx.probes[index];
                     probe.race = Some(HappyEyeballs::new(
                         vec![SocketAddr::new(ip, port)],
                         CONNECTION_ATTEMPT_DELAY,
@@ -1592,14 +1716,14 @@ impl RTCPeerConnection {
                     probe.state = ProbeState::Racing;
                 }
                 Err(_) => {
-                    let query = self.streams.table.resolve(host, port);
-                    let probe = &mut self.streams.srflx.probes[index];
+                    let query = inner.table.resolve(host, port);
+                    let probe = &mut inner.srflx.probes[index];
                     probe.state = ProbeState::Resolving(query);
                     probe.query = Some(query);
                     probe.race = None;
                 }
             },
-            Next::Exhausted => self.streams.srflx.probes[index].state = ProbeState::Done,
+            Next::Exhausted => inner.srflx.probes[index].state = ProbeState::Done,
         }
     }
 
@@ -1609,9 +1733,11 @@ impl RTCPeerConnection {
         query: u64,
         records: &[shared::stream::DnsRecord],
     ) -> bool {
+        let Some(inner) = self.streams.inner_mut() else {
+            return false;
+        };
         let now = self.pipeline_context.now;
-        let Some(index) = self
-            .streams
+        let Some(index) = inner
             .srflx
             .probes
             .iter()
@@ -1619,7 +1745,7 @@ impl RTCPeerConnection {
         else {
             return false;
         };
-        let Some(next) = self.streams.srflx.probes[index]
+        let Some(next) = inner.srflx.probes[index]
             .discovery
             .as_mut()
             .map(|d| d.on_records(records))
@@ -1633,9 +1759,10 @@ impl RTCPeerConnection {
 
     /// The probes' next timer: a retransmission, Ti, the next attempt or the Ta gate.
     pub(crate) fn srflx_poll_timeout(&mut self) -> Option<Instant> {
+        let inner = self.streams.inner_mut()?;
         let mut next: Option<Instant> = None;
-        let gate = self.streams.srflx.last_start.map(|last| last + TA);
-        for probe in self.streams.srflx.probes.iter_mut() {
+        let gate = inner.srflx.last_start.map(|last| last + TA);
+        for probe in inner.srflx.probes.iter_mut() {
             if let ProbeState::Discovering(_) = probe.state
                 && let Some(t) = probe.discovery.as_ref().and_then(|d| d.poll_timeout())
             {
@@ -1666,24 +1793,45 @@ impl RTCPeerConnection {
 
     /// Fires the probes' timers.
     pub(crate) fn srflx_handle_timeout(&mut self, now: Instant) {
-        if self.streams.srflx.probes.is_empty() {
+        if self
+            .streams
+            .inner()
+            .is_none_or(|s| s.srflx.probes.is_empty())
+        {
             return;
         }
-        for index in 0..self.streams.srflx.probes.len() {
-            for attempt in (0..self.streams.srflx.probes[index].attempts.len()).rev() {
-                if index >= self.streams.srflx.probes.len()
-                    || attempt >= self.streams.srflx.probes[index].attempts.len()
-                {
-                    continue;
-                }
-                if self.streams.srflx.probes[index].attempts[attempt]
-                    .resend_at
-                    .is_some_and(|t| t <= now)
-                {
+        let probe_len = self.streams.inner().map_or(0, |s| s.srflx.probes.len());
+        for index in 0..probe_len {
+            let attempt_len = self
+                .streams
+                .inner()
+                .and_then(|s| s.srflx.probes.get(index))
+                .map_or(0, |p| p.attempts.len());
+            for attempt in (0..attempt_len).rev() {
+                let resend_due = {
+                    let Some(inner) = self.streams.inner() else {
+                        break;
+                    };
+                    if index >= inner.srflx.probes.len()
+                        || attempt >= inner.srflx.probes[index].attempts.len()
+                    {
+                        continue;
+                    }
+                    inner.srflx.probes[index].attempts[attempt]
+                        .resend_at
+                        .is_some_and(|t| t <= now)
+                };
+                if resend_due {
                     self.resend_srflx_attempt(now, index, attempt);
                     continue;
                 }
-                let a = &mut self.streams.srflx.probes[index].attempts[attempt];
+                let a = &mut self
+                    .streams
+                    .inner_mut()
+                    .expect("streams inner initialized")
+                    .srflx
+                    .probes[index]
+                    .attempts[attempt];
                 if a.client.poll_timeout().is_some_and(|t| t <= now)
                     && let Err(err) = a.client.handle_timeout(now)
                 {
@@ -1696,18 +1844,22 @@ impl RTCPeerConnection {
         // A records query the driver did not answer counts as empty.
         let unanswered: Vec<u64> = self
             .streams
-            .srflx
-            .probes
-            .iter()
-            .filter_map(|p| match p.state {
-                ProbeState::Discovering(q)
-                    if p.discovery.as_ref().is_some_and(|d| d.timed_out(now)) =>
-                {
-                    Some(q)
-                }
-                _ => None,
+            .inner()
+            .map(|s| {
+                s.srflx
+                    .probes
+                    .iter()
+                    .filter_map(|p| match p.state {
+                        ProbeState::Discovering(q)
+                            if p.discovery.as_ref().is_some_and(|d| d.timed_out(now)) =>
+                        {
+                            Some(q)
+                        }
+                        _ => None,
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
         for query in unanswered {
             self.srflx_records(query, &[]);
         }
@@ -2119,7 +2271,7 @@ mod tests {
             )
             .build(now)
             .unwrap();
-        pc.streams
+        pc.streams_inner_mut()
             .srflx
             .set_servers(&[Url::parse_url_lenient("stuns:192.0.2.1:5349").unwrap()]);
         pc.create_data_channel("d", None).unwrap();

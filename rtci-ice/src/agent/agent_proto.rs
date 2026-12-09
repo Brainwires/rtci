@@ -89,7 +89,7 @@ impl sansio::Protocol<TaggedBytesMut, (), ()> for Agent {
 
         // Requests that were answered before the peer's credentials arrived (RFC 8445
         // Section 7.3) are processed now that there are some.
-        if !self.early_requests.is_empty() {
+        if self.has_early_requests() {
             self.process_early_requests(now);
         }
 
@@ -102,8 +102,14 @@ impl sansio::Protocol<TaggedBytesMut, (), ()> for Agent {
         if self.ice_deadline().is_some_and(|deadline| deadline <= now) {
             self.contact(now);
         }
-        if self.lite_free_at.is_some_and(|at| at <= now) {
-            self.lite_free_at = None;
+        if self
+            .cold()
+            .and_then(|c| c.lite_free_at)
+            .is_some_and(|at| at <= now)
+        {
+            if let Some(cold) = self.cold.as_deref_mut() {
+                cold.lite_free_at = None;
+            }
             self.free_unselected_local_candidates(now);
         }
         Ok(())
@@ -123,7 +129,7 @@ impl sansio::Protocol<TaggedBytesMut, (), ()> for Agent {
             mdns_timeout,
             ice_timeout,
             self.previous_generation_deadline(),
-            self.lite_free_at,
+            self.cold().and_then(|c| c.lite_free_at),
         ]
         .into_iter()
         .flatten()

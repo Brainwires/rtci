@@ -172,7 +172,8 @@ impl Association {
     /// Message Identifier skipped is reported per stream for ordered and for unordered
     /// messages alike (RFC 8260 2.3.1).
     pub(super) fn note_abandoned_for_i_forward_tsn(&mut self, unordered: bool, si: u16, mid: u32) {
-        self.i_fwd_tsn_stream_map
+        self.recovery_mut()
+            .i_fwd_tsn_stream_map
             .entry((si, unordered))
             .and_modify(|cur| {
                 if sna32lt(*cur, mid) {
@@ -198,8 +199,14 @@ impl Association {
                 unordered,
                 mid,
             };
-        if self.i_fwd_tsn_stream_map.len() <= room {
-            let mut streams: Vec<_> = self.i_fwd_tsn_stream_map.iter().map(entry).collect();
+        let Some(i_fwd_map) = self.recovery.as_ref().map(|r| &r.i_fwd_tsn_stream_map) else {
+            return ChunkIForwardTsn {
+                new_cumulative_tsn: self.advanced_peer_tsn_ack_point,
+                streams: Vec::new(),
+            };
+        };
+        if i_fwd_map.len() <= room {
+            let mut streams: Vec<_> = i_fwd_map.iter().map(entry).collect();
             streams.sort_by_key(|s| (s.identifier, s.unordered));
             return ChunkIForwardTsn {
                 new_cumulative_tsn: self.advanced_peer_tsn_ack_point,

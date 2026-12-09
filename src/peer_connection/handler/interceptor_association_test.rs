@@ -1354,7 +1354,11 @@ fn a_retransmission_that_answers_no_one_request_is_not_associated() {
         }
     }
     for ssrc in [L1, L3] {
-        ctx.rtx_requests.entry(ssrc).or_default().insert(1234, now);
+        ctx.cold_mut()
+            .rtx_requests
+            .entry(ssrc)
+            .or_default()
+            .insert(1234, now);
     }
     let mut handler = InterceptorHandler::new(
         &mut ctx,
@@ -1509,7 +1513,10 @@ fn requests_of_a_stream_that_no_longer_awaits_association_do_not_fill_the_bound(
             "precondition: the bound is reached"
         );
     }
-    assert_eq!(ctx.rtx_requests[&L1].len(), MAX_RTX_REQUESTS);
+    assert_eq!(
+        ctx.cold.as_ref().unwrap().rtx_requests[&L1].len(),
+        MAX_RTX_REQUESTS
+    );
 
     // A renegotiation declares L1's retransmission stream.
     let receiver = transceivers[1].receiver_mut().as_mut().unwrap();
@@ -1534,7 +1541,9 @@ fn requests_of_a_stream_that_no_longer_awaits_association_do_not_fill_the_bound(
         );
     }
     assert!(
-        !ctx.rtx_requests.contains_key(&L1),
+        !ctx.cold
+            .as_ref()
+            .is_some_and(|c| c.rtx_requests.contains_key(&L1)),
         "L1's requests are forgotten"
     );
 }

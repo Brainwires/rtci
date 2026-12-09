@@ -422,6 +422,7 @@ impl Stream<'_> {
                 }
                 self.association.held_write_count += 1;
                 self.association
+                    .reconfig_mut()
                     .every_stream
                     .reset_flagged
                     .insert(self.stream_identifier);

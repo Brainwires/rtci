@@ -1225,6 +1225,8 @@ fn a_certificate_request_with_unknown_extensions_is_taken() -> Result<()> {
     ))?;
     let (schemes, filters, _) = *pair
         .client_conn()
+        .hs()
+        .unwrap()
         .certificate_requested
         .clone()
         .expect("the request is kept");
@@ -1362,7 +1364,7 @@ fn a_failed_handshake_forgets_its_secrets() -> Result<()> {
             .is_none_or(|schedule| schedule.is_forgotten()),
         "the key schedule's secrets are gone"
     );
-    assert!(conn.exporter_secret.is_none() && conn.offer.is_none());
+    assert!(conn.exporter_secret.is_none() && conn.hs().is_none_or(|hs| hs.offer.is_none()));
     Ok(())
 }
 
@@ -1542,7 +1544,13 @@ fn a_client_certificate_meets_the_requests_oid_filters() -> Result<()> {
             &request,
             EPOCH_HANDSHAKE,
         ))?;
-        let (schemes, filters, _) = *pair.client_conn().certificate_requested.clone().unwrap();
+        let (schemes, filters, _) = *pair
+            .client_conn()
+            .hs()
+            .unwrap()
+            .certificate_requested
+            .clone()
+            .unwrap();
         assert_eq!(
             pair.client_conn()
                 .client_credentials_for_test(&schemes, &filters),
@@ -1690,7 +1698,13 @@ fn a_client_chain_not_issued_by_a_listed_authority_is_not_sent() -> Result<()> {
             &request,
             EPOCH_HANDSHAKE,
         ))?;
-        let (schemes, _, listed) = *pair.client_conn().certificate_requested.clone().unwrap();
+        let (schemes, _, listed) = *pair
+            .client_conn()
+            .hs()
+            .unwrap()
+            .certificate_requested
+            .clone()
+            .unwrap();
         assert_eq!(listed, authorities.clone().unwrap_or_default());
         assert_eq!(
             pair.client_conn()
@@ -1744,7 +1758,13 @@ fn a_client_chain_signed_with_an_algorithm_the_request_lacks_is_not_sent() -> Re
             &messages::certificate_request(&[], &[0x0807]),
             EPOCH_HANDSHAKE,
         ))?;
-        let (schemes, filters, _) = *pair.client_conn().certificate_requested.clone().unwrap();
+        let (schemes, filters, _) = *pair
+            .client_conn()
+            .hs()
+            .unwrap()
+            .certificate_requested
+            .clone()
+            .unwrap();
         assert_eq!(
             pair.client_conn()
                 .client_credentials_for_test(&schemes, &filters),
@@ -2263,7 +2283,7 @@ fn no_second_update_request_before_the_peers_key_update() -> Result<()> {
     let mut pair = Pair::new(client_builder(), no_cookies())?.complete();
     pair.server_conn().set_send_epoch_for_test(MAX_SEND_EPOCH);
     let request = |conn: &Conn13| -> Vec<u8> {
-        conn.post_handshake
+        conn.post_handshake_flights()
             .iter()
             .rev()
             .find(|flight| flight.kind == FlightKind::KeyUpdate)

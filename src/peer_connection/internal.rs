@@ -318,7 +318,6 @@ impl RTCPeerConnection {
             return Err(Error::InvalidAccessError);
         }
         let streams_settings = setting_engine.streams;
-        let turn_tls = setting_engine.turn_tls.clone();
         let prefer_post_quantum_1024 = setting_engine.prefer_post_quantum_1024;
         let require_post_quantum = setting_engine.require_post_quantum_key_exchange;
 
@@ -352,23 +351,13 @@ impl RTCPeerConnection {
         let sdp_origin = super::sdp::jsep_origin(crypto_provider.random(), built_at);
 
         let agent_config = ice_agent_config(&configuration, &setting_engine)?;
-        let engine_srflx = super::srflx::EngineSrflx::new(
+        let streams = super::streams::EngineStreams::new(
+            streams_settings,
             &agent_config.urls,
-            streams_settings.reflexive,
-            turn_tls
-                .client_config_with(prefer_post_quantum_1024, require_post_quantum)
-                .ok()
-                .flatten(),
-        );
-        let mut engine_turn = super::turn_streams::EngineTurn::new(
-            &agent_config.urls,
-            streams_settings.turn,
-            turn_tls,
+            &setting_engine.turn_tls,
             prefer_post_quantum_1024,
             require_post_quantum,
         );
-        engine_turn.tcp_relay = streams_settings.turn_tcp_relay;
-        engine_turn.relay_gathering = streams_settings.relay;
 
         // One random nonce per peer connection, combined with a per-transport discriminator to
         // form the three `RTCTransportId`s. Drawn here rather than from a process-wide counter:
@@ -550,23 +539,18 @@ impl RTCPeerConnection {
             pipeline_context,
             data_channels: DataChannelRegistry::new(),
             rtp_transceivers: Vec::new(),
-            removed_transceivers: Vec::new(),
-            default_remote_stream_id: None,
+            cold: None,
             greater_mid: -1,
             sdp_origin,
             last_generated_sdp: None,
             last_offer: String::new(),
             last_answer: String::new(),
-            ice_credentials_to_replace: Vec::new(),
             mdns_publishing: Default::default(),
             mdns_destination_reported: None,
-            mdns_on_link_subnets: Vec::new(),
-            temporary_ipv6_addresses: Vec::new(),
-            ssrc_history: HashSet::new(),
+            ssrc_history: None,
             local_description_was_set: false,
             sctp_closed_by_answer: false,
             seen_selected_pair_changes: 0,
-            identity_assertion: None,
             peer_identity: None,
             last_stable_state: None,
             pending_remote_transport: None,
@@ -577,11 +561,7 @@ impl RTCPeerConnection {
             last_data_dscp: None,
             dscp_fallback: None,
             data_channel_coupling: Default::default(),
-            streams: super::streams::EngineStreams::new(
-                streams_settings,
-                engine_turn,
-                engine_srflx,
-            ),
+            streams,
             candidate_pool: super::candidate_pool::CandidatePool::new(pool_transport),
             early_candidates: Default::default(),
             pair_removals: Default::default(),
@@ -1985,7 +1965,10 @@ impl RTCPeerConnection {
             pending_remote_description: self.pending_remote_description.clone(),
             media_engine: self.media_engine.clone(),
             rtp_transceivers: self.rtp_transceivers.clone(),
-            removed_transceivers: self.removed_transceivers.len(),
+            removed_transceivers: self
+                .cold
+                .as_ref()
+                .map_or(0, |c| c.removed_transceivers.len()),
             can_trickle_ice_candidates: self.can_trickle_ice_candidates,
             trickled_remote_candidates: self.trickled_remote_candidates,
             last_offer: self.last_offer.clone(),
@@ -1997,9 +1980,19 @@ impl RTCPeerConnection {
             events: self.pipeline_context.event_outs.len(),
             declared_cnames: {
                 let ctx = &self.pipeline_context.interceptor_handler_context;
-                (
-                    ctx.declared_cnames.clone(),
-                    ctx.contradicted_declarations.clone(),
+                ctx.cold.as_ref().map_or_else(
+                    || {
+                        (
+                            std::collections::HashMap::new(),
+                            std::collections::HashMap::new(),
+                        )
+                    },
+                    |c| {
+                        (
+                            c.declared_cnames.clone(),
+                            c.contradicted_declarations.clone(),
+                        )
+                    },
                 )
             },
         }
@@ -2015,8 +2008,10 @@ impl RTCPeerConnection {
         self.pending_remote_description = snapshot.pending_remote_description;
         self.media_engine = snapshot.media_engine;
         self.rtp_transceivers = snapshot.rtp_transceivers;
-        self.removed_transceivers
-            .truncate(snapshot.removed_transceivers);
+        if let Some(cold) = self.cold.as_mut() {
+            cold.removed_transceivers
+                .truncate(snapshot.removed_transceivers);
+        }
         self.can_trickle_ice_candidates = snapshot.can_trickle_ice_candidates;
         self.trickled_remote_candidates = snapshot.trickled_remote_candidates;
         self.last_offer = snapshot.last_offer;
@@ -2040,7 +2035,13 @@ impl RTCPeerConnection {
         self.pending_remote_transport = snapshot.pending_remote_transport;
         self.pipeline_context.event_outs.truncate(snapshot.events);
         let ctx = &mut self.pipeline_context.interceptor_handler_context;
-        (ctx.declared_cnames, ctx.contradicted_declarations) = snapshot.declared_cnames;
+        if !snapshot.declared_cnames.0.is_empty()
+            || !snapshot.declared_cnames.1.is_empty()
+            || ctx.cold.is_some()
+        {
+            let cold = ctx.cold_mut();
+            (cold.declared_cnames, cold.contradicted_declarations) = snapshot.declared_cnames;
+        }
         self.pipeline_context
             .interceptor_handler_context
             .ssrc_owners
@@ -2170,7 +2171,10 @@ impl RTCPeerConnection {
     fn remove_rtp_transceiver(&mut self, i: RTCRtpTransceiverId) {
         let mut removed = self.rtp_transceivers.remove(i);
         self.end_removed_transceivers_track(&mut removed);
-        self.removed_transceivers.push(i);
+        self.cold
+            .get_or_insert_with(Box::default)
+            .removed_transceivers
+            .push(i);
         self.pipeline_context.stats.transceiver_removed(i);
         // Cached SSRC owners are transceiver ids, now shifted.
         self.pipeline_context
@@ -4030,10 +4034,11 @@ impl RTCPeerConnection {
             }
         }
         for ssrc in used {
-            if self.ssrc_history.len() >= MAX_SSRC_HISTORY {
+            let history = self.ssrc_history.get_or_insert_with(Box::default);
+            if history.len() >= MAX_SSRC_HISTORY {
                 break;
             }
-            self.ssrc_history.insert(ssrc);
+            history.insert(ssrc);
         }
     }
 
@@ -4056,7 +4061,7 @@ impl RTCPeerConnection {
             .pipeline_context
             .interceptor_handler_context
             .reporting_ssrc;
-        let never_sent = self.ssrc_history.is_empty()
+        let never_sent = self.ssrc_history.as_ref().is_none_or(|h| h.is_empty())
             && self.rtp_transceivers.iter().all(|transceiver| {
                 transceiver.sender().as_ref().is_none_or(|sender| {
                     sender
@@ -4084,18 +4089,20 @@ impl RTCPeerConnection {
     /// silently; one a description carried moves as after a collision (`previous-ssrc`,
     /// negotiation-needed).
     pub(crate) fn redraw_retired_reporting_ssrcs(&mut self) {
-        let retired = std::mem::take(
-            &mut self
-                .pipeline_context
-                .interceptor_handler_context
-                .retired_reporting_ssrcs,
-        );
+        let retired = self
+            .pipeline_context
+            .interceptor_handler_context
+            .cold
+            .as_mut()
+            .map(|c| std::mem::take(&mut c.retired_reporting_ssrcs))
+            .unwrap_or_default();
         if retired.is_empty() {
             return;
         }
         for &old in &retired {
-            if self.ssrc_history.len() < MAX_SSRC_HISTORY {
-                self.ssrc_history.insert(old);
+            let history = self.ssrc_history.get_or_insert_with(Box::default);
+            if history.len() < MAX_SSRC_HISTORY {
+                history.insert(old);
             }
         }
         let mut minted = retired.clone();
@@ -4157,7 +4164,9 @@ impl RTCPeerConnection {
             }
         }
         // RFC 5576 sections 5 and 8: nor one a local stream used before.
-        taken.extend(&self.ssrc_history);
+        if let Some(history) = self.ssrc_history.as_deref() {
+            taken.extend(history);
+        }
         taken
     }
 
@@ -6237,14 +6246,22 @@ m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:2\r\n";
             ..Default::default()
         }))
         .unwrap();
-        assert!(pc.ssrc_history.is_empty());
+        assert!(pc.ssrc_history.as_ref().is_none_or(|h| h.is_empty()));
         let offer = pc.create_offer(None).unwrap();
         pc.set_local_description(Instant::now(), offer).unwrap();
-        assert!(pc.ssrc_history.contains(&7), "{:?}", pc.ssrc_history);
-        assert!(pc.ssrc_history.contains(&8), "{:?}", pc.ssrc_history);
+        assert!(
+            pc.ssrc_history.as_ref().is_some_and(|h| h.contains(&7)),
+            "{:?}",
+            pc.ssrc_history
+        );
+        assert!(
+            pc.ssrc_history.as_ref().is_some_and(|h| h.contains(&8)),
+            "{:?}",
+            pc.ssrc_history
+        );
 
         // An SSRC of an earlier stream that no sender has now.
-        pc.ssrc_history.insert(33);
+        pc.ssrc_history.get_or_insert_with(Box::default).insert(33);
         let mut draws = [33u32, 7, 8, 41].into_iter();
         assert_eq!(
             41,

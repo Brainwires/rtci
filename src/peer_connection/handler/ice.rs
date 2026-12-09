@@ -69,7 +69,7 @@ pub(crate) struct IceHandlerContext {
     pub(crate) mdns_destination: Option<std::net::IpAddr>,
     /// The path the DTLS association a new one replaced ran on, while it may be kept (RFC 8842
     /// sections 5.1 and 5.5; `PreviousAssociationPath`).
-    pub(crate) previous_association_path: Option<PreviousAssociationPath>,
+    pub(crate) previous_association_path: Option<Box<PreviousAssociationPath>>,
 }
 
 /// Most DTLS datagrams held before ICE has a path ([`IceHandlerContext::early_dtls`]): a
@@ -508,6 +508,7 @@ impl<'a>
                     }) || self
                         .ctx
                         .previous_association_path
+                        .as_ref()
                         .is_some_and(|previous| previous.may_send_previous(path))
                 });
             let Some(path) = path else {

@@ -875,11 +875,11 @@ impl XrReportInterceptor {
         if let Some(stream) = self.streams.get_mut(&packet.header.ssrc) {
             if let Some(level) = stream
                 .audio_level_id
-                .and_then(|id| packet.header.get_extension(id))
-                .and_then(|value| {
+                .and_then(|id| packet.header.get_extension_ref(id))
+                .and_then(|mut value| {
                     use shared::marshal::Unmarshal;
                     rtp::extension::audio_level_extension::AudioLevelExtension::unmarshal(
-                        &mut value.as_ref(),
+                        &mut value,
                     )
                     .ok()
                 })

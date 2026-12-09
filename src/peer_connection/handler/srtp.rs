@@ -36,14 +36,12 @@ pub(crate) struct HeldInbound {
     rtcp: bool,
 }
 
+/// Lazily allocated SRTP queues, rekeying state, and outbound slab.
+///
+/// Kept behind `Option<Box<_>>` on [`SrtpHandlerContext`] so DataChannel-only
+/// transports without active SRTP media pay 8 bytes instead of ~350 bytes inline.
 #[derive(Default)]
-pub(crate) struct SrtpHandlerContext {
-    pub(crate) local_srtp_context: Option<Box<Context>>,
-    pub(crate) remote_srtp_context: Option<Box<Context>>,
-    /// Deferred DTLS-SRTP keying material exported at handshake completion and materialized
-    /// lazily on first RTP/RTCP activity (or when a media transceiver joins the transport),
-    /// keeping DataChannel-only peer connections free of SRTP cipher state.
-    pub(crate) deferred_keys: Option<Box<DeferredSrtpKeys>>,
+pub(crate) struct SrtpActiveState {
     /// RFC 5764 section 4.3: "DTLS-SRTP implementations SHOULD store multiple SRTP keys sets
     /// during a rekey in order to avoid the need for receivers to drop packets for which they
     /// lack a key." The inbound context a new handshake replaced, and until when it is kept.
@@ -53,19 +51,46 @@ pub(crate) struct SrtpHandlerContext {
     /// their packets are not tried with the previous context (it has a later sender's key
     /// behind it, so an old-key packet now is a replay of the old association, not a late one).
     pub(crate) ssrcs_under_current_keys: HashSet<u32>,
+    /// The header extension ids negotiated encrypted (RFC 6904), applied to the contexts now
+    /// and to ones a DTLS handshake hands over later.
+    pub(crate) encrypted_header_extensions: EncryptedHeaderExtensions,
+    pub(crate) read_outs: VecDeque<TaggedRTCMessageInternal>,
+    pub(crate) write_outs: VecDeque<TaggedRTCMessageInternal>,
+    pub(crate) event_outs: VecDeque<TaggedRTCEventInternal>,
+    /// When the current keys were installed (the handshake that exported them completed):
+    /// with their usage, the packet rate the re-keying margin is measured against.
+    pub(crate) keys_since: Option<Instant>,
+    /// The time a re-keying needs, measured on the handshake that keyed the current
+    /// contexts (`DtlsTransport::rekeying_handshake_time`), set by the peer connection when
+    /// a handshake completes.
+    pub(crate) rekeying_time: Option<Duration>,
+    /// When the current keys first protected or unprotected a packet: the start of the span
+    /// the re-keying margin's packet rate is measured over (media may begin well after the
+    /// handshake).
+    pub(crate) keys_first_used: Option<Instant>,
+    /// Inbound packets that failed authentication while `awaiting_new_keys`, tried again with
+    /// the new keys when the handshake completes (RFC 5764 section 4.3).
+    pub(crate) held_inbound: VecDeque<HeldInbound>,
+    /// Events of the inbound context read while deciding to hold a packet, not yet handed on.
+    pub(crate) deferred_context_events: Vec<srtp::keying::ContextEvent>,
+    /// Reusable slab backing outbound protected SRTP datagrams (~1 allocation per 50 packets
+    /// instead of 1 per packet).
+    pub(crate) send_slab: bytes::BytesMut,
+}
 
+#[derive(Default)]
+pub(crate) struct SrtpHandlerContext {
+    pub(crate) local_srtp_context: Option<Box<Context>>,
+    pub(crate) remote_srtp_context: Option<Box<Context>>,
+    /// Deferred DTLS-SRTP keying material exported at handshake completion and materialized
+    /// lazily on first RTP/RTCP activity (or when a media transceiver joins the transport),
+    /// keeping DataChannel-only peer connections free of SRTP cipher state.
+    pub(crate) deferred_keys: Option<Box<DeferredSrtpKeys>>,
     /// `RTCRtpHeaderEncryptionPolicy` (webrtc-extensions); see `peer_connection::cryptex`.
     pub(crate) rtp_header_encryption_policy: RTCRtpHeaderEncryptionPolicy,
     /// What the negotiated session says about Cryptex (RFC 9335), applied to the contexts
     /// now and to ones a DTLS handshake hands over later.
     pub(crate) cryptex: Cryptex,
-    /// The header extension ids negotiated encrypted (RFC 6904), applied to the contexts now
-    /// and to ones a DTLS handshake hands over later.
-    pub(crate) encrypted_header_extensions: EncryptedHeaderExtensions,
-
-    pub(crate) read_outs: VecDeque<TaggedRTCMessageInternal>,
-    pub(crate) write_outs: VecDeque<TaggedRTCMessageInternal>,
-    pub(crate) event_outs: VecDeque<TaggedRTCEventInternal>,
     /// The newest instant a read or write carried, for the events the contexts raise.
     pub(crate) now: Option<Instant>,
     /// Received RTCP is held to RFC 3550 Appendix A.2 and section 6.4.1
@@ -76,33 +101,16 @@ pub(crate) struct SrtpHandlerContext {
     pub(crate) rtcp_reduced_size: bool,
     /// [`RTCEventInternal::SrtpRekeyingDue`] was raised for the current keys.
     pub(crate) rekeying_due_reported: bool,
-    /// When the current keys were installed (the handshake that exported them completed):
-    /// with their usage, the packet rate the re-keying margin is measured against.
-    pub(crate) keys_since: Option<Instant>,
-    /// The time a re-keying needs, measured on the handshake that keyed the current
-    /// contexts (`DtlsTransport::rekeying_handshake_time`), set by the peer connection when
-    /// a handshake completes.
-    pub(crate) rekeying_time: Option<Duration>,
     /// [`RTCEventInternal::SrtpRekeyingMarginReached`] was raised for the current keys.
     pub(crate) rekeying_margin_reported: bool,
-    /// When the current keys first protected or unprotected a packet: the start of the span
-    /// the re-keying margin's packet rate is measured over (media may begin well after the
-    /// handshake).
-    pub(crate) keys_first_used: Option<Instant>,
     /// A new DTLS association replaced the one that keyed the current contexts and its
     /// handshake has not completed: the peer may already protect with its keys.
     pub(crate) awaiting_new_keys: bool,
-    /// Inbound packets that failed authentication while `awaiting_new_keys`, tried again with
-    /// the new keys when the handshake completes (RFC 5764 section 4.3).
-    pub(crate) held_inbound: VecDeque<HeldInbound>,
-    /// Events of the inbound context read while deciding to hold a packet, not yet handed on.
-    pub(crate) deferred_context_events: Vec<srtp::keying::ContextEvent>,
     /// RTP packets not sent because their SRTP index was already used for another packet
     /// (`RTCPeerConnection::unsent_media_packets`).
     pub(crate) unsent_index_reused: u64,
-    /// Reusable slab backing outbound protected SRTP datagrams (~1 allocation per 50 packets
-    /// instead of 1 per packet).
-    pub(crate) send_slab: bytes::BytesMut,
+    /// Lazily allocated active SRTP queues, slab, and rekeying state.
+    pub(crate) active: Option<Box<SrtpActiveState>>,
 }
 
 /// Validates decrypted RTCP framing (and optional RFC 3550 Appendix A.2 strict rules) without
@@ -151,6 +159,88 @@ pub(crate) fn parse_received_rtcp(
 
 impl SrtpHandlerContext {
     #[inline]
+    pub(crate) fn active_mut(&mut self) -> &mut SrtpActiveState {
+        self.active.get_or_insert_with(Box::default)
+    }
+
+    #[inline]
+    pub(crate) fn has_read_outs(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| !a.read_outs.is_empty())
+    }
+
+    #[inline]
+    pub(crate) fn has_write_outs(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| !a.write_outs.is_empty())
+    }
+
+    pub(crate) fn set_rekeying_time(&mut self, time: Option<Duration>) {
+        if let Some(time) = time {
+            if self.has_srtp_keys() || self.active.is_some() {
+                self.active_mut().rekeying_time = Some(time);
+            }
+        } else if let Some(active) = self.active.as_mut() {
+            active.rekeying_time = None;
+        }
+    }
+
+    pub(crate) fn read_outs_is_empty(&self) -> bool {
+        self.active
+            .as_deref()
+            .is_none_or(|a| a.read_outs.is_empty())
+    }
+
+    pub(crate) fn write_outs_is_empty(&self) -> bool {
+        self.active
+            .as_deref()
+            .is_none_or(|a| a.write_outs.is_empty())
+    }
+
+    pub(crate) fn keys_since(&self) -> Option<Instant> {
+        self.active.as_deref().and_then(|a| a.keys_since)
+    }
+
+    pub(crate) fn encrypted_header_extensions(&self) -> Option<EncryptedHeaderExtensions> {
+        self.active
+            .as_deref()
+            .map(|a| a.encrypted_header_extensions)
+    }
+
+    pub(crate) fn shrink_idle(&mut self) {
+        let has_keys = self.has_srtp_keys();
+        if let Some(active) = self.active.as_mut() {
+            if active.read_outs.is_empty() && active.read_outs.capacity() > 0 {
+                active.read_outs = VecDeque::new();
+            }
+            if active.write_outs.is_empty() && active.write_outs.capacity() > 0 {
+                active.write_outs = VecDeque::new();
+            }
+            if active.event_outs.is_empty() && active.event_outs.capacity() > 0 {
+                active.event_outs = VecDeque::new();
+            }
+            if active.send_slab.is_empty() && active.send_slab.capacity() > 0 {
+                active.send_slab = bytes::BytesMut::new();
+            }
+            if !has_keys
+                && active.previous_remote_srtp_context.is_none()
+                && active.ssrcs_under_current_keys.is_empty()
+                && active.encrypted_header_extensions == EncryptedHeaderExtensions::default()
+                && active.read_outs.is_empty()
+                && active.write_outs.is_empty()
+                && active.event_outs.is_empty()
+                && active.held_inbound.is_empty()
+                && active.deferred_context_events.is_empty()
+                && active.send_slab.is_empty()
+            {
+                self.active = None;
+            }
+        }
+    }
+
+    #[inline]
     pub(crate) fn has_srtp_keys(&self) -> bool {
         self.local_srtp_context.is_some() || self.deferred_keys.is_some()
     }
@@ -164,8 +254,9 @@ impl SrtpHandlerContext {
             self.remote_srtp_context = Some(remote);
             let cryptex = self.cryptex;
             self.set_cryptex(cryptex);
-            let encrypted = self.encrypted_header_extensions;
-            self.set_encrypted_header_extensions(encrypted);
+            if let Some(encrypted) = self.active.as_ref().map(|a| a.encrypted_header_extensions) {
+                self.set_encrypted_header_extensions(encrypted);
+            }
         }
         Ok(())
     }
@@ -178,27 +269,29 @@ impl SrtpHandlerContext {
         let ssrc = message
             .get(ssrc_at)
             .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-        if self
-            .previous_remote_srtp_context
-            .as_ref()
-            .is_some_and(|(_, until)| now >= *until)
-        {
-            self.previous_remote_srtp_context = None;
-        }
-        if let (Some((previous, _)), Some(ssrc)) =
-            (self.previous_remote_srtp_context.as_mut(), ssrc)
-            && !self.ssrcs_under_current_keys.contains(&ssrc)
-        {
-            let late = if rtcp {
-                previous.decrypt_rtcp(message)
-            } else {
-                previous.decrypt_rtp(message)
-            };
-            // What the old context has to say is not the application's concern: a packet it
-            // refuses is tried with the current keys, which report it.
-            while previous.poll_event().is_some() {}
-            if let Ok(plain) = late {
-                return Ok(plain);
+        if let Some(active) = self.active.as_mut() {
+            if active
+                .previous_remote_srtp_context
+                .as_ref()
+                .is_some_and(|(_, until)| now >= *until)
+            {
+                active.previous_remote_srtp_context = None;
+            }
+            if let (Some((previous, _)), Some(ssrc)) =
+                (active.previous_remote_srtp_context.as_mut(), ssrc)
+                && !active.ssrcs_under_current_keys.contains(&ssrc)
+            {
+                let late = if rtcp {
+                    previous.decrypt_rtcp(message)
+                } else {
+                    previous.decrypt_rtp(message)
+                };
+                // What the old context has to say is not the application's concern: a packet it
+                // refuses is tried with the current keys, which report it.
+                while previous.poll_event().is_some() {}
+                if let Ok(plain) = late {
+                    return Ok(plain);
+                }
             }
         }
         let context = self
@@ -211,9 +304,10 @@ impl SrtpHandlerContext {
             context.decrypt_rtp(message)?
         };
         if let Some(ssrc) = ssrc
-            && self.previous_remote_srtp_context.is_some()
+            && let Some(active) = self.active.as_mut()
+            && active.previous_remote_srtp_context.is_some()
         {
-            self.ssrcs_under_current_keys.insert(ssrc);
+            active.ssrcs_under_current_keys.insert(ssrc);
         }
         Ok(plain)
     }
@@ -236,7 +330,7 @@ impl SrtpHandlerContext {
     /// packets came since the keys were installed. `None` before any packet or without keys.
     pub(crate) fn key_time_left(&self, now: Instant) -> Option<Duration> {
         let elapsed = now
-            .saturating_duration_since(self.keys_since?)
+            .saturating_duration_since(self.active.as_ref()?.keys_since?)
             .as_secs_f64();
         if elapsed <= 0.0 {
             return None;
@@ -291,7 +385,9 @@ impl SrtpHandlerContext {
 
     /// The keys have been used, which `drain_context_events` has not recorded the time of.
     pub(crate) fn keys_first_use_unrecorded(&self) -> bool {
-        self.keys_first_used.is_none()
+        self.active
+            .as_ref()
+            .is_none_or(|a| a.keys_first_used.is_none())
             && [
                 self.local_srtp_context.as_ref(),
                 self.remote_srtp_context.as_ref(),
@@ -309,13 +405,19 @@ impl SrtpHandlerContext {
     /// thresholds `drain_context_events` reports or records crossed since. `false` means
     /// that poll returns `None` and changes nothing.
     pub(crate) fn event_due(&self) -> bool {
-        if !self.event_outs.is_empty() {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| !a.event_outs.is_empty())
+        {
             return true;
         }
         let Some(now) = self.now else {
             return false;
         };
-        !self.deferred_context_events.is_empty()
+        self.active
+            .as_ref()
+            .is_some_and(|a| !a.deferred_context_events.is_empty())
             || self
                 .local_srtp_context
                 .as_ref()
@@ -330,7 +432,10 @@ impl SrtpHandlerContext {
     }
 
     pub(crate) fn rekeying_margin_reached(&self, now: Instant) -> bool {
-        let (Some(needed), Some(since)) = (self.rekeying_time, self.keys_first_used) else {
+        let Some(active) = self.active.as_ref() else {
+            return false;
+        };
+        let (Some(needed), Some(since)) = (active.rekeying_time, active.keys_first_used) else {
             return false;
         };
         let elapsed = now.saturating_duration_since(since);
@@ -372,7 +477,9 @@ impl SrtpHandlerContext {
     /// Records the header extensions the session encrypts (RFC 6904) and applies them to the
     /// contexts in place, in both directions.
     pub(crate) fn set_encrypted_header_extensions(&mut self, ids: EncryptedHeaderExtensions) {
-        self.encrypted_header_extensions = ids;
+        if ids != EncryptedHeaderExtensions::default() || self.active.is_some() {
+            self.active_mut().encrypted_header_extensions = ids;
+        }
         for context in [
             self.local_srtp_context.as_mut(),
             self.remote_srtp_context.as_mut(),
@@ -416,7 +523,11 @@ impl<'a> SrtpHandler<'a> {
     ) -> Result<()> {
         // On the steady-state path (no previous association keys lingering and not awaiting
         // new keys), decrypt directly in place inside `message` with zero buffer copies.
-        if self.ctx.previous_remote_srtp_context.is_none()
+        if self
+            .ctx
+            .active
+            .as_ref()
+            .is_none_or(|a| a.previous_remote_srtp_context.is_none())
             && !(may_hold && self.ctx.awaiting_new_keys)
         {
             let context = self
@@ -436,11 +547,14 @@ impl<'a> SrtpHandler<'a> {
                 context.decrypt_rtp_in_place(&mut message)?;
                 RTPMessage::Packet(Packet::Rtp(rtp::Packet::unmarshal(&mut message)?))
             };
-            self.ctx.read_outs.push_back(TaggedRTCMessageInternal {
-                now,
-                transport,
-                message: RTCMessageInternal::Rtp(packet),
-            });
+            self.ctx
+                .active_mut()
+                .read_outs
+                .push_back(TaggedRTCMessageInternal {
+                    now,
+                    transport,
+                    message: RTCMessageInternal::Rtp(packet),
+                });
             return Ok(());
         }
         let decrypted = match self.ctx.unprotect(now, &message, rtcp) {
@@ -463,11 +577,14 @@ impl<'a> SrtpHandler<'a> {
             let mut decrypted = decrypted;
             RTPMessage::Packet(Packet::Rtp(rtp::Packet::unmarshal(&mut decrypted)?))
         };
-        self.ctx.read_outs.push_back(TaggedRTCMessageInternal {
-            now,
-            transport,
-            message: RTCMessageInternal::Rtp(message),
-        });
+        self.ctx
+            .active_mut()
+            .read_outs
+            .push_back(TaggedRTCMessageInternal {
+                now,
+                transport,
+                message: RTCMessageInternal::Rtp(message),
+            });
         Ok(())
     }
 
@@ -486,16 +603,17 @@ impl<'a> SrtpHandler<'a> {
         if !self.ctx.awaiting_new_keys {
             return false;
         }
-        while self
-            .ctx
-            .held_inbound
-            .front()
-            .is_some_and(|held| now.saturating_duration_since(held.now) > HELD_INBOUND_FOR)
-        {
-            self.ctx.held_inbound.pop_front();
-        }
-        if self.ctx.held_inbound.len() >= MAX_HELD_INBOUND {
-            return false;
+        if let Some(active) = self.ctx.active.as_mut() {
+            while active
+                .held_inbound
+                .front()
+                .is_some_and(|held| now.saturating_duration_since(held.now) > HELD_INBOUND_FOR)
+            {
+                active.held_inbound.pop_front();
+            }
+            if active.held_inbound.len() >= MAX_HELD_INBOUND {
+                return false;
+            }
         }
         let ssrc_at = if rtcp { 4..8 } else { 8..12 };
         let Some(ssrc) = message
@@ -508,6 +626,7 @@ impl<'a> SrtpHandler<'a> {
             return false;
         };
         let mut authentication_failed = false;
+        let mut extra_events = Vec::new();
         while let Some(event) = context.poll_event() {
             match event {
                 ContextEvent::PacketDiscarded {
@@ -518,11 +637,17 @@ impl<'a> SrtpHandler<'a> {
                 } if !authentication_failed && of == ssrc && (kind == PacketKind::Rtcp) == rtcp => {
                     authentication_failed = true;
                 }
-                other => self.ctx.deferred_context_events.push(other),
+                other => extra_events.push(other),
             }
         }
+        if !extra_events.is_empty() {
+            self.ctx
+                .active_mut()
+                .deferred_context_events
+                .extend(extra_events);
+        }
         if authentication_failed {
-            self.ctx.held_inbound.push_back(HeldInbound {
+            self.ctx.active_mut().held_inbound.push_back(HeldInbound {
                 now,
                 transport,
                 message: bytes::BytesMut::from(message),
@@ -543,7 +668,12 @@ impl<'a> SrtpHandler<'a> {
             return;
         };
         let mut events = Vec::new();
-        let deferred = std::mem::take(&mut self.ctx.deferred_context_events);
+        let deferred = self
+            .ctx
+            .active
+            .as_mut()
+            .map(|a| std::mem::take(&mut a.deferred_context_events))
+            .unwrap_or_default();
         for (outbound, context) in [
             (true, self.ctx.local_srtp_context.as_mut()),
             (false, self.ctx.remote_srtp_context.as_mut()),
@@ -597,7 +727,7 @@ impl<'a> SrtpHandler<'a> {
             events.push(RTCEventInternal::SrtpRekeyingDue);
         }
         if self.ctx.keys_first_use_unrecorded() {
-            self.ctx.keys_first_used = Some(now);
+            self.ctx.active_mut().keys_first_used = Some(now);
         }
         // The re-keying margin measured in time, where it is larger than the lifetime
         // warning's sixteenth (a short lifetime on a slow path), once per key set.
@@ -605,10 +735,11 @@ impl<'a> SrtpHandler<'a> {
             self.ctx.rekeying_margin_reported = true;
             events.push(RTCEventInternal::SrtpRekeyingMarginReached);
         }
-        for event in events {
-            self.ctx
-                .event_outs
-                .push_back(TaggedRTCEventInternal { now, event });
+        if !events.is_empty() {
+            let event_outs = &mut self.ctx.active_mut().event_outs;
+            for event in events {
+                event_outs.push_back(TaggedRTCEventInternal { now, event });
+            }
         }
     }
 }
@@ -639,13 +770,16 @@ impl<'a>
             self.read_protected(msg.now, msg.transport, message, rtcp, true)
         } else {
             debug!("bypass srtp read {:?}", msg.transport.peer_addr);
-            self.ctx.read_outs.push_back(msg);
+            self.ctx.active_mut().read_outs.push_back(msg);
             Ok(())
         }
     }
 
     fn poll_read(&mut self) -> Option<Self::Rout> {
-        self.ctx.read_outs.pop_front()
+        self.ctx
+            .active
+            .as_mut()
+            .and_then(|a| a.read_outs.pop_front())
     }
 
     fn handle_write(&mut self, msg: TaggedRTCMessageInternal) -> Result<()> {
@@ -659,6 +793,7 @@ impl<'a>
                     if buf.is_empty() {
                         return Err(Error::Other("empty rtcp_packets".to_string()));
                     }
+                    let send_slab = &mut self.ctx.active.get_or_insert_with(Box::default).send_slab;
                     if let Some(context) = self.ctx.local_srtp_context.as_mut() {
                         let overhead = context.srtcp_protection_overhead();
                         if buf.capacity() >= buf.len() + overhead {
@@ -667,20 +802,16 @@ impl<'a>
                         } else {
                             let wire_len = buf.len();
                             let total = wire_len + overhead;
-                            self.ctx.send_slab.clear();
-                            if self.ctx.send_slab.capacity() < total
-                                && !self.ctx.send_slab.try_reclaim(total)
-                            {
-                                self.ctx.send_slab =
-                                    bytes::BytesMut::with_capacity(total.max(65_536));
+                            send_slab.clear();
+                            if send_slab.capacity() < total && !send_slab.try_reclaim(total) {
+                                *send_slab = bytes::BytesMut::with_capacity(total.max(65_536));
                             }
-                            self.ctx.send_slab.extend_from_slice(&buf);
-                            if let Err(err) = context.encrypt_rtcp_in_place(&mut self.ctx.send_slab)
-                            {
-                                self.ctx.send_slab.clear();
+                            send_slab.extend_from_slice(&buf);
+                            if let Err(err) = context.encrypt_rtcp_in_place(send_slab) {
+                                send_slab.clear();
                                 return Err(err);
                             }
-                            self.ctx.send_slab.split()
+                            send_slab.split()
                         }
                     } else {
                         return Err(Error::Other(format!(
@@ -694,16 +825,15 @@ impl<'a>
                         return Err(Error::Other("empty rtcp_packets".to_string()));
                     };
 
+                    let send_slab = &mut self.ctx.active.get_or_insert_with(Box::default).send_slab;
                     if let Some(context) = self.ctx.local_srtp_context.as_mut() {
                         let wire_len: usize = rtcp_packets.iter().map(|p| p.marshal_size()).sum();
                         let total = wire_len + context.srtcp_protection_overhead();
-                        if self.ctx.send_slab.capacity() < total
-                            && !self.ctx.send_slab.try_reclaim(total)
-                        {
-                            self.ctx.send_slab = bytes::BytesMut::with_capacity(total.max(65_536));
+                        if send_slab.capacity() < total && !send_slab.try_reclaim(total) {
+                            *send_slab = bytes::BytesMut::with_capacity(total.max(65_536));
                         }
-                        self.ctx.send_slab.resize(total, 0);
-                        let mut buf = self.ctx.send_slab.split_to(total);
+                        send_slab.resize(total, 0);
+                        let mut buf = send_slab.split_to(total);
                         let mut off = 0usize;
                         for packet in &rtcp_packets {
                             let sz = packet.marshal_size();
@@ -721,6 +851,7 @@ impl<'a>
                     }
                 }
                 RTPMessage::Packet(Packet::Rtp(rtp_message)) => {
+                    let send_slab = &mut self.ctx.active.get_or_insert_with(Box::default).send_slab;
                     if let Some(context) = self.ctx.local_srtp_context.as_mut() {
                         let hdr_len = rtp_message.header.marshal_size();
                         let wire_len = if rtp_message.header.padding {
@@ -729,44 +860,38 @@ impl<'a>
                             hdr_len + rtp_message.payload.len()
                         };
                         let total = wire_len + context.rtp_protection_overhead();
-                        self.ctx.send_slab.clear();
-                        if self.ctx.send_slab.capacity() < total
-                            && !self.ctx.send_slab.try_reclaim(total)
-                        {
-                            self.ctx.send_slab = bytes::BytesMut::with_capacity(total.max(65_536));
+                        send_slab.clear();
+                        if send_slab.capacity() < total && !send_slab.try_reclaim(total) {
+                            *send_slab = bytes::BytesMut::with_capacity(total.max(65_536));
                         }
                         if !rtp_message.header.padding {
-                            self.ctx.send_slab.resize(hdr_len, 0);
-                            let written = rtp_message
-                                .header
-                                .marshal_to(&mut self.ctx.send_slab[..hdr_len])?;
+                            send_slab.resize(hdr_len, 0);
+                            let written =
+                                rtp_message.header.marshal_to(&mut send_slab[..hdr_len])?;
                             if written != hdr_len {
-                                self.ctx.send_slab.clear();
+                                send_slab.clear();
                                 return Err(Error::Other(format!(
                                     "marshal_to output size {written}, but expect {hdr_len}"
                                 )));
                             }
-                            self.ctx.send_slab.extend_from_slice(&rtp_message.payload);
+                            send_slab.extend_from_slice(&rtp_message.payload);
                         } else {
-                            self.ctx.send_slab.resize(wire_len, 0);
-                            let written =
-                                rtp_message.marshal_to(&mut self.ctx.send_slab[..wire_len])?;
+                            send_slab.resize(wire_len, 0);
+                            let written = rtp_message.marshal_to(&mut send_slab[..wire_len])?;
                             if written != wire_len {
-                                self.ctx.send_slab.clear();
+                                send_slab.clear();
                                 return Err(Error::Other(format!(
                                     "marshal_to output size {written}, but expect {wire_len}"
                                 )));
                             }
                         }
-                        match context
-                            .encrypt_rtp_in_place(&mut self.ctx.send_slab, &rtp_message.header)
-                        {
-                            Ok(()) => self.ctx.send_slab.split(),
+                        match context.encrypt_rtp_in_place(send_slab, &rtp_message.header) {
+                            Ok(()) => send_slab.split(),
                             // A packet index protects one packet only: a retransmission of
                             // the same packet is protected again, but a different packet with an
                             // already sent sequence number is dropped.
                             Err(Error::SrtpIndexReused(ssrc, seq)) => {
-                                self.ctx.send_slab.clear();
+                                send_slab.clear();
                                 self.ctx.unsent_index_reused += 1;
                                 debug!(
                                     "srtp write: dropped ssrc={ssrc} seq={seq}, index already used"
@@ -774,7 +899,7 @@ impl<'a>
                                 return Ok(());
                             }
                             Err(err) => {
-                                self.ctx.send_slab.clear();
+                                send_slab.clear();
                                 return Err(err);
                             }
                         }
@@ -805,21 +930,27 @@ impl<'a>
                 }
             };
 
-            self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
-                now: msg.now,
-                transport: msg.transport,
-                message: RTCMessageInternal::Rtp(RTPMessage::Raw(encrypted)),
-            });
+            self.ctx
+                .active_mut()
+                .write_outs
+                .push_back(TaggedRTCMessageInternal {
+                    now: msg.now,
+                    transport: msg.transport,
+                    message: RTCMessageInternal::Rtp(RTPMessage::Raw(encrypted)),
+                });
         } else {
             // Bypass
             debug!("Bypass srtp write {:?}", msg.transport.peer_addr);
-            self.ctx.write_outs.push_back(msg);
+            self.ctx.active_mut().write_outs.push_back(msg);
         }
         Ok(())
     }
 
     fn poll_write(&mut self) -> Option<Self::Wout> {
-        self.ctx.write_outs.pop_front()
+        self.ctx
+            .active
+            .as_mut()
+            .and_then(|a| a.write_outs.pop_front())
     }
 
     fn handle_event(&mut self, mut evt: TaggedRTCEventInternal) -> Result<()> {
@@ -829,25 +960,31 @@ impl<'a>
             // packet is reported, a lifetime warning of a key that is now retired is not
             // (it would ask for a renewal the handshake just gave).
             self.drain_context_events();
-            self.ctx.event_outs.retain(|queued| {
-                !matches!(
-                    queued.event,
-                    RTCEventInternal::SrtpRekeyingDue
-                        | RTCEventInternal::SrtpRekeyingMarginReached
-                        | RTCEventInternal::RTCPeerConnectionEvent(
-                            RTCPeerConnectionEvent::OnSrtpKeyLifetimeExpiring { .. }
-                        )
-                )
-            });
+            if let Some(active) = self.ctx.active.as_mut() {
+                active.event_outs.retain(|queued| {
+                    !matches!(
+                        queued.event,
+                        RTCEventInternal::SrtpRekeyingDue
+                            | RTCEventInternal::SrtpRekeyingMarginReached
+                            | RTCEventInternal::RTCPeerConnectionEvent(
+                                RTCPeerConnectionEvent::OnSrtpKeyLifetimeExpiring { .. }
+                            )
+                    )
+                });
+                active.keys_first_used = None;
+                active.ssrcs_under_current_keys.clear();
+            }
             self.ctx.rekeying_due_reported = false;
             self.ctx.rekeying_margin_reported = false;
-            self.ctx.keys_first_used = None;
-            self.ctx.keys_since = Some(evt.now);
             self.ctx.awaiting_new_keys = false;
 
             let materialize_now = self.ctx.local_srtp_context.is_some()
                 || self.ctx.remote_srtp_context.is_some()
-                || !self.ctx.held_inbound.is_empty();
+                || self
+                    .ctx
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| !a.held_inbound.is_empty());
             let (new_local, new_remote) = match key_material.take() {
                 Some(SrtpKeyMaterial::Ready(local, remote)) => {
                     self.ctx.deferred_keys = None;
@@ -870,31 +1007,49 @@ impl<'a>
 
             self.ctx.local_srtp_context = new_local;
             let previous = std::mem::replace(&mut self.ctx.remote_srtp_context, new_remote);
-            // RFC 5764 section 4.3: the keys of the association before are kept a while for
-            // its packets still on their way.
-            self.ctx.previous_remote_srtp_context = previous
-                .filter(|_| self.ctx.remote_srtp_context.is_some())
-                .map(|context| (context, evt.now + PREVIOUS_SRTP_KEYS_LINGER));
-            self.ctx.ssrcs_under_current_keys.clear();
+            if self.ctx.has_srtp_keys() || previous.is_some() || self.ctx.active.is_some() {
+                let has_remote = self.ctx.remote_srtp_context.is_some();
+                let active = self.ctx.active_mut();
+                active.keys_since = Some(evt.now);
+                // RFC 5764 section 4.3: the keys of the association before are kept a while for
+                // its packets still on their way.
+                active.previous_remote_srtp_context = previous
+                    .filter(|_| has_remote)
+                    .map(|context| (context, evt.now + PREVIOUS_SRTP_KEYS_LINGER));
+            }
             if self.ctx.local_srtp_context.is_some() {
                 let cryptex = self.ctx.cryptex;
                 self.ctx.set_cryptex(cryptex);
-                let encrypted = self.ctx.encrypted_header_extensions;
-                self.ctx.set_encrypted_header_extensions(encrypted);
+                if let Some(encrypted) = self
+                    .ctx
+                    .active
+                    .as_ref()
+                    .map(|a| a.encrypted_header_extensions)
+                {
+                    self.ctx.set_encrypted_header_extensions(encrypted);
+                }
             }
         }
 
         let retry = matches!(evt.event, RTCEventInternal::DTLSHandshakeComplete(..));
         if matches!(evt.event, RTCEventInternal::DTLSClosed) {
             self.ctx.awaiting_new_keys = false;
-            self.ctx.held_inbound.clear();
+            if let Some(active) = self.ctx.active.as_mut() {
+                active.held_inbound.clear();
+            }
         }
         let now = evt.now;
-        crate::peer_connection::event::queue_event(&mut self.ctx.event_outs, evt);
+        crate::peer_connection::event::queue_event(&mut self.ctx.active_mut().event_outs, evt);
         // The packets held for these keys, in the order they came (the contexts' own
         // reports cover any that still fail).
-        if retry {
-            for held in std::mem::take(&mut self.ctx.held_inbound) {
+        if retry
+            && let Some(held_inbound) = self
+                .ctx
+                .active
+                .as_mut()
+                .map(|a| std::mem::take(&mut a.held_inbound))
+        {
+            for held in held_inbound {
                 if now.saturating_duration_since(held.now) <= HELD_INBOUND_FOR {
                     let _ = self.read_protected(
                         held.now,
@@ -912,7 +1067,10 @@ impl<'a>
 
     fn poll_event(&mut self) -> Option<Self::Eout> {
         self.drain_context_events();
-        self.ctx.event_outs.pop_front()
+        self.ctx
+            .active
+            .as_mut()
+            .and_then(|a| a.event_outs.pop_front())
     }
 
     fn handle_timeout(&mut self, _now: Instant) -> Result<()> {
@@ -1177,7 +1335,11 @@ mod tests {
 
         // After the old keys' time, nothing under them is read.
         assert!(read_raw_at(&mut ctx, late_c, start + PREVIOUS_SRTP_KEYS_LINGER).is_err());
-        assert!(ctx.previous_remote_srtp_context.is_none());
+        assert!(
+            ctx.active
+                .as_ref()
+                .is_none_or(|a| a.previous_remote_srtp_context.is_none())
+        );
     }
 
     /// RFC 5764 section 7.3.1: a packet that fails SRTP authentication produces no DTLS alert

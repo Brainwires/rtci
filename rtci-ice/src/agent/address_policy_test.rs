@@ -147,7 +147,7 @@ fn test_a_denied_sources_binding_request_gets_no_answer_and_creates_no_candidate
         "no peer-reflexive candidate"
     );
     assert!(a.candidate_pairs.is_empty(), "no pair");
-    assert!(a.early_requests.is_empty());
+    assert!(!a.has_early_requests());
     assert!(
         asked.lock().unwrap().contains(&(
             addr("172.17.0.66:999"),

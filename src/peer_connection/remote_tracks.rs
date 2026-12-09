@@ -71,7 +71,9 @@ impl RTCPeerConnection {
     /// `a=msid` line (RFC 9429 section 5.8: "a random msid-id value is generated for a
     /// 'default' MediaStream for the session, if not already present").
     fn default_remote_stream_id(&mut self) -> MediaStreamId {
-        self.default_remote_stream_id
+        self.cold
+            .get_or_insert_with(Box::default)
+            .default_remote_stream_id
             .get_or_insert_with(|| shared::util::math_rand_alpha(16))
             .clone()
     }

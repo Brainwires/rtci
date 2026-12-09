@@ -537,9 +537,14 @@ impl RTCPeerConnection {
     /// credentials, and no answer has yet made a current local description without them (W3C:
     /// `[[LocalIceCredentialsToReplace]]` is emptied when an answer does).
     pub(crate) fn ice_restart_pending(&self) -> bool {
-        if self.ice_credentials_to_replace.is_empty() {
+        let Some(creds) = self
+            .cold
+            .as_ref()
+            .map(|c| &c.ice_credentials_to_replace)
+            .filter(|v| !v.is_empty())
+        else {
             return false;
-        }
+        };
         // The set is emptied when an answer leaves the current local description with none of
         // its credentials; until a first answer there is no current description to look at.
         let Some(current) = self
@@ -550,7 +555,7 @@ impl RTCPeerConnection {
         };
         description_ufrags(&current)
             .iter()
-            .any(|ufrag| self.ice_credentials_to_replace.contains(ufrag))
+            .any(|ufrag| creds.contains(ufrag))
     }
 
     /// Reports that gathering from a STUN or TURN server failed (W3C webrtc-pc section 4.8.3,

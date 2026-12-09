@@ -53,14 +53,18 @@ impl Flight for Flight5b {
         };
         // RFC 5246 7.4.9: over every handshake message before this one, the server's Finished
         // included. (Made once, as the other flights' Finished.)
-        if state.local_verify_data.is_empty() {
-            state.local_verify_data = prf_verify_data_client(
+        if state
+            .v12_hs()
+            .is_none_or(|hs| hs.local_verify_data.is_empty())
+        {
+            let verify_data = prf_verify_data_client(
                 cfg.provider().crypto(),
                 state.master_secret.as_ref(),
                 &abbreviated_transcript(cache, cfg, true),
                 cipher_suite.hash_func(),
             )
             .map_err(|err| fatal(AlertDescription::InternalError, err))?;
+            state.v12_hs_mut().local_verify_data = verify_data;
         }
 
         Ok(vec![
@@ -79,7 +83,9 @@ impl Flight for Flight5b {
                     1,
                     Content::Handshake(Handshake::new(HandshakeMessage::Finished(
                         HandshakeMessageFinished {
-                            verify_data: state.local_verify_data.clone(),
+                            verify_data: state
+                                .v12_hs()
+                                .map_or_else(Vec::new, |hs| hs.local_verify_data.clone()),
                         },
                     ))),
                 ),

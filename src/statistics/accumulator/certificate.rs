@@ -3,6 +3,7 @@
 use crate::statistics::stats::certificate::RTCCertificateStats;
 use crate::statistics::stats::{RTCStats, RTCStatsType};
 use shared::time::SystemInstant;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,7 +16,7 @@ pub struct CertificateStatsAccumulator {
     /// The certificate fingerprint.
     pub fingerprint: String,
     /// The hash algorithm used for the fingerprint (e.g., "sha-256").
-    pub fingerprint_algorithm: String,
+    pub fingerprint_algorithm: Cow<'static, str>,
     /// The certificate in base64-encoded DER format (populated eagerly by callers/tests, or
     /// lazily from `der` inside [`snapshot`](Self::snapshot)).
     pub base64_certificate: String,
@@ -67,7 +68,7 @@ impl CertificateStatsAccumulator {
                 id: id.to_string(),
             },
             fingerprint: self.fingerprint.clone(),
-            fingerprint_algorithm: self.fingerprint_algorithm.clone(),
+            fingerprint_algorithm: self.fingerprint_algorithm.clone().into_owned(),
             base64_certificate: if self.base64_certificate.is_empty() {
                 self.der.as_deref().map(base64_encode).unwrap_or_default()
             } else {
@@ -97,7 +98,7 @@ mod tests {
         let now = Instant::now();
         let acc = CertificateStatsAccumulator {
             fingerprint: "AB:CD:EF:12:34:56:78:90:AB:CD:EF:12:34:56:78:90:AB:CD:EF:12:34:56:78:90:AB:CD:EF:12:34:56:78:90".to_string(),
-            fingerprint_algorithm: "sha-256".to_string(),
+            fingerprint_algorithm: Cow::Borrowed("sha-256"),
             base64_certificate: "MIIBkTCB+wIJAKHBfH...".to_string(),
             issuer_certificate_id: "".to_string(),
             ..Default::default()
@@ -122,7 +123,7 @@ mod tests {
         let now = Instant::now();
         let acc = CertificateStatsAccumulator {
             fingerprint: "11:22:33:44:55:66:77:88".to_string(),
-            fingerprint_algorithm: "sha-256".to_string(),
+            fingerprint_algorithm: Cow::Borrowed("sha-256"),
             base64_certificate: "MIIB...".to_string(),
             issuer_certificate_id: "RTCCertificate_issuer".to_string(),
             ..Default::default()
@@ -137,7 +138,7 @@ mod tests {
     fn test_clone() {
         let acc = CertificateStatsAccumulator {
             fingerprint: "AA:BB:CC:DD".to_string(),
-            fingerprint_algorithm: "sha-256".to_string(),
+            fingerprint_algorithm: Cow::Borrowed("sha-256"),
             base64_certificate: "cert_data".to_string(),
             issuer_certificate_id: "".to_string(),
             ..Default::default()
@@ -155,7 +156,7 @@ mod tests {
         let now = Instant::now();
         let acc = CertificateStatsAccumulator {
             fingerprint: "AA:BB:CC:DD:EE:FF".to_string(),
-            fingerprint_algorithm: "sha-256".to_string(),
+            fingerprint_algorithm: Cow::Borrowed("sha-256"),
             base64_certificate: "MIIBkTCB".to_string(),
             issuer_certificate_id: "".to_string(),
             ..Default::default()

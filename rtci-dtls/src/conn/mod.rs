@@ -132,6 +132,43 @@ pub struct DTLSConn {
     pub(crate) inner: Box<DTLSConnInner>,
 }
 
+/// DTLS-1.2-only record, reassembly, cache and flight state on [`DTLSConnInner`].
+///
+/// Dropped (`None`) once DTLS 1.3 takes over or when idle on an established DTLS 1.3
+/// association, saving ~328 B inline plus the fragment buffer's `Arc` heap allocation.
+#[doc(hidden)]
+pub struct Dtls12ConnState {
+    pub(crate) replay_detector: Vec<Box<dyn ReplayDetector>>,
+    pub(crate) incoming_decrypted_packets: VecDeque<BytesMut>, // Decrypted Application Data or error, pull by calling `Read`
+    pub(crate) incoming_encrypted_packets: VecDeque<Vec<u8>>,
+    pub(crate) fragment_buffer: FragmentBuffer,
+    pub(crate) cache: HandshakeCache, // caching of handshake messages for verifyData generation
+    pub(crate) outgoing_packets: VecDeque<Packet>,
+    pub(crate) outgoing_queued_packets: VecDeque<Packet>,
+    pub(crate) outgoing_compacted_raw_packets: VecDeque<BytesMut>,
+    pub(crate) flights: Option<Vec<Packet>>,
+    /// Client: datagrams that start with a DTLS 1.3 protected record and arrived before the
+    /// ServerHello that selects DTLS 1.3 (the server's flight, reordered).
+    pub(crate) early_dtls13_datagrams: Vec<Vec<u8>>,
+}
+
+impl Dtls12ConnState {
+    fn new() -> Self {
+        Self {
+            replay_detector: vec![],
+            incoming_decrypted_packets: VecDeque::new(),
+            incoming_encrypted_packets: VecDeque::new(),
+            fragment_buffer: FragmentBuffer::new(),
+            cache: HandshakeCache::new(),
+            outgoing_packets: VecDeque::new(),
+            outgoing_queued_packets: VecDeque::new(),
+            outgoing_compacted_raw_packets: VecDeque::new(),
+            flights: None,
+            early_dtls13_datagrams: vec![],
+        }
+    }
+}
+
 /// Internal boxed state of [`DTLSConn`]. Not part of the public API.
 #[doc(hidden)]
 pub struct DTLSConnInner {
@@ -139,14 +176,7 @@ pub struct DTLSConnInner {
     maximum_transmission_unit: usize,
     pub(crate) maximum_retransmit_number: usize,
     replay_protection_window: usize,
-    replay_detector: Vec<Box<dyn ReplayDetector>>,
-    incoming_decrypted_packets: VecDeque<BytesMut>, // Decrypted Application Data or error, pull by calling `Read`
-    incoming_encrypted_packets: VecDeque<Vec<u8>>,
-    fragment_buffer: FragmentBuffer,
-    pub(crate) cache: HandshakeCache, // caching of handshake messages for verifyData generation
-    pub(crate) outgoing_packets: VecDeque<Packet>,
-    outgoing_queued_packets: VecDeque<Packet>,
-    outgoing_compacted_raw_packets: VecDeque<BytesMut>,
+    pub(crate) v12: Option<Box<Dtls12ConnState>>,
 
     /// Boxed: most of an association's size (about 1.3 of 2.1 KB). An endpoint keeps its
     /// associations in a B-tree map, whose node holds room for eleven of them: with the state
@@ -217,7 +247,6 @@ pub struct DTLSConnInner {
     pub(crate) newest_authenticated_record: Option<(u16, u64)>,
 
     pub(crate) current_flight: Box<dyn Flight>,
-    pub(crate) flights: Option<Vec<Packet>>,
     pub(crate) handshake_config: Option<Arc<HandshakeConfig>>,
     pub(crate) connection_id_migration: bool,
     pub(crate) retransmit: bool,
@@ -249,9 +278,6 @@ pub struct DTLSConnInner {
     /// Server: when the endpoint drops this association if the client's address has not
     /// been verified by then (see `Endpoint`'s `UNVERIFIED_ASSOCIATION_LIFETIME`).
     pub(crate) unverified_until: Option<Instant>,
-    /// Client: datagrams that start with a DTLS 1.3 protected record and arrived before the
-    /// ServerHello that selects DTLS 1.3 (the server's flight, reordered).
-    early_dtls13_datagrams: Vec<Vec<u8>>,
     /// Client: how many times the handshake has started over with a new ClientHello after
     /// the server refused the cookie of its second one (RFC 9147 section 5.1).
     fresh_client_hellos: u8,
@@ -262,7 +288,7 @@ pub struct DTLSConnInner {
     /// too big; not again before its timer or a new flight.
     pub(crate) resent_for_too_big: bool,
     /// The beginnings of the datagrams sent last, which a quote in a report is checked against.
-    sent_datagrams: sent_datagrams::SentDatagrams,
+    sent_datagrams: Option<Box<sent_datagrams::SentDatagrams>>,
 }
 
 /// The most datagrams a client holds for a DTLS 1.3 handshake whose ServerHello is late.
@@ -476,53 +502,14 @@ impl DTLSConn {
     pub(crate) fn shrink_idle(&mut self) {
         if let Some(v13) = self.v13.as_deref_mut() {
             v13.shrink_idle();
-            if v13.established {
-                if self.inner.incoming_decrypted_packets.is_empty()
-                    && self.inner.incoming_decrypted_packets.capacity() > 0
-                {
-                    self.inner.incoming_decrypted_packets = VecDeque::new();
-                }
-                if self.inner.incoming_encrypted_packets.is_empty()
-                    && self.inner.incoming_encrypted_packets.capacity() > 0
-                {
-                    self.inner.incoming_encrypted_packets = VecDeque::new();
-                }
-                if self.inner.outgoing_packets.is_empty()
-                    && self.inner.outgoing_packets.capacity() > 0
-                {
-                    self.inner.outgoing_packets = VecDeque::new();
-                }
-                if self.inner.outgoing_queued_packets.is_empty()
-                    && self.inner.outgoing_queued_packets.capacity() > 0
-                {
-                    self.inner.outgoing_queued_packets = VecDeque::new();
-                }
-                if self.inner.outgoing_compacted_raw_packets.is_empty()
-                    && self.inner.outgoing_compacted_raw_packets.capacity() > 0
-                {
-                    self.inner.outgoing_compacted_raw_packets = VecDeque::new();
-                }
-                if self.inner.early_dtls13_datagrams.is_empty()
-                    && self.inner.early_dtls13_datagrams.capacity() > 0
-                {
-                    self.inner.early_dtls13_datagrams = Vec::new();
-                }
-                if self.inner.replay_detector.is_empty()
-                    && self.inner.replay_detector.capacity() > 0
-                {
-                    self.inner.replay_detector = Vec::new();
-                }
-                self.inner.fragment_buffer = FragmentBuffer::new();
-                self.inner.cache = HandshakeCache::new();
-                self.inner.state.local_keypair = None;
+            if v13.established && self.inner.handshake_completed {
+                self.inner.v12 = None;
                 self.inner.state.dtls12_offer = None;
                 self.inner.state.tls13_offer = None;
-                if !self.inner.state.remote_signature_schemes.is_empty() {
-                    self.inner.state.remote_signature_schemes = Vec::new();
-                }
+                self.inner.state.v12_hs = None;
             }
         }
-        self.sent_datagrams.shrink_idle();
+        self.inner.sent_datagrams = None;
     }
 
     /// Like [`Self::shrink_idle`], and on single-association endpoints drops the retained
@@ -533,8 +520,9 @@ impl DTLSConn {
         if let Some(v13) = self.v13.as_deref_mut()
             && v13.established
             && !v13.post_handshake_auth
+            && !v13.peer_offered_post_handshake_auth
             && !v13.has_ticket_issuer
-            && v13.pending_certificate_requests.is_empty()
+            && v13.pending_certificate_requests_is_empty()
             && v13.cfg.as_ref().is_some_and(|c| c.session_store.is_none())
         {
             v13.cfg = None;
@@ -614,17 +602,20 @@ impl DTLSConn {
 }
 
 impl DTLSConnInner {
+    #[inline]
+    pub(crate) fn v12(&self) -> Option<&Dtls12ConnState> {
+        self.v12.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn v12_mut(&mut self) -> &mut Dtls12ConnState {
+        self.v12
+            .get_or_insert_with(|| Box::new(Dtls12ConnState::new()))
+    }
+
     /// Releases DTLS 1.2 handshake buffers once DTLS 1.3 takes over the association.
     fn release_dtls12_handshake_buffers(&mut self) {
-        self.cache = HandshakeCache::new();
-        self.flights = None;
-        self.fragment_buffer.clear();
-        self.incoming_encrypted_packets = VecDeque::new();
-        self.outgoing_packets = VecDeque::new();
-        self.outgoing_queued_packets = VecDeque::new();
-        self.outgoing_compacted_raw_packets = VecDeque::new();
-        self.early_dtls13_datagrams = Vec::new();
-        self.replay_detector = Vec::new();
+        self.v12 = None;
     }
     /// Creates a connection in the given role, ready to handshake.
     ///
@@ -665,15 +656,7 @@ impl DTLSConnInner {
             maximum_transmission_unit: handshake_config.maximum_transmission_unit,
             maximum_retransmit_number: handshake_config.maximum_retransmit_number,
             replay_protection_window: handshake_config.replay_protection_window,
-            replay_detector: vec![],
-            incoming_decrypted_packets: VecDeque::new(),
-            incoming_encrypted_packets: VecDeque::new(),
-            fragment_buffer: FragmentBuffer::new(),
-            outgoing_packets: VecDeque::new(),
-            outgoing_queued_packets: VecDeque::new(),
-            outgoing_compacted_raw_packets: VecDeque::new(),
-
-            cache: HandshakeCache::new(),
+            v12: Some(Box::new(Dtls12ConnState::new())),
             state: Box::new(state),
             handshake_completed: false,
             handshake_completed_after_ns: u64::MAX,
@@ -696,7 +679,6 @@ impl DTLSConnInner {
             newest_authenticated_record: None,
 
             current_flight: flight,
-            flights: None,
             connection_id_migration: handshake_config.connection_id_migration,
             handshake_config: Some(handshake_config),
             retransmit: false,
@@ -709,11 +691,10 @@ impl DTLSConnInner {
             verified_retry: None,
             retry_keys: None,
             unverified_until: None,
-            early_dtls13_datagrams: vec![],
             fresh_client_hellos: 0,
             datagram_limit: None,
             resent_for_too_big: false,
-            sent_datagrams: sent_datagrams::SentDatagrams::default(),
+            sent_datagrams: None,
         }
     }
 
@@ -753,27 +734,23 @@ impl DTLSConnInner {
             self.state.early_data_accepted = v13.early_data_accepted;
         }
         self.post_handshake_authentications = v13.post_handshake_authentications;
-        if let Some(chain) = v13.post_handshake_peer_certificates.take() {
+        if let Some(chain) = v13.take_post_handshake_peer_certificates() {
             // RFC 8446 section 4.6.2: the client authenticated after the handshake; an
             // empty chain (it declined) leaves the earlier one.
             if !chain.is_empty() {
-                v13.peer_certificates.clone_from(&chain);
+                v13.hs_mut().peer_certificates.clone_from(&chain);
                 self.state.peer_certificates = chain;
             }
         }
         self.address_verified |= v13.address_verified;
         if v13.established && !self.handshake_completed {
             self.handshake_completed = true;
-            self.state
-                .peer_certificates
-                .clone_from(&v13.peer_certificates);
+            self.state.peer_certificates = v13.peer_certificates().to_vec();
             self.state.srtp_protection_profile = v13.srtp_profile;
             self.state.key_exchange_group = v13.key_exchange_group;
-            self.state
-                .application_protocol
-                .clone_from(&v13.application_protocol);
-            if !self.is_client {
-                self.state.server_name.clone_from(&v13.server_name);
+            self.state.application_protocol = v13.application_protocol().map(str::to_owned);
+            if !self.is_client && !v13.server_name().is_empty() {
+                self.state.v12_hs_mut().server_name = v13.server_name().to_owned();
             }
             if let (Some(suite), Some(exporter_secret)) = (v13.suite, &v13.exporter_secret) {
                 self.state.cipher_suite = Some(Box::new(suite));
@@ -782,20 +759,7 @@ impl DTLSConnInner {
             self.state.local_epoch = crate::dtls13::conn::EPOCH_APPLICATION as u16;
             self.state.remote_epoch = crate::dtls13::conn::EPOCH_APPLICATION as u16;
             // Release DTLS 1.2 handshake structures unused once DTLS 1.3 is established.
-            self.cache = HandshakeCache::new();
-            self.fragment_buffer = FragmentBuffer::new();
-            self.flights = None;
-            self.early_dtls13_datagrams = Vec::new();
-            self.replay_detector = Vec::new();
-            if self.incoming_encrypted_packets.is_empty() {
-                self.incoming_encrypted_packets = VecDeque::new();
-            }
-            if self.outgoing_packets.is_empty() {
-                self.outgoing_packets = VecDeque::new();
-            }
-            if self.outgoing_queued_packets.is_empty() {
-                self.outgoing_queued_packets = VecDeque::new();
-            }
+            self.v12 = None;
         }
         if v13.failed && !self.failed {
             self.failed = true;
@@ -840,16 +804,11 @@ impl DTLSConnInner {
         self.state.clock = clock;
         self.v13 = None;
         self.fresh_client_hellos += 1;
-        self.replay_detector.clear();
-        self.incoming_decrypted_packets.clear();
-        self.incoming_encrypted_packets.clear();
-        self.fragment_buffer.clear();
-        self.cache = HandshakeCache::new();
+        self.v12 = Some(Box::new(Dtls12ConnState::new()));
         self.closed = false;
         self.closed_by_peer = false;
         self.failed = false;
         self.current_flight = Box::new(Flight1 {});
-        self.flights = None;
         self.current_handshake_state = HandshakeState::Preparing;
         self.current_retransmit_timer = None;
         self.current_retransmit_count = 0;
@@ -863,7 +822,6 @@ impl DTLSConnInner {
         self.retransmit = false;
         self.handshake_rx = None;
         self.peer_repeated_flight = false;
-        self.early_dtls13_datagrams.clear();
         true
     }
 
@@ -924,7 +882,7 @@ impl DTLSConnInner {
         let Some(v13) = &mut self.v13 else {
             return Err(Error::ErrUnsupportedProtocolVersion);
         };
-        let length = v13.local_connection_id.len();
+        let length = v13.local_connection_id().len();
         let mut connection_ids = vec![];
         for _ in 0..count {
             let mut connection_id = vec![0u8; length];
@@ -1005,10 +963,7 @@ impl DTLSConnInner {
     /// association that did not negotiate the extension (RFC 9146 section 3).
     pub fn connection_ids(&self) -> Option<(&[u8], &[u8])> {
         if let Some(v13) = &self.v13 {
-            return Some((
-                v13.local_connection_id.as_slice(),
-                v13.remote_connection_id.as_slice(),
-            ));
+            return Some((v13.local_connection_id(), v13.remote_connection_id()));
         }
         match (
             &self.state.local_connection_id,
@@ -1065,7 +1020,9 @@ impl DTLSConnInner {
                         now: self.state.clock,
                     };
                     let mut v13 = Conn13::server(cfg, body, start);
-                    v13.share_reassembly_total(self.fragment_buffer.total());
+                    if let Some(v12) = &self.v12 {
+                        v13.share_reassembly_total(v12.fragment_buffer.total());
+                    }
                     self.v13 = Some(Box::new(v13));
                     self.release_dtls12_handshake_buffers();
                     self.state.negotiated_version = Some(DtlsVersion::Dtls1_3);
@@ -1108,16 +1065,20 @@ impl DTLSConnInner {
                 if hello.selected_version() == Some(crate::dtls13::DTLS1_3_WIRE_VERSION) {
                     // RFC 9147 5.2: DTLS 1.3 has no HelloVerifyRequest; a server that sent
                     // one and now selects DTLS 1.3 is no server of either version.
-                    let client_hello = self.cache.pull_and_merge(&[HandshakeCachePullRule {
-                        typ: HandshakeType::ClientHello,
-                        epoch: 0,
-                        is_client: true,
-                        optional: false,
-                    }]);
+                    let client_hello =
+                        self.v12_mut()
+                            .cache
+                            .pull_and_merge(&[HandshakeCachePullRule {
+                                typ: HandshakeType::ClientHello,
+                                epoch: 0,
+                                is_client: true,
+                                optional: false,
+                            }]);
                     let offer = self.state.tls13_offer.take();
+                    let cookie_empty = self.state.v12_hs().is_none_or(|hs| hs.cookie.is_empty());
                     let (Some(offer), true, Some(client_hello_body)) = (
                         offer,
-                        self.state.cookie.is_empty(),
+                        cookie_empty,
                         client_hello.get(HANDSHAKE_HEADER_LENGTH..),
                     ) else {
                         return VersionOutcome::Refuse(
@@ -1134,7 +1095,9 @@ impl DTLSConnInner {
                         client_hello_seq,
                         next_sequence.unwrap_or(0),
                     );
-                    v13.share_reassembly_total(self.fragment_buffer.total());
+                    if let Some(v12) = &self.v12 {
+                        v13.share_reassembly_total(v12.fragment_buffer.total());
+                    }
                     v13.set_next_receive_seq(message_seq);
                     v13.clock = self.state.clock;
                     v13.continue_retransmit_interval(self.current_retransmit_interval);
@@ -1151,8 +1114,10 @@ impl DTLSConnInner {
                     );
                     let _ = v13.read(&server_hello);
                     // What arrived of the server's flight ahead of its ServerHello.
-                    for datagram in std::mem::take(&mut self.early_dtls13_datagrams) {
-                        let _ = v13.read(&datagram);
+                    if let Some(v12) = &mut self.v12 {
+                        for datagram in std::mem::take(&mut v12.early_dtls13_datagrams) {
+                            let _ = v13.read(&datagram);
+                        }
                     }
                     self.v13 = Some(Box::new(v13));
                     self.release_dtls12_handshake_buffers();
@@ -1253,7 +1218,7 @@ impl DTLSConnInner {
         conn.address_verified = true;
         conn.state.handshake_recv_sequence = message_sequence as isize;
         conn.state.handshake_send_sequence = message_sequence as isize;
-        conn.fragment_buffer.start_at(message_sequence);
+        conn.v12_mut().fragment_buffer.start_at(message_sequence);
         conn.state.local_sequence_number = vec![record_sequence];
         conn.current_flight = Box::new(crate::flight::flight2::Flight2 {});
         conn.current_handshake_state = HandshakeState::Waiting;
@@ -1264,7 +1229,7 @@ impl DTLSConnInner {
     /// DTLS 1.3 server: the next piece of 0-RTT data the client sent with its ClientHello
     /// (see [`EndpointEvent::EarlyData`](crate::endpoint::EndpointEvent::EarlyData)).
     pub fn incoming_early_data(&mut self) -> Option<BytesMut> {
-        self.v13.as_mut()?.early_data.pop_front()
+        self.v13.as_mut()?.pop_early_data()
     }
 
     // Read reads data from the connection.
@@ -1276,7 +1241,10 @@ impl DTLSConnInner {
         if !self.is_handshake_completed() {
             None
         } else {
-            self.incoming_decrypted_packets.pop_front()
+            self.v12
+                .as_deref_mut()?
+                .incoming_decrypted_packets
+                .pop_front()
         }
     }
 
@@ -1284,7 +1252,9 @@ impl DTLSConnInner {
     pub fn outgoing_raw_packet(&mut self) -> Option<BytesMut> {
         let datagram = self.next_outgoing_datagram();
         if let Some(datagram) = &datagram {
-            self.sent_datagrams.record(datagram);
+            self.sent_datagrams
+                .get_or_insert_with(|| Box::new(sent_datagrams::SentDatagrams::default()))
+                .record(datagram);
         }
         datagram
     }
@@ -1292,7 +1262,9 @@ impl DTLSConnInner {
     fn next_outgoing_datagram(&mut self) -> Option<BytesMut> {
         // What the DTLS 1.2 code queued before DTLS 1.3 was selected (nothing, as a rule)
         // goes first.
-        if let Some(datagram) = self.outgoing_compacted_raw_packets.pop_front() {
+        if let Some(v12) = &mut self.v12
+            && let Some(datagram) = v12.outgoing_compacted_raw_packets.pop_front()
+        {
             return Some(datagram);
         }
         if let Some(v13) = &mut self.v13 {
@@ -1305,14 +1277,20 @@ impl DTLSConnInner {
                 err
             );
         }
-        self.outgoing_compacted_raw_packets.pop_front()
+        self.v12
+            .as_deref_mut()?
+            .outgoing_compacted_raw_packets
+            .pop_front()
     }
 
     /// Whether `quoted`, the beginning of a datagram as a transport report quotes it, is the
     /// beginning of one of the datagrams this association sent last. `None` for a quote too
     /// short to tell (less than a DTLS 1.2 record header).
     pub fn sent_datagram_begins_with(&self, quoted: &[u8]) -> Option<bool> {
-        self.sent_datagrams.begins_with(quoted)
+        match &self.sent_datagrams {
+            Some(sent) => sent.begins_with(quoted),
+            None => (quoted.len() >= sent_datagrams::MIN_QUOTE).then_some(false),
+        }
     }
 
     /// The transport reported that a datagram to the peer was too big for the path (an ICMP
@@ -1427,7 +1405,7 @@ impl DTLSConnInner {
         if self.is_handshake_completed() {
             self.write_packets(vec![pkt]);
         } else {
-            self.outgoing_queued_packets.push_back(pkt);
+            self.v12_mut().outgoing_queued_packets.push_back(pkt);
         }
 
         Ok(())
@@ -1486,7 +1464,7 @@ impl DTLSConnInner {
     /// Server: the peer's first handshake message is put together from `message_sequence`
     /// on (a DTLS 1.3 ClientHello that answers a HelloRetryRequest has 1).
     pub(crate) fn start_reassembly_at(&mut self, message_sequence: u16) {
-        self.fragment_buffer.start_at(message_sequence);
+        self.v12_mut().fragment_buffer.start_at(message_sequence);
     }
 
     /// Counts the handshake fragment bytes this association holds in `total`, with those of the
@@ -1499,24 +1477,33 @@ impl DTLSConnInner {
         if let Some(v13) = &mut self.v13 {
             v13.share_reassembly_total(total.clone());
         }
-        self.fragment_buffer.share_total(total);
+        if let Some(v12) = &mut self.v12 {
+            v12.fragment_buffer.share_total(total);
+        }
     }
 
     /// The handshake bytes this association holds for reassembly, of either version.
     pub(crate) fn reassembly_bytes(&self) -> usize {
-        self.fragment_buffer.held() + self.v13.as_ref().map_or(0, |v13| v13.reassembly_bytes())
+        self.v12
+            .as_deref()
+            .map_or(0, |v12| v12.fragment_buffer.held())
+            + self.v13.as_ref().map_or(0, |v13| v13.reassembly_bytes())
     }
 
     /// Drops the handshake message under reassembly that is least wanted, and returns the bytes
     /// that freed (0 when nothing is held). DTLS 1.2 fragments go first: once DTLS 1.3 is in use
     /// nothing reads them any more.
     pub(crate) fn shed_reassembly(&mut self) -> usize {
-        match self.fragment_buffer.shed_least_wanted() {
-            0 => self
-                .v13
+        let freed = self
+            .v12
+            .as_deref_mut()
+            .map_or(0, |v12| v12.fragment_buffer.shed_least_wanted());
+        if freed != 0 {
+            freed
+        } else {
+            self.v13
                 .as_mut()
-                .map_or(0, |v13| v13.shed_least_wanted_reassembly()),
-            freed => freed,
+                .map_or(0, |v13| v13.shed_least_wanted_reassembly())
         }
     }
 
@@ -1612,9 +1599,13 @@ impl DTLSConnInner {
         }
         match &handshake.handshake_message {
             HandshakeMessage::ClientHello(client_hello) => {
+                let cookie = self
+                    .state
+                    .v12_hs()
+                    .map_or(&[][..], |hs| hs.cookie.as_slice());
                 handshake.handshake_header.message_sequence > 0
-                    && (self.state.cookie.is_empty()
-                        || !crypto::constant_time_eq(&self.state.cookie, &client_hello.cookie))
+                    && (cookie.is_empty()
+                        || !crypto::constant_time_eq(cookie, &client_hello.cookie))
             }
             _ => false,
         }
@@ -1650,21 +1641,29 @@ impl DTLSConnInner {
     }
 
     pub(crate) fn write_packets(&mut self, pkts: Vec<Packet>) {
+        let v12 = self.v12_mut();
         for pkt in pkts {
-            self.outgoing_packets.push_back(pkt);
+            v12.outgoing_packets.push_back(pkt);
         }
     }
 
     fn handle_outgoing_packets(&mut self) -> Result<()> {
         if self.is_handshake_completed() {
-            while let Some(mut pkt) = self.outgoing_queued_packets.pop_front() {
+            let queued = self.v12.as_deref_mut().map_or_else(VecDeque::new, |v12| {
+                std::mem::take(&mut v12.outgoing_queued_packets)
+            });
+            for mut pkt in queued {
                 pkt.record.record_layer_header.epoch = self.get_local_epoch();
                 self.write_packets(vec![pkt]);
             }
         }
 
         let mut raw_packets = vec![];
-        while let Some(p) = self.outgoing_packets.pop_front() {
+        while let Some(p) = self
+            .v12
+            .as_deref_mut()
+            .and_then(|v12| v12.outgoing_packets.pop_front())
+        {
             if let Content::Handshake(h) = &p.record.content {
                 let mut handshake_raw = vec![];
                 {
@@ -1678,12 +1677,13 @@ impl DTLSConnInner {
                     p.record.record_layer_header.epoch,
                     h.handshake_header.message_sequence
                 );
-                self.cache.push(
+                let is_client = self.is_client;
+                self.v12_mut().cache.push(
                     handshake_raw[RECORD_LAYER_HEADER_SIZE..].to_vec(),
                     p.record.record_layer_header.epoch,
                     h.handshake_header.message_sequence,
                     h.handshake_header.handshake_type,
-                    self.is_client,
+                    is_client,
                 );
 
                 let raw_handshake_packets = self.process_handshake_packet(&p, h)?;
@@ -1703,13 +1703,19 @@ impl DTLSConnInner {
         if !raw_packets.is_empty() {
             let compacted_raw_packets = compact_raw_packets(&raw_packets, self.handshake_mtu);
 
+            let early_datagrams = self
+                .state
+                .v12_hs
+                .as_deref_mut()
+                .map_or_else(Vec::new, |hs| std::mem::take(&mut hs.early_datagrams));
+            let v12 = self.v12_mut();
             for compacted_raw_packets in compacted_raw_packets {
-                self.outgoing_compacted_raw_packets
+                v12.outgoing_compacted_raw_packets
                     .push_back(compacted_raw_packets);
             }
             // A DTLS 1.3 client's 0-RTT record goes once, after its first ClientHello.
-            for datagram in std::mem::take(&mut self.state.early_datagrams) {
-                self.outgoing_compacted_raw_packets.push_back(datagram);
+            for datagram in early_datagrams {
+                v12.outgoing_compacted_raw_packets.push_back(datagram);
             }
         }
 
@@ -1962,8 +1968,9 @@ impl DTLSConnInner {
                     .first()
                     .is_some_and(|first| crate::dtls13::record::is_unified_header(*first))
             {
-                if self.early_dtls13_datagrams.len() < MAX_EARLY_DTLS13_DATAGRAMS {
-                    self.early_dtls13_datagrams.push(buf.to_vec());
+                let v12 = self.v12_mut();
+                if v12.early_dtls13_datagrams.len() < MAX_EARLY_DTLS13_DATAGRAMS {
+                    v12.early_dtls13_datagrams.push(buf.to_vec());
                 }
                 return Ok(());
             }
@@ -1982,16 +1989,18 @@ impl DTLSConnInner {
                 return self.read_dtls13(&buf[consumed.min(buf.len())..]);
             }
             if let Some(alert) = alert {
-                self.outgoing_packets.push_back(Packet {
+                let local_epoch = self.state.local_epoch;
+                let should_encrypt = self.protects_alerts();
+                self.v12_mut().outgoing_packets.push_back(Packet {
                     record: RecordLayer::new(
                         PROTOCOL_VERSION1_2,
-                        self.state.local_epoch,
+                        local_epoch,
                         Content::Alert(Alert {
                             alert_level: alert.alert_level,
                             alert_description: alert.alert_description,
                         }),
                     ),
-                    should_encrypt: self.protects_alerts(),
+                    should_encrypt,
                     reset_local_sequence_number: false,
                 });
 
@@ -2068,7 +2077,9 @@ impl DTLSConnInner {
             .is_some_and(|cs| cs.is_initialized());
         let mut is_handshake = false;
         if cipher_ready {
-            let queued = std::mem::take(&mut self.incoming_encrypted_packets);
+            let queued = self.v12.as_deref_mut().map_or_else(VecDeque::new, |v12| {
+                std::mem::take(&mut v12.incoming_encrypted_packets)
+            });
             for p in queued {
                 // A record of an epoch the peer has not switched to yet (its
                 // ChangeCipherSpec is still to come) stays held: it used to be dropped here,
@@ -2077,7 +2088,7 @@ impl DTLSConnInner {
                     .get(3..5)
                     .map(|epoch| u16::from_be_bytes([epoch[0], epoch[1]]));
                 if record_epoch.is_some_and(|epoch| epoch > self.state.remote_epoch) {
-                    self.incoming_encrypted_packets.push_back(p);
+                    self.v12_mut().incoming_encrypted_packets.push_back(p);
                     continue;
                 }
                 let (hs, alert, err) = self.handle_incoming_packet(p, false); // don't re-enqueue
@@ -2086,16 +2097,18 @@ impl DTLSConnInner {
                     self.handshake_rx = Some(());
                 }
                 if let Some(alert) = alert {
-                    self.outgoing_packets.push_back(Packet {
+                    let local_epoch = self.state.local_epoch;
+                    let should_encrypt = self.protects_alerts();
+                    self.v12_mut().outgoing_packets.push_back(Packet {
                         record: RecordLayer::new(
                             PROTOCOL_VERSION1_2,
-                            self.state.local_epoch,
+                            local_epoch,
                             Content::Alert(Alert {
                                 alert_level: alert.alert_level,
                                 alert_description: alert.alert_description,
                             }),
                         ),
-                        should_encrypt: self.protects_alerts(),
+                        should_encrypt,
                         reset_local_sequence_number: false,
                     });
 
@@ -2127,15 +2140,17 @@ impl DTLSConnInner {
     /// yet). The queue is bounded: these records are unauthenticated until decrypted, so past
     /// [`MAX_EARLY_ENCRYPTED_PACKETS`] the newest is dropped, as a lost datagram would be.
     fn enqueue_early_encrypted(&mut self, pkt: Vec<u8>) {
-        if self.incoming_encrypted_packets.len() >= MAX_EARLY_ENCRYPTED_PACKETS {
+        let is_client = self.is_client;
+        let v12 = self.v12_mut();
+        if v12.incoming_encrypted_packets.len() >= MAX_EARLY_ENCRYPTED_PACKETS {
             debug!(
                 "{}: early encrypted queue full ({}), dropping packet",
-                srv_cli_str(self.is_client),
+                srv_cli_str(is_client),
                 MAX_EARLY_ENCRYPTED_PACKETS
             );
             return;
         }
-        self.incoming_encrypted_packets.push_back(pkt);
+        v12.incoming_encrypted_packets.push_back(pkt);
     }
 
     /// RFC 6347 4.2.4 (MAY): application data of the next epoch that arrives while this side
@@ -2198,14 +2213,13 @@ impl DTLSConnInner {
     /// ([`MAX_PRE_HANDSHAKE_APPLICATION_DATA_PACKETS`] records,
     /// [`MAX_PRE_HANDSHAKE_APPLICATION_DATA_BYTES`] bytes).
     fn has_room_for_early_application_data(&self, a: &ApplicationData) -> bool {
-        if self.incoming_decrypted_packets.len() >= MAX_PRE_HANDSHAKE_APPLICATION_DATA_PACKETS {
+        let Some(v12) = self.v12() else {
+            return a.data.len() <= MAX_PRE_HANDSHAKE_APPLICATION_DATA_BYTES;
+        };
+        if v12.incoming_decrypted_packets.len() >= MAX_PRE_HANDSHAKE_APPLICATION_DATA_PACKETS {
             return false;
         }
-        let held: usize = self
-            .incoming_decrypted_packets
-            .iter()
-            .map(|p| p.len())
-            .sum();
+        let held: usize = v12.incoming_decrypted_packets.iter().map(|p| p.len()).sum();
         held.saturating_add(a.data.len()) <= MAX_PRE_HANDSHAKE_APPLICATION_DATA_BYTES
     }
 
@@ -2341,15 +2355,18 @@ impl DTLSConnInner {
 
         // Anti-replay protection: one detector per epoch. Records past `remote_epoch + 1` were
         // discarded above, and `remote_epoch` stops at `MAX_REMOTE_EPOCH`, so this stays small.
-        while self.replay_detector.len() <= h.epoch as usize {
-            self.replay_detector
-                .push(Box::new(SlidingWindowDetector::new(
-                    self.replay_protection_window,
-                    MAX_SEQUENCE_NUMBER,
-                )));
-        }
-
-        let ok = self.replay_detector[h.epoch as usize].check(h.sequence_number);
+        let window = self.replay_protection_window;
+        let ok = {
+            let v12 = self.v12_mut();
+            while v12.replay_detector.len() <= h.epoch as usize {
+                v12.replay_detector
+                    .push(Box::new(SlidingWindowDetector::new(
+                        window,
+                        MAX_SEQUENCE_NUMBER,
+                    )));
+            }
+            v12.replay_detector[h.epoch as usize].check(h.sequence_number)
+        };
         if !ok {
             debug!(
                 "{}: discarded duplicated packet (epoch: {}, seq: {})",
@@ -2502,13 +2519,15 @@ impl DTLSConnInner {
         // endpoint.
         if self.is_handshake_completed() && h.content_type == ContentType::Handshake {
             let repeats_finished = h.epoch != 0
-                && self.cache.matches_received_finished(
-                    &pkt[RECORD_LAYER_HEADER_SIZE..],
-                    h.epoch,
-                    !self.is_client,
-                );
+                && self.v12().is_some_and(|v12| {
+                    v12.cache.matches_received_finished(
+                        &pkt[RECORD_LAYER_HEADER_SIZE..],
+                        h.epoch,
+                        !self.is_client,
+                    )
+                });
             if repeats_finished {
-                self.replay_detector[h.epoch as usize].accept();
+                self.v12_mut().replay_detector[h.epoch as usize].accept();
                 return (true, None, None);
             }
             // An authenticated handshake record after the handshake that is not the peer's
@@ -2530,7 +2549,7 @@ impl DTLSConnInner {
                         }
                     });
             if requests_renegotiation {
-                self.replay_detector[h.epoch as usize].accept();
+                self.v12_mut().replay_detector[h.epoch as usize].accept();
                 return (
                     false,
                     Some(Alert {
@@ -2547,7 +2566,9 @@ impl DTLSConnInner {
                 // are a retransmission and dropped; a new message has no place after the
                 // handshake: unexpected_message, and fragments that do not decode:
                 // decode_error (RFC 5246 7.2.2). DTLS 1.3 answers the same way.
-                let next = self.fragment_buffer.next_message_sequence();
+                let next = self
+                    .v12()
+                    .map_or(0, |v12| v12.fragment_buffer.next_message_sequence());
                 return match handshake_fragment_sequences(&pkt[RECORD_LAYER_HEADER_SIZE..]) {
                     Ok(sequences) if sequences.iter().all(|sequence| *sequence < next) => {
                         (false, None, None)
@@ -2573,7 +2594,7 @@ impl DTLSConnInner {
             return (false, None, None);
         }
 
-        let is_handshake = match self.fragment_buffer.push(&pkt) {
+        let is_handshake = match self.v12_mut().fragment_buffer.push(&pkt) {
             Ok(is_handshake) => is_handshake,
             // Authenticated, handshake fragments that do not decode are the peer's error:
             // decode_error (RFC 5246 7.2.2), as DTLS 1.3 answers. A full buffer is a bound of
@@ -2607,7 +2628,7 @@ impl DTLSConnInner {
             // genuine record out of the window and stall the handshake. Later epochs are
             // authenticated by the decryption above.
             let mut delivered = h.epoch != 0;
-            while let Ok((out, epoch)) = self.fragment_buffer.pop() {
+            while let Ok((out, epoch)) = self.v12_mut().fragment_buffer.pop() {
                 //log::debug!("Extension Debug: out.len()={}", out.len());
                 // RFC 5246 7.4: a message the peer's role never sends, or sends only in the
                 // other epoch (a Finished in the clear, anything but a Finished protected),
@@ -2631,7 +2652,7 @@ impl DTLSConnInner {
                         srv_cli_str(self.is_client),
                         handshake_type,
                     );
-                    self.fragment_buffer.unpop();
+                    self.v12_mut().fragment_buffer.unpop();
                     continue;
                 }
                 match self.negotiate_version(handshake_type, &out, &h) {
@@ -2682,7 +2703,7 @@ impl DTLSConnInner {
                         // In epoch 0 a message that does not parse is forged or corrupt. Its sequence number
                         // is handed out again, so the genuine message, when the peer retransmits
                         // it, is still taken instead of being dropped as already seen.
-                        self.fragment_buffer.unpop();
+                        self.v12_mut().fragment_buffer.unpop();
                         continue;
                     }
                 };
@@ -2692,16 +2713,17 @@ impl DTLSConnInner {
                         srv_cli_str(self.is_client),
                         raw_handshake.handshake_header.message_sequence
                     );
-                    self.fragment_buffer.unpop();
+                    self.v12_mut().fragment_buffer.unpop();
                     continue;
                 }
 
-                delivered |= self.cache.push(
+                let is_remote_client = !self.is_client;
+                delivered |= self.v12_mut().cache.push(
                     out,
                     epoch,
                     raw_handshake.handshake_header.message_sequence,
                     raw_handshake.handshake_header.handshake_type,
-                    !self.is_client,
+                    is_remote_client,
                 );
             }
 
@@ -2709,23 +2731,32 @@ impl DTLSConnInner {
             // sequence number already handed out and parsed) means the flight we answered it
             // with was lost, so that flight is retransmitted at once rather than when our timer
             // fires. Only a byte-for-byte repeat of the cached message counts.
-            while let Some((out, epoch, message_sequence)) = self.fragment_buffer.pop_stale() {
-                if (message_sequence as isize) < self.state.handshake_recv_sequence
-                    && self.cache.contains_message(&out, epoch, !self.is_client)
-                {
-                    debug!(
-                        "{}: peer repeated handshake message (epoch: {}, seq: {})",
-                        srv_cli_str(self.is_client),
-                        epoch,
-                        message_sequence
-                    );
-                    self.peer_repeated_flight = true;
-                    delivered = true;
+            let recv_seq = self.state.handshake_recv_sequence;
+            let is_client = self.is_client;
+            let mut repeated = false;
+            {
+                let v12 = self.v12_mut();
+                while let Some((out, epoch, message_sequence)) = v12.fragment_buffer.pop_stale() {
+                    if (message_sequence as isize) < recv_seq
+                        && v12.cache.contains_message(&out, epoch, !is_client)
+                    {
+                        debug!(
+                            "{}: peer repeated handshake message (epoch: {}, seq: {})",
+                            srv_cli_str(is_client),
+                            epoch,
+                            message_sequence
+                        );
+                        repeated = true;
+                        delivered = true;
+                    }
                 }
+            }
+            if repeated {
+                self.peer_repeated_flight = true;
             }
 
             if delivered {
-                self.replay_detector[h.epoch as usize].accept();
+                self.v12_mut().replay_detector[h.epoch as usize].accept();
             }
             return (true, None, None);
         }
@@ -2771,7 +2802,7 @@ impl DTLSConnInner {
                 // bounce one alert between them for as long as both associations lived. The one
                 // reply is the close_notify that answers the peer's own [RFC5246 Section 7.2.1].
                 if a.alert_description == AlertDescription::CloseNotify {
-                    self.replay_detector[h.epoch as usize].accept();
+                    self.v12_mut().replay_detector[h.epoch as usize].accept();
                     return (
                         false,
                         Some(Alert {
@@ -2784,7 +2815,7 @@ impl DTLSConnInner {
                 if a.alert_level == AlertLevel::Fatal {
                     // A fatal alert ends the association at once, unanswered [RFC5246 Section
                     // 7.2.2].
-                    self.replay_detector[h.epoch as usize].accept();
+                    self.v12_mut().replay_detector[h.epoch as usize].accept();
                     self.fatal_alert_received = Some(a);
                     self.fail();
                     return (false, None, Some(Error::ErrAlertFatalOrClose));
@@ -2842,7 +2873,7 @@ impl DTLSConnInner {
 
                 if epoch.checked_add(1) == Some(new_remote_epoch) {
                     self.state.remote_epoch = new_remote_epoch;
-                    self.replay_detector[h.epoch as usize].accept();
+                    self.v12_mut().replay_detector[h.epoch as usize].accept();
                 }
             }
             Content::ApplicationData(a) => {
@@ -2867,9 +2898,10 @@ impl DTLSConnInner {
                     return (false, None, None);
                 }
 
-                self.replay_detector[h.epoch as usize].accept();
+                let v12 = self.v12_mut();
+                v12.replay_detector[h.epoch as usize].accept();
 
-                self.incoming_decrypted_packets.push_back(a.data);
+                v12.incoming_decrypted_packets.push_back(a.data);
             }
             _ => {
                 warn!(

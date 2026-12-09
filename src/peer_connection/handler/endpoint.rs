@@ -69,7 +69,8 @@ pub(crate) const MAX_CACHED_SSRC_OWNERS: usize = 1024;
 /// An entry is only a hint: it is re-checked on use, so a stale one costs a scan, never a wrong hit.
 /// Bounded by [`MAX_CACHED_SSRC_OWNERS`]: SSRCs that stopped being owned are not otherwise removed.
 #[derive(Default)]
-pub(crate) struct SsrcOwners(FxHashMap<SSRC, usize>);
+#[allow(clippy::box_collection)]
+pub(crate) struct SsrcOwners(Option<Box<FxHashMap<SSRC, usize>>>);
 
 impl SsrcOwners {
     pub(crate) fn cached(
@@ -78,7 +79,7 @@ impl SsrcOwners {
         transceivers: &[RTCRtpTransceiverInternal],
         owns: fn(&RTCRtpTransceiverInternal, SSRC) -> bool,
     ) -> Option<usize> {
-        let id = *self.0.get(&ssrc)?;
+        let id = *self.0.as_ref()?.get(&ssrc)?;
         owns(transceivers.get(id)?, ssrc).then_some(id)
     }
 
@@ -92,25 +93,28 @@ impl SsrcOwners {
             return Some(id);
         }
         let id = transceivers.iter().position(|t| owns(t, ssrc))?;
-        if self.0.len() >= MAX_CACHED_SSRC_OWNERS {
-            self.0.clear();
+        let map = self.0.get_or_insert_with(Box::default);
+        if map.len() >= MAX_CACHED_SSRC_OWNERS {
+            map.clear();
         }
-        self.0.insert(ssrc, id);
+        map.insert(ssrc, id);
         Some(id)
     }
 
     /// Forgets `ssrc`, e.g. when the stream it named was replaced.
     pub(crate) fn remove(&mut self, ssrc: SSRC) {
-        self.0.remove(&ssrc);
+        if let Some(map) = self.0.as_mut() {
+            map.remove(&ssrc);
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.0.len()
+        self.0.as_deref().map_or(0, FxHashMap::len)
     }
 
     pub(crate) fn clear(&mut self) {
-        self.0.clear();
+        self.0 = None;
     }
 }
 

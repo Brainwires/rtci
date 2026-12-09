@@ -157,7 +157,11 @@ fn a_fast_retransmit_gives_back_and_takes_rwnd() -> Result<()> {
     for end in 1..=3u16 {
         // TSN 100 missing; 101 onward acknowledged by the block (offsets from 99).
         a.handle_sack(&sack(99, a_rwnd, &[(2, end + 1)]), now)?;
-        if a.fast_retransmit_marked.contains(&100) && marked.is_none() {
+        if a.recovery
+            .as_ref()
+            .is_some_and(|r| r.fast_retransmit_marked.contains(&100))
+            && marked.is_none()
+        {
             marked = Some(a.rwnd);
         }
     }

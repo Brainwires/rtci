@@ -1456,9 +1456,10 @@ impl RTCRtpSender<'_> {
         let two_byte_ids = !mixed && sender.cached_has_two_byte_ids();
 
         let app_set_sdes = !packet.header.extensions.is_empty()
-            && ((sdes_ids.mid != 0 && packet.header.get_extension(sdes_ids.mid).is_some())
-                || (sdes_ids.rid != 0 && packet.header.get_extension(sdes_ids.rid).is_some())
-                || (sdes_ids.rrid != 0 && packet.header.get_extension(sdes_ids.rrid).is_some()));
+            && ((sdes_ids.mid != 0 && packet.header.get_extension_ref(sdes_ids.mid).is_some())
+                || (sdes_ids.rid != 0 && packet.header.get_extension_ref(sdes_ids.rid).is_some())
+                || (sdes_ids.rrid != 0
+                    && packet.header.get_extension_ref(sdes_ids.rrid).is_some()));
 
         // RFC 4733 section 2.5.1.2: DTMF events share the stream's sequence numbers. The
         // first encoding's stream carries them; the application's packets there move past
@@ -1501,19 +1502,19 @@ impl RTCRtpSender<'_> {
                     rid_bytes,
                 );
         if !sdes_already_acked && !app_set_sdes {
-            if let Some(mid) = mid_shared
-                && packet.header.get_extension(sdes_ids.mid).is_none()
+            if let Some(mid) = mid_bytes
+                && packet.header.get_extension_ref(sdes_ids.mid).is_none()
             {
                 packet
                     .header
-                    .set_extension_upgrading(sdes_ids.mid, mid.clone())?;
+                    .set_extension_upgrading_slice(sdes_ids.mid, mid)?;
             }
             if let Some(rid) = rid_bytes
-                && packet.header.get_extension(sdes_ids.rid).is_none()
+                && packet.header.get_extension_ref(sdes_ids.rid).is_none()
             {
                 packet
                     .header
-                    .set_extension_upgrading(sdes_ids.rid, bytes::Bytes::copy_from_slice(rid))?;
+                    .set_extension_upgrading_slice(sdes_ids.rid, rid)?;
             }
         }
 

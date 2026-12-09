@@ -22,6 +22,17 @@ use shared::error::{Error, Result};
 /// The reverse index exists because the two directions arrive differently: the application and
 /// every event name a channel by handle, while SCTP hands us a stream id.
 #[derive(Default)]
+struct DataChannelHistory {
+    /// The `RTCError` of each channel's `OnError`, newest last, for the application to read
+    /// once the event has come (W3C `RTCErrorEvent.error`); kept after the channel closed, at
+    /// most [`MAX_KEPT_CHANNEL_ERRORS`].
+    errors: std::collections::VecDeque<(RTCDataChannelId, RTCError)>,
+    /// The final attributes of the channels removed (closed), newest last, at most
+    /// [`MAX_KEPT_CLOSED_DATA_CHANNELS`].
+    closed: std::collections::VecDeque<RTCClosedDataChannel>,
+}
+
+#[derive(Default)]
 pub(crate) struct DataChannelRegistry {
     /// Each channel behind a pointer, stored in ascending handle order (handles are issued
     /// monotonically). Most connections have 1–4 data channels; a compact `Vec` avoids the
@@ -37,17 +48,11 @@ pub(crate) struct DataChannelRegistry {
     /// Monotonic handle counter. Never decremented, never reused.
     next_handle: RTCDataChannelId,
 
-    /// The `RTCError` of each channel's `OnError`, newest last, for the application to read
-    /// once the event has come (W3C `RTCErrorEvent.error`); kept after the channel closed, at
-    /// most [`MAX_KEPT_CHANNEL_ERRORS`].
-    errors: std::collections::VecDeque<(RTCDataChannelId, RTCError)>,
+    /// Lazily allocated history of channel errors and closed channel snapshots.
+    history: Option<Box<DataChannelHistory>>,
 
     /// The SCTP cause code of the association's failure, once it was aborted with one.
     pub(crate) sctp_failure_cause: Option<u16>,
-
-    /// The final attributes of the channels removed (closed), newest last, at most
-    /// [`MAX_KEPT_CLOSED_DATA_CHANNELS`].
-    closed: std::collections::VecDeque<RTCClosedDataChannel>,
 
     /// True if a channel was inserted and has not yet been observed past `Connecting`.
     /// Lets `poll_event` and `poll_timeout` skip scanning `channels` once all channels are open.
@@ -63,9 +68,8 @@ impl DataChannelRegistry {
             channels: Vec::new(),
             by_stream: Vec::new(),
             next_handle: 0,
-            errors: std::collections::VecDeque::new(),
+            history: None,
             sctp_failure_cause: None,
-            closed: std::collections::VecDeque::new(),
             may_have_connecting: false,
         }
     }
@@ -73,28 +77,36 @@ impl DataChannelRegistry {
     /// Records the error channel `id` fails with, the oldest record going past
     /// [`MAX_KEPT_CHANNEL_ERRORS`].
     pub(crate) fn record_error(&mut self, id: RTCDataChannelId, error: RTCError) {
-        self.errors.retain(|(channel, _)| *channel != id);
-        if self.errors.len() == MAX_KEPT_CHANNEL_ERRORS {
-            self.errors.pop_front();
+        let errors = &mut self.history.get_or_insert_with(Box::default).errors;
+        errors.retain(|(channel, _)| *channel != id);
+        if errors.len() == MAX_KEPT_CHANNEL_ERRORS {
+            errors.pop_front();
         }
-        self.errors.push_back((id, error));
+        errors.push_back((id, error));
     }
 
     /// The final attributes of channel `id`, once it was removed and while the record is kept.
     pub(crate) fn closed(&self, id: RTCDataChannelId) -> Option<&RTCClosedDataChannel> {
-        self.closed.iter().find(|channel| channel.id() == id)
+        self.history
+            .as_ref()?
+            .closed
+            .iter()
+            .find(|channel| channel.id() == id)
     }
 
     fn keep_closed(&mut self, channel: &RTCDataChannelInternal) {
-        if self.closed.len() == MAX_KEPT_CLOSED_DATA_CHANNELS {
-            self.closed.pop_front();
+        let closed = &mut self.history.get_or_insert_with(Box::default).closed;
+        if closed.len() == MAX_KEPT_CLOSED_DATA_CHANNELS {
+            closed.pop_front();
         }
-        self.closed.push_back(RTCClosedDataChannel::of(channel));
+        closed.push_back(RTCClosedDataChannel::of(channel));
     }
 
     /// The error channel `id` failed with, if it did and the record is still kept.
     pub(crate) fn error(&self, id: RTCDataChannelId) -> Option<&RTCError> {
-        self.errors
+        self.history
+            .as_ref()?
+            .errors
             .iter()
             .find(|(channel, _)| *channel == id)
             .map(|(_, error)| error)

@@ -2758,8 +2758,8 @@ fn rtx_packet(
     // RFC 7941 section 4.2.4.1: the stream's MID and RID go on every RTX packet, also when the
     // original went without them (its stream was acknowledged).
     for (id, value) in identifiers {
-        if header.get_extension(*id).is_none() {
-            let _ = header.set_extension_upgrading(*id, value.clone());
+        if header.get_extension_ref(*id).is_none() {
+            let _ = header.set_extension_upgrading_slice(*id, value);
         }
     }
     // RFC 8852 3.2: a repair packet names the stream it repairs with the repaired-RID, not
@@ -2803,8 +2803,8 @@ fn padding_packet(
     header.padding = true;
     header.padding_size = PROBE_PADDING_OCTETS;
     for (id, value) in identifiers {
-        if header.get_extension(*id).is_none() {
-            let _ = header.set_extension_upgrading(*id, value.clone());
+        if header.get_extension_ref(*id).is_none() {
+            let _ = header.set_extension_upgrading_slice(*id, value);
         }
     }
     if let Some(rid_id) = rid_extension_id
@@ -2862,14 +2862,20 @@ impl NackResponderInterceptor {
                     .into_iter()
                     .flatten()
                 {
-                    if let Some(value) = rtp_packet.header.get_extension(id) {
+                    if let Some(value) = rtp_packet.header.get_extension_ref(id) {
                         match stream
                             .identifiers
                             .iter_mut()
                             .find(|(known, _)| *known == id)
                         {
-                            Some(entry) => entry.1 = value,
-                            None => stream.identifiers.push((id, value)),
+                            Some(entry) => {
+                                if entry.1.as_ref() != value {
+                                    entry.1 = bytes::Bytes::copy_from_slice(value);
+                                }
+                            }
+                            None => stream
+                                .identifiers
+                                .push((id, bytes::Bytes::copy_from_slice(value))),
                         }
                     }
                 }
@@ -3125,14 +3131,20 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
                 .into_iter()
                 .flatten()
             {
-                if let Some(value) = rtp_packet.header.get_extension(id) {
+                if let Some(value) = rtp_packet.header.get_extension_ref(id) {
                     match stream
                         .identifiers
                         .iter_mut()
                         .find(|(known, _)| *known == id)
                     {
-                        Some(entry) => entry.1 = value,
-                        None => stream.identifiers.push((id, value)),
+                        Some(entry) => {
+                            if entry.1.as_ref() != value {
+                                entry.1 = bytes::Bytes::copy_from_slice(value);
+                            }
+                        }
+                        None => stream
+                            .identifiers
+                            .push((id, bytes::Bytes::copy_from_slice(value))),
                     }
                 }
             }

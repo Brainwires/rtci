@@ -2389,7 +2389,11 @@ fn test_mdns_answer_is_taken_only_from_the_mdns_socket() -> Result<()> {
         agent.remote_candidates.is_empty(),
         "an answer that reached an ICE socket resolved a candidate"
     );
-    assert_eq!(agent.mdns_queries.len(), 1, "the query is still pending");
+    assert_eq!(
+        agent.pending_mdns_candidates().count(),
+        1,
+        "the query is still pending"
+    );
 
     deliver(&mut agent, &answer, "0.0.0.0:5353");
     assert_eq!(agent.remote_candidates.len(), 1);
@@ -2408,7 +2412,7 @@ fn test_mdns_answer_is_taken_only_from_the_mdns_socket() -> Result<()> {
 fn test_an_mdns_name_that_does_not_resolve_in_time_leaves_no_candidate() -> Result<()> {
     let base = Instant::now();
     let (mut agent, late_answer) = agent_with_answered_mdns_query(base)?;
-    assert_eq!(agent.mdns_queries.len(), 1);
+    assert_eq!(agent.pending_mdns_candidates().count(), 1);
     let until = base + Duration::from_secs(31);
     let mut now = base;
     while now < until {
@@ -2419,7 +2423,7 @@ fn test_an_mdns_name_that_does_not_resolve_in_time_leaves_no_candidate() -> Resu
         agent.handle_timeout(now)?;
         while agent.poll_write().is_some() {}
     }
-    assert!(agent.mdns_queries.is_empty(), "the query ended");
+    assert!(!agent.has_pending_mdns_queries(), "the query ended");
     assert!(agent.remote_candidates.is_empty(), "no candidate");
 
     let _ = agent.handle_read(TaggedBytesMut {
@@ -2490,7 +2494,11 @@ fn test_an_unresolved_remote_mdns_name_is_dropped_quietly_and_the_agent_goes_on(
         ))?)?,
         "an mDNS candidate waits for its name"
     );
-    assert_eq!(agent.mdns_queries.len(), 1, "the default mode queries");
+    assert_eq!(
+        agent.pending_mdns_candidates().count(),
+        1,
+        "the default mode queries"
+    );
 
     // The driver runs the agent at once (`add_remote_candidate` only schedules the query; the
     // query starts, and its timeout runs, from this `handle_timeout`), then at each deadline.
@@ -2515,7 +2523,7 @@ fn test_an_unresolved_remote_mdns_name_is_dropped_quietly_and_the_agent_goes_on(
             .unwrap_or(until);
     }
     assert!(queried, "the query went out");
-    assert!(agent.mdns_queries.is_empty(), "the query ended");
+    assert!(!agent.has_pending_mdns_queries(), "the query ended");
     assert!(agent.remote_candidates.is_empty(), "no remote candidate");
     assert!(agent.candidate_pairs.is_empty(), "no pair");
     assert!(
@@ -2827,8 +2835,14 @@ fn test_query_and_gather_with_fixed_ip_hides_its_tcp_candidates_too() -> Result<
     a.add_local_candidate(host("udp", "192.168.1.3", 5000, TcpType::Unspecified)?)?;
     a.add_local_candidate(host("tcp", "192.168.1.3", 5001, TcpType::Passive)?)?;
     a.add_local_candidate(host("udp", "192.168.9.9", 5000, TcpType::Unspecified)?)?;
-    assert_eq!(a.local_candidates[0].address(), a.mdns_local_name);
-    assert_eq!(a.local_candidates[1].address(), a.mdns_local_name);
+    assert_eq!(
+        a.local_candidates[0].address(),
+        a.mdns_state().unwrap().mdns_local_name
+    );
+    assert_eq!(
+        a.local_candidates[1].address(),
+        a.mdns_state().unwrap().mdns_local_name
+    );
     assert_eq!(a.local_candidates[2].address(), "192.168.9.9");
     a.close()?;
     Ok(())
@@ -2848,7 +2862,7 @@ fn test_published_mdns_host_candidates_resolve_at_the_peer() -> Result<()> {
         assert!(!line.contains("192.168.1.3") && !line.contains("2001:db8::3"));
         assert!(!b.add_remote_candidate(unmarshal_candidate(&line)?)?);
     }
-    assert_eq!(b.mdns_queries.len(), 2);
+    assert_eq!(b.pending_mdns_candidates().count(), 2);
 
     b.handle_timeout(now)?;
     // An A and an AAAA question for each name, each in a message of its own (Chromium's
@@ -2870,7 +2884,7 @@ fn test_published_mdns_host_candidates_resolve_at_the_peer() -> Result<()> {
             "[2001:db8::3]:5002".parse::<SocketAddr>()?
         ]
     );
-    assert!(b.mdns_queries.is_empty());
+    assert!(!b.has_pending_mdns_queries());
     a.close()?;
     b.close()?;
     Ok(())
@@ -2899,7 +2913,7 @@ fn test_host_candidate_past_the_name_cap_is_provided_under_an_unpublished_name()
     );
     assert!(!last.marshal().contains("10.0."), "{}", last.marshal());
     assert_eq!(
-        a.mdns_local_names.len(),
+        a.mdns_state().map_or(0, |m| m.mdns_local_names.len()),
         cap,
         "the cap is kept: it is not published"
     );
@@ -2959,12 +2973,15 @@ fn test_host_candidate_without_mdns_for_its_family_goes_out_under_an_unpublished
     for c in &a.local_candidates {
         assert!(!c.marshal().contains("10.0.7.5"), "{}", c.marshal());
     }
-    assert!(a.mdns_local_names.is_empty(), "the name is not registered");
+    assert!(
+        a.mdns_state().is_none_or(|m| m.mdns_local_names.is_empty()),
+        "the name is not registered"
+    );
     assert!(!a.multicast_dns_withholds("10.0.7.5".parse()?));
     assert_eq!(mdns_writes(&mut a)?, 0, "nothing announces it");
     // IPv6 can be published: its name is registered and announced.
     assert!(a.add_local_candidate(host("udp", "fd00::7", 5000, TcpType::Unspecified)?)?);
-    assert_eq!(a.mdns_local_names.len(), 1);
+    assert_eq!(a.mdns_state().map_or(0, |m| m.mdns_local_names.len()), 1);
     assert!(mdns_writes(&mut a)? > 0, "the IPv6 name is announced");
     a.close()?;
     Ok(())
@@ -3022,13 +3039,13 @@ fn test_a_restart_cancels_pending_mdns_queries() -> Result<()> {
     let base = Instant::now();
     let (mut agent, late_answer) = agent_with_answered_mdns_query(base)?;
     assert_eq!(
-        agent.mdns_queries.len(),
+        agent.pending_mdns_candidates().count(),
         1,
         "precondition: a query is pending"
     );
 
     agent.restart(base, String::new(), String::new(), true)?;
-    assert!(agent.mdns_queries.is_empty(), "the query is dropped");
+    assert!(!agent.has_pending_mdns_queries(), "the query is dropped");
     assert_eq!(agent.pending_mdns_candidates().count(), 0);
 
     let _ = agent.handle_read(TaggedBytesMut {
@@ -3062,7 +3079,11 @@ fn test_a_repeated_mdns_candidate_is_queried_once() -> Result<()> {
     for _ in 0..2 {
         agent.add_remote_candidate(candidate()?)?;
     }
-    assert_eq!(agent.mdns_queries.len(), 1, "one query for the name");
+    assert_eq!(
+        agent.pending_mdns_candidates().count(),
+        1,
+        "one query for the name"
+    );
 
     let _ = agent.handle_read(TaggedBytesMut {
         now: base,
@@ -3077,7 +3098,7 @@ fn test_a_repeated_mdns_candidate_is_queried_once() -> Result<()> {
     assert_eq!(agent.remote_candidates.len(), 1, "precondition: resolved");
     agent.add_remote_candidate(candidate()?)?;
     assert!(
-        agent.mdns_queries.is_empty(),
+        !agent.has_pending_mdns_queries(),
         "a resolved name is not queried again"
     );
     assert_eq!(agent.remote_candidates.len(), 1);

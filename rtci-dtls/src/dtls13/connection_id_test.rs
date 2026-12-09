@@ -269,7 +269,7 @@ fn spare_connection_ids_beyond_eight_are_discarded() -> Result<()> {
     let server = pair.server_conn();
     let mut kept = vec![];
     while server.use_next_connection_id() {
-        kept.push(server.remote_connection_id.clone());
+        kept.push(server.remote_connection_id().to_vec());
     }
     assert_eq!(kept.len(), 8, "eight spare ids are kept");
     assert_eq!(kept[..], handed_out[1..9], "the first eight, in order");
@@ -305,7 +305,7 @@ fn a_request_for_more_than_eight_connection_ids_is_answered_with_eight() -> Resu
     let client = pair.client_conn();
     let mut received = vec![];
     while client.use_next_connection_id() {
-        received.push(client.remote_connection_id.clone());
+        received.push(client.remote_connection_id().to_vec());
     }
     assert_eq!(received[..], handed_out[1..], "the client has the eight");
     assert_eq!(

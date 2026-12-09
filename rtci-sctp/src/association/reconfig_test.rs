@@ -294,7 +294,7 @@ fn one_request_is_in_flight_and_the_others_wait() -> Result<()> {
             "a second request left while the first is not answered"
         );
     }
-    assert_eq!(1, a.reconfigs.len());
+    assert_eq!(1, a.reconfig.as_ref().map_or(0, |r| r.reconfigs.len()));
 
     // "In progress" is not the answer: the others still wait.
     a.handle_reconfig(&response(rsn, ReconfigResult::InProgress))?;
@@ -349,7 +349,11 @@ fn data_written_during_a_reset_waits_for_the_answer() -> Result<()> {
         stream.stop(now)?;
         let sent = a.gather_outbound(now).0;
         assert_eq!(2, transmitted_data(&sent).len());
-        let rsn = *a.reconfigs.keys().next().expect("the request is sent");
+        let rsn = *a
+            .reconfig
+            .as_ref()
+            .and_then(|r| r.reconfigs.keys().next())
+            .expect("the request is sent");
 
         a.stream(3)?
             .write_sctp(now, &Bytes::from_static(b"three"), PPI)?;
@@ -620,7 +624,10 @@ fn both_parameters_of_a_chunk_are_processed() -> Result<()> {
             stream_identifiers: vec![2],
         })),
     })?;
-    assert!(a.reconfigs.is_empty(), "the response is taken");
+    assert!(
+        a.reconfig.as_ref().is_none_or(|r| r.reconfigs.is_empty()),
+        "the response is taken"
+    );
     assert!(!a.streams.contains_key(&2), "the request is performed");
     assert_eq!(vec![(77, 1)], responses(&reply));
     for packet in reply {
@@ -734,7 +741,12 @@ fn an_incoming_reset_request_with_nothing_to_do_says_so() -> Result<()> {
     assert_eq!(1, requests_sent(&mut a, now).len());
     let reply = a.handle_reconfig(&request(301, vec![7, 5]))?;
     assert_eq!(vec![(301, 0)], responses(&reply));
-    assert!(a.reconfig_queue.is_empty(), "no second reset is queued");
+    assert!(
+        a.reconfig
+            .as_ref()
+            .is_none_or(|r| r.reconfig_queue.is_empty()),
+        "no second reset is queued"
+    );
 
     // A request that this side's own only partly covers is processed normally.
     a.open_stream(8, PPI)?
@@ -743,7 +755,11 @@ fn an_incoming_reset_request_with_nothing_to_do_says_so() -> Result<()> {
     let reply = a.handle_reconfig(&request(302, vec![5, 8]))?;
     assert!(responses(&reply).is_empty(), "not answered Nothing to do");
     assert!(a.streams[&8].outgoing_reset_pending);
-    assert_eq!(1, requests_sent(&mut a, now).len() + a.reconfig_queue.len());
+    assert_eq!(
+        1,
+        requests_sent(&mut a, now).len()
+            + a.reconfig.as_ref().map_or(0, |r| r.reconfig_queue.len())
+    );
     Ok(())
 }
 
@@ -774,7 +790,10 @@ fn an_incoming_reset_request_of_this_side_is_answered_by_the_peers_reset() -> Re
         stream_identifiers: vec![3],
     }))?;
     assert_eq!(vec![(40, 1)], responses(&reply));
-    assert!(a.reconfigs.is_empty(), "the request is acknowledged");
+    assert!(
+        a.reconfig.as_ref().is_none_or(|r| r.reconfigs.is_empty()),
+        "the request is acknowledged"
+    );
     assert!(a.timers.get(Timer::Reconfig).is_none());
     assert!(!a.streams.contains_key(&3), "the stream is reset");
 
@@ -837,8 +856,20 @@ fn an_incoming_reset_request_resets_the_stream_end_to_end() {
             )),
             "{name}: the stream was not reset"
         );
-        assert!(peer.conn().reconfigs.is_empty(), "{name}");
-        assert!(peer.conn().reconfig_queue.is_empty(), "{name}");
+        assert!(
+            peer.conn()
+                .reconfig
+                .as_ref()
+                .is_none_or(|r| r.reconfigs.is_empty()),
+            "{name}"
+        );
+        assert!(
+            peer.conn()
+                .reconfig
+                .as_ref()
+                .is_none_or(|r| r.reconfig_queue.is_empty()),
+            "{name}"
+        );
         assert!(!peer.conn().is_ended(), "{name}");
     }
 }
@@ -1164,8 +1195,20 @@ fn incoming_streams_are_added_by_the_peers_own_request() {
             ..
         }]
     ));
-    assert!(link.client.conn().reconfigs.is_empty());
-    assert!(link.server.conn().reconfigs.is_empty());
+    assert!(
+        link.client
+            .conn()
+            .reconfig
+            .as_ref()
+            .is_none_or(|r| r.reconfigs.is_empty())
+    );
+    assert!(
+        link.server
+            .conn()
+            .reconfig
+            .as_ref()
+            .is_none_or(|r| r.reconfigs.is_empty())
+    );
     let now = link.now;
     link.server
         .conn()

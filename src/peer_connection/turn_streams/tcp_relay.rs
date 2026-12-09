@@ -83,9 +83,8 @@ impl TurnLink {
 impl RTCPeerConnection {
     /// The TCP-allocation link whose relayed candidate `local` is: `(index, active)`.
     fn tcp_relay_of(&self, local: SocketAddr) -> Option<(usize, bool)> {
-        self.streams
-            .turn
-            .links
+        let links = &self.streams.inner()?.turn.links;
+        links
             .iter()
             .position(|l| {
                 l.relay_tcp
@@ -94,7 +93,7 @@ impl RTCPeerConnection {
                     })
             })
             .map(|i| {
-                let relay = self.streams.turn.links[i].relay;
+                let relay = links[i].relay;
                 (i, relay != Some(local))
             })
     }
@@ -117,7 +116,12 @@ impl RTCPeerConnection {
                 return None;
             }
         };
-        let link = &mut self.streams.turn.links[index];
+        let link = &mut self
+            .streams
+            .inner_mut()
+            .expect("streams inner initialized")
+            .turn
+            .links[index];
         if let Some(conn) = link
             .data
             .iter_mut()
@@ -172,13 +176,15 @@ impl RTCPeerConnection {
             debug!("TURN TCP connection from {peer}: the address policy refuses it, not bound");
             return;
         }
-        let link = &self.streams.turn.links[index];
+        let Some(inner) = self.streams.inner_mut() else {
+            return;
+        };
+        let link = &inner.turn.links[index];
         let Some(server) = link.server else {
             return;
         };
         let layer: Option<Box<dyn StreamLayer>> = if link.tls() {
-            match self
-                .streams
+            match inner
                 .turn
                 .tls_config
                 .clone()
@@ -190,7 +196,7 @@ impl RTCPeerConnection {
         } else {
             None
         };
-        let link = &mut self.streams.turn.links[index];
+        let link = &mut inner.turn.links[index];
         let conn = if attempt {
             link.data
                 .push(DataConn::new(peer, false, Some(connection_id)));
@@ -210,7 +216,7 @@ impl RTCPeerConnection {
         let Some(conn) = conn else {
             return;
         };
-        match self.streams.table.connect(
+        match inner.table.connect(
             any_of_family(server),
             server,
             Framing::Raw,
@@ -225,6 +231,7 @@ impl RTCPeerConnection {
 
     fn data_conn_of_stream(&self, id: StreamId) -> Option<(usize, usize)> {
         self.streams
+            .inner()?
             .turn
             .links
             .iter()
@@ -242,7 +249,8 @@ impl RTCPeerConnection {
         let Some((index, j)) = self.data_conn_of_stream(id) else {
             return;
         };
-        let link = &mut self.streams.turn.links[index];
+        let inner = self.streams.inner_mut().expect("streams inner initialized");
+        let link = &mut inner.turn.links[index];
         let (Some(relay), Some(client)) = (link.relay, link.client.as_mut()) else {
             return;
         };
@@ -256,8 +264,8 @@ impl RTCPeerConnection {
             Ok(conn) => link.data[j].conn = Some(conn),
             Err(err) => {
                 debug!("TURN data connection: {err}");
-                self.streams.table.close(id);
-                self.streams.turn.links[index].data.remove(j);
+                inner.table.close(id);
+                inner.turn.links[index].data.remove(j);
                 return;
             }
         }
@@ -269,15 +277,17 @@ impl RTCPeerConnection {
         let Some((index, j)) = self.data_conn_of_stream(id) else {
             return;
         };
-        let Some(info) = self.streams.table.info(id) else {
-            return;
-        };
-        let transport = self.streams.turn.links[index].transport;
-        let mut packets = vec![];
-        let mut failed = false;
-        {
-            let link = &mut self.streams.turn.links[index];
+        let (info, transport, agent_local, peer, packets, failed) = {
+            let inner = self.streams.inner_mut().expect("streams inner initialized");
+            let Some(info) = inner.table.info(id) else {
+                return;
+            };
+            let link = &mut inner.turn.links[index];
+            let transport = link.transport;
             let agent_local = link.agent_local(&link.data[j]);
+            let peer = link.data[j].peer;
+            let mut packets = vec![];
+            let mut failed = false;
             let conn = &mut link.data[j];
             if let Some(c) = conn.conn.as_mut() {
                 for chunk in chunks {
@@ -313,23 +323,26 @@ impl RTCPeerConnection {
                     }
                 }
             }
-            if let Some(local) = agent_local {
-                for packet in packets {
-                    self.pipeline_context.observe(now);
-                    let peer = self.streams.turn.links[index].data[j].peer;
-                    self.read_on_transport(
-                        transport,
-                        TaggedBytesMut {
-                            now,
-                            transport: tcp_context(local, peer),
-                            message: BytesMut::from(&packet[..]),
-                        },
-                    );
-                }
+            (info, transport, agent_local, peer, packets, failed)
+        };
+        let _ = info;
+        if let Some(local) = agent_local {
+            for packet in packets {
+                self.pipeline_context.observe(now);
+                self.read_on_transport(
+                    transport,
+                    TaggedBytesMut {
+                        now,
+                        transport: tcp_context(local, peer),
+                        message: BytesMut::from(&packet[..]),
+                    },
+                );
             }
         }
         if failed {
-            self.streams.table.reset(id);
+            if let Some(inner) = self.streams.inner_mut() {
+                inner.table.reset(id);
+            }
             self.turn_data_ended(now, id);
             return;
         }
@@ -342,14 +355,21 @@ impl RTCPeerConnection {
         let Some((index, j)) = self.data_conn_of_stream(id) else {
             return;
         };
-        let link = &mut self.streams.turn.links[index];
-        let conn = link.data.remove(j);
-        let (transport, local) = (link.transport, link.agent_local(&conn));
+        let (transport, local, peer) = {
+            let link = &mut self
+                .streams
+                .inner_mut()
+                .expect("streams inner initialized")
+                .turn
+                .links[index];
+            let conn = link.data.remove(j);
+            (link.transport, link.agent_local(&conn), conn.peer)
+        };
         if let Some(local) = local {
             self.with_transport(transport, |pc| {
                 pc.ice_transport_mut().agent.handle_transport_error(
                     now,
-                    tcp_context(local, conn.peer),
+                    tcp_context(local, peer),
                     ice::TransportError::ConnectionFailed,
                 )
             });
@@ -358,51 +378,63 @@ impl RTCPeerConnection {
 
     /// Moves what the data connections of link `index` have to send onto their streams.
     pub(super) fn pump_turn_data(&mut self, _now: Instant, index: usize) {
-        let link = &mut self.streams.turn.links[index];
+        let Some(inner) = self.streams.inner_mut() else {
+            return;
+        };
+        let link = &mut inner.turn.links[index];
         for conn in link.data.iter_mut() {
             let (Some(id), Some(c)) = (conn.stream, conn.conn.as_mut()) else {
                 continue;
             };
             while let Some(t) = c.poll_write() {
-                let _ = self.streams.table.send(id, &t.message);
+                let _ = inner.table.send(id, &t.message);
             }
         }
     }
 
     /// A Connect for `peer` failed: its queued checks fail with it (RFC 6544 section 7.1).
     pub(super) fn turn_tcp_connect_failed(&mut self, now: Instant, index: usize, peer: SocketAddr) {
-        let link = &mut self.streams.turn.links[index];
-        let Some(j) = link
-            .data
-            .iter()
-            .position(|c| c.active && c.peer == peer && c.stream.is_none())
-        else {
+        let Some((transport, local, conn_peer)) = self.streams.inner_mut().and_then(|inner| {
+            let link = &mut inner.turn.links[index];
+            let j = link
+                .data
+                .iter()
+                .position(|c| c.active && c.peer == peer && c.stream.is_none())?;
+            let conn = link.data.remove(j);
+            let local = link.agent_local(&conn)?;
+            Some((link.transport, local, conn.peer))
+        }) else {
             return;
         };
-        let conn = link.data.remove(j);
-        if let Some(local) = link.agent_local(&conn) {
-            let transport = link.transport;
-            self.with_transport(transport, |pc| {
-                pc.ice_transport_mut().agent.handle_transport_error(
-                    now,
-                    tcp_context(local, conn.peer),
-                    ice::TransportError::ConnectionFailed,
-                )
-            });
-        }
+        self.with_transport(transport, |pc| {
+            pc.ice_transport_mut().agent.handle_transport_error(
+                now,
+                tcp_context(local, conn_peer),
+                ice::TransportError::ConnectionFailed,
+            )
+        });
     }
 
     /// RFC 6062 section 5.3: a peer reaches the passive relayed candidate only with a
     /// permission for its address, so one is created for each remote TCP candidate address of
     /// the transport (of the relayed address's family) as the agent learns it.
     pub(crate) fn turn_tcp_permissions(&mut self, now: Instant) {
-        for index in 0..self.streams.turn.links.len() {
-            let link = &self.streams.turn.links[index];
-            let (true, Some(relay), LinkState::Open(_)) = (link.relay_tcp, link.relay, link.state)
-            else {
-                continue;
+        let link_len = self.streams.inner().map_or(0, |s| s.turn.links.len());
+        for index in 0..link_len {
+            let (relay, transport) = {
+                let link = &self
+                    .streams
+                    .inner()
+                    .expect("streams inner initialized")
+                    .turn
+                    .links[index];
+                let (true, Some(relay), LinkState::Open(_)) =
+                    (link.relay_tcp, link.relay, link.state)
+                else {
+                    continue;
+                };
+                (relay, link.transport)
             };
-            let transport = link.transport;
             // The remote TCP candidates the agent holds, and those it does not keep (active
             // ones, RFC 6544 section 4.5) but that were signalled.
             let remote_description: Vec<IpAddr> = self
@@ -428,6 +460,8 @@ impl RTCPeerConnection {
                 .map(|c| c.addr().ip())
                 .chain(
                     self.streams
+                        .inner()
+                        .expect("streams inner initialized")
                         .turn
                         .remote_tcp_ips
                         .iter()
@@ -437,7 +471,12 @@ impl RTCPeerConnection {
                 .chain(remote_description)
                 .filter(|ip| ip.is_ipv4() == relay.is_ipv4())
                 .collect();
-            let link = &mut self.streams.turn.links[index];
+            let link = &mut self
+                .streams
+                .inner_mut()
+                .expect("streams inner initialized")
+                .turn
+                .links[index];
             let Some(client) = link.client.as_mut() else {
                 continue;
             };
@@ -454,7 +493,7 @@ impl RTCPeerConnection {
     /// Notes the address of a remote TCP candidate (`candidate_value`) of the active
     /// transport for the permissions of its TCP allocations.
     pub(crate) fn note_remote_tcp_candidate(&mut self, candidate_value: &str) {
-        if !self.streams.turn.tcp_relay {
+        if !self.streams.settings.turn_tcp_relay || self.streams.inner.is_none() {
             return;
         }
         let Ok(c) = ice::candidate::unmarshal_candidate(candidate_value) else {
@@ -470,14 +509,17 @@ impl RTCPeerConnection {
             return;
         }
         let on = self.pipeline_context.transports.active_id();
-        if !self.streams.turn.remote_tcp_ips.contains(&(on, ip)) {
-            self.streams.turn.remote_tcp_ips.push((on, ip));
+        if let Some(inner) = self.streams.inner_mut()
+            && !inner.turn.remote_tcp_ips.contains(&(on, ip))
+        {
+            inner.turn.remote_tcp_ips.push((on, ip));
         }
     }
 
     /// The data connections' timers (the ConnectionBind's 30 s, RFC 6062 section 4.4).
     pub(super) fn turn_data_poll_timeout(&mut self) -> Option<Instant> {
         self.streams
+            .inner_mut()?
             .turn
             .links
             .iter_mut()
@@ -488,8 +530,11 @@ impl RTCPeerConnection {
 
     /// Fires the data connections' timers.
     pub(super) fn turn_data_handle_timeout(&mut self, now: Instant) {
+        let Some(inner) = self.streams.inner_mut() else {
+            return;
+        };
         let mut failed = vec![];
-        for link in self.streams.turn.links.iter_mut() {
+        for link in inner.turn.links.iter_mut() {
             for conn in link.data.iter_mut() {
                 let (Some(id), Some(c)) = (conn.stream, conn.conn.as_mut()) else {
                     continue;
@@ -506,7 +551,9 @@ impl RTCPeerConnection {
             }
         }
         for id in failed {
-            self.streams.table.reset(id);
+            if let Some(inner) = self.streams.inner_mut() {
+                inner.table.reset(id);
+            }
             self.turn_data_ended(now, id);
         }
     }

@@ -54,7 +54,7 @@ pub(crate) struct DtlsHandlerContext {
     /// (`DtlsSessionGroup::ready_at`), and with a full handshake at the latest at the second
     /// instant (`leader_wait_bound`: `LEADER_WAIT_FLIGHTS` of its initial flight intervals
     /// after the first, the instant it was due at, and at most `LEADER_WAIT_MAX`).
-    pub(crate) waiting_for_session: Option<(Instant, Instant)>,
+    pub(crate) waiting_for_session: Option<Box<(Instant, Instant)>>,
 
     /// Set when the client's first flight was left in the endpoint on a pair change (see
     /// `start_client_handshake`), to the instant the handshake started: `poll_timeout` names
@@ -66,7 +66,7 @@ pub(crate) struct DtlsHandlerContext {
     /// The smallest path MTU a datagram-too-big report gave for the path DTLS sends on (its
     /// local and remote addresses), as `RTCPeerConnection::handle_datagram_too_big` took it:
     /// a later report lowers it, never raises it (RFC 8201 section 4).
-    pub(crate) reported_path_mtu: Option<(std::net::SocketAddr, std::net::SocketAddr, u32)>,
+    pub(crate) reported_path_mtu: Option<Box<(std::net::SocketAddr, std::net::SocketAddr, u32)>>,
 
     /// The remotes `handle_timeout` runs the timers of, kept between timeouts (empty) so that
     /// one does not allocate the list again.
@@ -177,7 +177,7 @@ impl<'a> DtlsHandler<'a> {
             if self.ctx.waiting_for_session.is_none() {
                 let bound = leader_wait_bound(self.initial_flight_interval());
                 debug!("dtls handshake waits for the connection's session, at most {bound:?}");
-                self.ctx.waiting_for_session = Some((now, now + bound));
+                self.ctx.waiting_for_session = Some(Box::new((now, now + bound)));
             }
             return Ok(());
         }
@@ -382,12 +382,14 @@ impl<'a> DtlsHandler<'a> {
     /// association that sends connection ids switches to a fresh one (RFC 9147 sections 9
     /// and 11), so that the records on the new path cannot be linked to the old by it.
     fn on_new_path(&mut self, now: Instant) {
-        let current = self.stats.transport.selected_candidate_pair_id.clone();
-        let previous = self
-            .ctx
-            .dtls_transport
-            .selected_pair_id
-            .replace(current.clone());
+        use std::hash::{Hash, Hasher};
+        let mut hasher = rustc_hash::FxHasher::default();
+        self.stats
+            .transport
+            .selected_candidate_pair_id
+            .hash(&mut hasher);
+        let current = hasher.finish();
+        let previous = self.ctx.dtls_transport.selected_pair_hash.replace(current);
         if previous.is_none_or(|previous| previous == current) {
             return;
         }
@@ -466,7 +468,7 @@ impl<'a> DtlsHandler<'a> {
             SrtpProtectionProfile::Unsupported => "",
             _ => "Unknown",
         };
-        self.stats.transport.srtp_cipher = srtp_cipher.to_string();
+        self.stats.transport.srtp_cipher = std::borrow::Cow::Borrowed(srtp_cipher);
 
         // webrtc-stats `tlsVersion`: the negotiated version as the uppercase hex of its two
         // bytes: "FEFD" for DTLS 1.2 (RFC 6347 section 4.1, `{254, 253}`), "FEFC" for DTLS
@@ -474,7 +476,12 @@ impl<'a> DtlsHandler<'a> {
         let version = version
             .unwrap_or(dtls::config::DtlsVersion::Dtls1_2)
             .protocol_version();
-        self.stats.transport.tls_version = format!("{:02X}{:02X}", version.major, version.minor);
+        self.stats.transport.tls_version = match (version.major, version.minor) {
+            (0xFE, 0xFC) => std::borrow::Cow::Borrowed("FEFC"),
+            (0xFE, 0xFD) => std::borrow::Cow::Borrowed("FEFD"),
+            (0xFE, 0xFF) => std::borrow::Cow::Borrowed("FEFF"),
+            (maj, min) => std::borrow::Cow::Owned(format!("{maj:02X}{min:02X}")),
+        };
 
         // Update DTLS cipher from the negotiated cipher suite
         if let Some(cipher) = dtls_cipher {
@@ -484,10 +491,8 @@ impl<'a> DtlsHandler<'a> {
         // webrtc-provisional-stats `tlsGroup`: the key exchange group by its IANA TLS Supported
         // Groups name (the DTLS 1.3 key_share group, the DTLS 1.2 ECDHE curve); none without an
         // (EC)DHE exchange.
-        self.stats.transport.tls_group = group
-            .and_then(|group| group.iana_name())
-            .unwrap_or_default()
-            .to_owned();
+        self.stats.transport.tls_group =
+            std::borrow::Cow::Borrowed(group.and_then(|group| group.iana_name()).unwrap_or(""));
 
         // Register the local certificate and the certificates it was issued through, and set
         // local_certificate_id
@@ -509,7 +514,11 @@ impl<'a> DtlsHandler<'a> {
                         fp.value.clone(),
                         CertificateStatsAccumulator {
                             fingerprint: fp.value.clone(),
-                            fingerprint_algorithm: fp.algorithm.clone(),
+                            fingerprint_algorithm: if fp.algorithm == "sha-256" {
+                                std::borrow::Cow::Borrowed("sha-256")
+                            } else {
+                                std::borrow::Cow::Owned(fp.algorithm.clone())
+                            },
                             base64_certificate: String::new(),
                             der: Some(std::sync::Arc::from(der.as_ref())),
                             der_source: None,
@@ -539,7 +548,7 @@ impl<'a> DtlsHandler<'a> {
                 cert_id.clone(),
                 CertificateStatsAccumulator {
                     fingerprint,
-                    fingerprint_algorithm: "sha-256".to_string(),
+                    fingerprint_algorithm: std::borrow::Cow::Borrowed("sha-256"),
                     base64_certificate: String::new(),
                     der: Some(std::sync::Arc::from(peer_cert_der.as_slice())),
                     der_source: None,
@@ -590,7 +599,7 @@ impl<'a> DtlsHandler<'a> {
                 id.clone(),
                 CertificateStatsAccumulator {
                     fingerprint,
-                    fingerprint_algorithm: "sha-256".to_string(),
+                    fingerprint_algorithm: std::borrow::Cow::Borrowed("sha-256"),
                     base64_certificate: String::new(),
                     der: Some(std::sync::Arc::from(der)),
                     der_source: None,
@@ -970,7 +979,7 @@ impl<'a>
     }
 
     fn poll_write(&mut self) -> Option<Self::Wout> {
-        if let Some((due, _)) = self.ctx.waiting_for_session
+        if let Some((due, _)) = self.ctx.waiting_for_session.as_deref().copied()
             && let Some(ready) = self
                 .ctx
                 .dtls_transport
@@ -1016,7 +1025,7 @@ impl<'a>
             group.poll_leader(&self.ctx.dtls_transport.resumption_token, now);
         }
         // The leader's handshake is not complete within the bound: a full handshake.
-        if let Some((_, deadline)) = self.ctx.waiting_for_session
+        if let Some((_, deadline)) = self.ctx.waiting_for_session.as_deref().copied()
             && now >= deadline
         {
             debug!("dtls: the connection's first handshake is not complete; a full handshake");
@@ -1078,7 +1087,11 @@ impl<'a>
             .dtls_transport
             .session_group()
             .and_then(|group| group.leader_deadline(&self.ctx.dtls_transport.resumption_token));
-        let waiter = self.ctx.waiting_for_session.map(|(_, deadline)| deadline);
+        let waiter = self
+            .ctx
+            .waiting_for_session
+            .as_deref()
+            .map(|&(_, deadline)| deadline);
         // The replaced association's bound, and its own timer.
         let previous = match &self.ctx.dtls_transport.previous_association {
             PreviousAssociation::Open { endpoint, until } => [
@@ -2012,7 +2025,7 @@ mod tests {
         let bound = LEADER_WAIT_FLIGHTS
             * crate::peer_connection::transport::dtls::DTLS_SRTP_FLIGHT_INTERVAL;
         assert_eq!(
-            handler.ctx.waiting_for_session,
+            handler.ctx.waiting_for_session.as_deref().copied(),
             Some((now, now + bound)),
             "it waits, at most {bound:?} (no round trip measured: 400 ms flights)"
         );
@@ -2088,7 +2101,7 @@ mod tests {
             let mut handler = DtlsHandler::new(&mut other, &mut stats);
             handler.handle_event(pair_selected())?;
             assert_eq!(
-                handler.ctx.waiting_for_session,
+                handler.ctx.waiting_for_session.as_deref().copied(),
                 Some((now, now + expected)),
                 "{rule:?}, round trip {round_trip_time} s"
             );

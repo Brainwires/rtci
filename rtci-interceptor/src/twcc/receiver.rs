@@ -282,10 +282,10 @@ impl TwccReceiverInterceptor {
                 .map(|stream| stream.hdr_ext_id)
                 .or(self.transport_hdr_ext_id);
             if let Some(hdr_ext_id) = hdr_ext_id
-                && let Some(ext_data) = rtp_packet.header.get_extension(hdr_ext_id)
+                && let Some(mut ext_data) = rtp_packet.header.get_extension_ref(hdr_ext_id)
                 && let Ok(tcc) =
                     rtp::extension::transport_cc_extension::TransportCcExtension::unmarshal(
-                        &mut ext_data.as_ref(),
+                        &mut ext_data,
                     )
             {
                 if self.recorder.is_none() {
@@ -355,10 +355,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccReceiverInterceptor {
 
             // Extract transport CC sequence number
             if let Some(hdr_ext_id) = hdr_ext_id
-                && let Some(ext_data) = rtp_packet.header.get_extension(hdr_ext_id)
+                && let Some(mut ext_data) = rtp_packet.header.get_extension_ref(hdr_ext_id)
                 && let Ok(tcc) =
                     rtp::extension::transport_cc_extension::TransportCcExtension::unmarshal(
-                        &mut ext_data.as_ref(),
+                        &mut ext_data,
                     )
             {
                 // Initialize recorder on the first packet carrying transport-wide CC

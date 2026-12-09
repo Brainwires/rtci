@@ -299,7 +299,7 @@ impl RembGeneratorInterceptor {
             return;
         };
         let abs_send_time = stream.abs_send_time_id.and_then(|id| {
-            let mut data = packet.header.get_extension(id)?;
+            let mut data = packet.header.get_extension_ref(id)?;
             rtp::extension::abs_send_time_extension::AbsSendTimeExtension::unmarshal(&mut data).ok()
         });
         let (key, raw, clock) = match abs_send_time {
@@ -339,7 +339,7 @@ impl RembGeneratorInterceptor {
             return;
         }
         let abs_send_time = stream.abs_send_time_id.and_then(|id| {
-            let mut data = packet.header.get_extension(id)?;
+            let mut data = packet.header.get_extension_ref(id)?;
             rtp::extension::abs_send_time_extension::AbsSendTimeExtension::unmarshal(&mut data).ok()
         });
         let (key, raw, clock) = match abs_send_time {
@@ -521,9 +521,6 @@ pub struct AbsSendTimeInterceptor {
     first: crate::first_transmission::FirstTransmissions<[u8; 3]>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
-    /// Reusable slab backing the 3-byte abs-send-time extension slices (~1 allocation per
-    /// 1365 packets instead of 1 per packet).
-    ext_slab: bytes::BytesMut,
 }
 
 impl AbsSendTimeInterceptor {
@@ -543,13 +540,8 @@ impl AbsSendTimeInterceptor {
             let (ssrc, sequence_number) = (packet.header.ssrc, packet.header.sequence_number);
             let stamp = self.stamp(now);
             self.first.remember(ssrc, sequence_number, stamp);
-            if self.ext_slab.capacity() < stamp.len() && !self.ext_slab.try_reclaim(stamp.len()) {
-                self.ext_slab = bytes::BytesMut::with_capacity(4096);
-            }
-            self.ext_slab.extend_from_slice(&stamp);
-            let ext_bytes = self.ext_slab.split().freeze();
             let before_hdr = packet.header.marshal_size();
-            let _ = packet.header.set_extension_upgrading(id, ext_bytes);
+            let _ = packet.header.set_extension_upgrading_slice(id, &stamp);
             let after_hdr = packet.header.marshal_size();
             *wire_len = (*wire_len + after_hdr).saturating_sub(before_hdr);
         }
@@ -605,12 +597,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for AbsSendTimeInterceptor {
                     stamp
                 }
             };
-            if self.ext_slab.capacity() < stamp.len() && !self.ext_slab.try_reclaim(stamp.len()) {
-                self.ext_slab = bytes::BytesMut::with_capacity(4096);
-            }
-            self.ext_slab.extend_from_slice(&stamp);
-            let ext_bytes = self.ext_slab.split().freeze();
-            let _ = packet.header.set_extension_upgrading(id, ext_bytes);
+            let _ = packet.header.set_extension_upgrading_slice(id, &stamp);
         }
         crate::enqueue(&mut self.write_queue, msg);
         Ok(())

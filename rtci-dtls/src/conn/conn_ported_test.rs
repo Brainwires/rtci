@@ -226,7 +226,7 @@ fn test_sequence_number_overflow_on_application_data() -> Result<()> {
     client.write(&buf_a)?;
     client.handle_outgoing_packets()?;
     let now = Instant::now();
-    while let Some(datagram) = client.outgoing_compacted_raw_packets.pop_front() {
+    while let Some(datagram) = client.v12_mut().outgoing_compacted_raw_packets.pop_front() {
         feed(&mut server, now, &datagram)?;
     }
     let buf_b = server

@@ -171,7 +171,7 @@ impl NtpTimestampInterceptor {
                 let before_hdr = packet.header.marshal_size();
                 let _ = packet
                     .header
-                    .set_extension_upgrading(stream.id, value.clone());
+                    .set_extension_upgrading_slice(stream.id, slice);
                 let after_hdr = packet.header.marshal_size();
                 *wire_len = (*wire_len + after_hdr).saturating_sub(before_hdr);
                 written = Some(value);
@@ -242,7 +242,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NtpTimestampInterceptor {
                 if let Some(Some(value)) = self.first.of(ssrc, sequence_number) {
                     let _ = packet
                         .header
-                        .set_extension_upgrading(stream.id, value.clone());
+                        .set_extension_upgrading_slice(stream.id, value);
                 }
             } else {
                 let mut written = None;
@@ -267,7 +267,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NtpTimestampInterceptor {
                     let value = self.ext_slab.split().freeze();
                     let _ = packet
                         .header
-                        .set_extension_upgrading(stream.id, value.clone());
+                        .set_extension_upgrading_slice(stream.id, slice);
                     written = Some(value);
                 }
                 self.first.remember(ssrc, sequence_number, written);

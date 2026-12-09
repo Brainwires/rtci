@@ -104,6 +104,39 @@ pub(crate) type FastSsrcMap<V> = HashMap<SSRC, V, BuildHasherDefault<FastSsrcHas
 /// How many closed data channels keep their stats object (webrtc-stats lifetime, bounded).
 pub(crate) const MAX_CLOSED_DATA_CHANNEL_STATS: usize = 64;
 
+/// Lazily boxed media-only stats tables on [`RTCStatsAccumulator`] so DataChannel-only
+/// peer connections pay 8 bytes instead of ~440 bytes inline.
+#[derive(Debug, Default)]
+pub(crate) struct MediaStatsCold {
+    /// The outbound streams whose `target_bitrate` is a share the connection allocated them
+    /// (`on_target_bitrate`), reported whatever the number of streams.
+    pub(crate) allocated_ssrcs: std::collections::HashSet<SSRC>,
+    /// Each transport's congestion controller's last estimate, by transport key: the
+    /// `availableOutgoingBitrate` of the pair it has selected.
+    pub(crate) outgoing_estimates: std::collections::BTreeMap<usize, f64>,
+    /// Media source stats keyed by track ID.
+    pub(crate) media_sources: HashMap<String, MediaSourceStatsAccumulator>,
+    /// Audio playout stats keyed by playout ID.
+    pub(crate) audio_playouts: HashMap<String, AudioPlayoutStatsAccumulator>,
+    /// Maps an inbound RTX SSRC to its primary SSRC.
+    pub(crate) inbound_rtx_ssrc_to_primary: FastSsrcMap<SSRC>,
+    /// Maps an outbound RTX SSRC to its primary SSRC. Kept apart from the inbound map: the
+    /// remote's SSRCs and ours are chosen independently and may coincide.
+    pub(crate) outbound_rtx_ssrc_to_primary: FastSsrcMap<SSRC>,
+    /// Maps an inbound FEC SSRC to its primary SSRC.
+    pub(crate) fec_ssrc_to_primary: FastSsrcMap<SSRC>,
+    /// The RTCP CNAMEs remote sources named, in order (at most 16), for an ECN validation
+    /// that starts after them.
+    pub(crate) remote_cnames: Vec<String>,
+    /// The RTCP CNAME each remote SSRC named (at most 1024 SSRCs): whose report an RFC 8888
+    /// or RFC 6679 ECN report is (RFC 6679 section 7.2.1: every participant confirms).
+    pub(crate) remote_cname_of: HashMap<u32, String>,
+    /// How many sender and receiver reports (fewer than 31 report blocks, so that none may
+    /// have left a stream out for the next one) arrived on each transport, by transport key:
+    /// what the DSCP fallback (RFC 8835 section 4.2) counts against a flow never reported on.
+    pub(crate) reception_report_packets: HashMap<usize, u64>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct RTCStatsAccumulator {
     /// Peer connection level stats.
@@ -145,31 +178,10 @@ pub(crate) struct RTCStatsAccumulator {
 
     /// Outbound RTP stream accumulators keyed by SSRC.
     pub(crate) outbound_rtp_streams: FastSsrcMap<OutboundRtpStreamAccumulator>,
-    /// The outbound streams whose `target_bitrate` is a share the connection allocated them
-    /// (`on_target_bitrate`), reported whatever the number of streams.
-    pub(crate) allocated_ssrcs: std::collections::HashSet<SSRC>,
-    /// Each transport's congestion controller's last estimate, by transport key: the
-    /// `availableOutgoingBitrate` of the pair it has selected.
-    pub(crate) outgoing_estimates: std::collections::BTreeMap<usize, f64>,
 
-    /// Media source stats keyed by track ID.
-    pub(crate) media_sources: HashMap<String, MediaSourceStatsAccumulator>,
-
-    /// Audio playout stats keyed by playout ID.
-    pub(crate) audio_playouts: HashMap<String, AudioPlayoutStatsAccumulator>,
-
-    // Reverse lookup maps for O(1) RTX/FEC SSRC detection. Each holds at most one entry per
-    // stream: an entry goes when its stream goes, or when the stream is given another RTX / FEC
-    // SSRC.
-    /// Maps an inbound RTX SSRC to its primary SSRC.
-    inbound_rtx_ssrc_to_primary: FastSsrcMap<SSRC>,
-
-    /// Maps an outbound RTX SSRC to its primary SSRC. Kept apart from the inbound map: the
-    /// remote's SSRCs and ours are chosen independently and may coincide.
-    outbound_rtx_ssrc_to_primary: FastSsrcMap<SSRC>,
-
-    /// Maps an inbound FEC SSRC to its primary SSRC.
-    fec_ssrc_to_primary: FastSsrcMap<SSRC>,
+    /// Lazily allocated auxiliary media stats tables (RTX/FEC reverse maps, media sources,
+    /// audio playouts, outgoing estimates, remote CNAMEs, reception report counts).
+    pub(crate) media_cold: Option<Box<MediaStatsCold>>,
 
     /// The application's socket layer carries ECN (`SettingEngineBuilder::with_ecn`): RTP
     /// streams report their ECN counts.
@@ -178,16 +190,6 @@ pub(crate) struct RTCStatsAccumulator {
     pub(crate) ecn_initiation: interceptor::EcnInitiation,
     /// Which ECT codepoint marked packets carry (`SettingEngineBuilder::with_ecn_marking`).
     pub(crate) ecn_marking: interceptor::EcnMarking,
-    /// The RTCP CNAMEs remote sources named, in order (at most 16), for an ECN validation
-    /// that starts after them.
-    remote_cnames: Vec<String>,
-    /// The RTCP CNAME each remote SSRC named (at most 1024 SSRCs): whose report an RFC 8888
-    /// or RFC 6679 ECN report is (RFC 6679 section 7.2.1: every participant confirms).
-    pub(crate) remote_cname_of: HashMap<u32, String>,
-    /// How many sender and receiver reports (fewer than 31 report blocks, so that none may
-    /// have left a stream out for the next one) arrived on each transport, by transport key:
-    /// what the DSCP fallback (RFC 8835 section 4.2) counts against a flow never reported on.
-    pub(crate) reception_report_packets: HashMap<usize, u64>,
 
     /// How many RTP stream objects have been deleted. A stream object created now carries it in
     /// its id, so that id differs from the id of every deleted object with the same SSRC
@@ -226,6 +228,11 @@ pub(crate) fn assert_stamped_at(stamp: shared::time::SystemInstant, expected: In
 }
 
 impl RTCStatsAccumulator {
+    #[inline]
+    pub(crate) fn media_cold_mut(&mut self) -> &mut MediaStatsCold {
+        self.media_cold.get_or_insert_with(Box::default)
+    }
+
     /// Creates a new empty stats accumulator.
     pub(crate) fn new() -> Self {
         Self::default()
@@ -288,7 +295,7 @@ impl RTCStatsAccumulator {
             .map(|transport| {
                 (
                     seal.id_of(&transport.transport_id),
-                    transport.tls_group.clone(),
+                    transport.tls_group.clone().into_owned(),
                 )
             })
             .collect();
@@ -319,7 +326,10 @@ impl RTCStatsAccumulator {
         let mut stats = stream.snapshot(now, &stream.stats_id());
         if stream.encoder_stats.target_bitrate.is_none()
             && self.outbound_rtp_streams.len() > 1
-            && !self.allocated_ssrcs.contains(&stream.ssrc)
+            && !self
+                .media_cold
+                .as_ref()
+                .is_some_and(|m| m.allocated_ssrcs.contains(&stream.ssrc))
         {
             stats.target_bitrate = None;
         }
@@ -440,16 +450,16 @@ impl RTCStatsAccumulator {
             }
         }
 
-        // Media source stats
-        for (track_id, source) in &self.media_sources {
-            if let Some(entry) = Self::media_source_entry(now, track_id, source) {
-                entries.push(entry);
+        // Media source & audio playout stats
+        if let Some(media) = self.media_cold.as_ref() {
+            for (track_id, source) in &media.media_sources {
+                if let Some(entry) = Self::media_source_entry(now, track_id, source) {
+                    entries.push(entry);
+                }
             }
-        }
-
-        // Audio playout stats
-        for (id, playout) in &self.audio_playouts {
-            entries.push(RTCStatsReportEntry::AudioPlayout(playout.snapshot(now, id)));
+            for (id, playout) in &media.audio_playouts {
+                entries.push(RTCStatsReportEntry::AudioPlayout(playout.snapshot(now, id)));
+            }
         }
 
         self.report(now, entries)
@@ -550,11 +560,13 @@ impl RTCStatsAccumulator {
             }
 
             // The media source of the sender's track (referenced by the outbound streams)
-            for (track_id, source) in &self.media_sources {
-                if source.transceiver_id == Some(transceiver_id)
-                    && let Some(entry) = Self::media_source_entry(now, track_id, source)
-                {
-                    entries.push(entry);
+            if let Some(media) = self.media_cold.as_ref() {
+                for (track_id, source) in &media.media_sources {
+                    if source.transceiver_id == Some(transceiver_id)
+                        && let Some(entry) = Self::media_source_entry(now, track_id, source)
+                    {
+                        entries.push(entry);
+                    }
                 }
             }
 
@@ -637,9 +649,11 @@ impl RTCStatsAccumulator {
             }
 
             // Referenced audio playouts
-            for (id, playout) in &self.audio_playouts {
-                if referenced_playout_ids.contains(id) {
-                    entries.push(RTCStatsReportEntry::AudioPlayout(playout.snapshot(now, id)));
+            if let Some(media) = self.media_cold.as_ref() {
+                for (id, playout) in &media.audio_playouts {
+                    if referenced_playout_ids.contains(id) {
+                        entries.push(RTCStatsReportEntry::AudioPlayout(playout.snapshot(now, id)));
+                    }
                 }
             }
 
@@ -705,10 +719,20 @@ impl RTCStatsAccumulator {
             existing.and_then(|s| s.fec_ssrc),
         );
         if let Some(rtx) = rtx_ssrc {
-            associate(&mut self.inbound_rtx_ssrc_to_primary, old_rtx, rtx, ssrc);
+            associate(
+                &mut self.media_cold_mut().inbound_rtx_ssrc_to_primary,
+                old_rtx,
+                rtx,
+                ssrc,
+            );
         }
         if let Some(fec) = fec_ssrc {
-            associate(&mut self.fec_ssrc_to_primary, old_fec, fec, ssrc);
+            associate(
+                &mut self.media_cold_mut().fec_ssrc_to_primary,
+                old_fec,
+                fec,
+                ssrc,
+            );
         }
 
         let transport_id = self.section_transport_id(mid);
@@ -745,10 +769,14 @@ impl RTCStatsAccumulator {
         if self.inbound_rtp_streams.remove(&ssrc).is_some() {
             self.streams_retired += 1;
         }
-        self.inbound_rtx_ssrc_to_primary
-            .retain(|_, primary| *primary != ssrc);
-        self.fec_ssrc_to_primary
-            .retain(|_, primary| *primary != ssrc);
+        if let Some(media) = self.media_cold.as_mut() {
+            media
+                .inbound_rtx_ssrc_to_primary
+                .retain(|_, primary| *primary != ssrc);
+            media
+                .fec_ssrc_to_primary
+                .retain(|_, primary| *primary != ssrc);
+        }
     }
 
     /// Updates the RTX SSRC association for an existing inbound RTP stream.
@@ -769,7 +797,7 @@ impl RTCStatsAccumulator {
             .get(&primary_ssrc)
             .and_then(|s| s.rtx_ssrc);
         associate(
-            &mut self.inbound_rtx_ssrc_to_primary,
+            &mut self.media_cold_mut().inbound_rtx_ssrc_to_primary,
             old_rtx,
             rtx_ssrc,
             primary_ssrc,
@@ -806,15 +834,24 @@ impl RTCStatsAccumulator {
                 .outbound_rtp_streams
                 .get(&ssrc)
                 .and_then(|s| s.rtx_ssrc);
-            associate(&mut self.outbound_rtx_ssrc_to_primary, old_rtx, rtx, ssrc);
+            associate(
+                &mut self.media_cold_mut().outbound_rtx_ssrc_to_primary,
+                old_rtx,
+                rtx,
+                ssrc,
+            );
         }
 
         // A media source the application already reported for this sender's track.
         let media_source_id = self
-            .media_sources
-            .iter()
-            .find(|(_, source)| source.transceiver_id == Some(transceiver_id))
-            .map(|(track_id, _)| media_source_stats_id(track_id))
+            .media_cold
+            .as_ref()
+            .and_then(|m| {
+                m.media_sources
+                    .iter()
+                    .find(|(_, source)| source.transceiver_id == Some(transceiver_id))
+                    .map(|(track_id, _)| media_source_stats_id(track_id))
+            })
             .unwrap_or_default();
 
         let transport_id = self.section_transport_id(mid);
@@ -992,7 +1029,8 @@ impl RTCStatsAccumulator {
         track_id: &str,
         kind: RtpCodecKind,
     ) -> &mut MediaSourceStatsAccumulator {
-        self.media_sources
+        self.media_cold_mut()
+            .media_sources
             .entry(track_id.to_string())
             .or_insert_with(|| MediaSourceStatsAccumulator {
                 track_id: track_id.to_string(),
@@ -1006,7 +1044,8 @@ impl RTCStatsAccumulator {
         &mut self,
         playout_id: &str,
     ) -> &mut AudioPlayoutStatsAccumulator {
-        self.audio_playouts
+        self.media_cold_mut()
+            .audio_playouts
             .entry(playout_id.to_string())
             .or_insert_with(|| AudioPlayoutStatsAccumulator {
                 kind: RtpCodecKind::Audio,
@@ -1051,8 +1090,11 @@ impl RTCStatsAccumulator {
             } else {
                 stream.on_written_rtp_sent(sequence_number, now);
             }
-        } else if let Some(primary_ssrc) = self.outbound_rtx_ssrc_to_primary.get(&ssrc)
-            && let Some(stream) = self.outbound_rtp_streams.get_mut(primary_ssrc)
+        } else if let Some(primary_ssrc) = self
+            .media_cold
+            .as_ref()
+            .and_then(|m| m.outbound_rtx_ssrc_to_primary.get(&ssrc).copied())
+            && let Some(stream) = self.outbound_rtp_streams.get_mut(&primary_ssrc)
         {
             match payload_bytes.checked_sub(RTX_OSN_BYTES) {
                 Some(repeated_bytes) => {
@@ -1082,7 +1124,13 @@ impl RTCStatsAccumulator {
         let (primary, own) = if self.outbound_rtp_streams.contains_key(&ssrc) {
             (ssrc, true)
         } else {
-            (*self.outbound_rtx_ssrc_to_primary.get(&ssrc)?, false)
+            (
+                *self
+                    .media_cold
+                    .as_ref()
+                    .and_then(|m| m.outbound_rtx_ssrc_to_primary.get(&ssrc))?,
+                false,
+            )
         };
         let marking = self.ecn_marking;
         let stream = self.outbound_rtp_streams.get_mut(&primary)?;
@@ -1126,11 +1174,13 @@ impl RTCStatsAccumulator {
     /// watches for a second participant while its success is provisional (RFC 6679
     /// section 7.2.1).
     pub(crate) fn on_remote_cname(&mut self, now: Instant, ssrc: u32, cname: &str) {
-        if self.remote_cname_of.len() < 1024 || self.remote_cname_of.contains_key(&ssrc) {
-            self.remote_cname_of.insert(ssrc, cname.to_owned());
+        let media = self.media_cold_mut();
+        if media.remote_cname_of.len() < 1024 || media.remote_cname_of.contains_key(&ssrc) {
+            media.remote_cname_of.insert(ssrc, cname.to_owned());
         }
-        if !self.remote_cnames.iter().any(|known| known == cname) && self.remote_cnames.len() < 16 {
-            self.remote_cnames.push(cname.to_owned());
+        if !media.remote_cnames.iter().any(|known| known == cname) && media.remote_cnames.len() < 16
+        {
+            media.remote_cnames.push(cname.to_owned());
         }
         for stream in self.outbound_rtp_streams.values_mut() {
             if let Some(validation) = stream.ecn_validation.as_deref_mut() {
@@ -1196,7 +1246,10 @@ impl RTCStatsAccumulator {
         let ecn = self.ecn && ecn_negotiated.is_some();
         let initiation = ecn_negotiated.map_or(self.ecn_initiation, |n| n.initiation);
         let l4s = self.ecn_marking == interceptor::EcnMarking::L4s;
-        let remote_cnames = &self.remote_cnames;
+        let remote_cnames: &[String] = self
+            .media_cold
+            .as_ref()
+            .map_or(&[], |m| m.remote_cnames.as_slice());
         if let Some(stream) = self.outbound_rtp_streams.get_mut(&ssrc) {
             stream.ect_preference = ecn_negotiated.and_then(|n| n.preference);
             stream.sends_ect1 =
@@ -1241,14 +1294,20 @@ impl RTCStatsAccumulator {
             stream.on_rtp_received(overhead_bytes, payload_bytes, now);
             return true;
         }
-        if let Some(primary_ssrc) = self.fec_ssrc_to_primary.get(&ssrc)
-            && let Some(stream) = self.inbound_rtp_streams.get_mut(primary_ssrc)
+        if let Some(primary_ssrc) = self
+            .media_cold
+            .as_ref()
+            .and_then(|m| m.fec_ssrc_to_primary.get(&ssrc).copied())
+            && let Some(stream) = self.inbound_rtp_streams.get_mut(&primary_ssrc)
         {
             stream.on_fec_received(overhead_bytes, payload_bytes, now);
             return true;
         }
-        if let Some(primary_ssrc) = self.inbound_rtx_ssrc_to_primary.get(&ssrc)
-            && let Some(stream) = self.inbound_rtp_streams.get_mut(primary_ssrc)
+        if let Some(primary_ssrc) = self
+            .media_cold
+            .as_ref()
+            .and_then(|m| m.inbound_rtx_ssrc_to_primary.get(&ssrc).copied())
+            && let Some(stream) = self.inbound_rtp_streams.get_mut(&primary_ssrc)
         {
             stream.on_rtx_padding_received(overhead_bytes + payload_bytes, now);
             return true;
@@ -1444,11 +1503,13 @@ impl RTCStatsAccumulator {
         &mut self,
         attached: &[(RTCRtpTransceiverId, String, RtpCodecKind)],
     ) {
-        self.media_sources.retain(|track_id, _| {
-            attached
-                .iter()
-                .any(|(_, attached_id, _)| attached_id == track_id)
-        });
+        if let Some(media) = self.media_cold.as_mut() {
+            media.media_sources.retain(|track_id, _| {
+                attached
+                    .iter()
+                    .any(|(_, attached_id, _)| attached_id == track_id)
+            });
+        }
         for stream in self.outbound_rtp_streams.values_mut() {
             stream.media_source_id.clear();
         }
@@ -1631,7 +1692,10 @@ impl RTCStatsAccumulator {
             match shares.get(ssrc) {
                 Some(&share) => {
                     stream.target_bitrate = share;
-                    self.allocated_ssrcs.insert(*ssrc);
+                    self.media_cold
+                        .get_or_insert_with(Box::default)
+                        .allocated_ssrcs
+                        .insert(*ssrc);
                 }
                 None if shares.is_empty() && (!several || stream.transport_id == name) => {
                     stream.target_bitrate = bits_per_second
@@ -1648,7 +1712,9 @@ impl RTCStatsAccumulator {
         // webrtc-stats: `availableOutgoingBitrate` is what the congestion control estimates
         // for the outgoing streams on the pair: the transport's own estimate on its selected
         // pair, not another transport's.
-        self.outgoing_estimates.insert(transport, bits_per_second);
+        self.media_cold_mut()
+            .outgoing_estimates
+            .insert(transport, bits_per_second);
         let pair_id = self
             .transport_mut(transport)
             .map(|t| t.selected_candidate_pair_id.clone());
@@ -1661,7 +1727,10 @@ impl RTCStatsAccumulator {
     /// (webrtc-stats: `availableOutgoingBitrate` is that of a pair in use), whichever order the
     /// estimate, the selection and the pair's entry came in.
     pub(crate) fn sync_outgoing_estimates(&mut self) {
-        let keys: Vec<(usize, f64)> = self
+        let Some(media) = self.media_cold.as_ref() else {
+            return;
+        };
+        let keys: Vec<(usize, f64)> = media
             .outgoing_estimates
             .iter()
             .map(|(key, estimate)| (*key, *estimate))
@@ -1713,10 +1782,14 @@ impl RTCStatsAccumulator {
         match pair_id {
             Some(pair_id) => {
                 // The pair now in use carries the transport's estimate.
-                if let Some(estimate) = self.outgoing_estimates.get(&self.active_transport())
+                let active_transport = self.active_transport();
+                if let Some(estimate) = self
+                    .media_cold
+                    .as_ref()
+                    .and_then(|m| m.outgoing_estimates.get(&active_transport).copied())
                     && let Some(pair) = self.ice_candidate_pairs.get_mut(&pair_id)
                 {
-                    pair.available_outgoing_bitrate = *estimate;
+                    pair.available_outgoing_bitrate = estimate;
                 }
                 self.transport.on_selected_candidate_pair_changed(pair_id)
             }
@@ -1837,9 +1910,11 @@ impl RTCStatsAccumulator {
         for stream in self.outbound_rtp_streams.values_mut() {
             remap(&mut stream.transceiver_id);
         }
-        for source in self.media_sources.values_mut() {
-            if let Some(id) = source.transceiver_id.as_mut() {
-                remap(id);
+        if let Some(media) = self.media_cold.as_mut() {
+            for source in media.media_sources.values_mut() {
+                if let Some(id) = source.transceiver_id.as_mut() {
+                    remap(id);
+                }
             }
         }
     }
@@ -1876,11 +1951,13 @@ impl RTCStatsAccumulator {
     pub(crate) fn remove_outbound_rtp_stream(&mut self, ssrc: SSRC) {
         if let Some(stream) = self.outbound_rtp_streams.remove(&ssrc) {
             self.streams_retired += 1;
-            dissociate(
-                &mut self.outbound_rtx_ssrc_to_primary,
-                stream.rtx_ssrc,
-                ssrc,
-            );
+            if let Some(media) = self.media_cold.as_mut() {
+                dissociate(
+                    &mut media.outbound_rtx_ssrc_to_primary,
+                    stream.rtx_ssrc,
+                    ssrc,
+                );
+            }
         }
     }
 
@@ -1914,14 +1991,19 @@ impl RTCStatsAccumulator {
         }
         // And any entry left naming a stream that is not there (an RTX SSRC announced for a
         // stream that never got stats, or one that has gone).
-        let inbound = &self.inbound_rtp_streams;
-        self.inbound_rtx_ssrc_to_primary
-            .retain(|_, primary| inbound.contains_key(primary));
-        self.fec_ssrc_to_primary
-            .retain(|_, primary| inbound.contains_key(primary));
-        let outbound = &self.outbound_rtp_streams;
-        self.outbound_rtx_ssrc_to_primary
-            .retain(|_, primary| outbound.contains_key(primary));
+        if let Some(media) = self.media_cold.as_mut() {
+            let inbound = &self.inbound_rtp_streams;
+            media
+                .inbound_rtx_ssrc_to_primary
+                .retain(|_, primary| inbound.contains_key(primary));
+            media
+                .fec_ssrc_to_primary
+                .retain(|_, primary| inbound.contains_key(primary));
+            let outbound = &self.outbound_rtp_streams;
+            media
+                .outbound_rtx_ssrc_to_primary
+                .retain(|_, primary| outbound.contains_key(primary));
+        }
     }
 
     /// Removes codecs that are no longer referenced by any RTP stream.

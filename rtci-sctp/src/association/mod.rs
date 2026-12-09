@@ -62,8 +62,9 @@ use timer::{ACK_INTERVAL, RtoManager, Timer, TimerTable};
 use crate::association::stream::RecvSendState;
 use bytes::{Bytes, BytesMut};
 use log::{debug, error, trace, warn};
+#[cfg(test)]
+use reconfig::OwnRequest;
 pub use reconfig::ReconfigEvent;
-use reconfig::{IncomingResetWaiting, OwnRequest};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -428,6 +429,154 @@ impl SendRateLimit {
     }
 }
 
+/// Rarely populated error, restart, closed-stream, and undelivered-message bookkeeping for
+/// [`Association`]. Allocated lazily only when an entry is actually recorded.
+#[derive(Default)]
+struct AssociationCold {
+    /// Error causes to report for the packet being processed, sent as one ERROR chunk when
+    /// its last chunk has been handled.
+    pending_error_causes: Vec<ErrorCause>,
+    /// The `bytes_dequeued` of each stream at the moment it was unregistered, until a stream
+    /// with the same identifier is created again (see [`Association::stream_bytes_dequeued`]).
+    closed_stream_bytes_dequeued: FxHashMap<StreamId, u64>,
+    /// The streams the association held when the peer restarted it (RFC 9260 5.2.4 action
+    /// A), with the application bytes each had sent: see [`Association::streams_lost_in_restart`].
+    streams_lost_in_restart: Vec<(StreamId, u64)>,
+    /// What the association did not deliver, once it ended (RFC 9260 8.1, 11.1.14, 11.1.15).
+    undelivered: Vec<UndeliveredMessage>,
+    /// Messages held for a stream reset when the association ended.
+    undelivered_held: Vec<Vec<ChunkPayloadData>>,
+}
+
+impl AssociationCold {
+    fn is_empty(&self) -> bool {
+        self.pending_error_causes.is_empty()
+            && self.closed_stream_bytes_dequeued.is_empty()
+            && self.streams_lost_in_restart.is_empty()
+            && self.undelivered.is_empty()
+            && self.undelivered_held.is_empty()
+    }
+
+    fn shrink_idle(&mut self) {
+        if self.pending_error_causes.is_empty() && self.pending_error_causes.capacity() > 0 {
+            self.pending_error_causes = Vec::new();
+        }
+        if self.closed_stream_bytes_dequeued.is_empty()
+            && self.closed_stream_bytes_dequeued.capacity() > 0
+        {
+            self.closed_stream_bytes_dequeued = FxHashMap::default();
+        }
+        if self.streams_lost_in_restart.is_empty() && self.streams_lost_in_restart.capacity() > 0 {
+            self.streams_lost_in_restart = Vec::new();
+        }
+        if self.undelivered.is_empty() && self.undelivered.capacity() > 0 {
+            self.undelivered = Vec::new();
+        }
+        if self.undelivered_held.is_empty() && self.undelivered_held.capacity() > 0 {
+            self.undelivered_held = Vec::new();
+        }
+    }
+}
+
+/// Lazily allocated PR-SCTP, fast-retransmit, renege, and out-of-order reassembly TSN indices
+/// for [`Association`]. Allocated only when an entry is actually inserted; steady-state
+/// in-order reliable DataChannel traffic never allocates this struct.
+#[derive(Default)]
+pub(crate) struct RecoveryIndices {
+    /// As `fwd_tsn_stream_map`, for I-FORWARD-TSN: the greatest Message Identifier among the
+    /// abandoned chunks of each stream, for its ordered (`false`) and its unordered (`true`)
+    /// messages (RFC 8260 2.3.1).
+    pub(super) i_fwd_tsn_stream_map: FxHashMap<(u16, bool), u32>,
+    /// Max stream-sequence-number per *ordered* stream among abandoned chunks
+    /// currently in the forward-TSN window `(cumulative_tsn_ack_point,
+    /// advanced_peer_tsn_ack_point]`. Maintained incrementally as chunks are
+    /// abandoned (the two RFC 3758 C2 loops) so that `create_forward_tsn` is
+    /// O(streams) instead of rescanning the whole in-flight window — which, for
+    /// PR-SCTP data channels, ran ~1000 hashmap probes per FORWARD-TSN and was
+    /// ~9% of send CPU in profiles. Unordered chunks are omitted: the receiver
+    /// ignores the per-stream list for them (it advances by `new_cumulative_tsn`
+    /// alone), so reporting them was pure waste.
+    pub(super) fwd_tsn_stream_map: FxHashMap<u16, u16>,
+    /// What a FORWARD TSN or I-FORWARD-TSN skipped on a stream this side holds no state for
+    /// yet: the last Stream Sequence Number (or Message Identifier, keyed by its ordered or
+    /// unordered kind) the peer will not complete (RFC 3758 3.6, RFC 8260 2.3.1). The stream
+    /// starts after it when it is created. Only streams within the negotiated inbound count
+    /// are kept, so a peer can make this hold at most two entries per stream it may use.
+    pub(super) skipped_on_absent_streams: FxHashMap<(u16, bool), u32>,
+    /// The TSNs marked for Fast Retransmit (their third miss indication) since the last
+    /// Fast Retransmit packet. What of them does not fit that packet waits for cwnd.
+    pub(super) fast_retransmit_marked: Vec<u32>,
+    /// The TSNs the last SACK showed the peer reneged on: they got their one miss indication
+    /// there (RFC 9260 6.2.1 D iii), not another from the same SACK's Fast Retransmit count.
+    pub(super) reneged_in_last_sack: FxHashSet<u32>,
+    /// Streams by the highest TSN their reassembly queue holds for reordering
+    /// (`zero_window_renege_candidate`) and by the lowest TSN of a fragment there that may be an
+    /// orphan (`discard_orphaned_fragments`), as keys of `index_tsn_keys`; kept up to date by
+    /// `reindex_stream`, so neither looks at every stream or every TSN (perf-1).
+    pub(super) held_index: BTreeSet<(u64, StreamId)>,
+    pub(super) held_noted: FxHashMap<StreamId, u64>,
+    pub(super) orphan_index: BTreeSet<(u64, StreamId)>,
+    pub(super) orphan_noted: FxHashMap<StreamId, u64>,
+    /// The streams a FORWARD TSN changes, by the TSN it must reach
+    /// (`ReassemblyQueue::unordered_forward_tsn`), so that one visits only them.
+    pub(super) forward_index: BTreeSet<(u64, StreamId)>,
+    pub(super) forward_noted: FxHashMap<StreamId, u64>,
+}
+
+impl RecoveryIndices {
+    fn is_empty(&self) -> bool {
+        self.i_fwd_tsn_stream_map.is_empty()
+            && self.fwd_tsn_stream_map.is_empty()
+            && self.skipped_on_absent_streams.is_empty()
+            && self.fast_retransmit_marked.is_empty()
+            && self.reneged_in_last_sack.is_empty()
+            && self.held_index.is_empty()
+            && self.held_noted.is_empty()
+            && self.orphan_index.is_empty()
+            && self.orphan_noted.is_empty()
+            && self.forward_index.is_empty()
+            && self.forward_noted.is_empty()
+    }
+
+    fn shrink_idle(&mut self) {
+        if self.i_fwd_tsn_stream_map.is_empty() && self.i_fwd_tsn_stream_map.capacity() > 0 {
+            self.i_fwd_tsn_stream_map = FxHashMap::default();
+        }
+        if self.fwd_tsn_stream_map.is_empty() && self.fwd_tsn_stream_map.capacity() > 0 {
+            self.fwd_tsn_stream_map = FxHashMap::default();
+        }
+        if self.skipped_on_absent_streams.is_empty()
+            && self.skipped_on_absent_streams.capacity() > 0
+        {
+            self.skipped_on_absent_streams = FxHashMap::default();
+        }
+        if self.fast_retransmit_marked.is_empty() && self.fast_retransmit_marked.capacity() > 0 {
+            self.fast_retransmit_marked = Vec::new();
+        }
+        if self.reneged_in_last_sack.is_empty() && self.reneged_in_last_sack.capacity() > 0 {
+            self.reneged_in_last_sack = FxHashSet::default();
+        }
+        if self.held_index.is_empty() {
+            self.held_index = BTreeSet::new();
+        }
+        if self.held_noted.is_empty() && self.held_noted.capacity() > 0 {
+            self.held_noted = FxHashMap::default();
+        }
+        if self.orphan_index.is_empty() {
+            self.orphan_index = BTreeSet::new();
+        }
+        if self.orphan_noted.is_empty() && self.orphan_noted.capacity() > 0 {
+            self.orphan_noted = FxHashMap::default();
+        }
+        if self.forward_index.is_empty() {
+            self.forward_index = BTreeSet::new();
+        }
+        if self.forward_noted.is_empty() && self.forward_noted.capacity() > 0 {
+            self.forward_noted = FxHashMap::default();
+        }
+    }
+}
+
 ///Association represents an SCTP association
 //13.2.  Parameters Necessary per Association (i.e., the TCB)
 //Peer : Tag value to be sent in every packet and is received
@@ -496,40 +645,18 @@ pub struct Association {
 
     // Reconfig
     pub(crate) my_next_rsn: u32,
-    /// The request in flight, by its sequence number, as the chunk that is retransmitted.
-    /// RFC 6525 5.1.1: there is at most one.
-    reconfigs: HashMap<u32, ChunkReconfig>,
-    /// What the request in flight asks for.
-    reconfig_in_flight: Option<OwnRequest>,
     /// The peer answered the request in flight "In progress": the next expiry of its timer
     /// is not counted as an error (RFC 6525 5.2.7 H2).
     reconfig_in_progress: bool,
-    /// Requests waiting for the one in flight to be answered.
-    reconfig_queue: VecDeque<OwnRequest>,
-    /// The streams of the request at the back of `reconfig_queue` as a set, when it is an
-    /// Outgoing SSN Reset Request other streams may be added to (`None`: not built, or none).
-    queued_back_streams: Option<FxHashSet<(u16, Option<u64>)>>,
     /// The streams whose sequence numbers (either way) or reassembly queue may have changed
     /// since the last SSN/TSN reset: every other stream's numbers are 0 (a superset; see
     /// `reset_all_sequence_numbers`).
     numbering_dirty: FxHashSet<StreamId>,
-    /// The peer's Outgoing SSN Reset Requests not performed yet: its TSN is not reached, or
-    /// the application has not read what the streams hold.
-    reconfig_requests: HashMap<u32, ParamOutgoingResetRequest>,
-    /// The stream numbers of each request in `reconfig_requests`, as a set: whether a request
-    /// names a stream is asked for each DATA chunk (perf-1: it was a pass over the list).
-    reconfig_request_streams: FxHashMap<u32, FxHashSet<u16>>,
-    /// The peer's requests answered for good, each with the chunk it was answered with: a
-    /// retransmission gets the same chunk again (RFC 6525 5.2.1).
-    completed_reconfig_requests: VecDeque<(u32, ChunkReconfig)>,
     /// The request sequence numbers accepted from the peer: the lowest still acceptable and
     /// the next one expected. `None` until the peer's initial TSN is known.
     peer_rsn_window: Option<(u32, u32)>,
     /// The peer listed the RE-CONFIG chunk in its Supported Extensions (RFC 6525 5.1.1).
     peer_supports_reconfig: bool,
-    /// The peer's Incoming SSN Reset Requests being answered: the Outgoing SSN Reset Request
-    /// that answers one goes out when the data queued on its streams has been sent.
-    incoming_resets_waiting: HashMap<u32, IncomingResetWaiting>,
     /// DATA held back while a reset of its stream is deferred, or while this side's SSN/TSN
     /// reset is in flight: it belongs to the stream as it is after the reset (RFC 6525 5.2.2
     /// E2). Its bytes count against the receive window.
@@ -539,11 +666,6 @@ pub struct Association {
     draining_streams: BTreeSet<StreamId>,
     /// The other streams this side holds.
     undrained_streams: BTreeSet<StreamId>,
-    /// The peer's Outgoing SSN Reset Requests in `reconfig_requests` performed once and kept
-    /// for streams still to drain, by request sequence number.
-    deferred_resets: FxHashMap<u32, reconfig::DeferredList>,
-    /// The requests of `deferred_resets` naming each stream.
-    deferred_listing: FxHashMap<StreamId, FxHashSet<u32>>,
     /// The peer's latest Incoming SSN Reset Request for every stream that this side performs
     /// (RFC 6525 5.2.3): the stream generation it came before (the streams held then have
     /// lower ones) and `reset_flag_clock` then. It sets each such stream's outgoing reset
@@ -555,6 +677,8 @@ pub struct Association {
     /// The streams that may have a Stream Sequence Number past 0 or an outgoing reset
     /// pending set on their own (a superset; see `Association::no_stream_touched`).
     maybe_touched: BTreeSet<StreamId>,
+    /// Lazily allocated RFC 6525 RE-CONFIG state (`None` until first stream reset / reconfig).
+    pub(super) reconfig: Option<Box<reconfig::ReconfigState>>,
     /// DATA fragments dropped because they could never be part of a complete message
     /// (`ReassemblyQueue::discard_orphans`).
     pub(crate) orphans_dropped: usize,
@@ -585,7 +709,7 @@ pub struct Association {
     /// narrowed them.
     configured_inbound_streams: u16,
     configured_outbound_streams: u16,
-    my_cookie: Option<ParamStateCookie>,
+    my_cookie: Option<Box<ParamStateCookie>>,
     /// What the INIT answered with `my_cookie` said, applied when the cookie is echoed.
     cookie_tcb: Option<Box<CookieTcb>>,
     /// Makes this association's State Cookies with a MAC (RFC 9260 5.1.3), when the endpoint
@@ -627,11 +751,6 @@ pub struct Association {
     sack_packet_immediately: bool,
     /// Set by a chunk handler: the chunks after it in the packet are discarded.
     discard_rest_of_packet: bool,
-    /// The SACK that is due and found no control packet to travel with: it goes with
-    /// outbound DATA, or alone.
-    unbundled_sack: Option<ChunkSelectiveAck>,
-    /// Where the packets of DATA begin among the packets being gathered.
-    first_data_packet: usize,
 
     /// HB.interval (RFC 9260 8.3, 16); `None` sends no HEARTBEAT.
     heartbeat_interval: Option<Duration>,
@@ -673,26 +792,9 @@ pub struct Association {
     /// User message interleaving is in use: both sides announced it (RFC 8260 2.2.1). DATA
     /// and FORWARD TSN are then replaced by I-DATA and I-FORWARD-TSN.
     use_interleaving: bool,
-    /// As `fwd_tsn_stream_map`, for I-FORWARD-TSN: the greatest Message Identifier among the
-    /// abandoned chunks of each stream, for its ordered (`false`) and its unordered (`true`)
-    /// messages (RFC 8260 2.3.1).
-    i_fwd_tsn_stream_map: FxHashMap<(u16, bool), u32>,
-    /// Max stream-sequence-number per *ordered* stream among abandoned chunks
-    /// currently in the forward-TSN window `(cumulative_tsn_ack_point,
-    /// advanced_peer_tsn_ack_point]`. Maintained incrementally as chunks are
-    /// abandoned (the two RFC 3758 C2 loops) so that `create_forward_tsn` is
-    /// O(streams) instead of rescanning the whole in-flight window — which, for
-    /// PR-SCTP data channels, ran ~1000 hashmap probes per FORWARD-TSN and was
-    /// ~9% of send CPU in profiles. Unordered chunks are omitted: the receiver
-    /// ignores the per-stream list for them (it advances by `new_cumulative_tsn`
-    /// alone), so reporting them was pure waste.
-    fwd_tsn_stream_map: FxHashMap<u16, u16>,
-    /// What a FORWARD TSN or I-FORWARD-TSN skipped on a stream this side holds no state for
-    /// yet: the last Stream Sequence Number (or Message Identifier, keyed by its ordered or
-    /// unordered kind) the peer will not complete (RFC 3758 3.6, RFC 8260 2.3.1). The stream
-    /// starts after it when it is created. Only streams within the negotiated inbound count
-    /// are kept, so a peer can make this hold at most two entries per stream it may use.
-    skipped_on_absent_streams: FxHashMap<(u16, bool), u32>,
+    /// Lazily allocated PR-SCTP, fast-retransmit, renege, and out-of-order reassembly TSN
+    /// indices; `None` during steady-state in-order reliable DataChannel traffic.
+    pub(super) recovery: Option<Box<RecoveryIndices>>,
 
     pub(crate) rto_mgr: RtoManager,
     timers: TimerTable,
@@ -721,14 +823,11 @@ pub struct Association {
     sacks_since_send: u32,
     /// A bound from outside the association on the rate new DATA is sent at
     /// ([`Association::set_max_send_rate`]), when set.
-    send_rate: Option<SendRateLimit>,
+    send_rate: Option<Box<SendRateLimit>>,
     /// When DATA was last sent, for the decay of an idle congestion window (7.2.1).
     last_data_sent: Option<Instant>,
     /// Set by a T3-rtx expiry: the retransmission that follows is one packet (6.3.3 E3).
     t3_single_packet: bool,
-    /// The TSNs marked for Fast Retransmit (their third miss indication) since the last
-    /// Fast Retransmit packet. What of them does not fit that packet waits for cwnd.
-    fast_retransmit_marked: Vec<u32>,
     /// RFC 9260 6.1 A: when the peer's SACK closed its window (a_rwnd 0), the first zero
     /// window probe waits one RTO from then.
     zero_window_probe_at: Option<Instant>,
@@ -738,18 +837,10 @@ pub struct Association {
     /// message its full buffer holds the start of), which is progress: the next probe goes
     /// at once instead of one RTO later.
     zero_window_probe_tsn: Option<u32>,
-    /// The TSNs the last SACK showed the peer reneged on: they got their one miss indication
-    /// there (RFC 9260 6.2.1 D iii), not another from the same SACK's Fast Retransmit count.
-    reneged_in_last_sack: FxHashSet<u32>,
     /// The work the Gap Ack Blocks of received SACKs cost: a TSN a block's walk visits, a block
     /// a TSN is checked against for a renege, a block put in order. What a peer's SACKs cost
     /// beyond the TSNs they acknowledge.
     pub(crate) gap_block_work: usize,
-    /// Streams by the highest TSN their reassembly queue holds for reordering
-    /// (`zero_window_renege_candidate`) and by the lowest TSN of a fragment there that may be an
-    /// orphan (`discard_orphaned_fragments`), as keys of `index_tsn_keys`; kept up to date by
-    /// `reindex_stream`, so neither looks at every stream or every TSN (perf-1).
-    held_index: std::collections::BTreeSet<(u64, StreamId)>,
     /// Streams looked at for orphans (`discard_orphaned_fragments`): what tests bound.
     pub(crate) discard_visits: usize,
     /// TSNs looked at per SACK for miss indications (`process_fast_retransmission`) and by
@@ -766,13 +857,6 @@ pub struct Association {
     /// checked again when it moved the partial delivery threshold (perf-1: every stream
     /// holding data was visited).
     pub(crate) forward_visits: usize,
-    held_noted: FxHashMap<StreamId, u64>,
-    orphan_index: std::collections::BTreeSet<(u64, StreamId)>,
-    orphan_noted: FxHashMap<StreamId, u64>,
-    /// The streams a FORWARD TSN changes, by the TSN it must reach
-    /// (`ReassemblyQueue::unordered_forward_tsn`), so that one visits only them.
-    forward_index: std::collections::BTreeSet<(u64, StreamId)>,
-    forward_noted: FxHashMap<StreamId, u64>,
     index_tsn_keys: crate::queue::reassembly_queue::SerialKeys,
     /// A SHUTDOWN's Cumulative TSN Ack is being taken as a SACK without Gap Ack Blocks.
     acknowledging_by_shutdown: bool,
@@ -785,19 +869,13 @@ pub struct Association {
     sack_delay: u64,
 
     // Chunks stored for retransmission
-    stored_init: Option<ChunkInit>,
-    stored_cookie_echo: Option<ChunkCookieEcho>,
+    stored_init: Option<Box<ChunkInit>>,
+    stored_cookie_echo: Option<Box<ChunkCookieEcho>>,
     next_stream_generation: u64,
     next_message_id: u64,
     /// Per-chunk lookups on the receive path; SIDs are bounded by the
     /// negotiated stream count, so the faster non-SipHash hasher is safe.
     pub(crate) streams: FxHashMap<StreamId, Box<StreamState>>,
-    /// The `bytes_dequeued` of each stream at the moment it was unregistered, until a stream
-    /// with the same identifier is created again (see [`Association::stream_bytes_dequeued`]).
-    closed_stream_bytes_dequeued: FxHashMap<StreamId, u64>,
-    /// The streams the association held when the peer restarted it (RFC 9260 5.2.4 action
-    /// A), with the application bytes each had sent: see [`Self::streams_lost_in_restart`].
-    streams_lost_in_restart: Vec<(StreamId, u64)>,
     /// Bytes held in every stream's reassembly queue, kept as a running total so the receive
     /// window is not recomputed by walking every stream on each DATA chunk.
     reassembly_bytes: usize,
@@ -812,26 +890,22 @@ pub struct Association {
 
     events: VecDeque<Event>,
     endpoint_events: VecDeque<EndpointEventInner>,
-    error: Option<AssociationError>,
+    error: Option<Box<AssociationError>>,
     /// Set by [`close`](Self::close): the association is over, whatever state it was in.
     ended: bool,
     /// The cause code (RFC 9260 section 3.3.10) the association was aborted with: the first
     /// cause of the ABORT it received or sent.
     abort_cause_code: Option<u16>,
     /// The Upper Layer Abort Reason of the peer's User-Initiated Abort (RFC 9260 9.1).
-    peer_abort_reason: Option<Bytes>,
+    #[allow(clippy::box_collection)]
+    peer_abort_reason: Option<Box<Bytes>>,
     /// `ended`, as the endpoint that routes to this association sees it: an ended association
     /// takes no more packets and no longer counts against the endpoint's limit.
     ended_flag: Arc<AtomicBool>,
     /// `Drained` is reported to the endpoint once.
     drained_emitted: bool,
-    /// Error causes to report for the packet being processed, sent as one ERROR chunk when
-    /// its last chunk has been handled.
-    pending_error_causes: Vec<ErrorCause>,
-    /// What the association did not deliver, once it ended (RFC 9260 8.1, 11.1.14, 11.1.15).
-    undelivered: Vec<UndeliveredMessage>,
-    /// Messages held for a stream reset when the association ended.
-    undelivered_held: Vec<Vec<ChunkPayloadData>>,
+    /// Lazily allocated cold error/restart/closed-stream/undelivered bookkeeping.
+    cold: Option<Box<AssociationCold>>,
 
     // per inbound packet context
     delayed_ack_triggered: bool,
@@ -839,8 +913,6 @@ pub struct Association {
 
     pub(crate) stats: AssociationStats,
     ack_state: AckState,
-    /// What a reset of every stream visits, kept out of line (`reconfig::EveryStreamIndex`).
-    every_stream: Box<reconfig::EveryStreamIndex>,
 
     // for testing
     pub(crate) ack_mode: AckMode,
@@ -916,26 +988,17 @@ impl Default for Association {
 
             // Reconfig
             my_next_rsn: 0,
-            reconfigs: HashMap::default(),
-            reconfig_in_flight: None,
             reconfig_in_progress: false,
-            reconfig_queue: VecDeque::new(),
-            queued_back_streams: None,
             numbering_dirty: FxHashSet::default(),
-            reconfig_requests: HashMap::default(),
-            reconfig_request_streams: FxHashMap::default(),
-            completed_reconfig_requests: VecDeque::new(),
             peer_rsn_window: None,
             peer_supports_reconfig: true,
-            incoming_resets_waiting: HashMap::default(),
             held_reset_data: held_reset::HeldResetData::default(),
             draining_streams: BTreeSet::new(),
             undrained_streams: BTreeSet::new(),
-            deferred_resets: FxHashMap::default(),
-            deferred_listing: FxHashMap::default(),
             all_streams_reset: None,
             reset_flag_clock: 0,
             maybe_touched: BTreeSet::new(),
+            reconfig: None,
             orphans_dropped: 0,
             last_orphan_tsn: None,
             tsn_reset_requested: false,
@@ -970,8 +1033,6 @@ impl Default for Association {
             first_data_received: false,
             sack_packet_immediately: false,
             discard_rest_of_packet: false,
-            unbundled_sack: None,
-            first_data_packet: 0,
             heartbeat_interval: None,
             heartbeat_outstanding: None,
             last_rtt_probe: None,
@@ -997,9 +1058,7 @@ impl Default for Association {
             zero_checksum_enabled: false,
             send_zero_checksum: false,
             use_interleaving: false,
-            i_fwd_tsn_stream_map: FxHashMap::default(),
-            fwd_tsn_stream_map: FxHashMap::default(),
-            skipped_on_absent_streams: FxHashMap::default(),
+            recovery: None,
 
             rto_mgr: RtoManager::default(),
             timers: TimerTable::default().with_t1_following_rto(true),
@@ -1022,23 +1081,15 @@ impl Default for Association {
             sacks_since_send: 0,
             last_data_sent: None,
             t3_single_packet: false,
-            fast_retransmit_marked: vec![],
             zero_window_probe_at: None,
             zero_window_probe_tsn: None,
-            reneged_in_last_sack: FxHashSet::default(),
             gap_block_work: 0,
-            held_index: Default::default(),
             discard_visits: 0,
             miss_scan_work: 0,
             renege_lookups: 0,
             parts_offered_at_one: false,
             offer_visits: 0,
             forward_visits: 0,
-            held_noted: FxHashMap::default(),
-            orphan_index: Default::default(),
-            orphan_noted: FxHashMap::default(),
-            forward_index: Default::default(),
-            forward_noted: FxHashMap::default(),
             index_tsn_keys: Default::default(),
             acknowledging_by_shutdown: false,
             last_advertised_window: 0,
@@ -1051,8 +1102,6 @@ impl Default for Association {
             next_stream_generation: 0,
             next_message_id: 0,
             streams: FxHashMap::default(),
-            closed_stream_bytes_dequeued: FxHashMap::default(),
-            streams_lost_in_restart: vec![],
             reassembly_bytes: 0,
             readable_streams: FxHashSet::default(),
             part_readable_streams: FxHashSet::default(),
@@ -1066,9 +1115,7 @@ impl Default for Association {
             peer_abort_reason: None,
             ended_flag: Arc::new(AtomicBool::new(false)),
             drained_emitted: false,
-            pending_error_causes: vec![],
-            undelivered: vec![],
-            undelivered_held: vec![],
+            cold: None,
 
             // per inbound packet context
             delayed_ack_triggered: false,
@@ -1076,7 +1123,6 @@ impl Default for Association {
 
             stats: AssociationStats::default(),
             ack_state: AckState::default(),
-            every_stream: Box::default(),
 
             // for testing
             ack_mode: AckMode::default(),
@@ -1089,6 +1135,26 @@ impl Default for Association {
 }
 
 impl Association {
+    fn cold_mut(&mut self) -> &mut AssociationCold {
+        self.cold.get_or_insert_with(Box::default)
+    }
+
+    pub(super) fn recovery_mut(&mut self) -> &mut RecoveryIndices {
+        self.recovery.get_or_insert_with(Box::default)
+    }
+
+    pub(super) fn reconfig_mut(&mut self) -> &mut reconfig::ReconfigState {
+        let maybe_touched = &self.maybe_touched;
+        self.reconfig.get_or_insert_with(|| {
+            let mut state = reconfig::ReconfigState::default();
+            state
+                .every_stream
+                .outgoing_numbered
+                .extend(maybe_touched.iter().copied());
+            Box::new(state)
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         server_config: Option<Arc<ServerConfig>>,
@@ -1206,7 +1272,7 @@ impl Association {
             );
 
             this.set_state(AssociationState::CookieWait);
-            this.stored_init = Some(init);
+            this.stored_init = Some(Box::new(init));
             let _ = this.send_init();
             this.timers
                 .start(Timer::T1Init, now, this.rto_mgr.get_rto());
@@ -1249,11 +1315,11 @@ impl Association {
         match (bits_per_second, self.send_rate.as_mut()) {
             (Some(rate), Some(limit)) => limit.bits_per_second = rate.max(0.0),
             (Some(rate), None) => {
-                self.send_rate = Some(SendRateLimit {
+                self.send_rate = Some(Box::new(SendRateLimit {
                     bits_per_second: rate.max(0.0),
                     tokens: f64::from(self.pmdcs),
                     updated: None,
-                });
+                }));
             }
             (None, _) => self.send_rate = None,
         }
@@ -1482,7 +1548,7 @@ impl Association {
         }*/
 
         if let Some(err) = self.error.take() {
-            return Some(Event::HandshakeFailed { reason: err });
+            return Some(Event::HandshakeFailed { reason: *err });
         }
 
         None
@@ -1905,7 +1971,7 @@ impl Association {
     /// to the upper layer"). `None` when the association did not end by the peer's
     /// User-Initiated Abort; empty when that carried no reason.
     pub fn peer_abort_reason(&self) -> Option<&[u8]> {
-        self.peer_abort_reason.as_deref()
+        self.peer_abort_reason.as_deref().map(Bytes::as_ref)
     }
 
     /// As [`abort`](Self::abort), with an Upper Layer Abort Reason in the User-Initiated
@@ -2067,17 +2133,20 @@ impl Association {
         if let Some(mut s) = self.streams.remove(&stream_identifier) {
             debug!("[{}] unregister_stream {}", self.side, stream_identifier);
             self.pending_queue.stream_closed(stream_identifier);
-            if self.covered_by_all_streams_reset(&s) {
-                self.every_stream.all_streams_pending -= 1;
+            if self.covered_by_all_streams_reset(&s)
+                && let Some(reconfig) = self.reconfig.as_mut()
+            {
+                reconfig.every_stream.all_streams_pending -= 1;
             }
-            self.closed_stream_bytes_dequeued
+            self.cold_mut()
+                .closed_stream_bytes_dequeued
                 .insert(stream_identifier, s.bytes_dequeued);
             self.reindex_stream(stream_identifier, s.get_num_bytes_in_reassembly_queue());
             // Messages held for a reset of the stream go with it: when the association is
             // ending, they are handed back as unsent (RFC 9260 8.1).
             self.held_write_count = self.held_write_count.saturating_sub(s.held_writes.len());
-            if self.ended {
-                self.undelivered_held.append(&mut s.held_writes);
+            if self.ended && !s.held_writes.is_empty() {
+                self.cold_mut().undelivered_held.append(&mut s.held_writes);
             }
             self.events.push_back(Event::AssociationLost {
                 reason,
@@ -2095,7 +2164,9 @@ impl Association {
     fn collect_undelivered_messages(&mut self) {
         let sent = self.inflight_queue.take_all();
         let mut unsent = self.pending_queue.take_all_messages();
-        unsent.append(&mut self.undelivered_held);
+        if let Some(cold) = self.cold.as_mut() {
+            unsent.append(&mut cold.undelivered_held);
+        }
         let messages = undelivered::undelivered_messages(sent, unsent);
         if messages.is_empty() {
             return;
@@ -2108,7 +2179,7 @@ impl Association {
             unsent: messages.len() - unacknowledged,
             unacknowledged,
         });
-        self.undelivered.extend(messages);
+        self.cold_mut().undelivered.extend(messages);
     }
 
     /// The user messages this association did not deliver, once it ended (RFC 9260 11.1.14
@@ -2118,7 +2189,10 @@ impl Association {
     /// association runs. A graceful shutdown ends only when everything was acknowledged, so
     /// it leaves none.
     pub fn take_undelivered_messages(&mut self) -> Vec<UndeliveredMessage> {
-        std::mem::take(&mut self.undelivered)
+        self.cold
+            .as_mut()
+            .map(|c| std::mem::take(&mut c.undelivered))
+            .unwrap_or_default()
     }
 
     /// set_state atomically sets the state of the Association.
@@ -2148,7 +2222,7 @@ impl Association {
                     destination_port: self.destination_port,
                     verification_tag: self.peer_verification_tag,
                 },
-                chunks: PacketChunks::single(stored_init.clone()),
+                chunks: PacketChunks::single((**stored_init).clone()),
             };
 
             self.control_queue.push_back(outbound);
@@ -2171,7 +2245,7 @@ impl Association {
                     destination_port: self.destination_port,
                     verification_tag: self.peer_verification_tag,
                 },
-                chunks: PacketChunks::single(stored_cookie_echo.clone()),
+                chunks: PacketChunks::single((**stored_cookie_echo).clone()),
             };
 
             self.control_queue.push_back(outbound);
@@ -2325,22 +2399,28 @@ impl Association {
     fn handle_chunk_start(&mut self) {
         self.delayed_ack_triggered = false;
         self.immediate_ack_triggered = false;
-        self.pending_error_causes.clear();
+        if let Some(cold) = self.cold.as_mut() {
+            cold.pending_error_causes.clear();
+        }
         self.sack_packet_immediately = false;
         self.discard_rest_of_packet = false;
     }
 
     /// Queues an error cause for the ERROR chunk that answers the packet being processed.
     fn report_error(&mut self, cause: ErrorCause) {
-        if self.pending_error_causes.len() < MAX_ERROR_CAUSES_PER_PACKET {
-            self.pending_error_causes.push(cause);
+        let causes = &mut self.cold_mut().pending_error_causes;
+        if causes.len() < MAX_ERROR_CAUSES_PER_PACKET {
+            causes.push(cause);
         }
     }
 
     /// Sends the causes collected for this packet as one ERROR chunk, no larger than the MTU.
     fn flush_error_causes(&mut self) {
-        if self.pending_error_causes.is_empty() || self.ended {
-            self.pending_error_causes.clear();
+        let Some(cold) = self.cold.as_mut() else {
+            return;
+        };
+        if cold.pending_error_causes.is_empty() || self.ended {
+            cold.pending_error_causes.clear();
             return;
         }
         let room = (self.mtu as usize)
@@ -2348,7 +2428,7 @@ impl Association {
             & !3;
         let mut used = 0;
         let mut causes = vec![];
-        for mut cause in std::mem::take(&mut self.pending_error_causes) {
+        for mut cause in std::mem::take(&mut cold.pending_error_causes) {
             let header = crate::chunk::ERROR_CAUSE_HEADER_LENGTH;
             if used + header >= room {
                 break;
@@ -2435,7 +2515,7 @@ impl Association {
                 for e in &c.error_causes {
                     if matches!(e.code, USER_INITIATED_ABORT) {
                         debug!("User initiated abort received");
-                        self.peer_abort_reason = Some(e.raw.clone());
+                        self.peer_abort_reason = Some(Box::new(e.raw.clone()));
                         // The peer aborted the association: its streams are lost with it, which
                         // is not the stream reset `Reset` reports for a channel's own close.
                         let _ = self.close(AssociationError::AssociationClosed);
@@ -2555,7 +2635,7 @@ impl Association {
             && self.cookie_tcb.is_none();
         if ends_handshake || unused_acceptor {
             let reason = AssociationError::HandshakeFailed(err.to_string());
-            self.error = Some(reason.clone());
+            self.error = Some(Box::new(reason.clone()));
             let _ = self.close(reason);
         }
     }
@@ -2595,7 +2675,7 @@ impl Association {
         if self.stale_cookie_restarts > self.timers.max_retrans(Timer::T1Init) {
             let reason =
                 AssociationError::HandshakeFailed(Error::ErrHandshakeCookieEcho.to_string());
-            self.error = Some(reason.clone());
+            self.error = Some(Box::new(reason.clone()));
             let _ = self.close(reason);
             return;
         }
@@ -2643,7 +2723,7 @@ impl Association {
                 suggested_increment_ms: increment,
             },
         ));
-        self.stored_init = Some(init);
+        self.stored_init = Some(Box::new(init));
         self.set_state(AssociationState::CookieWait);
         let _ = self.send_init();
         self.timers
@@ -2742,7 +2822,7 @@ impl Association {
             if state == AssociationState::Closed && self.cookie_tcb.is_none() {
                 let reason =
                     AssociationError::HandshakeFailed(Error::ErrHandshakeInitAck.to_string());
-                self.error = Some(reason.clone());
+                self.error = Some(Box::new(reason.clone()));
                 self.close(reason)?;
             }
             return Ok(vec![abort]);
@@ -2810,10 +2890,10 @@ impl Association {
             let sealed = self.cookie_signer.as_ref().and_then(|signer| {
                 signer.seal(&self.cookie_fields(&tcb, signer.timestamp(now), tie_tags))
             });
-            self.my_cookie = Some(match sealed {
+            self.my_cookie = Some(Box::new(match sealed {
                 Some(cookie) => ParamStateCookie { cookie },
                 None => ParamStateCookie::random(&self.random),
-            });
+            }));
         }
         self.cookie_tcb = Some(Box::new(tcb));
 
@@ -2828,7 +2908,7 @@ impl Association {
         };
 
         if let Some(my_cookie) = &self.my_cookie {
-            init_ack.params = vec![Box::new(my_cookie.clone())];
+            init_ack.params = vec![Box::new((**my_cookie).clone())];
         }
 
         // RFC 9260 3.2.2, 3.3.3: the unrecognized parameters the INIT asked to hear about go
@@ -2969,7 +3049,7 @@ impl Association {
         };
         self.apply_cookie_tcb(&tcb);
         self.cookie_tcb = Some(Box::new(tcb));
-        self.my_cookie = Some(ParamStateCookie { cookie });
+        self.my_cookie = Some(Box::new(ParamStateCookie { cookie }));
         self.cookie_signer = Some(signer);
     }
 
@@ -3263,11 +3343,18 @@ impl Association {
             .map(|(id, s)| (*id, s.bytes_dequeued))
             .collect();
         lost.sort_unstable();
-        fresh.closed_stream_bytes_dequeued = std::mem::take(&mut self.closed_stream_bytes_dequeued);
-        fresh
-            .closed_stream_bytes_dequeued
-            .extend(lost.iter().copied());
-        fresh.streams_lost_in_restart = lost;
+        let prev_closed = self
+            .cold
+            .as_mut()
+            .map(|c| std::mem::take(&mut c.closed_stream_bytes_dequeued))
+            .unwrap_or_default();
+        if !prev_closed.is_empty() || !lost.is_empty() {
+            let cold = fresh.cold_mut();
+            cold.closed_stream_bytes_dequeued = prev_closed;
+            cold.closed_stream_bytes_dequeued
+                .extend(lost.iter().copied());
+            cold.streams_lost_in_restart = lost;
+        }
         fresh.events = std::mem::take(&mut self.events);
         fresh.events.push_back(Event::Restarted);
         fresh.endpoint_events = std::mem::take(&mut self.endpoint_events);
@@ -3358,7 +3445,7 @@ impl Association {
             // RFC 9260 3.3.3, 5.1.2: an INIT ACK with a Host Name Address is answered with
             // an ABORT, and the attempt is over.
             let reason = AssociationError::HandshakeFailed(Error::ErrHandshakeInitAck.to_string());
-            self.error = Some(reason.clone());
+            self.error = Some(Box::new(reason.clone()));
             self.abort_with(
                 vec![ErrorCause {
                     code: UNRESOLVABLE_ADDRESS,
@@ -3377,7 +3464,7 @@ impl Association {
             raw.extend_from_slice(&1u32.to_be_bytes());
             raw.extend_from_slice(&PARAM_STATE_COOKIE.to_be_bytes());
             let reason = AssociationError::HandshakeFailed(Error::ErrInitAckNoCookie.to_string());
-            self.error = Some(reason.clone());
+            self.error = Some(Box::new(reason.clone()));
             self.abort_with(
                 vec![ErrorCause {
                     code: MISSING_MANDATORY_PARAMETER,
@@ -3391,7 +3478,7 @@ impl Association {
         // Detach the cookie from the caller's receive buffer (e.g. a shared 128 KiB RecvSlab)
         // so retaining `stored_cookie_echo` across handshake RTTs cannot pin an entire slab.
         let cookie = Bytes::copy_from_slice(&cookie);
-        self.stored_cookie_echo = Some(ChunkCookieEcho { cookie });
+        self.stored_cookie_echo = Some(Box::new(ChunkCookieEcho { cookie }));
 
         if params.unrecognized.is_empty() {
             self.send_cookie_echo()?;
@@ -3415,7 +3502,8 @@ impl Association {
             };
             let cookie_echo = self
                 .stored_cookie_echo
-                .clone()
+                .as_deref()
+                .cloned()
                 .ok_or(Error::ErrCookieEchoNotStoredToSend)?;
             let packet = self.create_packet(PacketChunks::Two(
                 PacketChunk::CookieEcho(cookie_echo),
@@ -4316,7 +4404,7 @@ impl Association {
         // cumulative TSN in turn, each asked of every message of its stream (perf-1).
         loop {
             self.renege_lookups += 1;
-            let &(key, id) = self.held_index.last()?;
+            let &(key, id) = self.recovery.as_ref()?.held_index.last()?;
             let fresh = self
                 .streams
                 .get(&id)
@@ -4335,10 +4423,12 @@ impl Association {
                 _ => {
                     let before = (key, id);
                     self.note_stream_index(id);
-                    if self.held_index.last() == Some(&before) {
+                    if let Some(r) = self.recovery.as_mut()
+                        && r.held_index.last() == Some(&before)
+                    {
                         // Not expected: the entry did not move. Leave it out.
-                        self.held_index.remove(&before);
-                        self.held_noted.remove(&id);
+                        r.held_index.remove(&before);
+                        r.held_noted.remove(&id);
                     }
                 }
             }
@@ -4363,37 +4453,45 @@ impl Association {
         if held.is_none()
             && orphan.is_none()
             && forward.is_none()
-            && self.forward_noted.is_empty()
-            && self.held_noted.is_empty()
-            && self.orphan_noted.is_empty()
+            && self.recovery.as_ref().is_none_or(|r| {
+                r.forward_noted.is_empty() && r.held_noted.is_empty() && r.orphan_noted.is_empty()
+            })
         {
             return;
         }
         let cum = self.index_tsn_keys.key32(self.peer_last_tsn);
         self.index_tsn_keys.note(cum);
         let forward = forward.map(|tsn| self.index_key(tsn));
-        if let Some(old) = self.forward_noted.remove(&id) {
-            self.forward_index.remove(&(old, id));
-        }
-        if let Some(key) = forward {
-            self.forward_index.insert((key, id));
-            self.forward_noted.insert(id, key);
-        }
         let held = held.map(|tsn| self.index_key(tsn));
         let orphan = orphan.map(|tsn| self.index_key(tsn));
-        if let Some(old) = self.held_noted.remove(&id) {
-            self.held_index.remove(&(old, id));
+        let r = if forward.is_some() || held.is_some() || orphan.is_some() {
+            self.recovery_mut()
+        } else {
+            let Some(r) = self.recovery.as_mut() else {
+                return;
+            };
+            r
+        };
+        if let Some(old) = r.forward_noted.remove(&id) {
+            r.forward_index.remove(&(old, id));
+        }
+        if let Some(key) = forward {
+            r.forward_index.insert((key, id));
+            r.forward_noted.insert(id, key);
+        }
+        if let Some(old) = r.held_noted.remove(&id) {
+            r.held_index.remove(&(old, id));
         }
         if let Some(key) = held {
-            self.held_index.insert((key, id));
-            self.held_noted.insert(id, key);
+            r.held_index.insert((key, id));
+            r.held_noted.insert(id, key);
         }
-        if let Some(old) = self.orphan_noted.remove(&id) {
-            self.orphan_index.remove(&(old, id));
+        if let Some(old) = r.orphan_noted.remove(&id) {
+            r.orphan_index.remove(&(old, id));
         }
         if let Some(key) = orphan {
-            self.orphan_index.insert((key, id));
-            self.orphan_noted.insert(id, key);
+            r.orphan_index.insert((key, id));
+            r.orphan_noted.insert(id, key);
         }
     }
 
@@ -4531,20 +4629,29 @@ impl Association {
     /// now that the cumulative TSN has passed TSNs that were missing
     /// (`ReassemblyQueue::discard_orphans`).
     fn discard_orphaned_fragments(&mut self) {
+        if self
+            .recovery
+            .as_ref()
+            .is_none_or(|r| r.orphan_index.is_empty())
+        {
+            return;
+        }
         let cumulative_tsn = self.peer_last_tsn;
         // Only the streams that hold a candidate at or below the cumulative TSN plus one
         // (`orphan_index`), not every stream with data (perf-1).
         let cum = self.index_tsn_keys.key32(cumulative_tsn);
         self.index_tsn_keys.note(cum);
         let mut seen = FxHashSet::default();
-        while let Some(&(key, id)) = self.orphan_index.first() {
+        while let Some(&(key, id)) = self.recovery.as_ref().and_then(|r| r.orphan_index.first()) {
             if key > cum + 1 {
                 break;
             }
             if !seen.insert(id) {
                 // Not expected: a stream still a candidate after its pass. Leave it out.
-                self.orphan_index.remove(&(key, id));
-                self.orphan_noted.remove(&id);
+                if let Some(r) = self.recovery.as_mut() {
+                    r.orphan_index.remove(&(key, id));
+                    r.orphan_noted.remove(&id);
+                }
                 continue;
             }
             self.discard_orphans_of(id, cumulative_tsn);
@@ -4651,7 +4758,10 @@ impl Association {
         // it was in full use (RFC 9260 7.2.1, 7.2.2).
         let flight_before =
             u32::try_from(self.inflight_queue.get_num_wire_bytes()).unwrap_or(u32::MAX);
-        let marked_before = self.fast_retransmit_marked.len();
+        let marked_before = self
+            .recovery
+            .as_ref()
+            .map_or(0, |r| r.fast_retransmit_marked.len());
 
         // Process selective ack
         let (bytes_acked_per_stream, total_bytes_acked, htna) =
@@ -4758,8 +4868,10 @@ impl Association {
                 self.advanced_peer_tsn_ack_point = self.cumulative_tsn_ack_point;
                 // Window reset: everything previously tracked is now at/below
                 // the cumulative ack point, so start the stream map fresh.
-                self.fwd_tsn_stream_map.clear();
-                self.i_fwd_tsn_stream_map.clear();
+                if let Some(r) = self.recovery.as_mut() {
+                    r.fwd_tsn_stream_map.clear();
+                    r.i_fwd_tsn_stream_map.clear();
+                }
             }
 
             self.advance_peer_ack_point();
@@ -4767,12 +4879,13 @@ impl Association {
         }
 
         // RFC 9260 6.2.1 C: the chunks this SACK marked for retransmission go back to rwnd.
-        let marked: usize = self.fast_retransmit_marked
-            [marked_before.min(self.fast_retransmit_marked.len())..]
-            .iter()
-            .filter_map(|tsn| self.inflight_queue.get(*tsn))
-            .map(|c| c.user_data.len())
-            .sum();
+        let marked: usize = self.recovery.as_ref().map_or(0, |r| {
+            r.fast_retransmit_marked[marked_before.min(r.fast_retransmit_marked.len())..]
+                .iter()
+                .filter_map(|tsn| self.inflight_queue.get(*tsn))
+                .map(|c| c.user_data.len())
+                .sum()
+        });
         self.rwnd = self
             .rwnd
             .saturating_add(u32::try_from(marked).unwrap_or(u32::MAX));
@@ -4877,11 +4990,12 @@ impl Association {
         // and checked again for parts; perf-1): it was announced when its data became
         // readable, and its parts are checked again below if the chunk moved the threshold.
         let reached = self.index_key(c.new_cumulative_tsn);
-        let changed: Vec<StreamId> = self
-            .forward_index
-            .range(..=(reached, StreamId::MAX))
-            .map(|&(_, id)| id)
-            .collect();
+        let changed: Vec<StreamId> = self.recovery.as_ref().map_or_else(Vec::new, |r| {
+            r.forward_index
+                .range(..=(reached, StreamId::MAX))
+                .map(|&(_, id)| id)
+                .collect()
+        });
         for id in changed {
             self.forward_visits += 1;
             if let Some(s) = self.streams.get_mut(&id) {
@@ -5165,7 +5279,9 @@ impl Association {
         // gap-acknowledged was checked, per SACK).
         if d.gap_ack_blocks.is_empty() && !self.inflight_queue.has_gap_acknowledged() {
             self.gap_block_work += 1;
-            self.reneged_in_last_sack.clear();
+            if let Some(r) = self.recovery.as_mut() {
+                r.reneged_in_last_sack.clear();
+            }
         } else {
             let coverage = gap_coverage(&d.gap_ack_blocks);
             self.gap_block_work += d.gap_ack_blocks.len();
@@ -5184,7 +5300,10 @@ impl Association {
                     {
                         c.miss_indicator += 1;
                         if c.miss_indicator == 3 {
-                            self.fast_retransmit_marked.push(*tsn);
+                            self.recovery
+                                .get_or_insert_with(Box::default)
+                                .fast_retransmit_marked
+                                .push(*tsn);
                         }
                     }
                 }
@@ -5192,9 +5311,12 @@ impl Association {
             if !reneged.is_empty() {
                 self.timers
                     .start_if_idle(Timer::T3RTX, now, self.rto_mgr.get_rto());
+                let r = self.recovery_mut();
+                r.reneged_in_last_sack.clear();
+                r.reneged_in_last_sack.extend(reneged);
+            } else if let Some(r) = self.recovery.as_mut() {
+                r.reneged_in_last_sack.clear();
             }
-            self.reneged_in_last_sack.clear();
-            self.reneged_in_last_sack.extend(reneged);
         }
 
         // Record peer acknowledgments independently of local payload release. Each block in the
@@ -5484,7 +5606,10 @@ impl Association {
         let candidates = self.inflight_queue.miss_open_in(first, present);
         self.miss_scan_work += candidates.len() + 1;
         for tsn in candidates {
-            let reneged = self.reneged_in_last_sack.contains(&tsn);
+            let reneged = self
+                .recovery
+                .as_ref()
+                .is_some_and(|r| r.reneged_in_last_sack.contains(&tsn));
             let Some(c) = self.inflight_queue.get(tsn) else {
                 return Err(Error::ErrTsnRequestNotExist);
             };
@@ -5493,6 +5618,7 @@ impl Association {
                 && c.is_outstanding()
                 && self.retransmission_policy_exhausted(c, now, true);
             let inflight_bytes = self.inflight_queue.get_num_bytes();
+            let mut mark_fast_retransmit = false;
             if let Some(mut c) = self.inflight_queue.get_mut(tsn)
                 && c.is_outstanding()
                 && c.miss_indicator < 3
@@ -5507,7 +5633,7 @@ impl Association {
                             self.t3_retransmit_pending = true;
                         }
                     } else {
-                        self.fast_retransmit_marked.push(tsn);
+                        mark_fast_retransmit = true;
                         if recovering {
                             self.will_retransmit_fast = true;
                         }
@@ -5533,6 +5659,9 @@ impl Association {
                         self.side, self.cwnd, self.ssthresh, inflight_bytes
                     );
                 }
+            }
+            if mark_fast_retransmit {
+                self.recovery_mut().fast_retransmit_marked.push(tsn);
             }
         }
         if missing.is_some() {
@@ -5623,6 +5752,27 @@ impl Association {
                 stream.held_writes = Vec::new();
             }
         }
+        if let Some(cold) = self.cold.as_mut() {
+            if cold.is_empty() {
+                self.cold = None;
+            } else {
+                cold.shrink_idle();
+            }
+        }
+        if let Some(recovery) = self.recovery.as_mut() {
+            if recovery.is_empty() {
+                self.recovery = None;
+            } else {
+                recovery.shrink_idle();
+            }
+        }
+        if let Some(reconfig) = self.reconfig.as_mut() {
+            if reconfig.is_empty() {
+                self.reconfig = None;
+            } else {
+                reconfig.shrink_idle();
+            }
+        }
         if self.draining_streams.is_empty() {
             self.draining_streams = BTreeSet::new();
         }
@@ -5685,19 +5835,23 @@ impl Association {
 
         s.generation = self.next_stream_generation;
         self.next_stream_generation = self.next_stream_generation.wrapping_add(1);
-        self.closed_stream_bytes_dequeued.remove(&stream_identifier);
+        if let Some(cold) = self.cold.as_mut() {
+            cold.closed_stream_bytes_dequeued.remove(&stream_identifier);
+        }
         s.reassembly_queue.set_interleaved(self.use_interleaving);
         // A FORWARD TSN / I-FORWARD-TSN skipped messages of this stream before it existed:
         // it starts after them.
-        for unordered in [false, true] {
-            if let Some(sequence) = self
-                .skipped_on_absent_streams
-                .remove(&(stream_identifier, unordered))
-            {
-                if self.use_interleaving {
-                    s.reassembly_queue.forward_mid(unordered, sequence);
-                } else {
-                    s.reassembly_queue.forward_tsn_for_ordered(sequence as u16);
+        if let Some(r) = self.recovery.as_mut() {
+            for unordered in [false, true] {
+                if let Some(sequence) = r
+                    .skipped_on_absent_streams
+                    .remove(&(stream_identifier, unordered))
+                {
+                    if self.use_interleaving {
+                        s.reassembly_queue.forward_mid(unordered, sequence);
+                    } else {
+                        s.reassembly_queue.forward_tsn_for_ordered(sequence as u16);
+                    }
                 }
             }
         }
@@ -5713,8 +5867,9 @@ impl Association {
         let replaced = self.streams.insert(stream_identifier, Box::new(s));
         if let Some(old) = &replaced
             && self.covered_by_all_streams_reset(old)
+            && let Some(reconfig) = self.reconfig.as_mut()
         {
-            self.every_stream.all_streams_pending -= 1;
+            reconfig.every_stream.all_streams_pending -= 1;
         }
         let replaced_bytes = replaced.map_or(0, |old| old.get_num_bytes_in_reassembly_queue());
         self.pending_queue.stream_opened(stream_identifier);
@@ -5740,7 +5895,8 @@ impl Association {
             return;
         }
         let interleaved = self.use_interleaving;
-        self.skipped_on_absent_streams
+        self.recovery_mut()
+            .skipped_on_absent_streams
             .entry((id, unordered))
             .and_modify(|kept| {
                 let later = if interleaved {
@@ -5959,8 +6115,7 @@ impl Association {
                 }
             }
         }
-        self.unbundled_sack = sack;
-        self.first_data_packet = raw_packets.len();
+        let first_data_packet = raw_packets.len();
 
         match state {
             AssociationState::Established => {
@@ -5976,8 +6131,10 @@ impl Association {
                 if self.state() == AssociationState::Closed {
                     return (vec![], false);
                 }
-                raw_packets = self.gather_outbound_sack_packets(raw_packets);
-                raw_packets = self.gather_outbound_forward_tsn_packets(raw_packets, now);
+                raw_packets =
+                    self.gather_outbound_sack_packets(raw_packets, sack, first_data_packet);
+                raw_packets =
+                    self.gather_outbound_forward_tsn_packets(raw_packets, now, first_data_packet);
                 self.gather_path_mtu_probe(&mut raw_packets, now);
                 (raw_packets, true)
             }
@@ -6001,8 +6158,10 @@ impl Association {
                 if self.state() == AssociationState::Closed {
                     return (vec![], false);
                 }
-                raw_packets = self.gather_outbound_sack_packets(raw_packets);
-                raw_packets = self.gather_outbound_forward_tsn_packets(raw_packets, now);
+                raw_packets =
+                    self.gather_outbound_sack_packets(raw_packets, sack, first_data_packet);
+                raw_packets =
+                    self.gather_outbound_forward_tsn_packets(raw_packets, now, first_data_packet);
                 // Everything handed over is sent and acknowledged (a queue can also empty by
                 // abandonment, with no SACK to notice it): the shutdown proceeds.
                 if self.nothing_left_to_send() {
@@ -6060,7 +6219,10 @@ impl Association {
             && self.pending_queue.is_empty()
             && self.held_write_count == 0;
         let reset_pending = !resets.is_empty()
-            || !self.reconfigs.is_empty()
+            || self
+                .reconfig
+                .as_ref()
+                .is_some_and(|r| !r.reconfigs.is_empty())
             || self.held_write_count > 0
             || self.sending_suspended();
         shutdown || reset_pending
@@ -6115,13 +6277,15 @@ impl Association {
         self.send_chunks_scratch = chunks;
 
         // RFC 6525 5.1.1: the request in flight is sent again when its timer has expired.
-        if std::mem::take(&mut self.will_retransmit_reconfig) {
+        if std::mem::take(&mut self.will_retransmit_reconfig)
+            && let Some(reconfig) = self.reconfig.as_ref()
+        {
             debug!(
                 "[{}] retransmit {} RECONFIG chunk(s)",
                 self.side,
-                self.reconfigs.len()
+                reconfig.reconfigs.len()
             );
-            for c in self.reconfigs.values() {
+            for c in reconfig.reconfigs.values() {
                 let p = self.create_packet(PacketChunks::single(c.clone()));
                 if let Ok(raw) = self.marshal_packet(&p) {
                     raw_packets.push(raw);
@@ -6155,7 +6319,11 @@ impl Association {
         if std::mem::take(&mut self.restart_reconfig_timer) {
             self.timers.stop(Timer::Reconfig);
         }
-        if !self.reconfigs.is_empty() {
+        if self
+            .reconfig
+            .as_ref()
+            .is_some_and(|r| !r.reconfigs.is_empty())
+        {
             self.timers
                 .start_if_idle(Timer::Reconfig, now, self.rto_mgr.get_rto());
         }
@@ -6248,7 +6416,12 @@ impl Association {
             // retransmissions when cwnd allows, instead of in a later burst that ignores it.
             // Only the chunks marked since the last Fast Retransmit are looked at, not the
             // window.
-            for tsn in std::mem::take(&mut self.fast_retransmit_marked) {
+            let marked = self
+                .recovery
+                .as_mut()
+                .map(|r| std::mem::take(&mut r.fast_retransmit_marked))
+                .unwrap_or_default();
+            for tsn in marked {
                 if to_fast_retrans.iter().any(|c| c.tsn == tsn) {
                     continue;
                 }
@@ -6302,10 +6475,15 @@ impl Association {
         raw_packets
     }
 
-    fn gather_outbound_sack_packets(&mut self, mut raw_packets: Vec<Bytes>) -> Vec<Bytes> {
-        if let Some(sack) = self.unbundled_sack.take() {
+    fn gather_outbound_sack_packets(
+        &mut self,
+        mut raw_packets: Vec<Bytes>,
+        sack: Option<ChunkSelectiveAck>,
+        first_data_packet: usize,
+    ) -> Vec<Bytes> {
+        if let Some(sack) = sack {
             // RFC 9260 6.1: "the endpoint SHOULD bundle the SACK with the outbound DATA".
-            if self.bundle_with_data(&sack, &mut raw_packets, self.first_data_packet) {
+            if self.bundle_with_data(&sack, &mut raw_packets, first_data_packet) {
                 return raw_packets;
             }
             if let Ok(raw) = self.marshal_control_chunk(&sack) {
@@ -6322,6 +6500,7 @@ impl Association {
         &mut self,
         mut raw_packets: Vec<Bytes>,
         now: Instant,
+        first_data_packet: usize,
     ) -> Vec<Bytes> {
         if !self.will_send_forward_tsn {
             return raw_packets;
@@ -6341,7 +6520,6 @@ impl Association {
             Box::new(self.create_forward_tsn())
         };
         // RFC 3758 3.5 F2: it goes with outbound DATA when a packet has room.
-        let first_data_packet = self.first_data_packet;
         if !self.bundle_with_data(fwd_tsn.as_ref(), &mut raw_packets, first_data_packet) {
             // F2: "A sender MAY even choose to delay the sending of the FORWARD TSN in the
             // hope of bundling it with an outbound DATA chunk"
@@ -6632,9 +6810,9 @@ impl Association {
             self.cumulative_tsn_ack_point,
         ) {
             self.will_send_forward_tsn = true;
-        } else {
-            self.fwd_tsn_stream_map.clear();
-            self.i_fwd_tsn_stream_map.clear();
+        } else if let Some(r) = self.recovery.as_mut() {
+            r.fwd_tsn_stream_map.clear();
+            r.i_fwd_tsn_stream_map.clear();
         }
     }
 
@@ -6652,8 +6830,9 @@ impl Association {
     pub fn stream_bytes_dequeued(&self, stream_identifier: StreamId) -> u64 {
         self.streams.get(&stream_identifier).map_or_else(
             || {
-                self.closed_stream_bytes_dequeued
-                    .get(&stream_identifier)
+                self.cold
+                    .as_ref()
+                    .and_then(|c| c.closed_stream_bytes_dequeued.get(&stream_identifier))
                     .copied()
                     .unwrap_or(0)
             },
@@ -6665,7 +6844,9 @@ impl Association {
     /// each with the application bytes that had left its send queue: what was sent on it
     /// before it went with the restart.
     pub fn streams_lost_in_restart(&self) -> &[(StreamId, u64)] {
-        &self.streams_lost_in_restart
+        self.cold
+            .as_ref()
+            .map_or(&[], |c| &c.streams_lost_in_restart)
     }
 
     /// Credits a chunk leaving the send queue to its stream's `bytes_dequeued`.
@@ -7348,7 +7529,8 @@ impl Association {
         if unordered {
             return;
         }
-        self.fwd_tsn_stream_map
+        self.recovery_mut()
+            .fwd_tsn_stream_map
             .entry(si)
             .and_modify(|cur| {
                 if sna16lt(*cur, ssn) {
@@ -7363,7 +7545,9 @@ impl Association {
     /// closes (the C1/C3 clear paths, which the unit tests can't reach).
     #[cfg(test)]
     pub(crate) fn fwd_tsn_stream_map_is_empty(&self) -> bool {
-        self.fwd_tsn_stream_map.is_empty()
+        self.recovery
+            .as_ref()
+            .is_none_or(|r| r.fwd_tsn_stream_map.is_empty())
     }
 
     /// create_forward_tsn generates ForwardTSN chunk.
@@ -7387,12 +7571,18 @@ impl Association {
             (self.mtu as usize).saturating_sub(COMMON_HEADER_SIZE as usize + CHUNK_HEADER_SIZE + 4)
                 / 4
         };
+        let Some(fwd_map) = self.recovery.as_ref().map(|r| &r.fwd_tsn_stream_map) else {
+            return ChunkForwardTsn {
+                new_cumulative_tsn: self.advanced_peer_tsn_ack_point,
+                streams: Vec::new(),
+            };
+        };
         let mut fwd_tsn = ChunkForwardTsn {
             new_cumulative_tsn: self.advanced_peer_tsn_ack_point,
-            streams: Vec::with_capacity(self.fwd_tsn_stream_map.len().min(room)),
+            streams: Vec::with_capacity(fwd_map.len().min(room)),
         };
-        if self.fwd_tsn_stream_map.len() <= room {
-            for (si, ssn) in &self.fwd_tsn_stream_map {
+        if fwd_map.len() <= room {
+            for (si, ssn) in fwd_map {
                 fwd_tsn.streams.push(ChunkForwardTsnStream {
                     identifier: *si,
                     sequence: *ssn,
@@ -7461,7 +7651,9 @@ impl Association {
         if s.generation == generation {
             self.maybe_touched.insert(id);
             self.numbering_dirty.insert(id);
-            self.every_stream.outgoing_numbered.insert(id);
+            if let Some(reconfig) = self.reconfig.as_mut() {
+                reconfig.every_stream.outgoing_numbered.insert(id);
+            }
             self.pending_queue.number_head(id, generation, |unordered| {
                 s.next_message_numbers(unordered)
             });
@@ -7807,7 +7999,7 @@ impl Association {
                 error!("[{}] retransmission failure: T1-init", self.side);
                 let reason =
                     AssociationError::HandshakeFailed(Error::ErrHandshakeInitAck.to_string());
-                self.error = Some(reason.clone());
+                self.error = Some(Box::new(reason.clone()));
                 if let Err(err) = self.close(reason) {
                     error!("[{}] failed to close association: {err}", self.side);
                 }
@@ -7817,7 +8009,7 @@ impl Association {
                 error!("[{}] retransmission failure: T1-cookie", self.side);
                 let reason =
                     AssociationError::HandshakeFailed(Error::ErrHandshakeCookieEcho.to_string());
-                self.error = Some(reason.clone());
+                self.error = Some(Box::new(reason.clone()));
                 if let Err(err) = self.close(reason) {
                     error!("[{}] failed to close association: {err}", self.side);
                 }
@@ -7846,7 +8038,7 @@ impl Association {
                 debug!("[{}] no COOKIE ECHO followed the INIT", self.side);
                 let reason =
                     AssociationError::HandshakeFailed(Error::ErrHandshakeCookieEcho.to_string());
-                self.error = Some(reason.clone());
+                self.error = Some(Box::new(reason.clone()));
                 if let Err(err) = self.close(reason) {
                     error!("[{}] failed to close association: {err}", self.side);
                 }
@@ -8096,7 +8288,7 @@ impl Association {
         for i in 0..n {
             a.handle_data(&Self::bench_message(base.wrapping_add(101 + i), 1))?;
         }
-        Ok(a.reconfig_requests.len())
+        Ok(a.reconfig.as_ref().map_or(0, |r| r.reconfig_requests.len()))
     }
 
     /// `streams` streams each holding a message the application has not read, then
@@ -8120,7 +8312,7 @@ impl Association {
                 vec![],
             ))?;
         }
-        Ok(a.reconfig_requests.len())
+        Ok(a.reconfig.as_ref().map_or(0, |r| r.reconfig_requests.len()))
     }
 
     /// `streams` streams, then `rounds` rounds of: stream 0 sends a message, the peer asks for
@@ -8159,7 +8351,11 @@ impl Association {
             })?;
             let _ = a.gather_outbound(now);
             let _ = a.gather_outbound(now);
-            let Some(own) = a.reconfigs.keys().next().copied() else {
+            let Some(own) = a
+                .reconfig
+                .as_ref()
+                .and_then(|r| r.reconfigs.keys().next().copied())
+            else {
                 continue;
             };
             a.handle_reconfig(&ChunkReconfig {

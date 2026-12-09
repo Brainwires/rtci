@@ -372,7 +372,11 @@ fn an_open_pool_takes_new_servers_or_a_new_policy_without_an_ice_restart() -> Re
             let what = format!("pool {pool}, servers {servers:?}, policy {policy:?}");
             if pool > 0 {
                 assert!(
-                    !pc.ice_restart_pending() && pc.ice_credentials_to_replace.is_empty(),
+                    !pc.ice_restart_pending()
+                        && pc
+                            .cold
+                            .as_ref()
+                            .is_none_or(|c| c.ice_credentials_to_replace.is_empty()),
                     "{what}: the pool takes it in, no ICE restart flagged"
                 );
             } else {

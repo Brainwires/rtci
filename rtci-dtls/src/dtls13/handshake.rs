@@ -146,15 +146,18 @@ impl Conn13 {
         next_plaintext_sequence: u64,
     ) -> Self {
         let mut conn = Self::new(cfg, true, HandshakeState::ClientWaitServerHello);
-        conn.transcript.add(CLIENT_HELLO, &client_hello);
-        conn.offered_extensions = ClientHello::parse(&client_hello)
-            .map(|hello| hello.extensions.iter().map(|(t, _)| *t).collect())
-            .unwrap_or_default();
-        conn.client_hello = client_hello;
+        {
+            let hs = conn.hs_mut();
+            hs.transcript.add(CLIENT_HELLO, &client_hello);
+            hs.offered_extensions = ClientHello::parse(&client_hello)
+                .map(|hello| hello.extensions.iter().map(|(t, _)| *t).collect())
+                .unwrap_or_default();
+            hs.client_hello = client_hello;
+        }
         if offer.early_data.is_some() {
             conn.early_data_accepted = Some(false);
         }
-        conn.offer = Some(Box::new(offer));
+        conn.hs_mut().offer = Some(Box::new(offer));
         conn.next_send_seq = client_hello_message_seq.wrapping_add(1);
         conn.set_plaintext_send_sequence(next_plaintext_sequence);
         conn.address_verified = true;
@@ -177,8 +180,11 @@ impl Conn13 {
             // The HelloRetryRequest was message 0 of this server.
             conn.next_send_seq = 1;
         }
-        conn.verified_retry = start.verified_retry.map(Box::new);
-        conn.retry_keys = start.retry_keys.map(Box::new);
+        {
+            let hs = conn.hs_mut();
+            hs.verified_retry = start.verified_retry.map(Box::new);
+            hs.retry_keys = start.retry_keys.map(Box::new);
+        }
         if let Err(refusal) = conn.on_client_hello(client_hello) {
             conn.refuse(refusal);
         }
@@ -246,7 +252,11 @@ impl Conn13 {
 
     fn transcript_hash(&self) -> std::result::Result<Vec<u8>, Refusal> {
         let suite = self.suite().map_err(internal)?;
-        self.transcript.hash(self.crypto(), suite).map_err(internal)
+        self.hs()
+            .ok_or_else(|| internal(Error::ErrCipherSuiteUnset))?
+            .transcript
+            .hash(self.crypto(), suite)
+            .map_err(internal)
     }
 
     /// Installs the handshake traffic keys of both directions (epoch 2), from the shared
@@ -352,7 +362,8 @@ impl Conn13 {
     ///   check never ran on that client.
     fn verify_resumed_peer(&self, external: bool) -> std::result::Result<(), Refusal> {
         if let Some(verify_peer_certificate) = &self.cfg().verify_peer_certificate {
-            if self.peer_certificates.is_empty() {
+            let peer_certificates = self.peer_certificates();
+            if peer_certificates.is_empty() {
                 if external
                     || (!self.is_client && self.cfg().client_auth == ClientAuthType::NoClientCert)
                 {
@@ -365,7 +376,7 @@ impl Conn13 {
                     ),
                 ));
             }
-            verify_peer_certificate(&self.peer_certificates, &[])
+            verify_peer_certificate(peer_certificates, &[])
                 .map_err(|error| refuse(alert::BAD_CERTIFICATE, error))?;
         }
         Ok(())
@@ -398,7 +409,7 @@ impl Conn13 {
         handshake_type: u8,
         body: Vec<u8>,
     ) {
-        self.transcript.add(handshake_type, &body);
+        self.hs_mut().transcript.add(handshake_type, &body);
         flight.push(self.next_send_seq, epoch, handshake_type, body);
         self.next_send_seq = self.next_send_seq.wrapping_add(1);
     }
@@ -422,7 +433,7 @@ impl Conn13 {
     ) -> std::result::Result<(), Refusal> {
         let transcript_hash = self.transcript_hash()?;
         self.verify_signature_over(
-            &self.peer_certificates,
+            self.peer_certificates(),
             scheme,
             signature,
             from_server,
@@ -475,22 +486,27 @@ impl Conn13 {
         let mut key_share = None;
         let mut selected_psk = None;
         for (extension_type, data) in &hello.extensions {
+            let offered = self
+                .hs()
+                .is_some_and(|hs| hs.offered_extensions.contains(extension_type));
             match *extension_type {
                 EXT_SUPPORTED_VERSIONS => {}
                 EXT_KEY_SHARE => key_share = Some(*data),
-                EXT_PRE_SHARED_KEY if self.offered_extensions.contains(&EXT_PRE_SHARED_KEY) => {
+                EXT_PRE_SHARED_KEY if offered => {
                     let mut reader = Reader::new(data);
                     selected_psk = Some(reader.u16().map_err(decode_error)?);
                     reader.finish().map_err(decode_error)?;
                 }
-                EXT_CONNECTION_ID if self.offered_extensions.contains(&EXT_CONNECTION_ID) => {
+                EXT_CONNECTION_ID if offered => {
                     let connection_id = parse_connection_id(data).map_err(decode_error)?;
-                    self.remote_connection_id = connection_id.to_vec();
+                    if !connection_id.is_empty() {
+                        self.cold_mut().remote_connection_id = connection_id.to_vec();
+                    }
                     self.connection_ids_negotiated = true;
                 }
                 // No PSK was offered.
                 EXT_PRE_SHARED_KEY => return Err(illegal(Error::ErrInvalidExtensionType)),
-                other if self.offered_extensions.contains(&other) => {
+                _ if offered => {
                     return Err(illegal(Error::ErrInvalidExtensionType));
                 }
                 _ => {
@@ -502,11 +518,15 @@ impl Conn13 {
             }
         }
         let offer = self
+            .hs_mut()
             .offer
             .take()
             .ok_or_else(|| internal(Error::ErrNamedCurveAndPrivateKeyMismatch))?;
-        if self.connection_ids_negotiated {
-            self.local_connection_id = offer.connection_id.clone().unwrap_or_default();
+        if self.connection_ids_negotiated
+            && let Some(local_cid) = offer.connection_id.as_ref()
+            && !local_cid.is_empty()
+        {
+            self.cold_mut().local_connection_id = local_cid.clone();
         }
         // RFC 8446 section 4.2.11: a PSK the server selects is one this client offered, of
         // the hash of the suite selected, and comes with a key_share unless this client
@@ -573,11 +593,11 @@ impl Conn13 {
             self.psk = Some(psk.secret);
             self.resumed = true;
             self.external_psk = psk.external;
-            self.peer_certificates = psk.peer_certificates;
+            self.hs_mut().peer_certificates = psk.peer_certificates;
         }
 
         self.suite = Some(suite);
-        self.transcript.add(SERVER_HELLO, body);
+        self.hs_mut().transcript.add(SERVER_HELLO, body);
         self.flight_answered();
         self.enter_handshake_keys(shared_secret.as_ref())?;
         self.state = HandshakeState::ClientWaitEncryptedExtensions;
@@ -629,64 +649,72 @@ impl Conn13 {
                 .local_tls13_groups
                 .contains(&NamedCurve::from(group))
         });
-        let offer = self
-            .offer
-            .as_mut()
-            .ok_or_else(|| internal(Error::ErrNamedCurveAndPrivateKeyMismatch))?;
-        let mut new_share = None;
-        if let Some(group) = group {
-            // Section 4.2.8: the group is one this client supports and sent no share for.
-            let curve = NamedCurve::from(group);
-            if !group_allowed
-                || offer
-                    .key_shares
-                    .iter()
-                    .any(|keypair| keypair.curve == curve)
-            {
-                return Err(illegal(Error::ErrInvalidNamedCurve));
+        let provider = self.provider.clone();
+        let (psks, mut second) = {
+            let hs = self.hs_mut();
+            let offer = hs
+                .offer
+                .as_mut()
+                .ok_or_else(|| internal(Error::ErrNamedCurveAndPrivateKeyMismatch))?;
+            let mut new_share = None;
+            if let Some(group) = group {
+                // Section 4.2.8: the group is one this client supports and sent no share for.
+                let curve = NamedCurve::from(group);
+                if !group_allowed
+                    || offer
+                        .key_shares
+                        .iter()
+                        .any(|keypair| keypair.curve == curve)
+                {
+                    return Err(illegal(Error::ErrInvalidNamedCurve));
+                }
+                let keypair = curve
+                    .generate_keypair_with_crypto(provider.crypto())
+                    .map_err(internal)?;
+                offer.key_shares = vec![keypair];
+                new_share = Some(group);
             }
-            let keypair = curve
-                .generate_keypair_with_crypto(self.provider.crypto())
-                .map_err(internal)?;
-            offer.key_shares = vec![keypair];
-            new_share = Some(group);
-        }
 
-        // RFC 8446 section 4.2.11: the PSKs of another hash than the suite's are not offered
-        // again.
-        offer.psks.retain(|psk| psk.suite.hash() == suite.hash());
-        let psks = offer.psks.clone();
+            // RFC 8446 section 4.2.11: the PSKs of another hash than the suite's are not offered
+            // again.
+            offer.psks.retain(|psk| psk.suite.hash() == suite.hash());
+            let psks = offer.psks.clone();
 
-        let first = ClientHello::parse(&self.client_hello).map_err(internal)?;
-        let share = new_share.map(|group| (group, offer.key_shares[0].public_key.as_slice()));
-        let psk_data =
-            (!psks.is_empty()).then(|| pre_shared_key_data(&psks, &placeholder_binders(&psks)));
-        let mut second = second_client_hello(&first, share, cookie, psk_data.as_deref());
+            let first = ClientHello::parse(&hs.client_hello).map_err(internal)?;
+            let share = new_share.map(|group| (group, offer.key_shares[0].public_key.as_slice()));
+            let psk_data =
+                (!psks.is_empty()).then(|| pre_shared_key_data(&psks, &placeholder_binders(&psks)));
+            let second = second_client_hello(&first, share, cookie, psk_data.as_deref());
+            (psks, second)
+        };
 
         self.suite = Some(suite);
         self.hello_retry_seen = true;
-        // Section 4.4.1: the first ClientHello becomes a message_hash in the transcript.
-        self.transcript
-            .replace_with_message_hash(self.provider.crypto(), suite)
-            .map_err(internal)?;
-        self.transcript.add(SERVER_HELLO, body);
-        self.offered_extensions.push(EXT_COOKIE);
-        // RFC 8446 section 4.2.10: no early_data in the ClientHello after a
-        // HelloRetryRequest; the 0-RTT data sent is not accepted.
-        self.offered_extensions
-            .retain(|extension| *extension != EXT_EARLY_DATA);
-        if psks.is_empty() {
-            self.offered_extensions
-                .retain(|extension| *extension != EXT_PRE_SHARED_KEY);
-        } else {
-            // Section 4.2.11.2: the binders of the second ClientHello cover the transcript
-            // from the message_hash on.
-            super::psk::bind(self.provider.crypto(), &psks, &self.transcript, &mut second)
+        {
+            let hs = self.hs_mut();
+            // Section 4.4.1: the first ClientHello becomes a message_hash in the transcript.
+            hs.transcript
+                .replace_with_message_hash(provider.crypto(), suite)
                 .map_err(internal)?;
+            hs.transcript.add(SERVER_HELLO, body);
+            hs.offered_extensions.push(EXT_COOKIE);
+            // RFC 8446 section 4.2.10: no early_data in the ClientHello after a
+            // HelloRetryRequest; the 0-RTT data sent is not accepted.
+            hs.offered_extensions
+                .retain(|extension| *extension != EXT_EARLY_DATA);
+            if psks.is_empty() {
+                hs.offered_extensions
+                    .retain(|extension| *extension != EXT_PRE_SHARED_KEY);
+            } else {
+                // Section 4.2.11.2: the binders of the second ClientHello cover the transcript
+                // from the message_hash on.
+                super::psk::bind(provider.crypto(), &psks, &hs.transcript, &mut second)
+                    .map_err(internal)?;
+            }
+            hs.client_hello.clone_from(&second);
         }
 
         let mut flight = Flight::new(FlightKind::Handshake);
-        self.client_hello.clone_from(&second);
         self.add_to_flight(&mut flight, 0, CLIENT_HELLO, second);
         self.send_flight(flight).map_err(internal)
     }
@@ -699,7 +727,10 @@ impl Conn13 {
         for (extension_type, data) in &extensions {
             // RFC 8446 section 4.2: only answers to what the ClientHello offered, and only
             // what belongs in EncryptedExtensions.
-            if !self.offered_extensions.contains(extension_type) {
+            if !self
+                .hs()
+                .is_some_and(|hs| hs.offered_extensions.contains(extension_type))
+            {
                 return Err(refuse(
                     alert::UNSUPPORTED_EXTENSION,
                     Error::ErrInvalidExtensionType,
@@ -733,7 +764,7 @@ impl Conn13 {
                     let protocols = crate::extension::parse_alpn(data).map_err(decode_error)?;
                     match protocols.as_slice() {
                         [protocol] if self.cfg().alpn_protocols.contains(protocol) => {
-                            self.application_protocol = Some(protocol.clone());
+                            self.cold_mut().application_protocol = Some(protocol.clone());
                         }
                         _ => return Err(illegal(Error::ErrInvalidExtensionType)),
                     }
@@ -768,7 +799,7 @@ impl Conn13 {
                 Error::ErrRequestedButNoSrtpExtension,
             ));
         }
-        self.transcript.add(ENCRYPTED_EXTENSIONS, body);
+        self.hs_mut().transcript.add(ENCRYPTED_EXTENSIONS, body);
         // RFC 8446 section 2.2: a server that authenticates with a PSK sends no certificate,
         // and asks for none (section 4.3.2).
         self.state = if self.resumed {
@@ -785,8 +816,11 @@ impl Conn13 {
         if !context.is_empty() {
             return Err(illegal(Error::ErrLengthMismatch));
         }
-        self.certificate_requested = Some(Box::new((schemes, oid_filters, authorities)));
-        self.transcript.add(CERTIFICATE_REQUEST, body);
+        {
+            let hs = self.hs_mut();
+            hs.certificate_requested = Some(Box::new((schemes, oid_filters, authorities)));
+            hs.transcript.add(CERTIFICATE_REQUEST, body);
+        }
         self.state = HandshakeState::ClientWaitCertificate;
         Ok(())
     }
@@ -802,15 +836,18 @@ impl Conn13 {
             if chain.is_empty() {
                 return Err(decode_error(Error::ErrServerMustHaveCertificate));
             }
-            self.peer_certificates = chain;
-            self.transcript.add(CERTIFICATE, body);
+            {
+                let hs = self.hs_mut();
+                hs.peer_certificates = chain;
+                hs.transcript.add(CERTIFICATE, body);
+            }
             self.state = HandshakeState::ClientWaitCertificateVerify;
             return Ok(());
         }
 
         // The client's flight has begun: the server's is acknowledged by it.
         self.flight_answered();
-        self.transcript.add(CERTIFICATE, body);
+        self.hs_mut().transcript.add(CERTIFICATE, body);
         if chain.is_empty() {
             // Section 4.4.2.4: no certificate, where one is required, is a
             // certificate_required.
@@ -828,7 +865,7 @@ impl Conn13 {
             }
             self.state = HandshakeState::ServerWaitFinished;
         } else {
-            self.peer_certificates = chain;
+            self.hs_mut().peer_certificates = chain;
             self.state = HandshakeState::ServerWaitCertificateVerify;
         }
         Ok(())
@@ -849,18 +886,18 @@ impl Conn13 {
             self.verify_certificate_signature(scheme, signature, true)?;
             let mut chains = vec![];
             if !self.cfg().insecure_skip_verify {
-                refuse_sha1(&self.peer_certificates)?;
+                refuse_sha1(self.peer_certificates())?;
                 let verifier = self.cfg().server_cert_verifier.as_ref().ok_or_else(|| {
                     bad_certificate(Error::Crypto(
                         "CA-chain verification has no configured verifier adapter".to_owned(),
                     ))
                 })?;
                 chains =
-                    verify_server_cert(&self.peer_certificates, verifier, &self.cfg().server_name)
+                    verify_server_cert(self.peer_certificates(), verifier, &self.cfg().server_name)
                         .map_err(bad_certificate)?;
             }
             if let Some(verify_peer_certificate) = &self.cfg().verify_peer_certificate {
-                verify_peer_certificate(&self.peer_certificates, &chains)
+                verify_peer_certificate(self.peer_certificates(), &chains)
                     .map_err(bad_certificate)?;
             }
             self.state = HandshakeState::ClientWaitFinished;
@@ -873,27 +910,27 @@ impl Conn13 {
             if !verifies_chain
                 && let Some(verify_peer_certificate) = &self.cfg().verify_peer_certificate
             {
-                verify_peer_certificate(&self.peer_certificates, &[]).map_err(bad_certificate)?;
+                verify_peer_certificate(self.peer_certificates(), &[]).map_err(bad_certificate)?;
             }
             self.verify_certificate_signature(scheme, signature, false)?;
             if verifies_chain {
-                refuse_sha1(&self.peer_certificates)?;
+                refuse_sha1(self.peer_certificates())?;
                 let verifier = self
                     .cfg()
                     .client_cert_verifier
                     .as_ref()
                     .ok_or_else(|| bad_certificate(Error::ErrInvalidCertificate))?;
-                let chains = verify_client_cert(&self.peer_certificates, verifier)
+                let chains = verify_client_cert(self.peer_certificates(), verifier)
                     .map_err(bad_certificate)?;
                 if let Some(verify_peer_certificate) = &self.cfg().verify_peer_certificate {
-                    verify_peer_certificate(&self.peer_certificates, &chains)
+                    verify_peer_certificate(self.peer_certificates(), &chains)
                         .map_err(bad_certificate)?;
                 }
             }
             self.state = HandshakeState::ServerWaitFinished;
         }
         self.peer_signature_scheme = Some(scheme);
-        self.transcript.add(CERTIFICATE_VERIFY, body);
+        self.hs_mut().transcript.add(CERTIFICATE_VERIFY, body);
         Ok(())
     }
 
@@ -906,7 +943,7 @@ impl Conn13 {
         if self.resumed {
             self.verify_resumed_peer(self.external_psk)?;
         }
-        self.transcript.add(FINISHED, body);
+        self.hs_mut().transcript.add(FINISHED, body);
         let (local, remote) = self.enter_application_secrets()?;
         self.install_read_epoch(EPOCH_APPLICATION, remote.as_ref())
             .map_err(internal)?;
@@ -914,8 +951,9 @@ impl Conn13 {
         // The client's flight, under the handshake keys: its certificate if one was asked
         // for, and its Finished.
         let mut flight = Flight::new(FlightKind::ClientFinal);
-        let authenticates = self.certificate_requested.is_some();
-        if let Some(boxed) = self.certificate_requested.take() {
+        let requested = self.hs_mut().certificate_requested.take();
+        let authenticates = requested.is_some();
+        if let Some(boxed) = requested {
             let (schemes, oid_filters, authorities) = *boxed;
             match self.client_credentials(&schemes, &oid_filters, &authorities) {
                 Some((certificate, scheme)) => {
@@ -1006,10 +1044,14 @@ impl Conn13 {
         let retry = match hello.extension(EXT_COOKIE) {
             Some(data) => {
                 let cookie = parse_cookie(data).map_err(decode_error)?;
-                let opened = match self.verified_retry.take().map(|b| *b) {
+                let verified_retry = self.hs_mut().verified_retry.take().map(|b| *b);
+                let opened = match verified_retry {
                     Some((verified, opened)) if verified == cookie => Some(opened),
                     Some(_) => None,
-                    None => match (&self.retry_keys, &self.cookie_secret) {
+                    None => match (
+                        self.hs().and_then(|hs| hs.retry_keys.as_deref()),
+                        &self.cookie_secret,
+                    ) {
                         // The endpoint's cookie, made by this association, another or the
                         // endpoint itself.
                         (Some(keys), _) => {
@@ -1051,9 +1093,12 @@ impl Conn13 {
                 {
                     return Err(illegal(Error::ErrCookieMismatch));
                 }
-                self.transcript.set_message_hash(&retry.client_hello_hash);
-                self.transcript
-                    .add(SERVER_HELLO, &retry.hello_retry_request(cookie));
+                {
+                    let hs = self.hs_mut();
+                    hs.transcript.set_message_hash(&retry.client_hello_hash);
+                    hs.transcript
+                        .add(SERVER_HELLO, &retry.hello_retry_request(cookie));
+                }
                 self.address_verified = true;
                 self.next_send_seq = self.next_send_seq.max(1);
             }
@@ -1074,18 +1119,27 @@ impl Conn13 {
         // A PSK, if the client offers one this server takes (RFC 8446 section 4.2.11): its
         // binder covers the transcript up to here and the ClientHello.
         let selected = self.select_psk(&hello, body, suite, &negotiated)?;
-        self.transcript.add(CLIENT_HELLO, body);
-        self.client_random = hello.random.to_vec();
         self.srtp_profile = negotiated.srtp_profile;
-        self.application_protocol
-            .clone_from(&negotiated.application_protocol);
-        self.server_name.clone_from(&negotiated.server_name);
-        self.offered_extensions
-            .clone_from(&negotiated.offered_extensions);
-        if let Some(modes) = hello.extension(EXT_PSK_KEY_EXCHANGE_MODES) {
-            self.client_psk_modes = parse_psk_key_exchange_modes(modes)
-                .map_err(decode_error)?
-                .to_vec();
+        self.peer_offered_post_handshake_auth = negotiated
+            .offered_extensions
+            .contains(&EXT_POST_HANDSHAKE_AUTH);
+        {
+            let hs = self.hs_mut();
+            hs.transcript.add(CLIENT_HELLO, body);
+            hs.client_random = hello.random.to_vec();
+            hs.offered_extensions
+                .clone_from(&negotiated.offered_extensions);
+            if let Some(modes) = hello.extension(EXT_PSK_KEY_EXCHANGE_MODES) {
+                hs.client_psk_modes = parse_psk_key_exchange_modes(modes)
+                    .map_err(decode_error)?
+                    .to_vec();
+            }
+        }
+        if negotiated.application_protocol.is_some() || !negotiated.server_name.is_empty() {
+            let cold = self.cold_mut();
+            cold.application_protocol
+                .clone_from(&negotiated.application_protocol);
+            cold.server_name.clone_from(&negotiated.server_name);
         }
         let selected_index = selected.as_ref().map(|selected| selected.index);
         // RFC 8446 section 4.2.10: 0-RTT data taken where the PSK allows it, keyed from
@@ -1108,7 +1162,7 @@ impl Conn13 {
                     .client_early_traffic_secret(self.crypto(), &hash)
                     .map_err(internal)?,
             );
-            self.early_data_limit = limit as usize;
+            self.cold_mut().early_data_limit = limit as usize;
         }
         if hello.extension(EXT_EARLY_DATA).is_some() {
             self.early_data_accepted = Some(early_secret.is_some());
@@ -1118,7 +1172,7 @@ impl Conn13 {
             self.psk_without_key_exchange = selected.without_key_exchange;
             self.resumed = true;
             self.external_psk = selected.external;
-            self.peer_certificates = selected.peer_certificates;
+            self.hs_mut().peer_certificates = selected.peer_certificates;
         }
 
         // The key exchange: this server's share for the group, and the shared secret; with
@@ -1146,7 +1200,11 @@ impl Conn13 {
             (&negotiated.client_connection_id, cfg.connection_id_offer())
         {
             self.connection_ids_negotiated = true;
-            self.remote_connection_id.clone_from(client_connection_id);
+            if !client_connection_id.is_empty() {
+                self.cold_mut()
+                    .remote_connection_id
+                    .clone_from(client_connection_id);
+            }
             connection_id = Some(local);
         }
 
@@ -1180,8 +1238,10 @@ impl Conn13 {
                 .map_err(internal)?;
         }
         // The client's records carry this server's connection id once they are protected.
-        if let Some(connection_id) = connection_id {
-            self.local_connection_id = connection_id;
+        if let Some(connection_id) = connection_id
+            && !connection_id.is_empty()
+        {
+            self.cold_mut().local_connection_id = connection_id;
         }
 
         // EncryptedExtensions: answers to what the client offered (RFC 8446 section 4.3.1).
@@ -1198,10 +1258,11 @@ impl Conn13 {
                 put_extension(extensions, EXT_SERVER_NAME, |_| {});
             }
             // RFC 7301 section 3.1: the protocol selected, the only one in the list.
-            if let Some(protocol) = &self.application_protocol {
+            if let Some(protocol) = self.application_protocol() {
+                let protocol = protocol.to_owned();
                 put_extension(extensions, EXT_ALPN, |data| {
                     data.extend_from_slice(&crate::extension::encode_alpn(std::slice::from_ref(
-                        protocol,
+                        &protocol,
                     )))
                 });
             }
@@ -1336,7 +1397,7 @@ impl Conn13 {
             && cfg.client_auth != ClientAuthType::NoClientCert;
         let offers_early_data = hello.extension(EXT_EARLY_DATA).is_some();
         // No HelloRetryRequest came before this ClientHello (its transcript starts with it).
-        let first_client_hello = self.transcript.is_empty();
+        let first_client_hello = self.hs().is_none_or(|hs| hs.transcript.is_empty());
         for (index, (identity, obfuscated_age)) in offered.identities.iter().enumerate() {
             let mut early_data_limit = None;
             // An external PSK of this identity, or a ticket of this server (RFC 8446 section
@@ -1393,7 +1454,7 @@ impl Conn13 {
                 suite,
                 secret.as_ref(),
                 external,
-                &self.transcript,
+                &self.hs_mut().transcript,
                 body,
                 offered.binders_len,
             )
@@ -1421,11 +1482,11 @@ impl Conn13 {
             // application's check of it runs again. An external PSK has no such handshake
             // and no certificate (RFC 8446 section 2.2).
             let earlier = std::mem::replace(
-                &mut self.peer_certificates,
+                &mut self.hs_mut().peer_certificates,
                 selected.peer_certificates.clone(),
             );
             let checked = self.verify_resumed_peer(external);
-            self.peer_certificates = earlier;
+            self.hs_mut().peer_certificates = earlier;
             checked?;
             return Ok(Some(selected));
         }
@@ -1444,9 +1505,11 @@ impl Conn13 {
         ) else {
             return Ok(());
         };
-        let takes_a_mode = self.client_psk_modes.contains(&PSK_DHE_KE)
-            || (cfg.psk_without_key_exchange && self.client_psk_modes.contains(&PSK_KE));
-        if !takes_a_mode || !TicketIssuer::carries(&self.peer_certificates) {
+        let takes_a_mode = self.hs().is_some_and(|hs| {
+            hs.client_psk_modes.contains(&PSK_DHE_KE)
+                || (cfg.psk_without_key_exchange && hs.client_psk_modes.contains(&PSK_KE))
+        });
+        if !takes_a_mode || !TicketIssuer::carries(self.peer_certificates()) {
             return Ok(());
         }
         let suite = self.suite().map_err(internal)?;
@@ -1474,8 +1537,8 @@ impl Conn13 {
                     now,
                     age_add,
                     psk.as_ref(),
-                    &self.server_name,
-                    &self.peer_certificates,
+                    self.server_name(),
+                    self.peer_certificates(),
                     cfg.max_early_data,
                 )
                 .map_err(internal)?
@@ -1535,7 +1598,7 @@ impl Conn13 {
                     .min(crate::session::MAX_TICKET_LIFETIME),
                 age_add: ticket.age_add,
                 max_early_data: ticket.max_early_data.unwrap_or(0),
-                peer_certificates: self.peer_certificates.clone(),
+                peer_certificates: self.peer_certificates().to_vec(),
             },
         );
         Ok(())
@@ -1555,7 +1618,7 @@ impl Conn13 {
         client_hello: &[u8],
         negotiated: &Negotiated,
     ) -> std::result::Result<(), Refusal> {
-        let hello_retry_request = match &self.retry_keys {
+        let hello_retry_request = match self.hs().and_then(|hs| hs.retry_keys.as_deref()) {
             Some(keys) => {
                 let secret = keys
                     .secrets
@@ -1605,7 +1668,7 @@ impl Conn13 {
         if !crypto::constant_time_eq(&expected, body) {
             return Err(refuse(alert::DECRYPT_ERROR, Error::ErrVerifyDataMismatch));
         }
-        self.transcript.add(FINISHED, body);
+        self.hs_mut().transcript.add(FINISHED, body);
         // RFC 8446 section 7.1, as on the client.
         if let Some(schedule) = self.schedule.as_mut() {
             schedule.forget_handshake_secrets();
@@ -1695,7 +1758,10 @@ impl Conn13 {
 
     /// Whether the client sent post_handshake_auth (RFC 8446 section 4.2.6).
     pub(crate) fn post_handshake_auth_offered(&self) -> bool {
-        self.offered_extensions.contains(&EXT_POST_HANDSHAKE_AUTH)
+        self.peer_offered_post_handshake_auth
+            || self
+                .hs()
+                .is_some_and(|hs| hs.offered_extensions.contains(&EXT_POST_HANDSHAKE_AUTH))
     }
 
     /// Server: asks the client to authenticate, after the handshake (RFC 8446 section 4.6.2):
@@ -1728,7 +1794,9 @@ impl Conn13 {
                 "the client did not offer post-handshake authentication".to_owned(),
             ));
         }
-        if self.pending_certificate_requests.len() >= MAX_PENDING_CERTIFICATE_REQUESTS {
+        if self.cold().is_some_and(|c| {
+            c.pending_certificate_requests.len() >= MAX_PENDING_CERTIFICATE_REQUESTS
+        }) {
             return Err(Error::Other(
                 "too many unanswered CertificateRequests".to_owned(),
             ));
@@ -1741,9 +1809,13 @@ impl Conn13 {
         let body = certificate_request(&context, &self.local_scheme_codes());
         // RFC 8446 section 4.4: the context of the answer is the handshake through the
         // client's Finished, and this CertificateRequest.
-        let mut transcript = self.transcript.clone();
+        let mut transcript = self
+            .hs()
+            .map(|hs| hs.transcript.clone())
+            .unwrap_or_default();
         transcript.add(CERTIFICATE_REQUEST, &body);
-        self.pending_certificate_requests
+        self.cold_mut()
+            .pending_certificate_requests
             .push((context, transcript));
         self.send_post_handshake(FlightKind::CertificateRequest, CERTIFICATE_REQUEST, body)
     }
@@ -1763,7 +1835,10 @@ impl Conn13 {
         let suite = self.suite().map_err(internal)?;
         let crypto = self.provider.clone();
         let crypto = crypto.crypto();
-        let mut transcript = self.transcript.clone();
+        let mut transcript = self
+            .hs()
+            .map(|hs| hs.transcript.clone())
+            .unwrap_or_default();
         transcript.add(CERTIFICATE_REQUEST, body);
         let mut messages = vec![];
         match self.client_credentials(&schemes, &oid_filters, &authorities) {
@@ -1833,19 +1908,24 @@ impl Conn13 {
         let provider = self.provider.clone();
         let crypto = provider.crypto();
         let bad_certificate = |error| refuse(alert::BAD_CERTIFICATE, error);
-        match (handshake_type, self.client_authentication.take()) {
+        let current_auth = self
+            .cold
+            .as_deref_mut()
+            .and_then(|c| c.client_authentication.take());
+        match (handshake_type, current_auth) {
             (CERTIFICATE, None) => {
                 let (context, chain) = parse_certificate(body)?;
                 refuse_md5(&chain)?;
-                let Some(index) = self
-                    .pending_certificate_requests
-                    .iter()
-                    .position(|(pending, _)| pending.as_slice() == context)
-                else {
+                let Some(index) = self.cold().and_then(|c| {
+                    c.pending_certificate_requests
+                        .iter()
+                        .position(|(pending, _)| pending.as_slice() == context)
+                }) else {
                     // A context of no request this server made.
                     return Err(illegal(Error::ErrLengthMismatch));
                 };
-                let (_, mut transcript) = self.pending_certificate_requests.remove(index);
+                let (_, mut transcript) =
+                    self.cold_mut().pending_certificate_requests.remove(index);
                 transcript.add(CERTIFICATE, body);
                 if chain.is_empty()
                     && matches!(
@@ -1862,7 +1942,7 @@ impl Conn13 {
                     };
                     return Err(refuse(alert, Error::ErrClientCertificateRequired));
                 }
-                self.client_authentication = Some(Box::new(ClientAuthentication {
+                self.cold_mut().client_authentication = Some(Box::new(ClientAuthentication {
                     verified: chain.is_empty(),
                     chain,
                     transcript,
@@ -1896,7 +1976,7 @@ impl Conn13 {
                 }
                 answer.transcript.add(CERTIFICATE_VERIFY, body);
                 answer.verified = true;
-                self.client_authentication = Some(answer);
+                self.cold_mut().client_authentication = Some(answer);
                 Ok(())
             }
             (FINISHED, Some(answer)) if answer.verified => {
@@ -1929,7 +2009,7 @@ impl Conn13 {
                     "server: post-handshake authentication with {} certificates",
                     answer.chain.len()
                 );
-                self.post_handshake_peer_certificates = Some(answer.chain);
+                self.cold_mut().post_handshake_peer_certificates = Some(answer.chain);
                 self.post_handshake_authentications += 1;
                 Ok(())
             }

@@ -209,20 +209,21 @@ impl Flight for Flight5 {
                         ));
                     }
                 };
+                let remote_schemes = state
+                    .v12_hs()
+                    .map_or(&[][..], |hs| hs.remote_signature_schemes.as_slice());
+                let remote_cert_types = state
+                    .v12_hs()
+                    .map_or(&[][..], |hs| hs.remote_certificate_types.as_slice());
                 let signature_scheme = select_common_signature_scheme(
                     &cfg.local_signature_schemes,
-                    &state.remote_signature_schemes,
+                    remote_schemes,
                     &certificate.private_key,
                 )
                 .ok()
                 .filter(|_| {
-                    state
-                        .remote_certificate_types
-                        .contains(&client_certificate_type(&certificate.private_key))
-                        && certificates_signed_within(
-                            &certificate.certificate,
-                            &state.remote_signature_schemes,
-                        )
+                    remote_cert_types.contains(&client_certificate_type(&certificate.private_key))
+                        && certificates_signed_within(&certificate.certificate, remote_schemes)
                         // RFC 5246 7.4.6: the certificate is X.509v3.
                         && is_x509_v3(&certificate.certificate)
                 });
@@ -261,7 +262,7 @@ impl Flight for Flight5 {
             public_key: vec![],
         };
         if cfg.local_psk_callback.is_none() {
-            if let Some(local_keypair) = &state.local_keypair {
+            if let Some(local_keypair) = state.v12_hs().and_then(|hs| hs.local_keypair.as_ref()) {
                 client_key_exchange
                     .public_key
                     .clone_from(&local_keypair.public_key);
@@ -454,7 +455,7 @@ impl Flight for Flight5 {
                     ));
                 }
             };
-            state.local_certificates_verify = cert_verify;
+            state.v12_hs_mut().local_certificates_verify = cert_verify.clone();
 
             let mut p = Packet {
                 record: RecordLayer::new(
@@ -463,7 +464,7 @@ impl Flight for Flight5 {
                     Content::Handshake(Handshake::new(HandshakeMessage::CertificateVerify(
                         HandshakeMessageCertificateVerify {
                             algorithm: signature_hash_algo,
-                            signature: state.local_certificates_verify.clone(),
+                            signature: cert_verify,
                         },
                     ))),
                 ),
@@ -515,7 +516,10 @@ impl Flight for Flight5 {
             reset_local_sequence_number: false,
         });
 
-        if state.local_verify_data.is_empty() {
+        if state
+            .v12_hs()
+            .is_none_or(|hs| hs.local_verify_data.is_empty())
+        {
             let mut plain_text = cache.pull_and_merge(&[
                 HandshakeCachePullRule {
                     typ: HandshakeType::ClientHello,
@@ -582,7 +586,7 @@ impl Flight for Flight5 {
             plain_text.extend_from_slice(&merged);
 
             if let Some(cipher_suite) = &state.cipher_suite {
-                state.local_verify_data = match prf_verify_data_client(
+                let verify_data = match prf_verify_data_client(
                     cfg.provider().crypto(),
                     state.master_secret.as_ref(),
                     &plain_text,
@@ -599,6 +603,7 @@ impl Flight for Flight5 {
                         ));
                     }
                 };
+                state.v12_hs_mut().local_verify_data = verify_data;
             }
         }
 
@@ -608,7 +613,9 @@ impl Flight for Flight5 {
                 1,
                 Content::Handshake(Handshake::new(HandshakeMessage::Finished(
                     HandshakeMessageFinished {
-                        verify_data: state.local_verify_data.clone(),
+                        verify_data: state
+                            .v12_hs()
+                            .map_or_else(Vec::new, |hs| hs.local_verify_data.clone()),
                     },
                 ))),
             ),

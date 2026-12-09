@@ -539,7 +539,11 @@ fn ordered_and_unordered_messages_have_their_own_identifiers() -> Result<()> {
 
     a.stream(3)?.stop(now)?;
     let _ = a.gather_outbound(now);
-    let rsn = *a.reconfigs.keys().next().expect("the reset is asked for");
+    let rsn = *a
+        .reconfig
+        .as_ref()
+        .and_then(|r| r.reconfigs.keys().next())
+        .expect("the reset is asked for");
     a.handle_reconfig(&ChunkReconfig {
         param_a: Some(Box::new(ParamReconfigResponse {
             reconfig_response_sequence_number: rsn,
