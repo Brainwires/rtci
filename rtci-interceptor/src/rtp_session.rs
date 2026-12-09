@@ -200,6 +200,9 @@ pub struct PerRtpSession<T: Interceptor> {
     /// What [`Interceptor::idle_until_called`] reports before any session exists (only used by
     /// [`Self::lazy`] / [`Self::lazy_for_sessions`]).
     idle_when_empty: bool,
+    /// `true` once [`Self::drain`] has emptied all instances and [`Self::idle_until_called`] is
+    /// `true`; cleared whenever an instance is mutated without draining.
+    drained: bool,
 }
 
 impl<T: Interceptor> PerRtpSession<T> {
@@ -233,6 +236,7 @@ impl<T: Interceptor> PerRtpSession<T> {
             write_queue: VecDeque::new(),
             tags: BTreeMap::new(),
             idle_when_empty,
+            drained: false,
         }
     }
 
@@ -256,6 +260,7 @@ impl<T: Interceptor> PerRtpSession<T> {
             write_queue: VecDeque::new(),
             tags: BTreeMap::new(),
             idle_when_empty: false,
+            drained: false,
         }
     }
 
@@ -300,6 +305,7 @@ impl<T: Interceptor> PerRtpSession<T> {
                 let _ = instance.handle_write(copy);
             }
             self.instances.insert(session, Box::new(instance));
+            self.drained = false;
         }
         self.instances
             .get_mut(&session)
@@ -315,6 +321,7 @@ impl<T: Interceptor> PerRtpSession<T> {
     }
 
     fn bind(&mut self, local: bool, info: &StreamInfo, session: usize) {
+        self.drained = false;
         let instance = self.ensure(session);
         if local {
             instance.bind_local_stream(info);
@@ -326,6 +333,7 @@ impl<T: Interceptor> PerRtpSession<T> {
     }
 
     fn unbind(&mut self, local: bool, ssrc: u32) -> Option<StreamInfo> {
+        self.drained = false;
         let (info, session) = self.streams.remove(&(local, ssrc))?;
         if let Some(instance) = self.instances.get_mut(&session) {
             if local {
@@ -352,6 +360,7 @@ impl<T: Interceptor> PerRtpSession<T> {
     /// Moves every stream with an SSRC in `ssrcs` that is bound in another session to
     /// `session`.
     fn reassign(&mut self, session: usize, ssrcs: &[u32]) {
+        self.drained = false;
         for ssrc in ssrcs {
             self.sessions.insert(*ssrc, session);
         }
@@ -524,6 +533,7 @@ impl<T: Interceptor> PerRtpSession<T> {
                 Self::emit(*session, packet, &mut self.write_queue, &mut self.tags);
             }
         }
+        self.drained = self.idle_until_called();
     }
 
     /// Hands `msg` to its session, or to all of them.
@@ -589,7 +599,19 @@ impl<T: Interceptor> PerRtpSession<T> {
                         }
                     }
                 }
+                let was_drained = self.drained;
                 handle(self.ensure(session), msg)?;
+                if was_drained && self.drained {
+                    if let Some(instance) = self.instances.get_mut(&session) {
+                        while let Some(packet) = instance.poll_read() {
+                            Self::emit(session, packet, &mut self.read_queue, &mut self.tags);
+                        }
+                        while let Some(packet) = instance.poll_write() {
+                            Self::emit(session, packet, &mut self.write_queue, &mut self.tags);
+                        }
+                    }
+                    return Ok(());
+                }
             }
             None => {
                 if write && let Some(control) = KeptControl::of(&msg) {
@@ -635,7 +657,7 @@ impl<T: Interceptor> Protocol<TaggedPacket, TaggedPacket, ()> for PerRtpSession<
     }
 
     fn poll_read(&mut self) -> Option<Self::Rout> {
-        if self.read_queue.is_empty() {
+        if self.read_queue.is_empty() && !self.drained {
             self.drain();
         }
         self.read_queue.pop_front()
@@ -646,7 +668,7 @@ impl<T: Interceptor> Protocol<TaggedPacket, TaggedPacket, ()> for PerRtpSession<
     }
 
     fn poll_write(&mut self) -> Option<Self::Wout> {
-        if self.write_queue.is_empty() {
+        if self.write_queue.is_empty() && !self.drained {
             self.drain();
         }
         self.write_queue.pop_front()
@@ -685,6 +707,24 @@ impl<T: Interceptor> Interceptor for PerRtpSession<T> {
             .map_or(self.idle_when_empty, |instance| {
                 instance.idle_until_called()
             })
+    }
+
+    fn read_quiescent(&self) -> bool {
+        self.read_queue.is_empty()
+            && (self.drained
+                || self
+                    .instances
+                    .values()
+                    .all(|instance| instance.read_quiescent()))
+    }
+
+    fn write_quiescent(&self) -> bool {
+        self.write_queue.is_empty()
+            && (self.drained
+                || self
+                    .instances
+                    .values()
+                    .all(|instance| instance.write_quiescent()))
     }
 
     fn bind_local_stream(&mut self, info: &StreamInfo) {

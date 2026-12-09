@@ -483,6 +483,10 @@ impl Interceptor for Rfc8888Interceptor {
         true
     }
 
+    fn write_quiescent(&self) -> bool {
+        self.write_queue.is_empty()
+    }
+
     /// Only a stream that negotiated `ack ccfb` is reported on: RTCP feedback is sent for the
     /// payload types whose `a=rtcp-fb` line names it and for no other (RFC 4585 section 4.2,
     /// RFC 8888 section 6). A peer that declined `ack ccfb` gets no report.

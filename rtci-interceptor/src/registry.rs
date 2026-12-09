@@ -507,6 +507,20 @@ impl Interceptor for LazyChain {
         }
     }
 
+    fn read_quiescent(&self) -> bool {
+        match &self.state {
+            LazyChainState::Built(chain) => chain.read_quiescent(),
+            LazyChainState::Pending(_) => true,
+        }
+    }
+
+    fn write_quiescent(&self) -> bool {
+        match &self.state {
+            LazyChainState::Built(chain) => chain.write_quiescent(),
+            LazyChainState::Pending(_) => true,
+        }
+    }
+
     fn bind_local_stream(&mut self, info: &crate::stream_info::StreamInfo) {
         self.ensure().bind_local_stream(info);
     }

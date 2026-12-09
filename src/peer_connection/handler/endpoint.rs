@@ -29,11 +29,13 @@ use std::time::Instant;
 /// all RTX variants (e.g. `video/rtx`, `audio/rtx`) as well as FEC types
 /// (`video/ulpfec`, `video/flexfec`, `video/flexfec-03`). (Brainwires fork.)
 pub(crate) fn is_repair_mime_type(mime_type: &str) -> bool {
-    let mt = mime_type.to_ascii_lowercase();
-    mt.ends_with("/rtx")
-        || mt.ends_with("/ulpfec")
-        || mt.ends_with("/flexfec")
-        || mt.ends_with("/flexfec-03")
+    let Some((_, subtype)) = mime_type.rsplit_once('/') else {
+        return false;
+    };
+    subtype.eq_ignore_ascii_case("rtx")
+        || subtype.eq_ignore_ascii_case("ulpfec")
+        || subtype.eq_ignore_ascii_case("flexfec")
+        || subtype.eq_ignore_ascii_case("flexfec-03")
 }
 
 /// Returns `true` for a format that travels on a media stream's SSRC beside its codec without
@@ -41,8 +43,10 @@ pub(crate) fn is_repair_mime_type(mime_type: &str) -> bool {
 /// audio stream's SSRC and timestamp space) and comfort noise (`CN`, RFC 3389). A packet of
 /// such a format does not establish what the stream is sent with.
 pub(crate) fn is_auxiliary_mime_type(mime_type: &str) -> bool {
-    let mt = mime_type.to_ascii_lowercase();
-    mt.ends_with("/telephone-event") || mt.ends_with("/cn")
+    let Some((_, subtype)) = mime_type.rsplit_once('/') else {
+        return false;
+    };
+    subtype.eq_ignore_ascii_case("telephone-event") || subtype.eq_ignore_ascii_case("cn")
 }
 
 /// The codec a repair flow (an RTX or FEC SSRC) is bound to the interceptors with: its

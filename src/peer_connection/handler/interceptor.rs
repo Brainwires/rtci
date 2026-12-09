@@ -706,7 +706,19 @@ impl<'a> InterceptorHandler<'a> {
     /// modulo 2^16) than the one that moved the stream last, so a reordered packet with the
     /// old MID does not move it back.
     fn reassociate_by_mid(&mut self, current: usize, ssrc: SSRC, rtp_header: &rtp::Header) {
-        let Some((mid, _, _)) = self.get_rtp_header_extension_ids(rtp_header) else {
+        if !rtp_header.extension || self.rtp_transceivers.len() <= 1 {
+            return;
+        }
+        let mid_extension_id = self
+            .media_engine
+            .receive_header_extension_id(::sdp::extmap::SDES_MID_URI);
+        if mid_extension_id == 0 {
+            return;
+        }
+        let Some(payload) = rtp_header.get_extension(mid_extension_id as u8) else {
+            return;
+        };
+        let Ok(mid) = std::str::from_utf8(payload.as_ref()) else {
             return;
         };
         if mid.is_empty() {
@@ -715,10 +727,13 @@ impl<'a> InterceptorHandler<'a> {
         let Some(target) = self
             .rtp_transceivers
             .iter()
-            .position(|t| t.mid().as_deref() == Some(mid.as_str()))
+            .position(|t| t.mid().as_deref() == Some(mid))
         else {
             return;
         };
+        if target == current {
+            return;
+        }
         if let Some(&last) = self.ctx.mid_moves.get(&ssrc)
             && (rtp_header.sequence_number.wrapping_sub(last) as i16) <= 0
         {
@@ -3218,8 +3233,10 @@ impl<'a>
                 // Neither is a receiver's media or feedback for the application. (The
                 // endpoint would find no receiver for such a packet today; this keeps it so
                 // whatever the endpoint does with an SSRC it does not know.)
-                if interceptor::RtpSession::of(&packet.message)
-                    .is_some_and(|session| self.ctx.fec_session_transports.contains_key(&session))
+                if !self.ctx.fec_session_transports.is_empty()
+                    && interceptor::RtpSession::of(&packet.message).is_some_and(|session| {
+                        self.ctx.fec_session_transports.contains_key(&session)
+                    })
                 {
                     continue;
                 }

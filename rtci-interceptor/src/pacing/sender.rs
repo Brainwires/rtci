@@ -2319,6 +2319,10 @@ impl Interceptor for PacerInterceptor {
         true
     }
 
+    fn write_quiescent(&self) -> bool {
+        self.write_queue.is_empty() && self.released.is_empty()
+    }
+
     /// Audio streams (and their repair flows) are not queued behind others. The repair flows of
     /// the other streams are remembered: a discard on one asks for no key frame.
     fn bind_local_stream(&mut self, info: &StreamInfo) {

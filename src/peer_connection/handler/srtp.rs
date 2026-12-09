@@ -95,6 +95,9 @@ pub(crate) struct SrtpHandlerContext {
     /// RTP packets not sent because their SRTP index was already used for another packet
     /// (`RTCPeerConnection::unsent_media_packets`).
     pub(crate) unsent_index_reused: u64,
+    /// Reusable slab backing outbound protected SRTP datagrams (~1 allocation per 50 packets
+    /// instead of 1 per packet).
+    pub(crate) send_slab: bytes::BytesMut,
 }
 
 /// Parses a decrypted RTCP datagram for the chain.
@@ -610,10 +613,13 @@ impl<'a>
                 RTPMessage::Packet(Packet::Rtp(rtp_message)) => {
                     if let Some(context) = self.ctx.local_srtp_context.as_mut() {
                         let wire_len = rtp_message.marshal_size();
-                        let mut buf = bytes::BytesMut::with_capacity(
-                            wire_len + context.rtp_protection_overhead(),
-                        );
-                        buf.resize(wire_len, 0);
+                        let total = wire_len + context.rtp_protection_overhead();
+                        if self.ctx.send_slab.capacity() < total {
+                            self.ctx.send_slab = bytes::BytesMut::with_capacity(total.max(65_536));
+                        }
+                        self.ctx.send_slab.resize(total, 0);
+                        let mut buf = self.ctx.send_slab.split_to(total);
+                        buf.truncate(wire_len);
                         let written = rtp_message.marshal_to(&mut buf)?;
                         if written != wire_len {
                             return Err(Error::Other(format!(

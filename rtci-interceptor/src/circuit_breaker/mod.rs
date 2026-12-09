@@ -1629,6 +1629,10 @@ impl Interceptor for CircuitBreakerInterceptor {
         true
     }
 
+    fn write_quiescent(&self) -> bool {
+        self.write_queue.is_empty()
+    }
+
     /// The media SSRC and its repair flows are each a flow on the transport.
     fn bind_local_stream(&mut self, info: &StreamInfo) {
         for ssrc in flow_ssrcs(info) {

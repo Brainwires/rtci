@@ -687,10 +687,11 @@ impl Unmarshal for TransportLayerCc {
         let base_sequence_number = raw_packet.get_u16();
         let packet_status_count = raw_packet.get_u16();
 
-        let mut buf = vec![0u8; 3];
-        buf[0] = raw_packet.get_u8();
-        buf[1] = raw_packet.get_u8();
-        buf[2] = raw_packet.get_u8();
+        let buf = [
+            raw_packet.get_u8(),
+            raw_packet.get_u8(),
+            raw_packet.get_u8(),
+        ];
         let reference_time = get_24bits_from_bytes(&buf);
         let fb_pkt_count = raw_packet.get_u8();
         let mut packet_chunks = vec![];
