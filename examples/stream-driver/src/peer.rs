@@ -2534,11 +2534,13 @@ async fn read_loop(
     mut deliver: impl FnMut(Received) -> bool + Send + 'static,
     max_datagram: usize,
 ) {
-    let mut buf = vec![0u8; max_datagram];
+    let batch_size = if max_datagram > 4096 { 1 } else { 8 };
+    let mut slab = crate::udp_batch::RecvSlab::new(max_datagram, batch_size);
     loop {
+        slab.ensure_slots(1);
         let received = std::future::poll_fn(|cx| {
             let mut meta = [runtime::RecvMeta::default()];
-            let mut bufs = [std::io::IoSliceMut::new(&mut buf)];
+            let mut bufs = [std::io::IoSliceMut::new(slab.slots_mut(1))];
             socket
                 .poll_recv(cx, &mut bufs, &mut meta)
                 .map_ok(|_| meta[0])
@@ -2555,7 +2557,7 @@ async fn read_loop(
                 let received = Received {
                     local: to,
                     peer: meta.addr,
-                    data: BytesMut::from(&buf[..meta.len]),
+                    data: slab.take_slot(meta.len),
                     at: runtime.now(),
                     ecn: meta.ecn,
                 };

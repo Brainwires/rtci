@@ -140,9 +140,13 @@ pub mod pcapng;
 pub mod peer;
 pub mod runtime;
 mod selection;
+#[cfg(feature = "shard")]
+pub mod shard;
 pub mod sockets;
 #[cfg(feature = "peer")]
 pub mod task;
+#[cfg(feature = "peer")]
+pub mod udp_batch;
 
 use runtime::{AsyncTcpListener, AsyncTcpStream, JoinHandle, Runtime};
 use shared::stream::{ListenerId, StreamCommand, StreamEvent, StreamId, StreamTransmit};

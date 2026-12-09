@@ -50,6 +50,7 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Added
 
+- `rtci-stream-driver`: single-threaded `mio` reactor (`shard::{ShardPool, ShardHandle, ShardContext, ShardHandler, PreboundSocket}`, behind opt-in feature `shard`) and batched UDP I/O (`udp_batch::{RecvSlab, BatchIoState, recv_batch, send_batch, enable_udp_gro}` with Linux `recvmmsg` / `sendmmsg` and optional UDP GRO / GSO). `PeerDriver::read_loop` also adopts `RecvSlab` to eliminate per-datagram receive copies and heap allocations.
 - Same-job interleaved A/B benchmark harness (`benchmarks/compare/ab.sh`, `benchmarks/compare/ab.py`,
   `.github/workflows/ab.yml`) comparing a base git revision (default `v0.6.13`) against `HEAD`
   alongside pinned reference stacks (`str0m`, `webrtc-rs`), plus per-packet allocation budget

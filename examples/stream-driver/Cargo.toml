@@ -37,6 +37,10 @@ peer = ["dep:rtci", "dep:bytes", "dep:futures-core"]
 # the crate builds without any async runtime, for an application's own (`custom-runtime`).
 runtime-tokio = ["dep:tokio"]
 runtime-smol = ["dep:smol"]
+# `shard`: single-threaded mio reactor (`Shard` / `ShardPool`) with `recvmmsg` / `sendmmsg`,
+# optional Linux UDP GRO/GSO, and reusable `BytesMut` receive slabs. Opt-in so
+# `--no-default-features --features peer` keeps zero async/reactor dependencies.
+shard = ["peer", "dep:mio"]
 # `MockRuntime`: a virtual clock and an in-memory network, for tests on virtual time; with
 # `MockRuntime::deterministic`, a seeded random source and a fixed wall clock for the engine
 # (rtci-shared's and, with `peer`, rtci's `deterministic`: test only, keys are predictable).
@@ -58,6 +62,7 @@ async-task = { version = "4.7", optional = true }
 hickory-resolver = { version = "0.26.2", optional = true, default-features = false, features = ["tokio", "system-config"] }
 rtci = { version = "0.6.13", path = "../..", optional = true }
 bytes = { workspace = true, optional = true }
+mio = { version = "1", features = ["os-poll", "net"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # EINPROGRESS of a non-blocking connect (`runtime::std_tcp_connect_start`).
@@ -140,6 +145,10 @@ required-features = ["peer", "runtime-mock"]
 [[test]]
 name = "deterministic"
 required-features = ["peer", "runtime-mock"]
+
+[[test]]
+name = "shard"
+required-features = ["shard"]
 
 # The README's quick start: a data channel with a browser, signalled by copy and paste.
 [[example]]
