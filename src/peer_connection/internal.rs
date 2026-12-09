@@ -499,6 +499,7 @@ impl RTCPeerConnection {
             now,
             fragmentable_datagrams: VecDeque::new(),
             scratch: Default::default(),
+            shrink_on_idle: false,
             observability: crate::observability::ObservabilityState::new(ice_transport_id.value()),
         };
 
@@ -555,7 +556,7 @@ impl RTCPeerConnection {
             default_remote_stream_id: None,
             greater_mid: -1,
             sdp_origin,
-            last_generated_sdp: String::new(),
+            last_generated_sdp: None,
             last_offer: String::new(),
             last_answer: String::new(),
             ice_credentials_to_replace: Vec::new(),

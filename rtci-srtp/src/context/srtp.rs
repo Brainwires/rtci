@@ -101,11 +101,9 @@ impl Context {
 
         let mki_end = buf.len() - auth_tag_len;
         let mki_start = mki_end - mki_len;
-        let mut mki_stack = [0u8; 256];
         let mki_vec;
-        let mki_slice: &[u8] = if mki_len <= mki_stack.len() {
-            mki_stack[..mki_len].copy_from_slice(&buf[mki_start..mki_end]);
-            &mki_stack[..mki_len]
+        let mki_slice: &[u8] = if mki_len == 0 {
+            &[]
         } else {
             mki_vec = buf[mki_start..mki_end].to_vec();
             &mki_vec

@@ -1234,8 +1234,8 @@ impl<'a> InterceptorHandler<'a> {
                         && codec
                             .rtp_codec
                             .mime_type
-                            .to_ascii_lowercase()
-                            .ends_with("/red")
+                            .rsplit_once('/')
+                            .is_some_and(|(_, sub)| sub.eq_ignore_ascii_case("red"))
                 })?;
                 let primary = *rtp::codec::red::parse_red_fmtp(red.rtp_codec.sdp_fmtp_line.trim())
                     .ok()?

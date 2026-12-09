@@ -13,30 +13,30 @@ const DATAGRAMS: usize = 64;
 /// The shortest quote that can be checked: a DTLS 1.2 record header (RFC 6347 section 4.1).
 pub(crate) const MIN_QUOTE: usize = 13;
 
-/// A ring of the first [`KEPT`] bytes of the last [`DATAGRAMS`] datagrams sent. Allocated
-/// once, written without allocating.
+/// A ring of the first [`KEPT`] bytes of the last [`DATAGRAMS`] datagrams sent. Grows lazily
+/// up to [`DATAGRAMS`] entries so idle connections only pay for the handful of handshake
+/// datagrams they sent (~256 B instead of 2 KiB), then writes in place without allocating.
+#[derive(Default)]
 pub(crate) struct SentDatagrams {
-    starts: Box<[[u8; KEPT]; DATAGRAMS]>,
-    lengths: [u8; DATAGRAMS],
+    starts: Vec<[u8; KEPT]>,
+    lengths: Vec<u8>,
     next: usize,
-}
-
-impl Default for SentDatagrams {
-    fn default() -> Self {
-        Self {
-            starts: Box::new([[0; KEPT]; DATAGRAMS]),
-            lengths: [0; DATAGRAMS],
-            next: 0,
-        }
-    }
 }
 
 impl SentDatagrams {
     pub(crate) fn record(&mut self, datagram: &[u8]) {
         let kept = datagram.len().min(KEPT);
-        self.starts[self.next][..kept].copy_from_slice(&datagram[..kept]);
-        self.lengths[self.next] = kept as u8;
-        self.next = (self.next + 1) % DATAGRAMS;
+        if self.starts.len() < DATAGRAMS {
+            let mut buf = [0u8; KEPT];
+            buf[..kept].copy_from_slice(&datagram[..kept]);
+            self.starts.push(buf);
+            self.lengths.push(kept as u8);
+            self.next = self.starts.len() % DATAGRAMS;
+        } else {
+            self.starts[self.next][..kept].copy_from_slice(&datagram[..kept]);
+            self.lengths[self.next] = kept as u8;
+            self.next = (self.next + 1) % DATAGRAMS;
+        }
     }
 
     /// Whether `quoted` begins one of the datagrams kept (compared over what both have, at
@@ -45,10 +45,15 @@ impl SentDatagrams {
         if quoted.len() < MIN_QUOTE {
             return None;
         }
-        Some(self.starts.iter().zip(self.lengths).any(|(start, length)| {
-            let compared = quoted.len().min(usize::from(length));
-            compared >= MIN_QUOTE && start[..compared] == quoted[..compared]
-        }))
+        Some(
+            self.starts
+                .iter()
+                .zip(self.lengths.iter().copied())
+                .any(|(start, length)| {
+                    let compared = quoted.len().min(usize::from(length));
+                    compared >= MIN_QUOTE && start[..compared] == quoted[..compared]
+                }),
+        )
     }
 }
 

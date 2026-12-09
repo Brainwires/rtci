@@ -149,60 +149,59 @@ pub(crate) fn feedback_not_offered(
     // answerer "MAY change the "config" pause attribute value"), the declarative `smaxpr` of
     // `ccm tmmbr` (RFC 5104 section 7.2: "the highest value from offer and answer SHALL be
     // used"). This endpoint answers both with parameters of its own (`rtcp_feedback_intersection`).
-    let kind = |value: &str| -> String {
+    fn kind(value: &str) -> &str {
         let mut words = value.split_whitespace();
         match (words.next(), words.next()) {
-            (Some("trr-int"), _) => "trr-int".to_owned(),
-            (Some("ccm"), Some(name @ ("pause" | "tmmbr"))) => format!("ccm {name}"),
-            _ => value.to_owned(),
+            (Some("trr-int"), _) => "trr-int",
+            (Some("ccm"), Some("pause")) => "ccm pause",
+            (Some("ccm"), Some("tmmbr")) => "ccm tmmbr",
+            _ => value,
         }
-    };
+    }
     let offered_for = |payload_type: Option<&str>, value: &str| -> bool {
+        let want = kind(value);
         offered.iter().any(|f| {
-            kind(&f.value) == kind(value)
-                && (f.payload_type.is_none() || f.payload_type.as_deref() == payload_type)
+            (f.payload_type.is_none() || f.payload_type.as_deref() == payload_type)
+                && kind(&f.value) == want
         })
     };
     let offer_names = rtpmap_names(offer);
     let answer_names = rtpmap_names(answer);
-    let name_of = |names: &[(String, String)], payload_type: &str| -> Option<String> {
+    fn name_of<'a>(names: &'a [(String, String)], payload_type: &str) -> Option<&'a str> {
         names
             .iter()
             .find(|(pt, _)| pt == payload_type)
-            .map(|(_, name)| name.clone())
-    };
-    // The offer's payload types an answered payload type may stand for: the same number when
-    // the offer lists it, else every offered number of the same encoding.
-    let offered_payload_types = |payload_type: &str| -> Vec<String> {
+            .map(|(_, name)| name.as_str())
+    }
+    // Whether `value` was offered for `payload_type` itself (when the offer lists it) or for
+    // any offered payload type of the same encoding.
+    let offered_for_format = |payload_type: &str, value: &str| -> bool {
         if offer.media_name.formats.iter().any(|f| f == payload_type) {
-            return vec![payload_type.to_owned()];
+            return offered_for(Some(payload_type), value);
         }
         let Some(name) = name_of(&answer_names, payload_type) else {
-            return vec![];
+            return false;
         };
         offer_names
             .iter()
-            .filter(|(_, offered_name)| *offered_name == name)
-            .map(|(pt, _)| pt.clone())
-            .collect()
+            .filter(|(_, offered_name)| offered_name == name)
+            .any(|(pt, _)| offered_for(Some(pt), value))
     };
 
     for feedback in &answered {
         let allowed = match &feedback.payload_type {
             Some(payload_type) => {
                 offered_for(None, &feedback.value)
-                    || offered_payload_types(payload_type)
-                        .iter()
-                        .any(|pt| offered_for(Some(pt), &feedback.value))
+                    || offered_for_format(payload_type, &feedback.value)
             }
             None => {
                 offered_for(None, &feedback.value)
                     || (!answer.media_name.formats.is_empty()
-                        && answer.media_name.formats.iter().all(|format| {
-                            offered_payload_types(format)
-                                .iter()
-                                .any(|pt| offered_for(Some(pt), &feedback.value))
-                        }))
+                        && answer
+                            .media_name
+                            .formats
+                            .iter()
+                            .all(|format| offered_for_format(format, &feedback.value)))
             }
         };
         if !allowed {

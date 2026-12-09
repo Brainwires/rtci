@@ -4,7 +4,7 @@ use crate::chunk::chunk_payload_data::{
     ChunkPayloadData, MessageReliability, PayloadProtocolIdentifier,
 };
 use crate::queue::pending_queue::NumberCounters;
-use crate::queue::reassembly_queue::{Chunks, MessagePart, ReassemblyQueue};
+use crate::queue::reassembly_queue::{Chunks, MessagePart, ReadyMessagePart, ReassemblyQueue};
 use crate::{ErrorCauseCode, Event, Side};
 use shared::error::{Error, Result};
 
@@ -227,6 +227,32 @@ impl Stream<'_> {
         }
     }
 
+    /// Like [`read_part`](Self::read_part), but delivers complete single-chunk messages as
+    /// [`ReadyMessagePart::Whole`] without allocating a fragment vector.
+    pub fn read_part_payload(&mut self) -> Result<Option<ReadyMessagePart>> {
+        let threshold = self.association.partial_delivery_threshold();
+        if let Some(s) = self.association.streams.get_mut(&self.stream_identifier)
+            && (s.state == RecvSendState::ReadWritable || s.state == RecvSendState::Readable)
+        {
+            let bytes_before = s.get_num_bytes_in_reassembly_queue();
+            let part = s.reassembly_queue.read_part_payload(threshold);
+            let drained = !s.reassembly_queue.holds_whole_message();
+            self.association
+                .reindex_stream(self.stream_identifier, bytes_before);
+            if part.is_some() {
+                self.association.on_receive_buffer_drained();
+                self.association.offer_partial_delivery();
+            }
+            if drained {
+                self.association
+                    .retry_deferred_resets(self.stream_identifier);
+            }
+            Ok(part)
+        } else {
+            Err(Error::ErrStreamClosed)
+        }
+    }
+
     /// Whether a message of this stream is being read in parts: its first part was read
     /// with [`read_part`](Self::read_part) and its last not yet.
     pub fn in_partial_delivery(&self) -> bool {
@@ -373,7 +399,7 @@ impl Stream<'_> {
 
         let all_streams_reset = self.association.all_streams_reset;
         if let Some(s) = self.association.streams.get_mut(&self.stream_identifier) {
-            let (is_buffered_amount_high, mut chunks) =
+            let (is_buffered_amount_high, packetized) =
                 s.packetize(now, &p, ppi, ppid, fragment_size, i_data);
             // RFC 6525 5.1.2 A1: while a reset of this outgoing stream is not answered, new
             // data gets no Stream Sequence Number and is queued. It goes out when the answer
@@ -381,30 +407,38 @@ impl Stream<'_> {
             // stream was if it did not.
             let held = s.reset_pending_under(all_streams_reset);
             if held {
+                let mut chunks = packetized.into_vec();
                 for c in &mut chunks {
                     c.message_id = Some(id);
                 }
                 s.held_writes.push(chunks);
-                chunks = vec![];
-            }
-
-            if is_buffered_amount_high {
-                trace!("StreamEvent::BufferedAmountHigh");
-                self.association
-                    .events
-                    .push_back(Event::Stream(StreamEvent::BufferedAmountHigh {
-                        id: self.stream_identifier,
-                    }))
-            }
-
-            if held {
+                if is_buffered_amount_high {
+                    trace!("StreamEvent::BufferedAmountHigh");
+                    self.association.events.push_back(Event::Stream(
+                        StreamEvent::BufferedAmountHigh {
+                            id: self.stream_identifier,
+                        },
+                    ))
+                }
                 self.association.held_write_count += 1;
                 self.association
                     .every_stream
                     .reset_flagged
                     .insert(self.stream_identifier);
             } else {
-                self.association.send_payload_data(id, chunks);
+                if is_buffered_amount_high {
+                    trace!("StreamEvent::BufferedAmountHigh");
+                    self.association.events.push_back(Event::Stream(
+                        StreamEvent::BufferedAmountHigh {
+                            id: self.stream_identifier,
+                        },
+                    ))
+                }
+                match packetized {
+                    Packetized::Empty => {}
+                    Packetized::One(chunk) => self.association.send_payload_data_one(id, chunk),
+                    Packetized::Many(chunks) => self.association.send_payload_data(id, chunks),
+                }
             }
 
             Ok(p.len())
@@ -857,7 +891,7 @@ impl StreamState {
         ppid: u32,
         fragment_size: usize,
         i_data: bool,
-    ) -> (bool, Vec<ChunkPayloadData>) {
+    ) -> (bool, Packetized) {
         let mut i = 0;
         let mut remaining = raw.len();
         let fragment_size = fragment_size.clamp(1, self.max_payload_size.max(1) as usize);
@@ -868,49 +902,75 @@ impl StreamState {
         let unordered = ppi != PayloadProtocolIdentifier::Dcep && self.unordered;
         let reliability = self.message_reliability(now, ppi);
 
-        let mut chunks = vec![];
         // The message takes its Stream Sequence Number and Message Identifier when its first
         // fragment leaves the pending queue (`Association::number_next_message`): one that is
         // abandoned before that uses up neither (RFC 3758 4.1 TR3), and one written while a
         // reset of the stream is pending is numbered after the reset (RFC 6525 5.1.2 A1).
         let (ssn, mid) = (0, 0);
-        let mut fsn = 0u32;
 
-        while remaining != 0 {
-            let fragment_size = std::cmp::min(fragment_size, remaining);
-
-            // Copy the userdata since we'll have to store it until acked
-            // and the caller may re-use the buffer in the mean time
-            let user_data = raw.slice(i..i + fragment_size);
-
-            let chunk = ChunkPayloadData {
-                // Timed reliability measures a message's age from here, so that
-                // a long wait for cwnd or rwnd counts against maxPacketLifeTime.
+        let packetized = if remaining == 0 {
+            Packetized::Empty
+        } else if remaining <= fragment_size {
+            Packetized::One(ChunkPayloadData {
                 created_at: Some(now),
                 reliability,
                 stream_generation: self.generation,
                 stream_identifier: self.stream_identifier,
-                user_data,
+                user_data: raw.clone(),
                 unordered,
-                beginning_fragment: i == 0,
-                ending_fragment: remaining - fragment_size == 0,
+                beginning_fragment: true,
+                ending_fragment: true,
                 immediate_sack: false,
                 payload_type: ppi,
                 payload_protocol_id: ppid,
                 stream_sequence_number: ssn,
                 i_data,
                 mid,
-                fsn,
+                fsn: 0,
                 numbers_pending: true,
                 ..Default::default()
-            };
+            })
+        } else {
+            let mut chunks = Vec::with_capacity(remaining.div_ceil(fragment_size));
+            let mut fsn = 0u32;
 
-            chunks.push(chunk);
-            fsn = fsn.wrapping_add(1);
+            while remaining != 0 {
+                let fragment_size = std::cmp::min(fragment_size, remaining);
 
-            remaining -= fragment_size;
-            i += fragment_size;
-        }
+                // Copy the userdata since we'll have to store it until acked
+                // and the caller may re-use the buffer in the mean time
+                let user_data = raw.slice(i..i + fragment_size);
+
+                let chunk = ChunkPayloadData {
+                    // Timed reliability measures a message's age from here, so that
+                    // a long wait for cwnd or rwnd counts against maxPacketLifeTime.
+                    created_at: Some(now),
+                    reliability,
+                    stream_generation: self.generation,
+                    stream_identifier: self.stream_identifier,
+                    user_data,
+                    unordered,
+                    beginning_fragment: i == 0,
+                    ending_fragment: remaining - fragment_size == 0,
+                    immediate_sack: false,
+                    payload_type: ppi,
+                    payload_protocol_id: ppid,
+                    stream_sequence_number: ssn,
+                    i_data,
+                    mid,
+                    fsn,
+                    numbers_pending: true,
+                    ..Default::default()
+                };
+
+                chunks.push(chunk);
+                fsn = fsn.wrapping_add(1);
+
+                remaining -= fragment_size;
+                i += fragment_size;
+            }
+            Packetized::Many(chunks)
+        };
 
         let old_amount = self.buffered_amount;
         // A DCEP message (RFC 8832) is the data channel layer's own, not a message the
@@ -933,7 +993,7 @@ impl StreamState {
         let is_buffered_amount_high =
             old_amount < self.buffered_amount_high && new_amount >= self.buffered_amount_high;
 
-        (is_buffered_amount_high, chunks)
+        (is_buffered_amount_high, packetized)
     }
 
     /// This method is called by association to notify this stream
@@ -968,6 +1028,22 @@ impl StreamState {
     pub(crate) fn get_num_bytes_in_reassembly_queue(&self) -> usize {
         // No lock is required as it reads the size with atomic load function.
         self.reassembly_queue.get_num_bytes()
+    }
+}
+
+enum Packetized {
+    Empty,
+    One(ChunkPayloadData),
+    Many(Vec<ChunkPayloadData>),
+}
+
+impl Packetized {
+    fn into_vec(self) -> Vec<ChunkPayloadData> {
+        match self {
+            Packetized::Empty => Vec::new(),
+            Packetized::One(c) => vec![c],
+            Packetized::Many(v) => v,
+        }
     }
 }
 

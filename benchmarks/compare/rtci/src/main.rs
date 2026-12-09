@@ -36,7 +36,7 @@ use rtci_stream_driver::shard::{
 };
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 bench_common::install_counting_allocator!();
@@ -57,6 +57,14 @@ struct Status {
     connected: AtomicBool,
     failed: AtomicBool,
     open: AtomicBool,
+    wake: (Mutex<()>, Condvar),
+}
+
+impl Status {
+    fn notify(&self) {
+        let _guard = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.wake.1.notify_all();
+    }
 }
 
 /// Inline round-trip latency pinger running directly on shard 0.
@@ -180,6 +188,7 @@ impl ShardHandler for PeerHandler {
             RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => match state {
                 RTCPeerConnectionState::Connected => {
                     self.status.connected.store(true, Ordering::Release);
+                    self.status.notify();
                     if let Role::MediaSender(m) = &mut self.role
                         && !m.armed
                     {
@@ -189,6 +198,7 @@ impl ShardHandler for PeerHandler {
                 }
                 RTCPeerConnectionState::Failed => {
                     self.status.failed.store(true, Ordering::Release);
+                    self.status.notify();
                 }
                 _ => {}
             },
@@ -196,6 +206,7 @@ impl ShardHandler for PeerHandler {
                 RTCDataChannelEvent::OnOpen(dc_id) | RTCDataChannelEvent::OnDataChannel(dc_id),
             ) => {
                 self.status.open.store(true, Ordering::Release);
+                self.status.notify();
                 let now = ctx.now();
                 match &mut self.role {
                     Role::BulkSender(message) => {
@@ -496,21 +507,28 @@ fn start_pair(
 
 fn wait_up(statuses: &[Arc<Status>], channel: bool, timeout: Duration) -> Result<(), Failure> {
     let deadline = Instant::now() + timeout;
-    loop {
-        if statuses.iter().any(|s| s.failed.load(Ordering::Acquire)) {
-            return Err(Failure::Error("connection failed".into()));
+    for s in statuses {
+        let mut guard = s.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if statuses.iter().any(|st| st.failed.load(Ordering::Acquire)) {
+                return Err(Failure::Error("connection failed".into()));
+            }
+            if s.connected.load(Ordering::Acquire) && (!channel || s.open.load(Ordering::Acquire)) {
+                break;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(Failure::Error("timed out connecting".into()));
+            };
+            // Cap wait slice so a failure on a sibling status is still observed promptly.
+            let (next_guard, _) = s
+                .wake
+                .1
+                .wait_timeout(guard, remaining.min(Duration::from_millis(5)))
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
         }
-        let ready = statuses.iter().all(|s| {
-            s.connected.load(Ordering::Acquire) && (!channel || s.open.load(Ordering::Acquire))
-        });
-        if ready {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(Failure::Error("timed out connecting".into()));
-        }
-        std::thread::sleep(Duration::from_micros(100));
     }
+    Ok(())
 }
 
 /// The window: `warmup`, then `seconds` between two snapshots (allocations counted inside it

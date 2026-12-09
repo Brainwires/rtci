@@ -791,7 +791,7 @@ pub struct Association {
     next_message_id: u64,
     /// Per-chunk lookups on the receive path; SIDs are bounded by the
     /// negotiated stream count, so the faster non-SipHash hasher is safe.
-    pub(crate) streams: FxHashMap<StreamId, StreamState>,
+    pub(crate) streams: FxHashMap<StreamId, Box<StreamState>>,
     /// The `bytes_dequeued` of each stream at the moment it was unregistered, until a stream
     /// with the same identifier is created again (see [`Association::stream_bytes_dequeued`]).
     closed_stream_bytes_dequeued: FxHashMap<StreamId, u64>,
@@ -844,6 +844,40 @@ pub struct Association {
 
     // for testing
     pub(crate) ack_mode: AckMode,
+
+    /// Reusable wire slab backing marshalled outbound DATA and SACK/FORWARD-TSN
+    /// datagrams (lazy 64 KiB on first send, 0 bytes on idle associations).
+    send_slab: BytesMut,
+    /// Reusable scratch storing `(start, end)` chunk bundle ranges during DATA packing.
+    send_bundles_scratch: Vec<(usize, usize)>,
+    /// Reusable scratch holding chunks popped from `pending_queue` for one send pass.
+    send_chunks_scratch: Vec<ChunkPayloadData>,
+}
+
+/// Per-stream acknowledged byte counts for one SACK. Avoids allocating a
+/// `FxHashMap` on the overwhelmingly common single-stream SACK path.
+enum AckedPerStream {
+    Empty,
+    One(u16, i64),
+    Many(FxHashMap<u16, i64>),
+}
+
+impl AckedPerStream {
+    fn add(&mut self, stream_id: u16, n_bytes: i64) {
+        match self {
+            Self::Empty => *self = Self::One(stream_id, n_bytes),
+            Self::One(id, bytes) if *id == stream_id => *bytes += n_bytes,
+            Self::One(id, bytes) => {
+                let mut map = FxHashMap::default();
+                map.insert(*id, *bytes);
+                map.insert(stream_id, n_bytes);
+                *self = Self::Many(map);
+            }
+            Self::Many(map) => {
+                *map.entry(stream_id).or_default() += n_bytes;
+            }
+        }
+    }
 }
 
 impl Default for Association {
@@ -1045,6 +1079,9 @@ impl Default for Association {
 
             // for testing
             ack_mode: AckMode::default(),
+            send_slab: BytesMut::new(),
+            send_bundles_scratch: Vec::new(),
+            send_chunks_scratch: Vec::new(),
         }
     }
 }
@@ -5029,8 +5066,8 @@ impl Association {
         &mut self,
         d: &ChunkSelectiveAck,
         now: Instant,
-    ) -> Result<(FxHashMap<u16, i64>, i64, u32)> {
-        let mut bytes_acked_per_stream = FxHashMap::default();
+    ) -> Result<(AckedPerStream, i64, u32)> {
+        let mut bytes_acked_per_stream = AckedPerStream::Empty;
         let mut total_bytes_acked = 0;
         let mut newly_acked_data = false;
         // Abandoned DATA can precede the earliest outstanding TSN. RFC 9260
@@ -5060,9 +5097,7 @@ impl Association {
                     // A late SACK for a retired stream must not release bytes
                     // belonging to a new channel that reused its SID.
                     if self.counts_as_buffered(&c) {
-                        *bytes_acked_per_stream
-                            .entry(c.stream_identifier)
-                            .or_default() += n_bytes_acked;
+                        bytes_acked_per_stream.add(c.stream_identifier, n_bytes_acked);
                     }
 
                     // RFC 4960 sec 6.3.1.  RTO Calculation
@@ -5186,9 +5221,7 @@ impl Association {
                             newly_acked_data |= c.nsent > 0;
                             total_bytes_acked += wire;
                             if self.counts_as_buffered(c) {
-                                *bytes_acked_per_stream
-                                    .entry(c.stream_identifier)
-                                    .or_default() += n_bytes_acked;
+                                bytes_acked_per_stream.add(c.stream_identifier, n_bytes_acked);
                             }
 
                             trace!("[{}] tsn={} has been sacked", self.side, c.tsn);
@@ -5536,23 +5569,26 @@ impl Association {
     /// ([`Packet::write_framed`]). Used on the hot SACK / FORWARD-TSN send path
     /// (a SACK is emitted roughly every 1-2 inbound DATA chunks). The caller holds
     /// the lock.
-    fn marshal_control_chunk(&self, chunk: &dyn Chunk) -> Result<Bytes> {
+    fn marshal_control_chunk(&mut self, chunk: &dyn Chunk) -> Result<Bytes> {
         let common_header = CommonHeader {
             verification_tag: self.peer_verification_tag,
             source_port: self.source_port,
             destination_port: self.destination_port,
         };
         // common header + chunk header + value + up to 3 bytes of trailing padding.
-        let mut buf = BytesMut::with_capacity(
-            COMMON_HEADER_SIZE as usize + CHUNK_HEADER_SIZE + chunk.value_length() + 3,
-        );
+        let needed = COMMON_HEADER_SIZE as usize + CHUNK_HEADER_SIZE + chunk.value_length() + 3;
+        const SEND_SLAB_BYTES: usize = 64 * 1024;
+        if self.send_slab.capacity() < needed {
+            self.send_slab = BytesMut::with_capacity(needed.max(SEND_SLAB_BYTES));
+        }
+        self.send_slab.clear();
         Packet::write_framed_with(
             &common_header,
             std::iter::once(chunk),
-            &mut buf,
+            &mut self.send_slab,
             self.send_zero_checksum,
         )?;
-        Ok(buf.freeze())
+        Ok(self.send_slab.split().freeze())
     }
 
     /// create_stream creates a stream. The caller should hold the lock and check no stream exists for this id.
@@ -5596,7 +5632,7 @@ impl Association {
             }));
         }
 
-        let replaced = self.streams.insert(stream_identifier, s);
+        let replaced = self.streams.insert(stream_identifier, Box::new(s));
         if let Some(old) = &replaced
             && self.covered_by_all_streams_reset(old)
         {
@@ -5961,6 +5997,8 @@ impl Association {
         // cwnd and rwnd allow.
         let (mut chunks, resets) = self.pop_pending_data_chunks_to_send(now);
         if self.state() == AssociationState::Closed {
+            chunks.clear();
+            self.send_chunks_scratch = chunks;
             return vec![];
         }
         // RFC 9260 3.3.1: "The (I)mmediate bit MAY be set by the sender whenever the sender of
@@ -5980,24 +6018,23 @@ impl Association {
 
             if self.pending_queue.one_stream_per_packet() {
                 // RFC 8260 3.3: only chunks of the same stream are bundled in a packet.
-                let mut run: Vec<ChunkPayloadData> = vec![];
-                for chunk in chunks {
-                    if run
-                        .last()
-                        .is_some_and(|last| last.stream_identifier != chunk.stream_identifier)
-                    {
+                let mut run_start = 0;
+                for i in 1..chunks.len() {
+                    if chunks[i].stream_identifier != chunks[run_start].stream_identifier {
                         self.bundle_data_chunks_into_packets(
-                            std::mem::take(&mut run),
+                            &chunks[run_start..i],
                             &mut raw_packets,
                         );
+                        run_start = i;
                     }
-                    run.push(chunk);
                 }
-                self.bundle_data_chunks_into_packets(run, &mut raw_packets);
+                self.bundle_data_chunks_into_packets(&chunks[run_start..], &mut raw_packets);
             } else {
-                self.bundle_data_chunks_into_packets(chunks, &mut raw_packets);
+                self.bundle_data_chunks_into_packets(&chunks, &mut raw_packets);
             }
         }
+        chunks.clear();
+        self.send_chunks_scratch = chunks;
 
         // RFC 6525 5.1.1: the request in flight is sent again when its timer has expired.
         if std::mem::take(&mut self.will_retransmit_reconfig) {
@@ -6181,7 +6218,7 @@ impl Association {
                     );
                 }
             }
-            self.bundle_data_chunks_into_packets(to_fast_retrans, &mut raw_packets);
+            self.bundle_data_chunks_into_packets(&to_fast_retrans, &mut raw_packets);
         }
 
         raw_packets
@@ -6458,13 +6495,13 @@ impl Association {
                 );
             }
         }
-        self.bundle_data_chunks_into_packets(chunks, raw_packets);
+        self.bundle_data_chunks_into_packets(&chunks, raw_packets);
         Ok(())
     }
 
-    fn release_stream_buffers(&mut self, bytes_acked_per_stream: &FxHashMap<u16, i64>) {
-        for (si, n_bytes_acked) in bytes_acked_per_stream {
-            if *n_bytes_acked > 0 {
+    fn release_stream_buffers(&mut self, bytes_acked_per_stream: &AckedPerStream) {
+        let mut release_one = |si: u16, n_bytes_acked: i64| {
+            if n_bytes_acked > 0 {
                 // Report the exact bytes released for this stream (acknowledged OR
                 // abandoned — both funnel through bytes_acked_per_stream) so upper
                 // layers can decrement their own send-buffer accounting. Unlike the
@@ -6472,16 +6509,25 @@ impl Association {
                 // every release with the byte delta.
                 self.events
                     .push_back(Event::Stream(StreamEvent::BufferedAmountReleased {
-                        id: *si,
-                        n_bytes: *n_bytes_acked as usize,
+                        id: si,
+                        n_bytes: n_bytes_acked as usize,
                     }));
             }
-            if let Some(s) = self.streams.get_mut(si)
-                && s.on_buffer_released(*n_bytes_acked)
+            if let Some(s) = self.streams.get_mut(&si)
+                && s.on_buffer_released(n_bytes_acked)
             {
                 trace!("StreamEvent::BufferedAmountLow");
                 self.events
-                    .push_back(Event::Stream(StreamEvent::BufferedAmountLow { id: *si }))
+                    .push_back(Event::Stream(StreamEvent::BufferedAmountLow { id: si }))
+            }
+        };
+        match bytes_acked_per_stream {
+            AckedPerStream::Empty => {}
+            AckedPerStream::One(si, n_bytes_acked) => release_one(*si, *n_bytes_acked),
+            AckedPerStream::Many(map) => {
+                for (&si, &n_bytes_acked) in map {
+                    release_one(si, n_bytes_acked);
+                }
             }
         }
     }
@@ -6656,7 +6702,7 @@ impl Association {
             || self.inflight_queue.message_tsns(message.id),
             |tsn| vec![tsn],
         );
-        let mut released_per_stream = FxHashMap::default();
+        let mut released_per_stream = AckedPerStream::Empty;
         let mut changed = false;
         let transmitted = !inflight.is_empty();
         let tail = self.pending_queue.drain_message(message.id)?;
@@ -6685,8 +6731,7 @@ impl Association {
                 self.inflight_queue.push_no_check(c);
             } else {
                 if self.counts_as_buffered(&c) {
-                    *released_per_stream.entry(c.stream_identifier).or_default() +=
-                        c.user_data.len() as i64;
+                    released_per_stream.add(c.stream_identifier, c.user_data.len() as i64);
                 }
                 changed = true;
             }
@@ -6706,7 +6751,7 @@ impl Association {
                         .get(&si)
                         .is_some_and(|s| s.generation == generation)
                 {
-                    *released_per_stream.entry(si).or_default() += released;
+                    released_per_stream.add(si, released);
                 }
             }
         }
@@ -6788,12 +6833,11 @@ impl Association {
         let stream = self
             .is_current_stream_data(first)
             .then_some(first.stream_identifier);
-        let mut released_per_stream = FxHashMap::default();
+        let mut released_per_stream = AckedPerStream::Empty;
         for c in &chunks {
             self.note_dequeued(c);
             if self.counts_as_buffered(c) {
-                *released_per_stream.entry(c.stream_identifier).or_default() +=
-                    c.user_data.len() as i64;
+                released_per_stream.add(c.stream_identifier, c.user_data.len() as i64);
             }
         }
         self.release_stream_buffers(&released_per_stream);
@@ -6875,7 +6919,8 @@ impl Association {
         &mut self,
         now: Instant,
     ) -> (Vec<ChunkPayloadData>, Vec<ResetMarker>) {
-        let mut chunks = vec![];
+        let mut chunks = std::mem::take(&mut self.send_chunks_scratch);
+        chunks.clear();
         let mut resets = vec![]; // the stream resets whose turn has come
         // RFC 6525 5.1.4 C2: while an SSN/TSN reset is under way no new DATA is sent. A
         // message part sent is finished first: its fragments have consecutive TSNs.
@@ -7052,8 +7097,8 @@ impl Association {
     /// DATA chunks into a packet so long as the resulting packet size does not exceed
     /// the path MTU.
     fn bundle_data_chunks_into_packets(
-        &self,
-        chunks: Vec<ChunkPayloadData>,
+        &mut self,
+        chunks: &[ChunkPayloadData],
         raw_packets: &mut Vec<Bytes>,
     ) {
         // RFC 4960 sec 6.1.  Transmission of DATA Chunks
@@ -7077,13 +7122,11 @@ impl Association {
 
         // First pass: split the chunks into MTU-bounded datagrams and total up
         // their marshalled (4-byte-padded) length. The whole burst is then
-        // written into ONE buffer and `split_to` hands out each datagram as a
-        // zero-copy `Bytes` view sharing that single allocation — one malloc per
-        // burst instead of one per packet on the hot send path. The bundle
-        // boundaries are computed once here and reused below, so the MTU-split
-        // rule lives in exactly one place.
+        // written into the reusable `send_slab` and `split` hands out each datagram
+        // as a zero-copy `Bytes` view sharing that slab (~1 alloc per 64 KiB of
+        // wire output instead of 1+ per burst).
         let hdr = COMMON_HEADER_SIZE as usize;
-        let mut bundles: Vec<(usize, usize)> = Vec::new();
+        self.send_bundles_scratch.clear();
         let mut total_len = 0usize;
         let mut bundle_start = 0;
         let mut bundle_len = hdr;
@@ -7097,32 +7140,35 @@ impl Association {
             // Close the current bundle before a chunk whose padded wire size
             // would push the datagram past the MTU.
             if bundle_len + wire > self.mtu as usize && i > bundle_start {
-                bundles.push((bundle_start, i));
+                self.send_bundles_scratch.push((bundle_start, i));
                 total_len += bundle_len;
                 bundle_start = i;
                 bundle_len = hdr;
             }
             bundle_len += wire;
         }
-        bundles.push((bundle_start, chunks.len()));
+        self.send_bundles_scratch.push((bundle_start, chunks.len()));
         total_len += bundle_len;
 
-        // Second pass: marshal each datagram into the shared buffer.
-        let mut buf = BytesMut::with_capacity(total_len);
-        for (start, end) in bundles {
+        // Second pass: marshal each datagram into the reusable wire slab.
+        const SEND_SLAB_BYTES: usize = 64 * 1024;
+        if self.send_slab.capacity() < total_len {
+            self.send_slab = BytesMut::with_capacity(total_len.max(SEND_SLAB_BYTES));
+        }
+        self.send_slab.clear();
+        for &(start, end) in &self.send_bundles_scratch {
             match Packet::write_framed_with(
                 &common_header,
                 chunks[start..end].iter().map(|c| c as &dyn Chunk),
-                &mut buf,
+                &mut self.send_slab,
                 self.send_zero_checksum,
             ) {
                 Ok(_) => {
-                    let plen = buf.len();
-                    raw_packets.push(buf.split_to(plen).freeze());
+                    raw_packets.push(self.send_slab.split().freeze());
                 }
                 Err(_) => {
                     warn!("[{}] failed to serialize a DATA packet", self.side);
-                    buf.clear();
+                    self.send_slab.clear();
                 }
             }
         }
@@ -7457,6 +7503,12 @@ impl Association {
     ///
     /// The queueing instant is already recorded on each chunk by `Stream::packetize`, so this
     /// does not need one of its own.
+    pub(crate) fn send_payload_data_one(&mut self, id: MessageId, mut chunk: ChunkPayloadData) {
+        chunk.message_id = Some(id);
+        self.pending_queue.push_whole(chunk);
+        self.awake_write_loop();
+    }
+
     pub(crate) fn send_payload_data(&mut self, id: MessageId, mut chunks: Vec<ChunkPayloadData>) {
         for c in &mut chunks {
             c.message_id = Some(id);

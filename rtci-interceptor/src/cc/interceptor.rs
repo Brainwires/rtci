@@ -25,6 +25,7 @@ use sansio::Protocol;
 use shared::error::Error;
 use shared::marshal::{MarshalSize, Unmarshal};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -339,6 +340,10 @@ impl<E: BandwidthEstimator> CongestionControlBuilder<E> {
             probe_senders: std::collections::BTreeSet::new(),
             sent: SentWindow::default(),
             last_target: None,
+            last_published_stats: None,
+            last_remb: None,
+            last_tmmbr: None,
+            last_breaker: None,
             send_rate_told_to_rtcp: self.send_rate_told_to_rtcp,
             told_rate: None,
             leap_second_window: self.leap_second_window,
@@ -380,8 +385,18 @@ struct Shared {
     inputs_changed: bool,
 }
 
-fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
+/// Shared state with a lock-free dirty flag set by handle mutators (`set_session_bitrate_limit`,
+/// `set_min_bitrate`, `notify_path_change`). Lets steady-state RTP `handle_read` skip locking
+/// `inner` when no handle input or limit changed.
+#[derive(Default)]
+struct SharedHandle {
+    dirty: AtomicBool,
+    inner: Mutex<Shared>,
+}
+
+fn lock(shared: &SharedHandle) -> MutexGuard<'_, Shared> {
     shared
+        .inner
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -404,7 +419,7 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 /// TMMBR and REMB arrive as RTCP and are read by the interceptor itself.
 #[derive(Clone)]
 pub struct CongestionControlHandle {
-    shared: Arc<Mutex<Shared>>,
+    shared: Arc<SharedHandle>,
 }
 
 impl CongestionControlHandle {
@@ -413,11 +428,14 @@ impl CongestionControlHandle {
     /// session materializes.
     pub fn with_initial(target_bitrate: f64, stats: EstimatorStats) -> Self {
         Self {
-            shared: Arc::new(Mutex::new(Shared {
-                target: target_bitrate,
-                stats,
-                ..Shared::default()
-            })),
+            shared: Arc::new(SharedHandle {
+                dirty: AtomicBool::new(false),
+                inner: Mutex::new(Shared {
+                    target: target_bitrate,
+                    stats,
+                    ..Shared::default()
+                }),
+            }),
         }
     }
 
@@ -464,6 +482,7 @@ impl CongestionControlHandle {
         let mut shared = lock(&self.shared);
         shared.session_max = bits_per_second;
         shared.inputs_changed = true;
+        self.shared.dirty.store(true, Ordering::Release);
     }
 
     /// A floor for the target, in bits per second; `None` leaves the estimator's own.
@@ -471,11 +490,13 @@ impl CongestionControlHandle {
         let mut shared = lock(&self.shared);
         shared.min = bits_per_second;
         shared.inputs_changed = true;
+        self.shared.dirty.store(true, Ordering::Release);
     }
 
     /// The network path changed: the estimator starts over from its current target.
     pub fn notify_path_change(&self) {
         lock(&self.shared).path_changed = true;
+        self.shared.dirty.store(true, Ordering::Release);
     }
 
     /// The limit the receiver's last REMB set, while it is in force.
@@ -597,12 +618,16 @@ pub struct CongestionControlInterceptor<E: BandwidthEstimator> {
     /// Departures of the last second with their sizes, for the rate being sent.
     sent: SentWindow,
     circuit_breaker: Option<CircuitBreakerHandle>,
-    shared: Arc<Mutex<Shared>>,
+    shared: Arc<SharedHandle>,
     prune_horizon: Duration,
     /// The last target handed onward, so an unchanged estimate does not re-announce itself.
     /// `None` until the first one has been announced: the pacer has to learn the estimator's
     /// starting rate too, not only its changes.
     last_target: Option<f64>,
+    last_published_stats: Option<EstimatorStats>,
+    last_remb: Option<f64>,
+    last_tmmbr: Option<f64>,
+    last_breaker: Option<f64>,
     /// [`CongestionControlBuilder::with_send_rate_told_to_rtcp`], and the rate last told.
     send_rate_told_to_rtcp: bool,
     told_rate: Option<f64>,
@@ -1105,15 +1130,33 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
             self.remb = None;
         }
         let remb = self.remb.map(|(bitrate, _)| bitrate);
-        let packet_rate = self.packet_rate(now);
-        let tmmbr = self.tmmbr_limit(packet_rate);
+        let tmmbr = if self.tmmbr.is_empty() {
+            None
+        } else {
+            let packet_rate = self.packet_rate(now);
+            self.tmmbr_limit(packet_rate)
+        };
         let breaker = self
             .circuit_breaker
             .as_ref()
             .and_then(CircuitBreakerHandle::rate_limit);
 
+        let dirty = self.shared.dirty.load(Ordering::Acquire);
+        if !dirty
+            && remb == self.last_remb
+            && tmmbr == self.last_tmmbr
+            && breaker == self.last_breaker
+            && self.applied_max.is_some()
+        {
+            return;
+        }
+        self.last_remb = remb;
+        self.last_tmmbr = tmmbr;
+        self.last_breaker = breaker;
+
         let (session, min, inputs_changed, path_changed) = {
             let mut shared = lock(&self.shared);
+            self.shared.dirty.store(false, Ordering::Relaxed);
             shared.remb = remb;
             shared.tmmbr = tmmbr;
             (
@@ -1381,10 +1424,12 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
     /// Publish the estimate, and return the attribute to announce when it moved.
     fn publish(&mut self) -> Option<Attribute> {
         let target = self.estimator.target_bitrate();
-        {
+        let stats = self.estimator.stats();
+        if self.last_target != Some(target) || self.last_published_stats != Some(stats) {
             let mut shared = lock(&self.shared);
             shared.target = target;
-            shared.stats = self.estimator.stats();
+            shared.stats = stats;
+            self.last_published_stats = Some(stats);
         }
         if self.last_target == Some(target) {
             return None;

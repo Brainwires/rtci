@@ -243,7 +243,7 @@ impl Default for ConfigBuilder {
             verify_peer_certificate: None,
             roots_cas: rustls::RootCertStore::empty(),
             client_cas: rustls::RootCertStore::empty(),
-            verifier_adapter: default_verifier_adapter(),
+            verifier_adapter: None,
             server_cert_verifier: None,
             server_name: String::default(),
             mtu: 0,
@@ -1265,37 +1265,47 @@ impl ConfigBuilder {
         } else if let Some(verifier) = self.server_cert_verifier.take() {
             Some(verifier)
         } else {
-            let adapter = self.verifier_adapter.as_ref().ok_or_else(|| {
-                Error::Crypto("CA-chain verification requires a RustlsVerifierAdapter".to_owned())
-            })?;
+            let adapter = self
+                .verifier_adapter
+                .clone()
+                .or_else(default_verifier_adapter)
+                .ok_or_else(|| {
+                    Error::Crypto(
+                        "CA-chain verification requires a RustlsVerifierAdapter".to_owned(),
+                    )
+                })?;
             let roots = if self.roots_cas.is_empty() {
                 gen_self_signed_root_cert()
             } else {
                 self.roots_cas.clone()
             };
-            Some(server_cert_verifier(Arc::new(roots), adapter)?)
+            Some(server_cert_verifier(Arc::new(roots), &adapter)?)
         };
 
-        let client_cert_verifier = if self.client_auth as u8
-            >= ClientAuthType::VerifyClientCertIfGiven as u8
-        {
-            let adapter = self.verifier_adapter.as_ref().ok_or_else(|| {
-                Error::Crypto(
-                    "client-certificate verification requires a RustlsVerifierAdapter".to_owned(),
+        let client_cert_verifier =
+            if self.client_auth as u8 >= ClientAuthType::VerifyClientCertIfGiven as u8 {
+                let adapter = self
+                    .verifier_adapter
+                    .clone()
+                    .or_else(default_verifier_adapter)
+                    .ok_or_else(|| {
+                        Error::Crypto(
+                            "client-certificate verification requires a RustlsVerifierAdapter"
+                                .to_owned(),
+                        )
+                    })?;
+                Some(
+                    rustls::server::WebPkiClientVerifier::builder_with_provider(
+                        Arc::new(self.client_cas.clone()),
+                        adapter.provider.clone(),
+                    )
+                    .build()
+                    .map_err(|err| Error::Other(format!("rustls client cert verifier: {err}")))?
+                        as Arc<dyn ClientCertVerifier>,
                 )
-            })?;
-            Some(
-                rustls::server::WebPkiClientVerifier::builder_with_provider(
-                    Arc::new(self.client_cas.clone()),
-                    adapter.provider.clone(),
-                )
-                .build()
-                .map_err(|err| Error::Other(format!("rustls client cert verifier: {err}")))?
-                    as Arc<dyn ClientCertVerifier>,
-            )
-        } else {
-            None
-        };
+            } else {
+                None
+            };
 
         // DTLS 1.3 pre-shared keys: a server's tickets, and the external PSKs (RFC 8446
         // section 4.2.11: an identity of at least one byte).

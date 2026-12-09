@@ -11,7 +11,7 @@ use log::{debug, warn};
 use sctp::{
     Association, AssociationError, AssociationEvent, AssociationHandle, ClientConfig,
     DatagramEvent, EndpointEvent, Event, MessagePart, Payload, PayloadProtocolIdentifier,
-    ReconfigEvent, ReliabilityType, Stream, StreamEvent, StreamId,
+    ReadyMessagePart, ReconfigEvent, ReliabilityType, Stream, StreamEvent, StreamId,
 };
 use shared::error::{Error, Result};
 use shared::marshal::Unmarshal;
@@ -137,6 +137,10 @@ pub(crate) struct SctpHandlerContext {
     /// channels, which deliver whole messages only (W3C webrtc 6.2, "receiving messages").
     reassembly: InboundReassembly,
 
+    /// Reusable scratch buffer for messages drained during `handle_read` / `handle_timeout`,
+    /// avoiding a per-datagram `Vec<SctpMessage>` allocation.
+    pub(crate) messages_scratch: Vec<SctpMessage>,
+
     /// The newest instant a caller has supplied, seeded at construction.
     ///
     /// This is the one place in the core that genuinely needs a retained instant: the flush is
@@ -167,6 +171,7 @@ impl SctpHandlerContext {
             route: None,
             selected_pair_changes: 0,
             reassembly: InboundReassembly::default(),
+            messages_scratch: Vec::new(),
             now,
         }
     }
@@ -304,6 +309,30 @@ impl InboundReassembly {
     }
 
     /// Adds `part` of the message on `(ch, id)`.
+    /// Fast path for a complete single-chunk message delivered via [`ReadyMessagePart::Whole`].
+    fn add_whole(
+        &mut self,
+        ch: AssociationHandle,
+        id: StreamId,
+        ppi: PayloadProtocolIdentifier,
+        payload: bytes::Bytes,
+        limits: ReceiveLimits,
+    ) -> PartOutcome {
+        if !self.messages.is_empty()
+            && let Some(old) = self.messages.remove(&(ch, id))
+        {
+            self.release(ch, old.payload.len());
+        }
+        if payload.len() > limits.message {
+            return PartOutcome::TooLarge;
+        }
+        let buf = match payload.try_into_mut() {
+            Ok(buf) => buf,
+            Err(shared) => BytesMut::from(shared.as_ref()),
+        };
+        PartOutcome::Complete(ppi, buf)
+    }
+
     fn add(
         &mut self,
         ch: AssociationHandle,
@@ -515,7 +544,7 @@ impl<'a> SctpHandler<'a> {
             // leaves the receive buffer as it arrives and is put together here, so the window
             // opens again under RFC 9260 6.2's drop. A message that is complete when read
             // comes as one part.
-            let part = match stream.read_part() {
+            let part = match stream.read_part_payload() {
                 Ok(part) => part,
                 Err(Error::ErrStreamClosed) => None,
                 Err(err) => return Err(err),
@@ -524,17 +553,27 @@ impl<'a> SctpHandler<'a> {
                 ctx_pending.remove(&(ch, id));
                 return Ok(());
             };
+            let is_first = match &part {
+                ReadyMessagePart::Whole { .. } => true,
+                ReadyMessagePart::Part(p) => p.first,
+            };
             // The peer has answered on this stream (its DATA_CHANNEL_ACK, or anything else):
             // it knows the channel, and an unordered channel sends unordered from here on
             // (RFC 8832 section 6). The stream may be gone already, its reset completed by
             // this read, and then there is nothing left to configure.
-            if part.first
+            if is_first
                 && let Some((reliability_type, reliability_value)) =
                     ordered_until_reply.remove(&(ch, id))
             {
                 let _ = stream.set_reliability_params(true, reliability_type, reliability_value);
             }
-            let (ppi, payload) = match reassembly.add(ch, id, part, limits) {
+            let outcome = match part {
+                ReadyMessagePart::Whole { ppi, payload, .. } => {
+                    reassembly.add_whole(ch, id, ppi, payload, limits)
+                }
+                ReadyMessagePart::Part(part) => reassembly.add(ch, id, part, limits),
+            };
+            let (ppi, payload) = match outcome {
                 PartOutcome::Complete(ppi, payload) => (ppi, payload),
                 PartOutcome::Incomplete | PartOutcome::Dropped { close: false } => continue,
                 PartOutcome::Dropped { close: true } => {
@@ -1233,17 +1272,13 @@ impl<'a> SctpHandler<'a> {
     fn flush_transmits(&mut self, now: Instant) {
         for conn in self.ctx.sctp_transport.sctp_associations.values_mut() {
             while let Some(x) = conn.poll_transmit(now) {
-                for transmit in split_transmit(x) {
-                    if let Payload::RawEncode(raw_data) = transmit.message {
-                        for raw in raw_data {
-                            self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
-                                now: transmit.now,
-                                transport: transmit.transport,
-                                message: RTCMessageInternal::Dtls(DTLSMessage::Raw(
-                                    BytesMut::from(raw),
-                                )),
-                            });
-                        }
+                if let Payload::RawEncode(raw_data) = x.message {
+                    for raw in raw_data {
+                        self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
+                            now: x.now,
+                            transport: x.transport,
+                            message: RTCMessageInternal::Dtls(DTLSMessage::RawBytes(raw)),
+                        });
                     }
                 }
             }
@@ -1251,7 +1286,7 @@ impl<'a> SctpHandler<'a> {
     }
 }
 
-enum SctpMessage {
+pub(crate) enum SctpMessage {
     Inbound(DataChannelMessage),
     Outbound(TransportMessage<Payload>),
 }
@@ -1356,7 +1391,8 @@ impl<'a>
                 }
             }
 
-            let mut messages = vec![];
+            let mut messages = std::mem::take(&mut self.ctx.messages_scratch);
+            messages.clear();
             let removed;
             {
                 let mut endpoint_events: Vec<(AssociationHandle, EndpointEvent)> = vec![];
@@ -1407,9 +1443,7 @@ impl<'a>
                 for (drained_ch, _event) in &endpoint_events {
                     if let Some(conn) = sctp_associations.get_mut(drained_ch) {
                         while let Some(x) = conn.poll_transmit(now) {
-                            for transmit in split_transmit(x) {
-                                messages.push(SctpMessage::Outbound(transmit));
-                            }
+                            messages.push(SctpMessage::Outbound(x));
                         }
                     }
                 }
@@ -1432,7 +1466,7 @@ impl<'a>
             }
             self.note_associations_removed(removed);
 
-            for message in messages {
+            for message in messages.drain(..) {
                 match message {
                     SctpMessage::Inbound(message) => {
                         debug!(
@@ -1451,21 +1485,20 @@ impl<'a>
                                 self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
                                     now: transmit.now,
                                     transport: transmit.transport,
-                                    message: RTCMessageInternal::Dtls(DTLSMessage::Raw(
-                                        BytesMut::from(raw),
-                                    )),
+                                    message: RTCMessageInternal::Dtls(DTLSMessage::RawBytes(raw)),
                                 });
                             }
                         }
                     }
                 }
             }
+            self.ctx.messages_scratch = messages;
 
             for raw in endpoint_answers {
                 self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
                     now,
                     transport: msg.transport,
-                    message: RTCMessageInternal::Dtls(DTLSMessage::Raw(BytesMut::from(raw))),
+                    message: RTCMessageInternal::Dtls(DTLSMessage::RawBytes(raw)),
                 });
             }
 
@@ -1853,7 +1886,7 @@ impl<'a>
         for (drained_ch, _event) in &endpoint_events {
             if let Some(conn) = sctp_associations.get_mut(drained_ch) {
                 while let Some(x) = conn.poll_transmit(now) {
-                    transmits.extend(split_transmit(x));
+                    transmits.push(x);
                 }
             }
         }
@@ -1879,9 +1912,7 @@ impl<'a>
                     self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
                         now: transmit.now,
                         transport: transmit.transport,
-                        message: RTCMessageInternal::Dtls(DTLSMessage::Raw(BytesMut::from(
-                            &raw[..],
-                        ))),
+                        message: RTCMessageInternal::Dtls(DTLSMessage::RawBytes(raw)),
                     });
                 }
             }
@@ -1932,21 +1963,6 @@ fn packet_is_between(packet: &[u8], (local, remote): (u16, u16)) -> bool {
     packet.len() >= 4
         && u16::from_be_bytes([packet[0], packet[1]]) == remote
         && u16::from_be_bytes([packet[2], packet[3]]) == local
-}
-
-fn split_transmit(transmit: TransportMessage<Payload>) -> Vec<TransportMessage<Payload>> {
-    let mut transmits: Vec<TransportMessage<Payload>> = Vec::new();
-    if let Payload::RawEncode(contents) = transmit.message {
-        for content in contents {
-            transmits.push(TransportMessage {
-                now: transmit.now,
-                transport: transmit.transport,
-                message: Payload::RawEncode(vec![content]),
-            })
-        }
-    }
-
-    transmits
 }
 
 #[cfg(test)]
@@ -2402,12 +2418,29 @@ mod tests {
     /// First SCTP chunk type of every datagram flushed into `write_outs`. The SCTP
     /// common header is a fixed 12 bytes (RFC 9260 §3.1), so the first chunk's type
     /// field is byte 12.
+    fn dtls_raw_slice(msg: &RTCMessageInternal) -> Option<&[u8]> {
+        match msg {
+            RTCMessageInternal::Dtls(DTLSMessage::Raw(raw)) => Some(raw.as_ref()),
+            RTCMessageInternal::Dtls(DTLSMessage::RawBytes(raw)) => Some(raw.as_ref()),
+            _ => None,
+        }
+    }
+
+    fn dtls_raw_bytes(msg: RTCMessageInternal) -> Option<bytes::Bytes> {
+        match msg {
+            RTCMessageInternal::Dtls(DTLSMessage::Raw(raw)) => Some(raw.freeze()),
+            RTCMessageInternal::Dtls(DTLSMessage::RawBytes(raw)) => Some(raw),
+            _ => None,
+        }
+    }
+
     fn flushed_chunk_types(ctx: &SctpHandlerContext) -> Vec<u8> {
         ctx.write_outs
             .iter()
-            .filter_map(|m| match &m.message {
-                RTCMessageInternal::Dtls(DTLSMessage::Raw(raw)) if raw.len() > 12 => Some(raw[12]),
-                _ => None,
+            .filter_map(|m| {
+                dtls_raw_slice(&m.message)
+                    .filter(|raw| raw.len() > 12)
+                    .map(|raw| raw[12])
             })
             .collect()
     }
@@ -2421,13 +2454,10 @@ mod tests {
     /// the `sctp` crate anyway. Layout is RFC 9260 §3.3.4 — 12-byte common header, then the
     /// 4-byte chunk header, then a 4-byte Cumulative TSN Ack, then `a_rwnd`.
     fn flushed_sack_a_rwnd(flushed: &[TaggedRTCMessageInternal]) -> Option<u32> {
-        flushed.iter().find_map(|m| match &m.message {
-            RTCMessageInternal::Dtls(DTLSMessage::Raw(raw))
-                if raw.len() >= 24 && raw[12] == CT_SACK =>
-            {
-                Some(u32::from_be_bytes([raw[20], raw[21], raw[22], raw[23]]))
-            }
-            _ => None,
+        flushed.iter().find_map(|m| {
+            let raw = dtls_raw_slice(&m.message)?;
+            (raw.len() >= 24 && raw[12] == CT_SACK)
+                .then(|| u32::from_be_bytes([raw[20], raw[21], raw[22], raw[23]]))
         })
     }
 
@@ -2949,9 +2979,10 @@ mod tests {
         }
         let types: Vec<u8> = sent
             .iter()
-            .filter_map(|m| match &m.message {
-                RTCMessageInternal::Dtls(DTLSMessage::Raw(raw)) if raw.len() > 12 => Some(raw[12]),
-                _ => None,
+            .filter_map(|m| {
+                dtls_raw_slice(&m.message)
+                    .filter(|raw| raw.len() > 12)
+                    .map(|raw| raw[12])
             })
             .collect();
         let data = types.iter().position(|t| *t == CT_PAYLOAD_DATA);
@@ -3079,8 +3110,8 @@ mod tests {
                 }
                 handler.handle_timeout(now).expect("handle_timeout");
                 while let Some(out) = handler.poll_write() {
-                    if let RTCMessageInternal::Dtls(DTLSMessage::Raw(raw)) = out.message {
-                        to_server.push(raw.freeze());
+                    if let Some(raw) = dtls_raw_bytes(out.message) {
+                        to_server.push(raw);
                     }
                 }
             }
@@ -3309,7 +3340,7 @@ mod tests {
             sent.push(m);
         }
         assert_eq!(sent.len(), 1, "one answer");
-        let RTCMessageInternal::Dtls(DTLSMessage::Raw(raw)) = &sent[0].message else {
+        let Some(raw) = dtls_raw_slice(&sent[0].message) else {
             panic!("an SCTP packet");
         };
         assert_eq!(raw[12], CT_ABORT, "an ABORT");
@@ -3980,8 +4011,8 @@ mod tests {
         let mut handler = SctpHandler::new(ctx, 0);
         let mut out = vec![];
         while let Some(msg) = handler.poll_write() {
-            if let RTCMessageInternal::Dtls(DTLSMessage::Raw(raw)) = msg.message {
-                out.push(raw.freeze());
+            if let Some(raw) = dtls_raw_bytes(msg.message) {
+                out.push(raw);
             }
         }
         out
@@ -4087,13 +4118,13 @@ mod tests {
             }
             handler.handle_timeout(at).expect("handle_timeout");
             while let Some(msg) = handler.poll_write() {
-                let RTCMessageInternal::Dtls(DTLSMessage::Raw(raw)) = msg.message else {
+                let Some(raw) = dtls_raw_slice(&msg.message) else {
                     continue;
                 };
-                if wire_data(&raw).iter().any(|d| d.tsn == probe.tsn) {
+                if wire_data(raw).iter().any(|d| d.tsn == probe.tsn) {
                     after.retransmits.push(at);
                 }
-                for new_cumulative_tsn in wire_forward_tsns(&raw) {
+                for new_cumulative_tsn in wire_forward_tsns(raw) {
                     after.forward_tsns.push((at, new_cumulative_tsn));
                 }
             }

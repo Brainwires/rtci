@@ -699,6 +699,21 @@ impl DTLSConnInner {
             }
             self.state.local_epoch = crate::dtls13::conn::EPOCH_APPLICATION as u16;
             self.state.remote_epoch = crate::dtls13::conn::EPOCH_APPLICATION as u16;
+            // Release DTLS 1.2 handshake structures unused once DTLS 1.3 is established.
+            self.cache = HandshakeCache::new();
+            self.fragment_buffer = FragmentBuffer::new();
+            self.flights = None;
+            self.early_dtls13_datagrams = Vec::new();
+            self.replay_detector = Vec::new();
+            if self.incoming_encrypted_packets.is_empty() {
+                self.incoming_encrypted_packets = VecDeque::new();
+            }
+            if self.outgoing_packets.is_empty() {
+                self.outgoing_packets = VecDeque::new();
+            }
+            if self.outgoing_queued_packets.is_empty() {
+                self.outgoing_queued_packets = VecDeque::new();
+            }
         }
         if v13.failed && !self.failed {
             self.failed = true;
