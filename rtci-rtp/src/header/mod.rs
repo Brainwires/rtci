@@ -603,6 +603,33 @@ impl Extensions {
         }
     }
 
+    /// Returns the total encoded byte length of all extensions (excluding trailing padding)
+    /// in O(1) for inline storage.
+    #[inline]
+    pub(crate) fn encoded_len(&self, form: ExtensionForm) -> usize {
+        match &self.0 {
+            ExtensionsInner::Inline { used, count, .. } => match form {
+                ExtensionForm::OneByte => (*used as usize).saturating_sub(*count as usize),
+                ExtensionForm::TwoByte => *used as usize,
+                ExtensionForm::Rfc3550 => (*used as usize).saturating_sub((*count as usize) * 2),
+            },
+            ExtensionsInner::Heap(vec) => {
+                let payload_len: usize = vec.iter().map(|e| e.payload.len()).sum();
+                payload_len + vec.len() * form.element_header_len()
+            }
+        }
+    }
+
+    /// Returns the raw inline `[id, len, payload...]` TLV bytes when stored inline (which is
+    /// byte-for-byte identical to the RFC 8285 two-byte extension wire format).
+    #[inline]
+    pub(crate) fn inline_tlv(&self) -> Option<&[u8]> {
+        match &self.0 {
+            ExtensionsInner::Inline { used, buf, .. } => Some(&buf[..*used as usize]),
+            ExtensionsInner::Heap(_) => None,
+        }
+    }
+
     /// Converts all stored extensions into an owned `Vec<Extension>`.
     pub fn to_vec(&self) -> Vec<Extension> {
         match &self.0 {
@@ -1101,44 +1128,76 @@ impl Marshal for Header {
             match form {
                 // RFC 8285 RTP One Byte Header Extension
                 ExtensionForm::OneByte => {
-                    for extension in &self.extensions {
-                        // validate each extension before writing
-                        // RFC 8285 §4.2: IDs 0 and 15 are reserved.
-                        if !(1..=14).contains(&extension.id) {
-                            return Err(Error::ErrRfc8285oneByteHeaderIdrange);
+                    if let Some(tlv) = self.extensions.inline_tlv() {
+                        let mut pos = 0;
+                        while pos < tlv.len() {
+                            let id = tlv[pos];
+                            let ext_payload_len = tlv[pos + 1] as usize;
+                            if !(1..=14).contains(&id) {
+                                return Err(Error::ErrRfc8285oneByteHeaderIdrange);
+                            }
+                            if ext_payload_len == 0 || ext_payload_len > 16 {
+                                return Err(Error::OneByteHeaderExtensionPayloadOutOfRange(
+                                    ext_payload_len,
+                                ));
+                            }
+                            buf.put_u8((id << 4) | (ext_payload_len as u8 - 1));
+                            buf.put_slice(&tlv[pos + 2..pos + 2 + ext_payload_len]);
+                            pos += 2 + ext_payload_len;
                         }
-                        // RFC 8285 §4.2: payload must be 1-16 bytes; the 4-bit length field
-                        // encodes (len-1), so 0 is invalid and >16 cannot be represented.
-                        let ext_payload_len = extension.payload.len();
-                        if ext_payload_len == 0 || ext_payload_len > 16 {
-                            return Err(Error::OneByteHeaderExtensionPayloadOutOfRange(
-                                ext_payload_len,
-                            ));
+                    } else {
+                        for extension in &self.extensions {
+                            // validate each extension before writing
+                            // RFC 8285 §4.2: IDs 0 and 15 are reserved.
+                            if !(1..=14).contains(&extension.id) {
+                                return Err(Error::ErrRfc8285oneByteHeaderIdrange);
+                            }
+                            // RFC 8285 §4.2: payload must be 1-16 bytes; the 4-bit length field
+                            // encodes (len-1), so 0 is invalid and >16 cannot be represented.
+                            let ext_payload_len = extension.payload.len();
+                            if ext_payload_len == 0 || ext_payload_len > 16 {
+                                return Err(Error::OneByteHeaderExtensionPayloadOutOfRange(
+                                    ext_payload_len,
+                                ));
+                            }
+                            // Upper nibble = extension ID, lower nibble = (length - 1)
+                            buf.put_u8((extension.id << 4) | (ext_payload_len as u8 - 1));
+                            buf.put(extension.payload); // write validated extension payload
                         }
-                        // Upper nibble = extension ID, lower nibble = (length - 1)
-                        buf.put_u8((extension.id << 4) | (ext_payload_len as u8 - 1));
-                        buf.put(extension.payload); // write validated extension payload
                     }
                 }
                 // RFC 8285 RTP Two Byte Header Extension
                 ExtensionForm::TwoByte => {
-                    for extension in &self.extensions {
-                        // RFC 8285 §4.3: ID 0 is padding in two-byte format;
-                        // marshaling it as an extension would confuse receivers.
-                        if extension.id == 0 {
-                            return Err(Error::ErrRfc8285twoByteHeaderIdrange);
+                    if let Some(tlv) = self.extensions.inline_tlv() {
+                        // Inline TLV layout `[id, len, payload...]` matches RFC 8285 two-byte
+                        // wire format directly (all inline lengths are <= 19 <= 255).
+                        let mut pos = 0;
+                        while pos < tlv.len() {
+                            if tlv[pos] == 0 {
+                                return Err(Error::ErrRfc8285twoByteHeaderIdrange);
+                            }
+                            pos += 2 + tlv[pos + 1] as usize;
                         }
-                        // RFC 8285 §4.3: the length field is a single byte, capping
-                        // the maximum extension payload at 255 bytes.
-                        let ext_payload_len = extension.payload.len();
-                        if ext_payload_len > 255 {
-                            return Err(Error::TwoByteHeaderExtensionPayloadTooLarge(
-                                ext_payload_len,
-                            ));
+                        buf.put_slice(tlv);
+                    } else {
+                        for extension in &self.extensions {
+                            // RFC 8285 §4.3: ID 0 is padding in two-byte format;
+                            // marshaling it as an extension would confuse receivers.
+                            if extension.id == 0 {
+                                return Err(Error::ErrRfc8285twoByteHeaderIdrange);
+                            }
+                            // RFC 8285 §4.3: the length field is a single byte, capping
+                            // the maximum extension payload at 255 bytes.
+                            let ext_payload_len = extension.payload.len();
+                            if ext_payload_len > 255 {
+                                return Err(Error::TwoByteHeaderExtensionPayloadTooLarge(
+                                    ext_payload_len,
+                                ));
+                            }
+                            buf.put_u8(extension.id); // two-byte format: ID occupies a full byte
+                            buf.put_u8(ext_payload_len as u8);
+                            buf.put(extension.payload);
                         }
-                        buf.put_u8(extension.id); // two-byte format: ID occupies a full byte
-                        buf.put_u8(ext_payload_len as u8);
-                        buf.put(extension.payload);
                     }
                 }
                 // RFC3550 Extension
@@ -1158,8 +1217,14 @@ impl Marshal for Header {
             };
 
             // add padding to reach 4 bytes boundaries
-            for _ in extension_payload_len..extension_payload_size as usize * 4 {
-                buf.put_u8(0);
+            let pad = extension_payload_size as usize * 4 - extension_payload_len;
+            if pad > 0 {
+                const ZEROS: [u8; 4] = [0; 4];
+                let head = pad.min(4);
+                buf.put_slice(&ZEROS[..head]);
+                for _ in head..pad {
+                    buf.put_u8(0);
+                }
             }
         }
 
@@ -1170,17 +1235,10 @@ impl Marshal for Header {
 
 impl Header {
     /// The total encoded length of the extension payloads, padding excluded.
+    #[inline]
     pub fn get_extension_payload_len(&self) -> usize {
-        let payload_len: usize = self
-            .extensions
-            .iter()
-            .map(|extension| extension.payload.len())
-            .sum();
-
-        let profile_len = self.extensions.len()
-            * ExtensionForm::of_profile(self.extension_profile).element_header_len();
-
-        payload_len + profile_len
+        self.extensions
+            .encoded_len(ExtensionForm::of_profile(self.extension_profile))
     }
 
     /// The form of this header's extension block, or `None` when it has none.
