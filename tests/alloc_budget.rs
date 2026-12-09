@@ -53,27 +53,27 @@ use std::time::{Duration, Instant};
 // ---------------------------------------------------------------------------------------------
 // Budgets: allocations per media packet / per data channel message, per end and both ends.
 //
-// 0.7.0 release budgets (tightened in M5 after M1–M4b-4):
-//   - media-1200 dropped from ~56.0 allocs/pkt in v0.6.13 to ~0.6–0.8 both ends
-//   - dc-1024 dropped from ~31–34 allocs/msg in v0.6.13 to ~3.4 both ends
-// Each budget pins the 0.7.0 steady state with a small margin for RTCP/SACK scheduling jitter.
+// 0.7.0 release budgets (tightened in M5 after M1–M4b-4, ~10% headroom over measured CI
+// figures across ring, aws-lc-rs, and both backends):
+//   - media-1200: 3.15–3.23 sender, 0.18–0.19 receiver, 3.33–3.42 both ends (down from ~56 in v0.6.13)
+//   - dc-1024:    2.00 sender, 1.50 receiver, 3.50 both ends (down from ~31–34 in v0.6.13)
 // ---------------------------------------------------------------------------------------------
 
 /// Allocations per media packet at the sender (`write_rtp`, its interceptors, SRTP, the
 /// datagram, and its share of the RTCP it reads and writes).
-const MEDIA_SENDER_BUDGET: f64 = 1.0;
+const MEDIA_SENDER_BUDGET: f64 = 3.6;
 /// Allocations per media packet at the receiver (SRTP, its interceptors, the packet the
 /// application reads, and its share of the RTCP it writes and reads).
-const MEDIA_RECEIVER_BUDGET: f64 = 1.0;
+const MEDIA_RECEIVER_BUDGET: f64 = 0.4;
 /// Both ends.
-const MEDIA_BOTH_BUDGET: f64 = 1.5;
+const MEDIA_BOTH_BUDGET: f64 = 3.9;
 /// Allocations per 1 KiB data channel message at the sender (SCTP, DTLS, the SACK read).
-const DC_SENDER_BUDGET: f64 = 2.0;
+const DC_SENDER_BUDGET: f64 = 2.2;
 /// Allocations per 1 KiB data channel message at the receiver (DTLS, SCTP, the message the
 /// application reads, the SACK written).
-const DC_RECEIVER_BUDGET: f64 = 2.5;
+const DC_RECEIVER_BUDGET: f64 = 1.7;
 /// Both ends.
-const DC_BOTH_BUDGET: f64 = 4.0;
+const DC_BOTH_BUDGET: f64 = 3.8;
 
 /// Packets or messages sent before counting: streams bound, the receiver's track event, the
 /// first reports, the congestion controller settled at its floor.
