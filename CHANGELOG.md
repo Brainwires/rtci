@@ -48,36 +48,54 @@ merged"; the first definition of a label is the one that counts. -->
 
 ## [Unreleased]
 
+### Breaking changes
+
+- `rtci`: `MediaStreamTrackId` (`rtci::media_stream::MediaStreamTrackId`) is now an `Arc<str>`
+  newtype struct instead of a `String` type alias, avoiding per-packet track-ID heap allocations
+  on RTP/RTCP hot paths. It implements `Deref<Target = str>`, `AsRef<str>`, `Borrow<str>`,
+  `Display`, `From<String>`, `From<&str>`, `From<Arc<str>>`, `From<MediaStreamTrackId> for String`,
+  `PartialEq<str>`, `PartialEq<&str>`, `PartialEq<String>`, `Serialize`, and `Deserialize`.
+- `rtci`: `REMOTE_BITRATE_LIMIT_SLOT`, `RemoteBitrateLimit`, and `RemoteBitrateLimitInterceptor`
+  moved into `rtci-interceptor` (`rtci_interceptor::remote_bitrate_limit`) so the concrete
+  default interceptor chain and `RTCPeerConnection` share one type; they remain re-exported at
+  `rtci::peer_connection::configuration::remote_bitrate_limit`.
+- `rtci-rtp`: `Header::extensions` changed from `Vec<Extension>` to an inline 24-byte TLV
+  `Extensions` container (`len`, `is_empty`, `iter`, `clear`, `push`, `retain`, `From<Vec<Extension>>`,
+  `IntoIterator`) for zero-allocation RTP header unmarshaling and marshaling.
+- `rtci-sctp`: `Packet::chunks` changed from `Vec<Box<dyn Chunk>>` to `PacketChunks` (inline
+  0–2 concrete `PacketChunk` storage).
+
 ### Added
 
-- `rtci-interceptor`: `PerRtpSession::lazy`, `PerRtpSession::lazy_for_sessions`, `PerRtpSession::with_idle_until_called`, `Registry::with_lazy`, `Registry::with_per_rtp_session_lazy`, `CongestionControlHandle::with_initial`, `CongestionControlBuilder::build_with_existing_handle`, and `RtcpSessionBuilder::build_per_rtp_session_lazy` for lazy materialization of per-session media interceptors.
-- `rtci-stream-driver`: single-threaded `mio` reactor (`shard::{ShardPool, ShardHandle, ShardContext, ShardHandler, PreboundSocket}`, behind opt-in feature `shard`) and batched UDP I/O (`udp_batch::{RecvSlab, BatchIoState, recv_batch, send_batch, enable_udp_gro}` with Linux `recvmmsg` / `sendmmsg` and optional UDP GRO / GSO). `PeerDriver::read_loop` also adopts `RecvSlab` to eliminate per-datagram receive copies and heap allocations.
+- `rtci-interceptor`: concrete 18-stage `DefaultMediaChain` (`MediaSession`, `LazyDefaultChain`),
+  wire-level RTCP/CCFB fast paths (`rtcp_wire`), plus `PerRtpSession::lazy`,
+  `PerRtpSession::lazy_for_sessions`, `PerRtpSession::with_idle_until_called`,
+  `Registry::with_lazy`, `Registry::with_per_rtp_session_lazy`,
+  `CongestionControlHandle::with_initial`, `CongestionControlBuilder::build_with_existing_handle`,
+  and `RtcpSessionBuilder::build_per_rtp_session_lazy`.
+- `rtci-ice`: `IceAddressPolicy::with_blocked_peer_reflexive_ports` for zero-dispatch port
+  filtering on inbound datagrams.
+- `rtci-stream-driver`: single-threaded `mio` reactor (`shard::{ShardPool, ShardHandle, ShardContext, ShardHandler, PreboundSocket}`, behind opt-in feature `shard`) with inline small-shard timer scanning and bounded heap compaction, SACK piggybacking, parallel peer startup, and batched UDP I/O (`udp_batch::{RecvSlab, BatchIoState, recv_batch, send_batch, enable_udp_gro}` with Linux `recvmmsg` / `sendmmsg`, zero-cmsg `recvfrom`, `IP_TOS` cmsg, and optional UDP GRO / GSO). `PeerDriver::read_loop` also adopts `RecvSlab` to eliminate per-datagram receive copies and heap allocations.
 - Same-job interleaved A/B benchmark harness (`benchmarks/compare/ab.sh`, `benchmarks/compare/ab.py`,
   `.github/workflows/ab.yml`) comparing a base git revision (default `v0.6.13`) against `HEAD`
-  alongside pinned reference stacks (`str0m`, `webrtc-rs`), plus per-packet allocation budget
-  tests (`tests/alloc_budget.rs`) and demangled heap-site attribution (`benchmarks/compare/profile.sh --heap`,
-  `benchmarks/compare/heap_sites.py`).
+  alongside pinned reference stacks (`str0m`, `webrtc-rs`), benchmark tracker (`BENCHMARK.md`),
+  tightened per-packet allocation budget tests (`tests/alloc_budget.rs`), and demangled
+  heap-site attribution (`benchmarks/compare/profile.sh --heap`, `benchmarks/compare/heap_sites.py`).
 
 ### Changed
 
-- Idle peer-connection footprint and setup cost (`rtci`, `rtci-dtls`, `rtci-ice`, `rtci-interceptor`):
-  - `rtci-dtls`: boxed `DTLSConn` state behind `Box<DTLSConnInner>` (shrinking `Endpoint`'s `BTreeMap` leaf nodes from ~8.9 KiB to ~400 B), released the DTLS 1.3 handshake transcript and buffers upon establishment when post-handshake authentication is not used, released DTLS 1.2 handshake buffers on DTLS 1.3 upgrade, and freed `FragmentBuffer` hash capacity on `clear()`.
-  - `rtci-interceptor` & `rtci`: deferred constructing all 18 default media interceptors and their per-session instances until the first media stream bind or RTP/RTCP activity, skipped no-op negotiated media controls on data-channel-only connections, and replaced eager `short_type_name` string allocations in `Registry` with lazy function pointers.
-  - `MediaEngine`: backed registered audio/video codec and header-extension tables with copy-on-write `Arc<Vec<_>>` and cached the unmodified default codec and default interceptor registrations across peer connections.
-  - `rtci-ice`: boxed `Agent::mdns` and deferred `Mdns` initialization and UUID hostname generation in default `QueryOnly` mode until a `.local` candidate or port-5353 datagram arrives.
-  - `RTCPeerConnection`: removed unused `local_description`/`remote_description` fields, freed `last_offer`/`last_answer` string capacity on answer completion, and shrank empty pipeline handshake queues upon connection establishment.
-- Protocol-crate hot paths (`rtci-dtls`, `rtci-srtp`, `rtci-sctp`, and the DTLS/SRTP/SCTP
-  peer-connection handlers) now avoid per-packet intermediate allocations and copies:
-  - `rtci-dtls`: DTLS 1.3 seals directly into a coalesced `BytesMut` datagram without
-    per-record AAD/tag/ciphertext `Vec` allocations, opens records in place directly on owned
-    `BytesMut` slices, skips steady-state handshake polling once established, and reuses
-    handler event/message scratch buffers.
-  - `rtci-srtp`: parses RTP header metadata directly from wire bytes without allocating
-    `Vec<Extension>` / `Vec<u32>` CSRCs, and encrypts/decrypts steady-state RTP packets
-    in place on `BytesMut` via `encrypt_rtp_in_place` / `decrypt_rtp_in_place`.
-  - `rtci-sctp`: replaces `Vec<Box<dyn Chunk>>` on `Packet` with a concrete `PacketChunk`
-    enum and inline 0–2 chunk `PacketChunks` storage, and delivers single-chunk messages
-    zero-copy into `SctpHandler` via `Chunks::into_payload` (`Bytes::try_into_mut`).
+- Idle peer-connection footprint (~76% reduction: `~299 KiB` → `~70.4 KiB/peer` at 100 pairs) and setup latency (~75% faster: `~6–7 ms` → `~1.5 ms` p50 with DTLS 1.3 + hybrid post-quantum `X25519MLKEM768`):
+  - `rtci-dtls`: boxed `DTLSConn` state behind `Box<DTLSConnInner>`, moved `application_protocol` out of `Conn13Cold` into 16-byte inline `Alpn`, released the DTLS 1.3 handshake transcript/config/buffers upon establishment and server `Conn13::hs` when `handshake_keys_deadline` expires, added `verified_hybrid_key_exchange` fast path, geometric idle-shrunk `send_slab`, cached `Endpoint::next_timeout()`, and `idle_shrunk_level` guarding.
+  - `rtci-sctp`: lazily boxed `ReassemblyQueueCore`, `HeldResetData`, `StreamTableInner`, `ReconfigState`, `AssociationCold`, `RecoveryIndices`, and `PendingQueueCold` (skipping allocation on default weight `256`); inline-1 `SmallStreamSet` / `SmallHashStreamSet` / `HeadSet` / `Runs`; compact sequential `RecentTsns`; and geometric idle-shrunk `send_slab`.
+  - `rtci-interceptor` & `rtci`: deferred constructing the 18 default media interceptors until first media activity, cached default `MediaEngine` codecs/extensions via CoW `Arc<Vec<_>>`, evicted cached parsed SDP ASTs on stable idle connections, boxed `EngineStreamsInner` / `DtlsTransportCold` / `pending_{local,remote}_description`, stored `DtlsAlpn` inline, avoided allocating `Box<SrtpActiveState>` on DataChannel-only peers, boxed `Agent::mdns` lazily, and shrank empty pipeline queues when idle.
+- Media, DataChannel, ICE, and RTCP hot paths (`rtci`, `rtci-dtls`, `rtci-srtp`, `rtci-sctp`, `rtci-ice`, `rtci-rtp`, `rtci-interceptor`):
+  - `rtci`: direct single-transport Demuxer→ICE→SRTP/DTLS→SCTP→DC read path, fused single-transport SRTP→ICE→Demuxer media write path, direct STUN-only ICE write tail, direct `poll_timeout` / `poll_event` / `read_pass_due` / `event_pass_due` / `write_pass_due` fast paths, `MediaHotCache`, O(1) `selected_pair_version`, and sorted-`Vec` `DataChannelRegistry`.
+  - `rtci-dtls`: in-place DTLS 1.3 record sealing into a coalesced `BytesMut` slab and in-place record opening without per-record `Vec` allocations.
+  - `rtci-srtp`: zero-alloc wire RTP header parsing, in-place RTP/RTCP and Cryptex protection/unprotection, and single-lookup SSRC state access.
+  - `rtci-sctp`: `PacketChunk`/`PacketChunks`, zero-copy `Chunks::into_payload`, inline-1 `Packetized::One`/`Runs`/`HeadSet`/`SmallStreamSet`/`SmallHashStreamSet`, sequential `RecentTsns`, single-lookup `reindex_stream_with`, `TimerTable::active_mask`, and fixed `ReassemblyQueue::max_held_tsn` `.skip(1)` fast path.
+  - `rtci-ice`: zero-`Box`/zero-`Vec`/zero-`String` STUN consent check & response builders, cached `cached_selected_media_path`, and zero-dispatch `without_bad_port_sources` policy.
+  - `rtci-interceptor`: concrete `DefaultMediaChain` with direct TWCC/CCFB/TargetBitrate delivery, lock-free `CircuitBreaker` & `CongestionControl` atomics, `RtcpSession` `IntervalContext` & O(1) `next_member_timeout`, inline primary SSRC slot in `FirstTransmissions`, and ring buffers in TWCC/RFC 8888/RTPFB.
+- Removed the stale `SCTP/part-candidate-messages/idata-*` entry from `benches/accepted-regressions.toml` (0 accepted regressions remain).
 - The key-erasure evidence (`docs/key-erasure.md`, "Inside the providers") cites `ml-kem`
   0.3.7 and `module-lattice` 0.2.6, re-read from 0.3.4 / 0.2.4: the decapsulation key's
   erasure is unchanged and the new NTT code allocates no secret on the heap

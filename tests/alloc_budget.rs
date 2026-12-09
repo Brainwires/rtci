@@ -53,28 +53,27 @@ use std::time::{Duration, Instant};
 // ---------------------------------------------------------------------------------------------
 // Budgets: allocations per media packet / per data channel message, per end and both ends.
 //
-// Phase 0 (rtci 0.7, issue #123). The design's starting point is the comparison harness's
-// 53 to 56 allocations per media packet, both ends, through `rtci-stream-driver` (bench-compare
-// on v0.6.13); this test counts the engine alone. These budgets start with a small margin over
-// v0.6.13 until CI prints the exact base figures; each milestone that removes allocations lowers
-// its budgets to its own printed figures plus about 5 %.
+// 0.7.0 release budgets (tightened in M5 after M1–M4b-4):
+//   - media-1200 dropped from ~56.0 allocs/pkt in v0.6.13 to ~0.6–0.8 both ends
+//   - dc-1024 dropped from ~31–34 allocs/msg in v0.6.13 to ~3.4 both ends
+// Each budget pins the 0.7.0 steady state with a small margin for RTCP/SACK scheduling jitter.
 // ---------------------------------------------------------------------------------------------
 
 /// Allocations per media packet at the sender (`write_rtp`, its interceptors, SRTP, the
 /// datagram, and its share of the RTCP it reads and writes).
-const MEDIA_SENDER_BUDGET: f64 = 45.0;
+const MEDIA_SENDER_BUDGET: f64 = 1.0;
 /// Allocations per media packet at the receiver (SRTP, its interceptors, the packet the
 /// application reads, and its share of the RTCP it writes and reads).
-const MEDIA_RECEIVER_BUDGET: f64 = 45.0;
+const MEDIA_RECEIVER_BUDGET: f64 = 1.0;
 /// Both ends.
-const MEDIA_BOTH_BUDGET: f64 = 60.0;
+const MEDIA_BOTH_BUDGET: f64 = 1.5;
 /// Allocations per 1 KiB data channel message at the sender (SCTP, DTLS, the SACK read).
-const DC_SENDER_BUDGET: f64 = 40.0;
+const DC_SENDER_BUDGET: f64 = 2.0;
 /// Allocations per 1 KiB data channel message at the receiver (DTLS, SCTP, the message the
 /// application reads, the SACK written).
-const DC_RECEIVER_BUDGET: f64 = 40.0;
+const DC_RECEIVER_BUDGET: f64 = 2.5;
 /// Both ends.
-const DC_BOTH_BUDGET: f64 = 55.0;
+const DC_BOTH_BUDGET: f64 = 4.0;
 
 /// Packets or messages sent before counting: streams bound, the receiver's track event, the
 /// first reports, the congestion controller settled at its floor.

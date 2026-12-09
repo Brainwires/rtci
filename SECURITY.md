@@ -32,6 +32,7 @@ release may contain breaking changes (see the README's "Semantic Versioning").
 
 | Version                                   | Supported |
 | ----------------------------------------- | --------- |
+| 0.7.x                                     | yes       |
 | 0.6.x, from 0.6.9                         | yes       |
 | 0.6.0 to 0.6.8                            | no (see the advisories below; upgrade to 0.6.9 or later) |
 | 0.5.x and older `0.x` minor releases      | no        |

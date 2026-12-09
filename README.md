@@ -73,8 +73,8 @@ How it is checked: about 8,300 tests; interop in CI against Chromium, Firefox an
 169 fuzz targets; and a clause-by-clause self-audit against 114 specifications, each row naming its
 code and test ([docs/conformance-status.md](docs/conformance-status.md)). The audit is the
 project's own, not a certification. Performance: a harness that compares rtci with str0m,
-webrtc-rs, Pion and libdatachannel is in [benchmarks/compare](benchmarks/compare/README.md); no
-results are published yet.
+webrtc-rs, Pion and libdatachannel is in [benchmarks/compare](benchmarks/compare/README.md);
+reproducible A/B results are tracked in [BENCHMARK.md](BENCHMARK.md).
 
 ## Limitations
 
