@@ -53,10 +53,54 @@ impl RtpHeaderMeta {
             if raw.len() < header_len + 4 {
                 return Err(Error::ErrHeaderSizeInsufficientForExtension);
             }
+            let extension_profile = u16::from_be_bytes([raw[header_len], raw[header_len + 1]]);
             let ext_words = u16::from_be_bytes([raw[header_len + 2], raw[header_len + 3]]) as usize;
-            header_len += 4 + ext_words * 4;
+            let block_start = header_len + 4;
+            header_len = block_start + ext_words * 4;
             if raw.len() < header_len {
                 return Err(Error::ErrHeaderSizeInsufficientForExtension);
+            }
+            let block = &raw[block_start..header_len];
+            match rtp::header::ExtensionForm::of_profile(extension_profile) {
+                rtp::header::ExtensionForm::OneByte => {
+                    let mut i = 0;
+                    while i < block.len() {
+                        let b = block[i];
+                        i += 1;
+                        if b == 0x00 {
+                            continue;
+                        }
+                        let extid = b >> 4;
+                        if extid == rtp::header::EXTENSION_ID_RESERVED || extid == 0 {
+                            break;
+                        }
+                        let len = ((b & 0x0f) + 1) as usize;
+                        if len > block.len() - i {
+                            return Err(Error::ErrHeaderSizeInsufficientForExtension);
+                        }
+                        i += len;
+                    }
+                }
+                rtp::header::ExtensionForm::TwoByte => {
+                    let mut i = 0;
+                    while i < block.len() {
+                        let b = block[i];
+                        i += 1;
+                        if b == 0x00 {
+                            continue;
+                        }
+                        if i >= block.len() {
+                            return Err(Error::ErrHeaderSizeInsufficientForExtension);
+                        }
+                        let len = block[i] as usize;
+                        i += 1;
+                        if len > block.len() - i {
+                            return Err(Error::ErrHeaderSizeInsufficientForExtension);
+                        }
+                        i += len;
+                    }
+                }
+                rtp::header::ExtensionForm::Rfc3550 => {}
             }
         }
         let sequence_number = u16::from_be_bytes([raw[2], raw[3]]);
