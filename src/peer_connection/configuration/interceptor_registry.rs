@@ -1009,6 +1009,71 @@ pub fn register_default_interceptors_with_handles(
     register_default_interceptors_with_options(registry, media_engine, &options)
 }
 
+/// Caches the `MediaEngine` codec and header-extension tables produced by
+/// `register_default_codecs()` followed by `register_default_interceptors_with_options()` with
+/// the default media-engine-affecting options. Returns `true` if `media_engine` was updated
+/// from the shared copy-on-write `Arc` tables (zero heap allocations).
+fn try_apply_default_media_engine_cache(
+    media_engine: &mut MediaEngine,
+    options: &DefaultInterceptorOptions,
+) -> bool {
+    let default = DefaultInterceptorOptions::default();
+    if !media_engine.is_unmodified_default_codecs()
+        || options.congestion_feedback != default.congestion_feedback
+        || options.audio_level_encryption != default.audio_level_encryption
+        || options.receiver_reference_time_on_audio != default.receiver_reference_time_on_audio
+        || options.abs_send_time_on_audio != default.abs_send_time_on_audio
+        || options.video_red_ulpfec != default.video_red_ulpfec
+        || options.video_flexfec != default.video_flexfec
+        || options.rapid_synchronisation != default.rapid_synchronisation
+    {
+        return false;
+    }
+
+    type CachedTables = (
+        std::sync::Arc<Vec<crate::rtp_transceiver::rtp_sender::RTCRtpCodecParameters>>,
+        std::sync::Arc<Vec<crate::rtp_transceiver::rtp_sender::RTCRtpCodecParameters>>,
+        std::sync::Arc<
+            Vec<crate::peer_connection::configuration::media_engine::MediaEngineHeaderExtension>,
+        >,
+    );
+    static CACHED: std::sync::OnceLock<CachedTables> = std::sync::OnceLock::new();
+    let (audio, video, extensions) = CACHED.get_or_init(|| {
+        let mut me = MediaEngine::rfc_base();
+        me.register_default_codecs()
+            .expect("default codec registration never fails");
+        register_nack_feedback(&mut me);
+        configure_simulcast_extension_headers(&mut me)
+            .expect("default simulcast extensions never fail");
+        register_congestion_feedback(&mut me, default.congestion_feedback)
+            .expect("default congestion feedback never fails");
+        configure_tmmbr(&mut me);
+        configure_receiver_reference_time(&mut me);
+        configure_default_header_extensions(&mut me).expect("default header extensions never fail");
+        configure_abs_send_time(&mut me).expect("default abs-send-time never fails");
+        default
+            .register_audio_extras(&mut me)
+            .expect("default audio extras never fail");
+        if default.rapid_synchronisation {
+            for kind in [RtpCodecKind::Audio, RtpCodecKind::Video] {
+                me.register_header_extension(
+                    RTCRtpHeaderExtensionCapability {
+                        uri: rtp::extension::NTP_64_URI.to_owned(),
+                    },
+                    kind,
+                    None,
+                )
+                .expect("default ntp-64 extension never fails");
+            }
+        }
+        (me.audio_codecs, me.video_codecs, me.header_extensions)
+    });
+    media_engine.audio_codecs = audio.clone();
+    media_engine.video_codecs = video.clone();
+    media_engine.header_extensions = extensions.clone();
+    true
+}
+
 /// [`register_default_interceptors_with_handles`] with settings other than the defaults.
 ///
 /// # Errors
@@ -1019,15 +1084,24 @@ pub fn register_default_interceptors_with_options(
     media_engine: &mut MediaEngine,
     options: &DefaultInterceptorOptions,
 ) -> Result<(Registry, DefaultInterceptorHandles)> {
+    // Fast path: when `media_engine` holds unmodified default codecs and the options match the
+    // default media-engine registrations, share the pre-built copy-on-write `Arc` tables.
+    let cached_me = try_apply_default_media_engine_cache(media_engine, options);
+
     // Order is not decided here — `Registry::build` decides it. These may be called in
     // any sequence.
-    let registry = configure_nack_with(registry, media_engine, options);
+    if !cached_me {
+        register_nack_feedback(media_engine);
+    }
+    let registry = with_nack_interceptors(registry, options);
 
-    configure_simulcast_extension_headers(media_engine)?;
+    if !cached_me {
+        configure_simulcast_extension_headers(media_engine)?;
 
-    // The per-packet feedback of both directions: what this endpoint's packets are numbered
-    // with and reported in, and the reports about the remote's.
-    register_congestion_feedback(media_engine, options.congestion_feedback)?;
+        // The per-packet feedback of both directions: what this endpoint's packets are numbered
+        // with and reported in, and the reports about the remote's.
+        register_congestion_feedback(media_engine, options.congestion_feedback)?;
+    }
     // Per transport, with the congestion controller below: each transport numbers its
     // packets and is estimated on its own (the remote reports each transport's sequence).
     let registry = with_congestion_feedback_senders(registry, options.congestion_feedback, true);
@@ -1036,7 +1110,9 @@ pub fn register_default_interceptors_with_options(
 
     // A media sender implements TMMBR (RFC 8834 section 5.1.6), and it is in use where the
     // session names it (RFC 5104 section 7.1).
-    configure_tmmbr(media_engine);
+    if !cached_me {
+        configure_tmmbr(media_engine);
+    }
 
     // One circuit breaker per transport (RFC 8083 judges each RTP session's flows on its own
     // RTCP), given to that transport's congestion controller.
@@ -1051,13 +1127,12 @@ pub fn register_default_interceptors_with_options(
                 .with_packet_size(packet_size)
                 .with_automatic_restart(automatic_restart)
         };
-        registry.with_per_rtp_session(
-            Slot::CircuitBreaker,
-            PerRtpSession::with_first_for_sessions(
-                breaker().build_with_handle(&circuit_breaker),
-                move |session| breaker().build_with_handle(&transports.breaker_for(session)),
-            ),
-        )
+        registry.with_per_rtp_session_lazy(Slot::CircuitBreaker, true, move || {
+            PerRtpSession::lazy_for_sessions(move |session| {
+                breaker().build_with_handle(&transports.breaker_for(session))
+            })
+            .with_idle_until_called(true)
+        })
     } else {
         registry
     };
@@ -1071,7 +1146,10 @@ pub fn register_default_interceptors_with_options(
     // The start, floor and ceiling: one value seeds the controller of every transport, the
     // remote-limit interceptor and the pacer, so the first target is the same in all three.
     let (start, min, max) = options.congestion_bitrates()?;
-    let initial_target = Gcc::new(start, min, max).target_bitrate();
+    let seed = Gcc::new(start, min, max);
+    let initial_target = seed.target_bitrate();
+    let initial_stats = seed.stats();
+    drop(seed);
     let congestion_control_builder = {
         let transports = transports.clone();
         let unnegotiated_tmmbr = options.unnegotiated_tmmbr;
@@ -1105,35 +1183,39 @@ pub fn register_default_interceptors_with_options(
             }
         }
     };
-    let (congestion_control, handle) = congestion_control_builder(0).build_with_handle();
+    let handle = CongestionControlHandle::with_initial(initial_target, initial_stats);
     transports.insert_congestion_control(0, handle.clone());
     let pacer_immediate_release = options.pacer_immediate_release;
     let pacer_queue_overflow = options.pacer_queue_overflow;
     let pacer_backlog = options.pacer_backlog;
     let pacer_audio_in_share = options.pacer_audio_in_share;
     let registry = registry
-        .with_per_rtp_session(
-            Slot::CongestionControl,
-            PerRtpSession::with_first_for_sessions(congestion_control, {
-                let transports = transports.clone();
-                move |session| {
-                    let (controller, handle) =
-                        congestion_control_builder(session).build_with_handle();
-                    transports.insert_congestion_control(session, handle);
-                    controller
-                }
-            }),
-        )
+        .with_per_rtp_session_lazy(Slot::CongestionControl, true, {
+            let transports = transports.clone();
+            let session0_handle = handle.clone();
+            move || {
+                PerRtpSession::lazy_for_sessions(move |session| {
+                    if session == 0 {
+                        congestion_control_builder(0).build_with_existing_handle(&session0_handle)
+                    } else {
+                        let (controller, handle) =
+                            congestion_control_builder(session).build_with_handle();
+                        transports.insert_congestion_control(session, handle);
+                        controller
+                    }
+                })
+                .with_idle_until_called(true)
+            }
+        })
         // The remote description's `b=TIAS` / `b=AS` bounds the estimate on its way to the
         // pacer (RFC 9429 section 5.10); the peer connection feeds it when an answer is
         // applied.
-        .with_per_rtp_session(
-            Slot::Custom(REMOTE_BITRATE_LIMIT_SLOT),
-            PerRtpSession::new(move || RemoteBitrateLimitInterceptor::new(initial_target)),
-        )
-        .with_per_rtp_session(
-            Slot::Pacer,
-            PerRtpSession::new(move || {
+        .with_per_rtp_session_lazy(Slot::Custom(REMOTE_BITRATE_LIMIT_SLOT), true, move || {
+            PerRtpSession::lazy(move || RemoteBitrateLimitInterceptor::new(initial_target))
+                .with_idle_until_called(true)
+        })
+        .with_per_rtp_session_lazy(Slot::Pacer, true, move || {
+            PerRtpSession::lazy(move || {
                 PacerBuilder::new()
                     .with_target_bitrate(initial_target)
                     .with_immediate_release(pacer_immediate_release)
@@ -1141,25 +1223,29 @@ pub fn register_default_interceptors_with_options(
                     .with_backlog(pacer_backlog)
                     .with_audio_in_share(pacer_audio_in_share)
                     .build()
-            }),
-        );
+            })
+            .with_idle_until_called(true)
+        });
 
     let registry = configure_rtcp_reports_with(registry, options.rtcp_session());
     let registry = configure_extended_reports(registry);
     let registry = configure_tradeoff_notifications(registry);
-    configure_receiver_reference_time(media_engine);
+    if !cached_me {
+        configure_receiver_reference_time(media_engine);
+    }
 
-    let registry = registry.with(
-        Slot::KeyFrameRequests,
-        KeyFrameRequestInterceptor::new()
-            .with_min_interval(options.key_frame_request_min_interval.unwrap_or_default()),
-    );
+    let min_interval = options.key_frame_request_min_interval.unwrap_or_default();
+    let registry = registry.with_lazy(Slot::KeyFrameRequests, true, move || {
+        KeyFrameRequestInterceptor::new().with_min_interval(min_interval)
+    });
     let registry = configure_remb(registry);
 
     // Last, so the ids of the extensions registered above stay what they were.
-    configure_default_header_extensions(media_engine)?;
-    configure_abs_send_time(media_engine)?;
-    options.register_audio_extras(media_engine)?;
+    if !cached_me {
+        configure_default_header_extensions(media_engine)?;
+        configure_abs_send_time(media_engine)?;
+        options.register_audio_extras(media_engine)?;
+    }
     let registry = if options.video_red_ulpfec {
         video_red_ulpfec(
             registry,
@@ -1182,7 +1268,23 @@ pub fn register_default_interceptors_with_options(
         registry
     };
     let registry = if options.rapid_synchronisation {
-        configure_rapid_synchronisation_with(registry, media_engine, options.wall_clock)?
+        if cached_me {
+            let wall_clock = options.wall_clock;
+            registry.with_lazy(
+                Slot::Custom(interceptor::NTP_TIMESTAMP_SLOT),
+                true,
+                move || {
+                    let builder = interceptor::NtpTimestampBuilder::new();
+                    let builder = match wall_clock {
+                        Some(anchor) => builder.with_wall_clock(anchor),
+                        None => builder,
+                    };
+                    builder.build()
+                },
+            )
+        } else {
+            configure_rapid_synchronisation_with(registry, media_engine, options.wall_clock)?
+        }
     } else {
         registry
     };
@@ -1228,11 +1330,10 @@ pub fn register_default_interceptors_without_congestion_control(
     let registry = configure_tradeoff_notifications(registry);
     configure_receiver_reference_time(media_engine);
 
-    let registry = registry.with(
-        Slot::KeyFrameRequests,
-        KeyFrameRequestInterceptor::new()
-            .with_min_interval(options.key_frame_request_min_interval.unwrap_or_default()),
-    );
+    let min_interval = options.key_frame_request_min_interval.unwrap_or_default();
+    let registry = registry.with_lazy(Slot::KeyFrameRequests, true, move || {
+        KeyFrameRequestInterceptor::new().with_min_interval(min_interval)
+    });
 
     // Last, so the ids of the extensions registered above stay what they were.
     configure_default_header_extensions(media_engine)?;
@@ -1324,14 +1425,12 @@ pub fn configure_default_header_extensions(media_engine: &mut MediaEngine) -> Re
 /// ([`configure_abs_send_time`]).
 pub fn configure_remb(registry: Registry) -> Registry {
     registry
-        .with(
-            Slot::Custom(interceptor::REMB_GENERATOR_SLOT),
-            interceptor::RembGeneratorBuilder::new().build(),
-        )
-        .with(
-            Slot::Custom(interceptor::ABS_SEND_TIME_SLOT),
-            interceptor::AbsSendTimeInterceptor::new(),
-        )
+        .with_lazy(Slot::Custom(interceptor::REMB_GENERATOR_SLOT), true, || {
+            interceptor::RembGeneratorBuilder::new().build()
+        })
+        .with_lazy(Slot::Custom(interceptor::ABS_SEND_TIME_SLOT), true, || {
+            interceptor::AbsSendTimeInterceptor::new()
+        })
 }
 
 /// Registers the abs-send-time header extension
@@ -1389,14 +1488,17 @@ pub(crate) fn configure_rapid_synchronisation_with(
             None,
         )?;
     }
-    let builder = interceptor::NtpTimestampBuilder::new();
-    let builder = match wall_clock {
-        Some(anchor) => builder.with_wall_clock(anchor),
-        None => builder,
-    };
-    Ok(registry.with(
+    Ok(registry.with_lazy(
         Slot::Custom(interceptor::NTP_TIMESTAMP_SLOT),
-        builder.build(),
+        true,
+        move || {
+            let builder = interceptor::NtpTimestampBuilder::new();
+            let builder = match wall_clock {
+                Some(anchor) => builder.with_wall_clock(anchor),
+                None => builder,
+            };
+            builder.build()
+        },
     ))
 }
 
@@ -1463,10 +1565,9 @@ fn with_congestion_feedback_senders(
     match (feedback.offers_twcc(), per_transport) {
         (false, _) => registry,
         (true, false) => registry.with(Slot::TwccSender, TwccSenderBuilder::new().build()),
-        (true, true) => registry.with_per_rtp_session(
-            Slot::TwccSender,
-            PerRtpSession::new(|| TwccSenderBuilder::new().build()),
-        ),
+        (true, true) => registry.with_per_rtp_session_lazy(Slot::TwccSender, true, || {
+            PerRtpSession::lazy(|| TwccSenderBuilder::new().build()).with_idle_until_called(true)
+        }),
     }
 }
 
@@ -1491,9 +1592,8 @@ fn with_congestion_feedback_recorders(
     // Each transport's arrivals are reported on that transport (the remote numbers each
     // transport on its own).
     let registry = if feedback.offers_twcc() {
-        registry.with_per_rtp_session(
-            Slot::TwccReceiver,
-            PerRtpSession::new(move || {
+        registry.with_per_rtp_session_lazy(Slot::TwccReceiver, true, move || {
+            PerRtpSession::lazy(move || {
                 TwccReceiverBuilder::new()
                     .with_rereport_received(rereport_received)
                     .with_cadence(cadence)
@@ -1501,15 +1601,15 @@ fn with_congestion_feedback_recorders(
                     .with_max_adaptive_interval(max_interval)
                     .with_stability_stretch(stretch)
                     .build()
-            }),
-        )
+            })
+            .with_idle_until_called(true)
+        })
     } else {
         registry
     };
     if feedback.offers_rfc8888() {
-        registry.with_per_rtp_session(
-            Slot::Rfc8888,
-            PerRtpSession::new(move || {
+        registry.with_per_rtp_session_lazy(Slot::Rfc8888, true, move || {
+            PerRtpSession::lazy(move || {
                 let builder = Rfc8888Builder::new()
                     .with_cadence(cadence)
                     .with_feedback_share(share)
@@ -1521,8 +1621,9 @@ fn with_congestion_feedback_recorders(
                     None => builder,
                 }
                 .build()
-            }),
-        )
+            })
+            .with_idle_until_called(true)
+        })
     } else {
         registry
     }
@@ -1566,7 +1667,11 @@ pub fn configure_circuit_breaker(registry: Registry) -> (Registry, CircuitBreake
 /// let registry = configure_key_frame_requests(Registry::new());
 /// ```
 pub fn configure_key_frame_requests(registry: Registry) -> Registry {
-    registry.with(Slot::KeyFrameRequests, KeyFrameRequestInterceptor::new())
+    registry.with_lazy(
+        Slot::KeyFrameRequests,
+        true,
+        KeyFrameRequestInterceptor::new,
+    )
 }
 
 /// Configures NACK (Negative Acknowledgement) interceptors for packet loss recovery.
@@ -1624,12 +1729,7 @@ fn nack_repair_bounds(options: &DefaultInterceptorOptions) -> (Option<Duration>,
     }
 }
 
-/// [`configure_nack`] with the NACK limits of `options`.
-fn configure_nack_with(
-    registry: Registry,
-    media_engine: &mut MediaEngine,
-    options: &DefaultInterceptorOptions,
-) -> Registry {
+fn register_nack_feedback(media_engine: &mut MediaEngine) {
     media_engine.register_feedback(
         RTCPFeedback {
             typ: TYPE_RTCP_FB_NACK.to_owned(),
@@ -1644,25 +1744,42 @@ fn configure_nack_with(
         },
         RtpCodecKind::Video,
     );
+}
+
+fn with_nack_interceptors(registry: Registry, options: &DefaultInterceptorOptions) -> Registry {
+    let (max_repair_age, repair_backlog_bound) = nack_repair_bounds(options);
+    let nack_rate_limit = options.nack_retransmission_rate_limit;
+    let probe_padding = options.probe_padding;
+    let max_nacks_per_packet = options.nack_max_nacks_per_packet;
+    let nack_interval = options.nack_interval;
+    let nack_initial_rtt = options.nack_initial_rtt;
 
     registry
-        .with(Slot::NackResponder, {
-            let (max_repair_age, repair_backlog_bound) = nack_repair_bounds(options);
+        .with_lazy(Slot::NackResponder, true, move || {
             NackResponderBuilder::new()
-                .with_rate_limit(options.nack_retransmission_rate_limit)
+                .with_rate_limit(nack_rate_limit)
                 .with_max_repair_age(max_repair_age)
                 .with_repair_backlog_bound(repair_backlog_bound)
-                .with_probe_padding(options.probe_padding)
+                .with_probe_padding(probe_padding)
                 .build()
         })
-        .with(
-            Slot::NackGenerator,
+        .with_lazy(Slot::NackGenerator, true, move || {
             NackGeneratorBuilder::new()
-                .with_max_nacks_per_packet(options.nack_max_nacks_per_packet)
-                .with_interval(options.nack_interval)
-                .with_round_trip_time(options.nack_initial_rtt)
-                .build(),
-        )
+                .with_max_nacks_per_packet(max_nacks_per_packet)
+                .with_interval(nack_interval)
+                .with_round_trip_time(nack_initial_rtt)
+                .build()
+        })
+}
+
+/// [`configure_nack`] with the NACK limits of `options`.
+fn configure_nack_with(
+    registry: Registry,
+    media_engine: &mut MediaEngine,
+    options: &DefaultInterceptorOptions,
+) -> Registry {
+    register_nack_feedback(media_engine);
+    with_nack_interceptors(registry, options)
 }
 
 /// Configures RTCP: the RTCP session of the connection.
@@ -1791,13 +1908,12 @@ pub fn configure_rtcp_reports_with(registry: Registry, session: RtcpSessionBuild
     // (RFC 3550 section 6, RFC 8834 section 4.4). Each joins when the peer connection says
     // its transport carries a negotiated RTP m= section and has SRTP keys, and leaves when the
     // last such section goes: a data-channel-only connection sends no RTCP.
-    registry.with_per_rtp_session(
-        Slot::RtcpSession,
+    registry.with_per_rtp_session_lazy(Slot::RtcpSession, true, move || {
         session
             .with_joins_on_start(true)
             .with_first_report_at_join(true)
-            .build_per_rtp_session(),
-    )
+            .build_per_rtp_session_lazy()
+    })
 }
 
 /// Adds the RTCP XR report blocks a receiver writes about each source (RFC 3611 section 4:
@@ -1832,7 +1948,9 @@ pub fn configure_rtcp_reports_with(registry: Registry, session: RtcpSessionBuild
 /// # let _ = registry;
 /// ```
 pub fn configure_extended_reports(registry: Registry) -> Registry {
-    registry.with(Slot::ExtendedReports, XrReportBuilder::new().build())
+    registry.with_lazy(Slot::ExtendedReports, true, || {
+        XrReportBuilder::new().build()
+    })
 }
 
 /// Adds the temporal-spatial trade-off notifications (RFC 5104 section 4.3.3): a local media
@@ -1840,10 +1958,9 @@ pub fn configure_extended_reports(registry: Registry) -> Registry {
 /// carrying the index it will use. The request itself still reaches the application, which
 /// owns the encoder. Part of [`register_default_interceptors`].
 pub fn configure_tradeoff_notifications(registry: Registry) -> Registry {
-    registry.with(
-        Slot::TradeoffNotifications,
-        TstnResponderBuilder::new().build(),
-    )
+    registry.with_lazy(Slot::TradeoffNotifications, true, || {
+        TstnResponderBuilder::new().build()
+    })
 }
 
 /// Adds RTP stream pause and resume (RFC 7728) and offers it for audio and video:
@@ -2562,7 +2679,7 @@ pub fn configure_audio_redundancy_with_builder(
     registry: Registry,
     builder: interceptor::RedAudioBuilder,
 ) -> Registry {
-    registry.with(Slot::Redundancy, builder.build())
+    registry.with_lazy(Slot::Redundancy, true, move || builder.build())
 }
 
 /// Adds ULPFEC (RFC 5109) carried in RED (RFC 2198) for video (`a=rtpmap:<red> red/90000`,

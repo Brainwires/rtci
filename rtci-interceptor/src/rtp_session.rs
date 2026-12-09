@@ -197,6 +197,9 @@ pub struct PerRtpSession<T: Interceptor> {
     write_queue: VecDeque<TaggedPacket>,
     /// The tag of each session an instance handed something on in ([`RtpSession`]).
     tags: BTreeMap<usize, Attribute>,
+    /// What [`Interceptor::idle_until_called`] reports before any session exists (only used by
+    /// [`Self::lazy`] / [`Self::lazy_for_sessions`]).
+    idle_when_empty: bool,
 }
 
 impl<T: Interceptor> PerRtpSession<T> {
@@ -219,6 +222,7 @@ impl<T: Interceptor> PerRtpSession<T> {
         first: T,
         factory: impl FnMut(usize) -> T + Send + Sync + 'static,
     ) -> Self {
+        let idle_when_empty = first.idle_until_called();
         Self {
             factory: Box::new(factory),
             instances: BTreeMap::from([(0, Box::new(first))]),
@@ -228,7 +232,39 @@ impl<T: Interceptor> PerRtpSession<T> {
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
             tags: BTreeMap::new(),
+            idle_when_empty,
         }
+    }
+
+    /// A wrapper whose sessions — including session 0 — are each made by `factory` on first
+    /// use (a bound stream, an RTP/RTCP packet, or a session-tagged control message).
+    /// Broadcast control messages that arrive before any session exists are kept and replayed
+    /// when a session starts, and pass through unchanged.
+    pub fn lazy(mut factory: impl FnMut() -> T + Send + Sync + 'static) -> Self {
+        Self::lazy_for_sessions(move |_| factory())
+    }
+
+    /// Like [`Self::lazy`], passing the session number to `factory`.
+    pub fn lazy_for_sessions(factory: impl FnMut(usize) -> T + Send + Sync + 'static) -> Self {
+        Self {
+            factory: Box::new(factory),
+            instances: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            streams: BTreeMap::new(),
+            controls: VecDeque::new(),
+            read_queue: VecDeque::new(),
+            write_queue: VecDeque::new(),
+            tags: BTreeMap::new(),
+            idle_when_empty: false,
+        }
+    }
+
+    /// Sets what [`Interceptor::idle_until_called`] returns while no session has been created
+    /// yet. Callers wrapping a built-in interceptor that is always idle until called pass
+    /// `true` so the enclosing chain can skip idle walks before media starts.
+    pub fn with_idle_until_called(mut self, idle: bool) -> Self {
+        self.idle_when_empty = idle;
+        self
     }
 
     /// The sessions that have an instance, in order.
@@ -250,11 +286,7 @@ impl<T: Interceptor> PerRtpSession<T> {
     }
 
     fn home(&self) -> usize {
-        *self
-            .instances
-            .keys()
-            .next()
-            .expect("a wrapper always holds an instance")
+        self.instances.keys().next().copied().unwrap_or(0)
     }
 
     /// The instance of `session`, made (and given the control messages it missed) when it
@@ -566,15 +598,23 @@ impl<T: Interceptor> PerRtpSession<T> {
                     }
                     self.controls.push_back(control);
                 }
-                let home = self.home();
-                for (session, instance) in self.instances.iter_mut() {
-                    let mut copy = duplicate(&msg);
-                    copy.message.add(Attribute::Custom(if *session == home {
-                        Arc::new(Passthrough) as Arc<dyn std::any::Any + Send + Sync>
+                if self.instances.is_empty() {
+                    if write {
+                        enqueue(&mut self.write_queue, msg);
                     } else {
-                        Arc::new(BroadcastCopy)
-                    }));
-                    handle(instance, copy)?;
+                        enqueue(&mut self.read_queue, msg);
+                    }
+                } else {
+                    let home = self.home();
+                    for (session, instance) in self.instances.iter_mut() {
+                        let mut copy = duplicate(&msg);
+                        copy.message.add(Attribute::Custom(if *session == home {
+                            Arc::new(Passthrough) as Arc<dyn std::any::Any + Send + Sync>
+                        } else {
+                            Arc::new(BroadcastCopy)
+                        }));
+                        handle(instance, copy)?;
+                    }
                 }
             }
         }
@@ -639,7 +679,12 @@ impl<T: Interceptor> Protocol<TaggedPacket, TaggedPacket, ()> for PerRtpSession<
 impl<T: Interceptor> Interceptor for PerRtpSession<T> {
     /// As the instances are: the wrapper queues what they hand out, and only on a call.
     fn idle_until_called(&self) -> bool {
-        self.first().idle_until_called()
+        self.instances
+            .values()
+            .next()
+            .map_or(self.idle_when_empty, |instance| {
+                instance.idle_until_called()
+            })
     }
 
     fn bind_local_stream(&mut self, info: &StreamInfo) {

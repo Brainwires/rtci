@@ -386,14 +386,152 @@ impl std::hash::Hash for Slot {
 /// ```
 #[derive(Default)]
 pub struct Registry {
-    interceptors: BTreeMap<Slot, BoxedInterceptor>,
+    interceptors: BTreeMap<Slot, RegistryEntry>,
     /// What each interceptor is called, keyed the same way as `interceptors`.
     ///
-    /// Kept beside the chain rather than asked of it: `Interceptor` is a trait object by the time
-    /// it is stored, and a trait object cannot say what it used to be. Recording the name at the
-    /// one moment the concrete type is still in hand is the only way to have it later, which is
-    /// also why [`with`](Self::with) takes a concrete interceptor rather than a boxed one.
-    names: BTreeMap<Slot, String>,
+    /// Stored as a zero-allocation function pointer so registering slots never formats type
+    /// names unless [`slots`](Self::slots) or a replacement log asks for them.
+    names: BTreeMap<Slot, fn() -> String>,
+}
+
+enum RegistryEntry {
+    Ready(BoxedInterceptor),
+    Lazy {
+        idle_until_called: bool,
+        factory: Box<dyn FnOnce() -> BoxedInterceptor + Send + Sync>,
+    },
+}
+
+impl RegistryEntry {
+    fn is_idle_until_called(&self) -> bool {
+        match self {
+            Self::Ready(interceptor) => interceptor.idle_until_called(),
+            Self::Lazy {
+                idle_until_called, ..
+            } => *idle_until_called,
+        }
+    }
+
+    fn into_boxed(self) -> BoxedInterceptor {
+        match self {
+            Self::Ready(interceptor) => interceptor,
+            Self::Lazy { factory, .. } => factory(),
+        }
+    }
+}
+
+enum LazyChainState {
+    Pending(Vec<RegistryEntry>),
+    Built(Chain),
+}
+
+struct LazyChain {
+    state: LazyChainState,
+}
+
+impl LazyChain {
+    fn ensure(&mut self) -> &mut Chain {
+        if let LazyChainState::Pending(entries) = &mut self.state {
+            let entries = std::mem::take(entries);
+            let mut interceptors: Vec<BoxedInterceptor> = Vec::with_capacity(entries.len() + 1);
+            for entry in entries {
+                interceptors.push(entry.into_boxed());
+            }
+            interceptors.push(Box::new(NoopInterceptor::new()));
+            self.state = LazyChainState::Built(Chain::new(interceptors));
+        }
+        match &mut self.state {
+            LazyChainState::Built(chain) => chain,
+            LazyChainState::Pending(_) => unreachable!("just built"),
+        }
+    }
+}
+
+impl sansio::Protocol<crate::TaggedPacket, crate::TaggedPacket, ()> for LazyChain {
+    type Rout = crate::TaggedPacket;
+    type Wout = crate::TaggedPacket;
+    type Eout = ();
+    type Error = shared::error::Error;
+    type Time = std::time::Instant;
+
+    fn handle_read(&mut self, msg: crate::TaggedPacket) -> Result<(), Self::Error> {
+        self.ensure().handle_read(msg)
+    }
+
+    fn poll_read(&mut self) -> Option<Self::Rout> {
+        match &mut self.state {
+            LazyChainState::Built(chain) => chain.poll_read(),
+            LazyChainState::Pending(_) => None,
+        }
+    }
+
+    fn handle_write(&mut self, msg: crate::TaggedPacket) -> Result<(), Self::Error> {
+        self.ensure().handle_write(msg)
+    }
+
+    fn poll_write(&mut self) -> Option<Self::Wout> {
+        match &mut self.state {
+            LazyChainState::Built(chain) => chain.poll_write(),
+            LazyChainState::Pending(_) => None,
+        }
+    }
+
+    fn handle_timeout(&mut self, now: Self::Time) -> Result<(), Self::Error> {
+        match &mut self.state {
+            LazyChainState::Built(chain) => chain.handle_timeout(now),
+            LazyChainState::Pending(_) => Ok(()),
+        }
+    }
+
+    fn poll_timeout(&mut self) -> Option<Self::Time> {
+        match &mut self.state {
+            LazyChainState::Built(chain) => chain.poll_timeout(),
+            LazyChainState::Pending(_) => None,
+        }
+    }
+
+    fn close(&mut self) -> Result<(), Self::Error> {
+        match &mut self.state {
+            LazyChainState::Built(chain) => chain.close(),
+            LazyChainState::Pending(_) => Ok(()),
+        }
+    }
+}
+
+impl Interceptor for LazyChain {
+    fn idle_until_called(&self) -> bool {
+        match &self.state {
+            LazyChainState::Built(chain) => chain.idle_until_called(),
+            // Pending state is only entered when every slot is idle_until_called.
+            LazyChainState::Pending(_) => true,
+        }
+    }
+
+    fn bind_local_stream(&mut self, info: &crate::stream_info::StreamInfo) {
+        self.ensure().bind_local_stream(info);
+    }
+
+    fn unbind_local_stream(&mut self, info: &crate::stream_info::StreamInfo) {
+        if let LazyChainState::Built(chain) = &mut self.state {
+            chain.unbind_local_stream(info);
+        }
+    }
+
+    fn move_local_stream_out(&mut self, info: &crate::stream_info::StreamInfo) {
+        if let LazyChainState::Built(chain) = &mut self.state {
+            chain.move_local_stream_out(info);
+        }
+    }
+
+    fn bind_remote_stream(&mut self, info: &crate::stream_info::StreamInfo) {
+        self.ensure().bind_remote_stream(info);
+    }
+
+    fn unbind_remote_stream(&mut self, info: &crate::stream_info::StreamInfo) {
+        if let LazyChainState::Built(chain) = &mut self.state {
+            chain.unbind_remote_stream(info);
+        }
+    }
 }
 
 /// A type's name without its module paths — `TwccSenderInterceptor`, not
@@ -442,16 +580,51 @@ impl Registry {
     /// Call order does not matter: the slot decides the position. A slot holds one interceptor, so
     /// adding a second at the same position replaces the first and says so in the log.
     pub fn with<T: Interceptor + 'static>(mut self, slot: Slot, interceptor: T) -> Self {
-        let name = short_type_name::<T>();
+        let name_fn: fn() -> String = short_type_name::<T>;
 
         // One interceptor per slot: the map key is the position. Replacing rather than stacking is
         // what a map gives, and it is announced rather than done quietly — an interceptor that
         // vanished because something else claimed its slot is the kind of fault that shows up much
         // later as "the chain does not do what I configured".
-        if let Some(displaced) = self.names.insert(slot, name.clone()) {
-            warn!("{slot:?} already held {displaced}; {name} replaced it");
+        if let Some(displaced) = self.names.insert(slot, name_fn) {
+            warn!(
+                "{slot:?} already held {}; {} replaced it",
+                displaced(),
+                name_fn()
+            );
         }
-        self.interceptors.insert(slot, Box::new(interceptor));
+        self.interceptors
+            .insert(slot, RegistryEntry::Ready(Box::new(interceptor)));
+        self
+    }
+
+    /// Add an interceptor at `slot` constructed lazily on first media/control activity.
+    ///
+    /// `idle_until_called` must match what the constructed interceptor's
+    /// [`Interceptor::idle_until_called`] returns. When every slot in the registry is idle until
+    /// called, [`build`](Self::build) defers constructing the chain until the first stream bind
+    /// or packet, keeping data-channel-only connections free of media interceptor state.
+    pub fn with_lazy<T: Interceptor + 'static>(
+        mut self,
+        slot: Slot,
+        idle_until_called: bool,
+        factory: impl FnOnce() -> T + Send + Sync + 'static,
+    ) -> Self {
+        let name_fn: fn() -> String = short_type_name::<T>;
+        if let Some(displaced) = self.names.insert(slot, name_fn) {
+            warn!(
+                "{slot:?} already held {}; {} replaced it",
+                displaced(),
+                name_fn()
+            );
+        }
+        self.interceptors.insert(
+            slot,
+            RegistryEntry::Lazy {
+                idle_until_called,
+                factory: Box::new(move || Box::new(factory())),
+            },
+        );
         self
     }
 
@@ -464,11 +637,42 @@ impl Registry {
         slot: Slot,
         interceptor: crate::PerRtpSession<T>,
     ) -> Self {
-        let name = short_type_name::<T>();
-        if let Some(displaced) = self.names.insert(slot, name.clone()) {
-            warn!("{slot:?} already held {displaced}; {name} replaced it");
+        let name_fn: fn() -> String = short_type_name::<T>;
+        if let Some(displaced) = self.names.insert(slot, name_fn) {
+            warn!(
+                "{slot:?} already held {}; {} replaced it",
+                displaced(),
+                name_fn()
+            );
         }
-        self.interceptors.insert(slot, Box::new(interceptor));
+        self.interceptors
+            .insert(slot, RegistryEntry::Ready(Box::new(interceptor)));
+        self
+    }
+
+    /// Like [`Self::with_per_rtp_session`], constructing the [`PerRtpSession`] wrapper lazily on
+    /// first media/control activity.
+    pub fn with_per_rtp_session_lazy<T: Interceptor + 'static>(
+        mut self,
+        slot: Slot,
+        idle_until_called: bool,
+        factory: impl FnOnce() -> crate::PerRtpSession<T> + Send + Sync + 'static,
+    ) -> Self {
+        let name_fn: fn() -> String = short_type_name::<T>;
+        if let Some(displaced) = self.names.insert(slot, name_fn) {
+            warn!(
+                "{slot:?} already held {}; {} replaced it",
+                displaced(),
+                name_fn()
+            );
+        }
+        self.interceptors.insert(
+            slot,
+            RegistryEntry::Lazy {
+                idle_until_called,
+                factory: Box::new(move || Box::new(factory())),
+            },
+        );
         self
     }
 
@@ -483,7 +687,7 @@ impl Registry {
         // position. This is the order `build` will compose them in, for the same reason.
         self.names
             .iter()
-            .map(|(slot, name)| (*slot, name.clone()))
+            .map(|(slot, name)| (*slot, name()))
             .collect()
     }
 
@@ -506,11 +710,25 @@ impl Registry {
     pub fn build(self) -> impl Interceptor {
         // No sort: a `BTreeMap` is already in key order, and `Slot` orders by distance from the
         // wire, which is the order the chain runs in.
-        let mut interceptors: Vec<BoxedInterceptor> = self.interceptors.into_values().collect();
-
-        interceptors.push(Box::new(NoopInterceptor::new()));
-
-        Chain::new(interceptors)
+        let entries: Vec<RegistryEntry> = self.interceptors.into_values().collect();
+        let any_lazy = entries
+            .iter()
+            .any(|e| matches!(e, RegistryEntry::Lazy { .. }));
+        let all_idle = entries.iter().all(RegistryEntry::is_idle_until_called);
+        if any_lazy && all_idle {
+            LazyChain {
+                state: LazyChainState::Pending(entries),
+            }
+        } else {
+            let mut interceptors: Vec<BoxedInterceptor> = Vec::with_capacity(entries.len() + 1);
+            for entry in entries {
+                interceptors.push(entry.into_boxed());
+            }
+            interceptors.push(Box::new(NoopInterceptor::new()));
+            LazyChain {
+                state: LazyChainState::Built(Chain::new(interceptors)),
+            }
+        }
     }
 }
 

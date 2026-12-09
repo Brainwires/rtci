@@ -180,6 +180,75 @@ impl PipelineContext {
         hasher.finish()
     }
 
+    /// Releases heap capacity retained by empty pipeline and handler queues after the
+    /// connection handshake completes. Only shrinks queues that are currently empty, so active
+    /// traffic paths are unaffected while idle connections avoid retaining ~30–50 KiB of unused
+    /// `VecDeque<TaggedRTCMessageInternal>` handshake buffers.
+    pub(crate) fn shrink_empty_queues(&mut self) {
+        fn shrink_deque<T>(q: &mut VecDeque<T>) {
+            if q.is_empty() && q.capacity() > 0 {
+                *q = VecDeque::new();
+            }
+        }
+        fn shrink_vec<T>(v: &mut Vec<T>) {
+            if v.is_empty() && v.capacity() > 0 {
+                *v = Vec::new();
+            }
+        }
+
+        shrink_deque(&mut self.demuxer_handler_context.read_outs);
+        shrink_deque(&mut self.demuxer_handler_context.write_outs);
+        shrink_deque(&mut self.demuxer_handler_context.event_outs);
+
+        for bundle in self.transports.iter_mut() {
+            shrink_deque(&mut bundle.ice_handler_context.read_outs);
+            shrink_deque(&mut bundle.ice_handler_context.write_outs);
+            shrink_deque(&mut bundle.ice_handler_context.event_outs);
+
+            shrink_deque(&mut bundle.dtls_handler_context.read_outs);
+            shrink_deque(&mut bundle.dtls_handler_context.write_outs);
+            shrink_deque(&mut bundle.dtls_handler_context.event_outs);
+            shrink_vec(&mut bundle.dtls_handler_context.timeout_remotes);
+            shrink_vec(&mut bundle.dtls_handler_context.events_scratch);
+            shrink_vec(&mut bundle.dtls_handler_context.messages_scratch);
+
+            shrink_deque(&mut bundle.srtp_handler_context.read_outs);
+            shrink_deque(&mut bundle.srtp_handler_context.write_outs);
+            shrink_deque(&mut bundle.srtp_handler_context.event_outs);
+        }
+
+        shrink_deque(&mut self.sctp_handler_context.read_outs);
+        shrink_deque(&mut self.sctp_handler_context.write_outs);
+        shrink_deque(&mut self.sctp_handler_context.event_outs);
+
+        shrink_deque(&mut self.datachannel_handler_context.read_outs);
+        shrink_deque(&mut self.datachannel_handler_context.write_outs);
+        shrink_deque(&mut self.datachannel_handler_context.event_outs);
+
+        shrink_deque(&mut self.interceptor_handler_context.read_outs);
+        shrink_deque(&mut self.interceptor_handler_context.write_outs);
+        shrink_deque(&mut self.interceptor_handler_context.event_outs);
+
+        shrink_deque(&mut self.endpoint_handler_context.read_outs);
+        shrink_deque(&mut self.endpoint_handler_context.write_outs);
+        shrink_deque(&mut self.endpoint_handler_context.event_outs);
+
+        shrink_deque(&mut self.media_read_outs);
+        shrink_deque(&mut self.data_read_outs);
+        shrink_deque(&mut self.write_outs);
+        shrink_deque(&mut self.event_outs);
+
+        shrink_deque(&mut self.scratch.wouts);
+        for q in &mut self.scratch.per_transport {
+            shrink_deque(q);
+        }
+        shrink_deque(&mut self.scratch.protected);
+        shrink_vec(&mut self.scratch.written);
+        shrink_deque(&mut self.scratch.routs);
+        shrink_deque(&mut self.scratch.kept_writes);
+        shrink_deque(&mut self.scratch.eouts);
+    }
+
     /// Whether `packet`, an SCTP packet about to be protected by DTLS, is one SCTP sends
     /// larger than its association's path MTU allows, with a DATA or I-DATA chunk in it: a
     /// fragment made before a path MTU reduction (RFC 9260 section 6.9: "Once a user message
@@ -299,6 +368,16 @@ impl RTCPeerConnection {
                     ice.agent.local_candidate_conveyed(&candidate.id);
                 }
             }
+        }
+        if matches!(
+            &evt,
+            RTCPeerConnectionEvent::OnConnectionStateChangeEvent(RTCPeerConnectionState::Connected)
+                | RTCPeerConnectionEvent::OnDataChannel(
+                    crate::peer_connection::event::RTCDataChannelEvent::OnOpen(_)
+                        | crate::peer_connection::event::RTCDataChannelEvent::OnDataChannel(_)
+                )
+        ) {
+            self.pipeline_context.shrink_empty_queues();
         }
         evt
     }

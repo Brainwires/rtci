@@ -540,10 +540,8 @@ impl RTCPeerConnection {
             media_engine,
             setting_engine,
             interceptor,
-            local_description: None,
             current_local_description: None,
             pending_local_description: None,
-            remote_description: None,
             current_remote_description: None,
             pending_remote_description: None,
             signaling_state: RTCSignalingState::Stable,
@@ -1902,8 +1900,8 @@ impl RTCPeerConnection {
             // W3C "set a session description": an answer resets [[LastCreatedOffer]] and
             // [[LastCreatedAnswer]], so a description created for an exchange that is over
             // cannot be applied to the next one.
-            self.last_offer.clear();
-            self.last_answer.clear();
+            self.last_offer = String::new();
+            self.last_answer = String::new();
             self.last_stable_state = None;
             for transceiver in &mut self.rtp_transceivers {
                 if let Some(sender) = transceiver.sender_mut() {
@@ -2634,6 +2632,16 @@ impl RTCPeerConnection {
     ) -> Result<()> {
         use interceptor::{NackControl, RtcpBandwidth, RtcpSessionControl};
         use std::time::Duration;
+
+        // Data-channel-only connections with no RTP transceivers need neither RTCP session
+        // configuration nor per-session media interceptor controls; skipping avoids
+        // materializing lazy per-RTP-session interceptors on idle data-channel peers.
+        if self.rtp_transceivers.is_empty() {
+            for bundle in self.pipeline_context.transports.iter_mut() {
+                bundle.srtp_handler_context.rtcp_reduced_size = false;
+            }
+            return Ok(());
+        }
 
         // RFC 7941 section 4.2.4.1, RFC 9143 section 15: after a negotiation the MID and RID go
         // out again until the receiver reports on each stream (`SdesSendPolicy::restart`).

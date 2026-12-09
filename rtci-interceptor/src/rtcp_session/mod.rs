@@ -718,6 +718,48 @@ impl RtcpSessionBuilder {
         crate::PerRtpSession::with_first(first, move || make(&template).build())
     }
 
+    /// Like [`Self::build_per_rtp_session`], except session 0 is also built lazily on first
+    /// RTP/RTCP activity or stream bind, keeping data-channel-only connections free of RTCP
+    /// session state.
+    pub fn build_per_rtp_session_lazy(mut self) -> crate::PerRtpSession<RtcpSessionInterceptor> {
+        let cname = self
+            .cname
+            .take()
+            .unwrap_or_else(|| generate_cname(self.random.as_mut()));
+        let random = SharedRandom(Arc::new(std::sync::Mutex::new(std::mem::replace(
+            &mut self.random,
+            Box::new(ThreadRandom),
+        ))));
+        let template = RtcpSessionBuilder {
+            cname: Some(cname),
+            random: Box::new(random.clone()),
+            ..self
+        };
+        let make = move |template: &RtcpSessionBuilder| RtcpSessionBuilder {
+            profile: template.profile,
+            t_rr_interval: template.t_rr_interval,
+            bandwidth: template.bandwidth,
+            rtcp_fraction: template.rtcp_fraction,
+            reduced_minimum: template.reduced_minimum,
+            reduced_size: template.reduced_size,
+            mtu: template.mtu,
+            cname: template.cname.clone(),
+            point_to_point: template.point_to_point,
+            report_from_every_ssrc: template.report_from_every_ssrc,
+            report_aggregation_limit: template.report_aggregation_limit,
+            immediate_congestion_feedback: template.immediate_congestion_feedback,
+            congestion_feedback_in_budget: template.congestion_feedback_in_budget,
+            minimum_session_bandwidth: template.minimum_session_bandwidth,
+            share_follows_send_rate: template.share_follows_send_rate,
+            max_feedback_delay: template.max_feedback_delay,
+            joins_on_start: template.joins_on_start,
+            first_report_at_join: template.first_report_at_join,
+            random: Box::new(random.clone()),
+            wall_clock: template.wall_clock,
+        };
+        crate::PerRtpSession::lazy(move || make(&template).build()).with_idle_until_called(true)
+    }
+
     /// Builds the interceptor.
     pub fn build(mut self) -> RtcpSessionInterceptor {
         let cname = self

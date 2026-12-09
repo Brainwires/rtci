@@ -691,10 +691,13 @@ pub struct Agent {
     // candidate vectors. See issue #88.
     pub(crate) force_candidate_contact: bool,
 
-    pub(crate) mdns: Option<Mdns>,
+    pub(crate) mdns: Option<Box<Mdns>>,
     pub(crate) mdns_queries: HashMap<QueryId, Candidate>,
 
     pub(crate) mdns_mode: MulticastDnsMode,
+    pub(crate) mdns_query_timeout: Option<Duration>,
+    pub(crate) mdns_options: MdnsOptions,
+    pub(crate) mdns_on_link_subnets: Vec<(IpAddr, u8)>,
     pub(crate) mdns_local_name: String,
     pub(crate) mdns_local_ip: Option<IpAddr>,
     /// `QueryAndGather` without a fixed `mdns_local_ip`: the `<uuid>.local` name each local
@@ -858,36 +861,45 @@ impl Agent {
             None => generate_tie_breaker(crypto_provider.random())?,
         };
 
+        let mdns_mode = config.multicast_dns_mode;
         let mut mdns_local_name = config.multicast_dns_local_name.clone();
-        if mdns_local_name.is_empty() {
+        if !mdns_local_name.is_empty() {
+            if !is_valid_local_mdns_name(&mdns_local_name) {
+                return Err(Error::ErrInvalidMulticastDnshostName);
+            }
+        } else if mdns_mode == MulticastDnsMode::QueryAndGather {
             mdns_local_name = generate_multicast_dns_name();
         }
 
-        if !is_valid_local_mdns_name(&mdns_local_name) {
-            return Err(Error::ErrInvalidMulticastDnshostName);
-        }
-
-        let mdns_mode = config.multicast_dns_mode;
-        let mdns = create_multicast_dns(
-            now,
-            mdns_mode,
-            &mdns_local_name,
-            &config.multicast_dns_local_ip,
-            &config.multicast_dns_query_timeout,
-            MdnsOptions {
-                first_query_delay: config.multicast_dns_first_query_delay.unwrap_or(true),
-                multi_question_delay: config.multicast_dns_multi_question_delay.unwrap_or(true),
-                destination_reported: config.multicast_dns_destination_reported,
-                unicast_response: config.multicast_dns_unicast_response,
-                rate_limit: config.multicast_dns_rate_limit.clone(),
-            },
-        )
-        .unwrap_or_else(|err| {
-            // Opportunistic mDNS: If we can't open the connection, that's ok: we
-            // can continue without it.
-            warn!("Failed to initialize mDNS {mdns_local_name}: {err}");
+        let mdns_options = MdnsOptions {
+            first_query_delay: config.multicast_dns_first_query_delay.unwrap_or(true),
+            multi_question_delay: config.multicast_dns_multi_question_delay.unwrap_or(true),
+            destination_reported: config.multicast_dns_destination_reported,
+            unicast_response: config.multicast_dns_unicast_response,
+            rate_limit: config.multicast_dns_rate_limit.clone(),
+        };
+        // In `QueryOnly` mode (the default), defer creating the `Mdns` state machine until a
+        // `.local` remote candidate or port-5353 datagram arrives, keeping idle ICE agents free
+        // of mDNS queues and timers.
+        let mdns = if mdns_mode == MulticastDnsMode::QueryAndGather {
+            create_multicast_dns(
+                now,
+                mdns_mode,
+                &mdns_local_name,
+                &config.multicast_dns_local_ip,
+                &config.multicast_dns_query_timeout,
+                mdns_options.clone(),
+            )
+            .unwrap_or_else(|err| {
+                // Opportunistic mDNS: If we can't open the connection, that's ok: we
+                // can continue without it.
+                warn!("Failed to initialize mDNS {mdns_local_name}: {err}");
+                None
+            })
+            .map(Box::new)
+        } else {
             None
-        });
+        };
 
         let candidate_types = if config.candidate_types.is_empty() {
             default_candidate_types()
@@ -1020,6 +1032,9 @@ impl Agent {
             mdns_queries: HashMap::new(),
 
             mdns_mode,
+            mdns_query_timeout: config.multicast_dns_query_timeout,
+            mdns_options,
+            mdns_on_link_subnets: Vec::new(),
             mdns_local_name,
             mdns_local_ip: config.multicast_dns_local_ip,
             mdns_local_names: Vec::new(),
@@ -1942,12 +1957,39 @@ impl Agent {
         self.mdns_publishing = publishing;
     }
 
+    /// Materializes the `QueryOnly` mDNS resolver on first `.local` candidate or mDNS datagram.
+    pub(crate) fn ensure_query_mdns(&mut self, now: Instant) -> Option<&mut Mdns> {
+        if self.mdns.is_none() && self.mdns_mode == MulticastDnsMode::QueryOnly {
+            match create_multicast_dns(
+                now,
+                self.mdns_mode,
+                &self.mdns_local_name,
+                &self.mdns_local_ip,
+                &self.mdns_query_timeout,
+                self.mdns_options.clone(),
+            ) {
+                Ok(Some(mut mdns_conn)) => {
+                    if !self.mdns_on_link_subnets.is_empty() {
+                        mdns_conn.set_on_link_subnets(self.mdns_on_link_subnets.clone());
+                    }
+                    self.mdns = Some(Box::new(mdns_conn));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!("Failed to initialize mDNS: {err}");
+                }
+            }
+        }
+        self.mdns.as_deref_mut()
+    }
+
     /// Declares, from now on, whether the application hands each mDNS datagram to
     /// `handle_read` with its destination address in `local_addr` (as
     /// [`AgentConfig::multicast_dns_destination_reported`]): the mDNS group's for one that
     /// arrived by multicast (on the link whatever its source, RFC 6762 section 11), the host's
     /// own for a unicast one, the unspecified address when it does not know.
     pub fn set_multicast_dns_destination_reported(&mut self, reported: bool) {
+        self.mdns_options.destination_reported = reported;
         if let Some(mdns_conn) = self.mdns.as_mut() {
             mdns_conn.set_destination_reported(reported);
         }
@@ -2005,6 +2047,8 @@ impl Agent {
     pub fn set_multicast_dns_on_link_subnets(&mut self, subnets: Vec<(IpAddr, u8)>) {
         if let Some(mdns_conn) = self.mdns.as_mut() {
             mdns_conn.set_on_link_subnets(subnets);
+        } else if self.mdns_mode == MulticastDnsMode::QueryOnly {
+            self.mdns_on_link_subnets = subnets;
         }
     }
 
@@ -2162,7 +2206,8 @@ impl Agent {
                 return Ok(false);
             }
 
-            if let Some(mdns_conn) = &mut self.mdns {
+            let now = self.clock;
+            if let Some(mdns_conn) = self.ensure_query_mdns(now) {
                 let query_id = mdns_conn.schedule_query(c.address());
                 self.mdns_queries.insert(query_id, c);
             } else {

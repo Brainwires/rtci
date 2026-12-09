@@ -50,6 +50,7 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Added
 
+- `rtci-interceptor`: `PerRtpSession::lazy`, `PerRtpSession::lazy_for_sessions`, `PerRtpSession::with_idle_until_called`, `Registry::with_lazy`, `Registry::with_per_rtp_session_lazy`, `CongestionControlHandle::with_initial`, `CongestionControlBuilder::build_with_existing_handle`, and `RtcpSessionBuilder::build_per_rtp_session_lazy` for lazy materialization of per-session media interceptors.
 - `rtci-stream-driver`: single-threaded `mio` reactor (`shard::{ShardPool, ShardHandle, ShardContext, ShardHandler, PreboundSocket}`, behind opt-in feature `shard`) and batched UDP I/O (`udp_batch::{RecvSlab, BatchIoState, recv_batch, send_batch, enable_udp_gro}` with Linux `recvmmsg` / `sendmmsg` and optional UDP GRO / GSO). `PeerDriver::read_loop` also adopts `RecvSlab` to eliminate per-datagram receive copies and heap allocations.
 - Same-job interleaved A/B benchmark harness (`benchmarks/compare/ab.sh`, `benchmarks/compare/ab.py`,
   `.github/workflows/ab.yml`) comparing a base git revision (default `v0.6.13`) against `HEAD`
@@ -59,6 +60,12 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Changed
 
+- Idle peer-connection footprint and setup cost (`rtci`, `rtci-dtls`, `rtci-ice`, `rtci-interceptor`):
+  - `rtci-dtls`: boxed `DTLSConn` state behind `Box<DTLSConnInner>` (shrinking `Endpoint`'s `BTreeMap` leaf nodes from ~8.9 KiB to ~400 B), released the DTLS 1.3 handshake transcript and buffers upon establishment when post-handshake authentication is not used, released DTLS 1.2 handshake buffers on DTLS 1.3 upgrade, and freed `FragmentBuffer` hash capacity on `clear()`.
+  - `rtci-interceptor` & `rtci`: deferred constructing all 18 default media interceptors and their per-session instances until the first media stream bind or RTP/RTCP activity, skipped no-op negotiated media controls on data-channel-only connections, and replaced eager `short_type_name` string allocations in `Registry` with lazy function pointers.
+  - `MediaEngine`: backed registered audio/video codec and header-extension tables with copy-on-write `Arc<Vec<_>>` and cached the unmodified default codec and default interceptor registrations across peer connections.
+  - `rtci-ice`: boxed `Agent::mdns` and deferred `Mdns` initialization and UUID hostname generation in default `QueryOnly` mode until a `.local` candidate or port-5353 datagram arrives.
+  - `RTCPeerConnection`: removed unused `local_description`/`remote_description` fields, freed `last_offer`/`last_answer` string capacity on answer completion, and shrank empty pipeline handshake queues upon connection establishment.
 - Protocol-crate hot paths (`rtci-dtls`, `rtci-srtp`, `rtci-sctp`, and the DTLS/SRTP/SCTP
   peer-connection handlers) now avoid per-packet intermediate allocations and copies:
   - `rtci-dtls`: DTLS 1.3 seals directly into a coalesced `BytesMut` datagram without

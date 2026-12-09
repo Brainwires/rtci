@@ -124,7 +124,17 @@ pub(crate) static INVALID_KEYING_LABELS: &[&str] = &[
 
 // Conn represents a DTLS connection
 /// One DTLS association: the handshake state machine plus the record layer around it.
+///
+/// Boxed internally so `Endpoint`'s `BTreeMap<SocketAddr, DTLSConn>` leaf nodes (11 slots each)
+/// hold only 8-byte pointers instead of ~800-byte inline state (~8.5 KiB saved per peer
+/// connection) while preserving `Endpoint::get_connections_keys`'s exact public signature.
 pub struct DTLSConn {
+    pub(crate) inner: Box<DTLSConnInner>,
+}
+
+/// Internal boxed state of [`DTLSConn`]. Not part of the public API.
+#[doc(hidden)]
+pub struct DTLSConnInner {
     is_client: bool,
     maximum_transmission_unit: usize,
     pub(crate) maximum_retransmit_number: usize,
@@ -272,14 +282,276 @@ enum VersionOutcome {
     Refuse(AlertDescription, Error),
 }
 
-impl Drop for DTLSConn {
+impl Drop for DTLSConnInner {
     /// The master secret does not outlive the association in memory.
     fn drop(&mut self) {
         self.state.forget_secrets();
     }
 }
 
+impl std::ops::Deref for DTLSConn {
+    type Target = DTLSConnInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for DTLSConn {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
 impl DTLSConn {
+    /// Creates a connection in the given role, ready to handshake.
+    pub fn new(
+        handshake_config: Arc<HandshakeConfig>,
+        is_client: bool,
+        initial_state: Option<State>,
+    ) -> Self {
+        Self {
+            inner: Box::new(DTLSConnInner::new(
+                handshake_config,
+                is_client,
+                initial_state,
+            )),
+        }
+    }
+
+    pub(crate) fn accept(
+        handshake_config: Arc<HandshakeConfig>,
+        message_sequence: u16,
+        record_sequence: u64,
+    ) -> Result<Self> {
+        Ok(Self {
+            inner: Box::new(DTLSConnInner::accept(
+                handshake_config,
+                message_sequence,
+                record_sequence,
+            )?),
+        })
+    }
+
+    /// Whether this association negotiated DTLS 1.3.
+    pub fn is_dtls13(&self) -> bool {
+        self.inner.is_dtls13()
+    }
+
+    pub(crate) fn forget_exporter_secret(&mut self) {
+        self.inner.forget_exporter_secret();
+    }
+
+    pub(crate) fn needs_dtls13_handshake(&self) -> bool {
+        self.inner.needs_dtls13_handshake()
+    }
+
+    /// Triggers a DTLS 1.3 KeyUpdate (RFC 9147 section 8).
+    pub fn update_keys(&mut self, request_peer: bool) -> Result<()> {
+        self.inner.update_keys(request_peer)
+    }
+
+    /// Issues `count` new DTLS 1.3 connection IDs (RFC 9146).
+    pub fn new_connection_ids(&mut self, count: usize, immediate: bool) -> Result<()> {
+        self.inner.new_connection_ids(count, immediate)
+    }
+
+    /// Requests a post-handshake client certificate (RFC 8446 section 4.6.2).
+    pub fn request_client_certificate(&mut self) -> Result<()> {
+        self.inner.request_client_certificate()
+    }
+
+    /// How many post-handshake client authentications have succeeded.
+    pub fn post_handshake_authentications(&self) -> u64 {
+        self.inner.post_handshake_authentications()
+    }
+
+    /// Requests `count` connection IDs from the peer (RFC 9146).
+    pub fn request_connection_ids(&mut self, count: u8) -> Result<()> {
+        self.inner.request_connection_ids(count)
+    }
+
+    /// Switches to the next spare peer connection ID if available.
+    pub fn use_next_connection_id(&mut self) -> bool {
+        self.inner.use_next_connection_id()
+    }
+
+    /// Bytes a protected record adds to its content.
+    pub fn record_overhead(&self) -> Option<usize> {
+        self.inner.record_overhead()
+    }
+
+    /// Active `(local, remote)` connection IDs if negotiated.
+    pub fn connection_ids(&self) -> Option<(&[u8], &[u8])> {
+        self.inner.connection_ids()
+    }
+
+    /// Sets the connection's deterministic clock.
+    pub fn set_clock(&mut self, now: Instant) {
+        self.inner.set_clock(now);
+    }
+
+    /// Pops the next decrypted 0-RTT early-data message.
+    pub fn incoming_early_data(&mut self) -> Option<BytesMut> {
+        self.inner.incoming_early_data()
+    }
+
+    /// Pops the next decrypted application-data message.
+    pub fn incoming_application_data(&mut self) -> Option<BytesMut> {
+        self.inner.incoming_application_data()
+    }
+
+    /// Pops the next outgoing DTLS datagram.
+    pub fn outgoing_raw_packet(&mut self) -> Option<BytesMut> {
+        self.inner.outgoing_raw_packet()
+    }
+
+    /// Whether a recently sent datagram began with `quoted`.
+    pub fn sent_datagram_begins_with(&self, quoted: &[u8]) -> Option<bool> {
+        self.inner.sent_datagram_begins_with(quoted)
+    }
+
+    /// Reports a path-MTU `EMSGSIZE` refusal to the handshake/record layer.
+    pub fn datagram_too_big(&mut self, now: Instant, max_datagram: usize) -> Result<bool> {
+        self.inner.datagram_too_big(now, max_datagram)
+    }
+
+    /// Current maximum datagram size for this association.
+    pub fn max_datagram(&self) -> usize {
+        self.inner.max_datagram()
+    }
+
+    /// Protects and queues an application-data payload for sending.
+    pub fn write(&mut self, p: &[u8]) -> Result<()> {
+        self.inner.write(p)
+    }
+
+    /// Queues a `close_notify` alert and marks the association closed.
+    pub fn close(&mut self) {
+        self.inner.close();
+    }
+
+    /// Current DTLS connection state (certificates, exporter, negotiated parameters).
+    pub fn connection_state(&self) -> &State {
+        self.inner.connection_state()
+    }
+
+    pub(crate) fn selected_srtp_protection_profile(&self) -> SrtpProtectionProfile {
+        self.inner.selected_srtp_protection_profile()
+    }
+
+    /// Whether this association has entered a terminal failed state.
+    pub fn is_failed(&self) -> bool {
+        self.inner.is_failed()
+    }
+
+    /// Fatal alert description codes `(sent, received)` if any.
+    pub fn fatal_alerts(&self) -> (Option<u8>, Option<u8>) {
+        self.inner.fatal_alerts()
+    }
+
+    pub(crate) fn start_reassembly_at(&mut self, message_sequence: u16) {
+        self.inner.start_reassembly_at(message_sequence);
+    }
+
+    pub(crate) fn share_reassembly_total(&mut self, total: Arc<std::sync::atomic::AtomicUsize>) {
+        self.inner.share_reassembly_total(total);
+    }
+
+    pub(crate) fn reassembly_bytes(&self) -> usize {
+        self.inner.reassembly_bytes()
+    }
+
+    pub(crate) fn shed_reassembly(&mut self) -> usize {
+        self.inner.shed_reassembly()
+    }
+
+    /// How many times the current handshake flight has been retransmitted.
+    pub fn handshake_retransmissions(&self) -> usize {
+        self.inner.handshake_retransmissions()
+    }
+
+    pub(crate) fn is_address_verified(&self) -> bool {
+        self.inner.is_address_verified()
+    }
+
+    pub(crate) fn fail(&mut self) {
+        self.inner.fail();
+    }
+
+    pub(crate) fn notify(&mut self, level: AlertLevel, desc: AlertDescription) {
+        self.inner.notify(level, desc);
+    }
+
+    pub(crate) fn write_packets(&mut self, pkts: Vec<Packet>) {
+        self.inner.write_packets(pkts);
+    }
+
+    pub(crate) fn set_handshake_completed(&mut self) {
+        self.inner.set_handshake_completed();
+    }
+
+    pub(crate) fn is_handshake_completed(&self) -> bool {
+        self.inner.is_handshake_completed()
+    }
+
+    pub(crate) fn read_owned(&mut self, buf: BytesMut) -> Result<()> {
+        self.inner.read_owned(buf)
+    }
+
+    /// Processes one received DTLS datagram.
+    pub fn read(&mut self, buf: &[u8]) -> Result<()> {
+        self.inner.read(buf)
+    }
+
+    pub(crate) fn handle_incoming_queued_packets(&mut self) -> Result<bool> {
+        self.inner.handle_incoming_queued_packets()
+    }
+
+    pub(crate) fn handshake(&mut self, now: Instant) -> Result<()> {
+        self.inner.handshake(now)
+    }
+
+    pub(crate) fn next_timeout(&self) -> Option<Instant> {
+        self.inner.next_timeout()
+    }
+
+    pub(crate) fn handle_timeout(&mut self, now: Instant) -> Result<()> {
+        self.inner.handle_timeout(now)
+    }
+
+    pub(crate) fn handshake_completed_at(&self) -> Option<Instant> {
+        self.inner.handshake_completed_at()
+    }
+
+    pub(crate) fn handshake_timeout(&mut self, now: Instant) -> Result<()> {
+        self.inner.handshake_timeout(now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_local_epoch(&mut self, epoch: u16) {
+        self.inner.set_local_epoch(epoch);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_local_epoch(&self) -> u16 {
+        self.inner.get_local_epoch()
+    }
+}
+
+impl DTLSConnInner {
+    /// Releases DTLS 1.2 handshake buffers once DTLS 1.3 takes over the association.
+    fn release_dtls12_handshake_buffers(&mut self) {
+        self.cache = HandshakeCache::new();
+        self.flights = None;
+        self.fragment_buffer.clear();
+        self.incoming_encrypted_packets = VecDeque::new();
+        self.outgoing_packets = VecDeque::new();
+        self.outgoing_queued_packets = VecDeque::new();
+        self.outgoing_compacted_raw_packets = VecDeque::new();
+        self.early_dtls13_datagrams = Vec::new();
+        self.replay_detector = Vec::new();
+    }
     /// Creates a connection in the given role, ready to handshake.
     ///
     /// # Errors
@@ -699,6 +971,7 @@ impl DTLSConn {
                     let mut v13 = Conn13::server(cfg, body, start);
                     v13.share_reassembly_total(self.fragment_buffer.total());
                     self.v13 = Some(Box::new(v13));
+                    self.release_dtls12_handshake_buffers();
                     self.state.negotiated_version = Some(DtlsVersion::Dtls1_3);
                     self.current_retransmit_timer = None;
                     self.sync_dtls13();
@@ -786,6 +1059,7 @@ impl DTLSConn {
                         let _ = v13.read(&datagram);
                     }
                     self.v13 = Some(Box::new(v13));
+                    self.release_dtls12_handshake_buffers();
                     self.state.negotiated_version = Some(DtlsVersion::Dtls1_3);
                     self.current_retransmit_timer = None;
                     self.sync_dtls13();
@@ -1423,7 +1697,7 @@ impl DTLSConn {
             .handshake_mtu
             .saturating_sub(RECORD_LAYER_HEADER_SIZE + HANDSHAKE_HEADER_LENGTH + record_expansion)
             .max(1);
-        let handshake_fragments = DTLSConn::fragment_handshake(fragment_room, h)?;
+        let handshake_fragments = Self::fragment_handshake(fragment_room, h)?;
 
         let epoch = p.record.record_layer_header.epoch as usize;
 
