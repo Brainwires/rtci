@@ -1,0 +1,140 @@
+name: ab
+
+# Same-job interleaved A/B benchmark harness (M0): builds a base revision of rtci (default
+# v0.6.13) and the checked-out head in the same job, runs every target cell in alternating rounds
+# alongside pinned reference stacks (str0m, webrtc-rs), and optionally runs the engine criterion
+# micro-benchmarks (rtci:peer_connection) base vs head.
+#
+# Started by hand only (workflow_dispatch): figures across two separate hosted runs are never
+# comparable, so base and head always run interleaved on the same machine.
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Base git ref or tag to compare head against
+        required: false
+        default: v0.6.13
+        type: string
+      profile:
+        description: ab (5 interleaved runs, full windows) or quick (2 runs, shorter windows)
+        required: false
+        default: ab
+        type: choice
+        options: [ ab, quick ]
+      runs:
+        description: Override interleaved rounds per cell (empty = profile default)
+        required: false
+        default: ''
+        type: string
+      scenarios:
+        description: Comma-separated scenarios (throughput, rtt, media, forward, setup, idle); empty = all
+        required: false
+        default: ''
+        type: string
+      refs:
+        description: Comma-separated reference stacks (e.g. str0m,webrtc-rs); empty = none
+        required: false
+        default: str0m,webrtc-rs
+        type: string
+      check_base:
+        description: Fail if any cell regresses vs base
+        required: false
+        default: true
+        type: boolean
+      require_beat_base:
+        description: Fail unless every cell strictly improves on base
+        required: false
+        default: false
+        type: boolean
+      check_targets:
+        description: Fail unless every cell meets the 0.7 target table
+        required: false
+        default: false
+        type: boolean
+      micro:
+        description: Also run same-job criterion micro-benchmarks (rtci:peer_connection)
+        required: false
+        default: true
+        type: boolean
+
+run-name: "ab ${{ inputs.base || 'v0.6.13' }} vs ${{ github.ref_name }} (${{ inputs.profile || 'ab' }})"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  ab:
+    name: A/B (${{ inputs.profile || 'ab' }})
+    # runners-first: same-job comparison needs an isolated hosted runner matching bench-compare.yml
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: bench-ab
+          workspaces: |
+            benchmarks/compare/rtci -> target
+            benchmarks/compare/str0m -> target
+            benchmarks/compare/webrtc-rs -> target
+            . -> target
+      - name: The machine
+        run: |
+          lscpu
+          uname -a
+          cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor || true
+          free -m
+          ulimit -Hn
+      - name: Run A/B harness
+        env:
+          BASE_REF: ${{ inputs.base || 'v0.6.13' }}
+          PROFILE: ${{ inputs.profile || 'ab' }}
+          RUNS: ${{ inputs.runs }}
+          SCENARIOS: ${{ inputs.scenarios }}
+          REFS: ${{ inputs.refs }}
+          CHECK_BASE: ${{ inputs.check_base }}
+          REQUIRE_BEAT_BASE: ${{ inputs.require_beat_base }}
+          CHECK_TARGETS: ${{ inputs.check_targets }}
+          MICRO: ${{ inputs.micro }}
+        run: |
+          case "$BASE_REF" in ''|*[!A-Za-z0-9._/-]*) echo "::error::invalid base ref"; exit 2;; esac
+          args=(--base "$BASE_REF" --profile "$PROFILE" --refs "$REFS" --out "$PWD/ab-results")
+          if [ -n "$RUNS" ]; then
+            case "$RUNS" in *[!0-9]*) echo "::error::runs must be a number"; exit 2;; esac
+            args+=(--runs "$RUNS")
+          fi
+          if [ -n "$SCENARIOS" ]; then
+            case "$SCENARIOS" in *[!a-z,]*) echo "::error::scenarios must be a comma-separated list"; exit 2;; esac
+            args+=(--scenarios "$SCENARIOS")
+          fi
+          if [ "$CHECK_BASE" = "true" ]; then
+            args+=(--check-base)
+          else
+            args+=(--no-check-base)
+          fi
+          [ "$REQUIRE_BEAT_BASE" = "true" ] && args+=(--require-beat-base)
+          [ "$CHECK_TARGETS" = "true" ] && args+=(--check-targets)
+          [ "$MICRO" = "true" ] && args+=(--micro)
+
+          rc=0
+          benchmarks/compare/ab.sh "${args[@]}" || rc=$?
+          if [ -f ab-results/ab-report.md ]; then
+            cat ab-results/ab-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ab-${{ inputs.profile || 'ab' }}-${{ github.run_id }}
+          path: ab-results
+          if-no-files-found: warn

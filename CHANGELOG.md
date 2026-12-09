@@ -48,6 +48,14 @@ merged"; the first definition of a label is the one that counts. -->
 
 ## [Unreleased]
 
+### Added
+
+- Same-job interleaved A/B benchmark harness (`benchmarks/compare/ab.sh`, `benchmarks/compare/ab.py`,
+  `.github/workflows/ab.yml`) comparing a base git revision (default `v0.6.13`) against `HEAD`
+  alongside pinned reference stacks (`str0m`, `webrtc-rs`), plus per-packet allocation budget
+  tests (`tests/alloc_budget.rs`) and demangled heap-site attribution (`benchmarks/compare/profile.sh --heap`,
+  `benchmarks/compare/heap_sites.py`).
+
 ### Changed
 
 - The key-erasure evidence (`docs/key-erasure.md`, "Inside the providers") cites `ml-kem`
