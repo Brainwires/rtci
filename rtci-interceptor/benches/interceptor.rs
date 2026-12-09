@@ -2,8 +2,11 @@
 //!
 //! Run with `cargo bench --package rtci-interceptor --bench interceptor`.
 //!
-//! Each benchmark drives one interceptor by itself, as an application drives it without a chain,
-//! with the clock handed in (no sleeping, no socket):
+//! Each benchmark drives one interceptor with the clock handed in (no sleeping, no socket). An
+//! interceptor of the 0.7 interface (the pacer, the NACK responder) is driven as it ships: in a
+//! chain of its own (`Registry`), packets handed in and taken out in the chain's kept boxes, so
+//! the figure is the interceptor's visit and the chain's walk of one packet; the conversion a
+//! peer connection makes once per packet at the chain's ends is not in it:
 //!
 //! * `Pacer/write+poll` hands the pacer one full-sized packet, fires its timeout and takes what it
 //!   releases. The target rate is far above the offered rate, so every packet leaves at once and
@@ -27,74 +30,41 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use criterion::{Criterion, criterion_group, criterion_main};
-use rtci_interceptor::compat::LegacyInterceptor as Interceptor;
 use rtci_interceptor::{
-    AttributedPacket, BandwidthEstimator, GCC_MAX_BITRATE, GCC_MIN_BITRATE, Gcc,
-    NackResponderBuilder, PacerBuilder, Packet, PacketReport, RTCPFeedback, StreamInfo,
-    TaggedPacket, UlpfecEncoder, UlpfecProtectionLevel,
+    BandwidthEstimator, Chain, GCC_MAX_BITRATE, GCC_MIN_BITRATE, Gcc, NackResponderBuilder,
+    PacerBuilder, PacketReport, RTCPFeedback, Registry, Slot, StreamInfo, UlpfecEncoder,
+    UlpfecProtectionLevel,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
-use sansio::Protocol;
-use shared::TransportContext;
 
 const SSRC: u32 = 0x1234;
 const RTX_SSRC: u32 = 0x5678;
 /// 12-byte RTP header plus this payload is 1200 bytes, the usual video packet.
 const PAYLOAD_BYTES: usize = 1188;
 
-fn video_packet(now: Instant, sequence_number: u16, payload: &Bytes) -> TaggedPacket {
-    TaggedPacket {
-        now,
-        transport: TransportContext::default(),
-        message: AttributedPacket::new(Packet::Rtp(rtp::Packet {
-            header: rtp::header::Header {
-                version: 2,
-                payload_type: 96,
-                sequence_number,
-                timestamp: u32::from(sequence_number).wrapping_mul(3000),
-                ssrc: SSRC,
-                ..Default::default()
-            },
-            payload: payload.clone(),
-        })),
+fn video_rtp(sequence_number: u16, payload: &Bytes) -> rtp::Packet {
+    rtp::Packet {
+        header: rtp::header::Header {
+            version: 2,
+            payload_type: 96,
+            sequence_number,
+            timestamp: u32::from(sequence_number).wrapping_mul(3000),
+            ssrc: SSRC,
+            ..Default::default()
+        },
+        payload: payload.clone(),
     }
 }
 
-fn nack(now: Instant, sequence_number: u16) -> TaggedPacket {
-    TaggedPacket {
-        now,
-        transport: TransportContext::default(),
-        message: AttributedPacket::new(Packet::Rtcp(vec![Box::new(TransportLayerNack {
-            sender_ssrc: 1,
-            media_ssrc: SSRC,
-            nacks: vec![NackPair {
-                packet_id: sequence_number,
-                lost_packets: 0,
-            }],
-        })])),
-    }
-}
-
-/// One compound RTCP packet with a NACK of its own for each of `sequence_numbers`.
-fn nacks(now: Instant, sequence_numbers: impl Iterator<Item = u16>) -> TaggedPacket {
-    TaggedPacket {
-        now,
-        transport: TransportContext::default(),
-        message: AttributedPacket::new(Packet::Rtcp(
-            sequence_numbers
-                .map(|packet_id| {
-                    Box::new(TransportLayerNack {
-                        sender_ssrc: 1,
-                        media_ssrc: SSRC,
-                        nacks: vec![NackPair {
-                            packet_id,
-                            lost_packets: 0,
-                        }],
-                    }) as Box<dyn rtcp::Packet>
-                })
-                .collect(),
-        )),
-    }
+fn nack_packet(sequence_number: u16) -> Box<dyn rtcp::Packet> {
+    Box::new(TransportLayerNack {
+        sender_ssrc: 1,
+        media_ssrc: SSRC,
+        nacks: vec![NackPair {
+            packet_id: sequence_number,
+            lost_packets: 0,
+        }],
+    })
 }
 
 fn video_stream() -> StreamInfo {
@@ -113,32 +83,48 @@ fn video_stream() -> StreamInfo {
     }
 }
 
-/// Everything the interceptor hands on, written and read; how many written.
-fn drain(chain: &mut impl Interceptor) -> usize {
+/// Writes `rtp` into the chain at `now`, in one of the chain's kept boxes.
+fn write(chain: &mut Chain, now: Instant, rtp: rtp::Packet) {
+    let packet = chain.alloc_rtp(now, rtp);
+    chain.write_rtp(packet);
+}
+
+/// Reads one compound RTCP packet into the chain at `now`.
+fn read(chain: &mut Chain, now: Instant, packets: Vec<Box<dyn rtcp::Packet>>) {
+    let packet = chain.alloc_rtcp(now, packets);
+    chain.read_rtcp(packet);
+}
+
+/// Everything the chain hands out, written and read, each box given back; how many written.
+fn drain(chain: &mut Chain) -> usize {
     let mut written = 0;
-    while chain.poll_write().is_some() {
+    while let Some(packet) = chain.poll_write_packet() {
+        chain.recycle(packet);
         written += 1;
     }
-    while chain.poll_read().is_some() {}
+    while let Some(packet) = chain.poll_read_packet() {
+        chain.recycle(packet);
+    }
     written
 }
 
 fn pacer(c: &mut Criterion) {
     let payload = Bytes::from(vec![0u8; PAYLOAD_BYTES]);
-    let mut chain = rtci_interceptor::compat::Solo::new(
-        PacerBuilder::new()
-            .with_target_bitrate(1e9)
-            .with_burst_bits(1e6)
-            .build(),
-    );
+    let mut chain = Registry::new()
+        .with(
+            Slot::Pacer,
+            PacerBuilder::new()
+                .with_target_bitrate(1e9)
+                .with_burst_bits(1e6)
+                .build(),
+        )
+        .build();
     let epoch = Instant::now();
     let mut now = epoch;
     let mut sequence_number = 0u16;
 
     // What is timed is a release: a packet that waited would make the figure the queue's.
-    chain
-        .handle_write(video_packet(now, sequence_number, &payload))
-        .unwrap();
+    write(&mut chain, now, video_rtp(sequence_number, &payload));
     chain.handle_timeout(now).unwrap();
     assert_eq!(
         1,
@@ -150,48 +136,50 @@ fn pacer(c: &mut Criterion) {
         b.iter(|| {
             now += Duration::from_millis(1);
             sequence_number = sequence_number.wrapping_add(1);
-            chain
-                .handle_write(video_packet(now, sequence_number, &payload))
-                .unwrap();
+            write(&mut chain, now, video_rtp(sequence_number, &payload));
             chain.handle_timeout(now).unwrap();
             drain(&mut chain)
         });
     });
 }
 
+fn responder_chain(builder: NackResponderBuilder) -> Chain {
+    let mut chain = Registry::new()
+        .with(Slot::NackResponder, builder.build())
+        .build();
+    chain.bind_local_stream(&video_stream());
+    chain
+}
+
 fn nack_responder(c: &mut Criterion) {
     let payload = Bytes::from(vec![0u8; PAYLOAD_BYTES]);
 
-    let mut chain = rtci_interceptor::compat::Solo::new(NackResponderBuilder::new().build());
-    chain.bind_local_stream(&video_stream());
+    let mut chain = responder_chain(NackResponderBuilder::new());
     let mut now = Instant::now();
     let mut sequence_number = 0u16;
     c.bench_function("Interceptor/NackResponder/buffer", |b| {
         b.iter(|| {
             now += Duration::from_millis(1);
             sequence_number = sequence_number.wrapping_add(1);
-            chain
-                .handle_write(video_packet(now, sequence_number, &payload))
-                .unwrap();
+            write(&mut chain, now, video_rtp(sequence_number, &payload));
             drain(&mut chain)
         });
     });
 
-    let mut chain = rtci_interceptor::compat::Solo::new(NackResponderBuilder::new().build());
-    chain.bind_local_stream(&video_stream());
+    let mut chain = responder_chain(NackResponderBuilder::new());
     let mut now = Instant::now();
     let mut sequence_number = 0u16;
     for _ in 0..32 {
         now += Duration::from_millis(1);
         sequence_number = sequence_number.wrapping_add(1);
-        chain
-            .handle_write(video_packet(now, sequence_number, &payload))
-            .unwrap();
+        write(&mut chain, now, video_rtp(sequence_number, &payload));
         drain(&mut chain);
     }
-    chain
-        .handle_read(nack(now, sequence_number.wrapping_sub(16)))
-        .unwrap();
+    read(
+        &mut chain,
+        now,
+        vec![nack_packet(sequence_number.wrapping_sub(16))],
+    );
     chain.handle_timeout(now).unwrap();
     assert_eq!(1, drain(&mut chain), "the NACK was answered");
 
@@ -199,13 +187,13 @@ fn nack_responder(c: &mut Criterion) {
         b.iter(|| {
             now += Duration::from_millis(1);
             sequence_number = sequence_number.wrapping_add(1);
-            chain
-                .handle_write(video_packet(now, sequence_number, &payload))
-                .unwrap();
+            write(&mut chain, now, video_rtp(sequence_number, &payload));
             drain(&mut chain);
-            chain
-                .handle_read(nack(now, sequence_number.wrapping_sub(16)))
-                .unwrap();
+            read(
+                &mut chain,
+                now,
+                vec![nack_packet(sequence_number.wrapping_sub(16))],
+            );
             chain.handle_timeout(now).unwrap();
             drain(&mut chain)
         });
@@ -217,34 +205,29 @@ fn nack_responder_full_memory(c: &mut Criterion) {
     const PER_DATAGRAM: u16 = 75;
     const BACK: u16 = 128;
     let payload = Bytes::from(vec![0u8; 100]);
-    let mut chain = rtci_interceptor::compat::Solo::new(
+    let mut chain = responder_chain(
         NackResponderBuilder::new()
-            .with_rate_limit(rtci_interceptor::RetransmissionRateLimit::Unlimited)
-            .build(),
+            .with_rate_limit(rtci_interceptor::RetransmissionRateLimit::Unlimited),
     );
-    chain.bind_local_stream(&video_stream());
     let mut now = Instant::now();
     let mut sequence_number = 0u16;
-    let mut round =
-        |chain: &mut rtci_interceptor::compat::Solo<rtci_interceptor::NackResponderInterceptor>,
-         now: &mut Instant| {
-            *now += Duration::from_millis(1);
-            for _ in 0..PER_DATAGRAM {
-                sequence_number = sequence_number.wrapping_add(1);
-                chain
-                    .handle_write(video_packet(*now, sequence_number, &payload))
-                    .unwrap();
-            }
-            drain(chain);
-            let newest = sequence_number;
-            chain
-                .handle_read(nacks(
-                    *now,
-                    (0..PER_DATAGRAM).map(|i| newest.wrapping_sub(BACK + i)),
-                ))
-                .unwrap();
-            drain(chain)
-        };
+    let mut round = |chain: &mut Chain, now: &mut Instant| {
+        *now += Duration::from_millis(1);
+        for _ in 0..PER_DATAGRAM {
+            sequence_number = sequence_number.wrapping_add(1);
+            write(chain, *now, video_rtp(sequence_number, &payload));
+        }
+        drain(chain);
+        let newest = sequence_number;
+        read(
+            chain,
+            *now,
+            (0..PER_DATAGRAM)
+                .map(|i| nack_packet(newest.wrapping_sub(BACK + i)))
+                .collect(),
+        );
+        drain(chain)
+    };
     // Fill the memory: every place of the send buffer has a repair remembered.
     for _ in 0..40 {
         round(&mut chain, &mut now);

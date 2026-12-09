@@ -77,8 +77,8 @@ use crate::control::{ChainEvent, ControlMsg, Leg};
 use crate::legacy::LegacyInterceptor;
 use crate::packet::TaggedPacket;
 use crate::stage::{
-    Boxed, Context, ControlPass, Emissions, Interceptor, Interest, Item, PacketBox, Pass,
-    RtcpCompound, RtpPacket, Slot, Work,
+    Boxed, Context, ControlBox, ControlPass, Emissions, Interceptor, Interest, Item, PacketBox,
+    Pass, RtcpCompound, RtpPacket, Slot, Work,
 };
 use crate::stream_info::StreamInfo;
 use per_session::PerSession;
@@ -407,25 +407,34 @@ fn walk_control<I: Interceptor>(
     st: &mut State,
     leg: Leg,
     bound: usize,
-    msg: ControlMsg,
+    mut slot: ControlBox,
 ) {
-    let mut slot = Some(msg);
     for stage in Order::new(routes.list(leg, CONTROL), leg, bound) {
         let Some(msg) = slot.as_ref() else {
-            return;
+            break;
         };
         let (now, session) = (msg.now, msg.session);
         let mut cx = Context::new(now, stage, session, &mut st.out);
         stages[stage].control(leg, ControlPass::new(&mut slot), &mut cx);
-        let stopped = st.after_visit(|| {
-            slot.take().map(|msg| Work {
-                leg,
-                bound: after(leg, stage),
-                item: Item::Control(msg),
-            })
-        });
-        if stopped || slot.is_none() {
+        st.queue.extend(st.out.emitted.drain(..));
+        if !st.out.ahead.is_empty() {
+            // What was emitted ahead runs first, then the message goes on from here.
+            if slot.is_some() {
+                st.queue.push_front(Work {
+                    leg,
+                    bound: after(leg, stage),
+                    item: Item::Control(slot),
+                });
+            } else {
+                st.out.keep_control(slot);
+            }
+            while let Some(work) = st.out.ahead.pop() {
+                st.queue.push_front(work);
+            }
             return;
+        }
+        if slot.is_none() {
+            break;
         }
     }
     if let Some(msg) = slot.take() {
@@ -434,6 +443,7 @@ fn walk_control<I: Interceptor>(
             Leg::Write => st.write_controls.push_back(msg),
         }
     }
+    st.out.keep_control(slot);
 }
 
 fn run<I: Interceptor>(stages: &mut [Stage<I>], routes: &Routes, st: &mut State) {
@@ -659,7 +669,8 @@ impl<I: Interceptor> Chain<I> {
     /// [`poll_control`](Self::poll_control).
     pub fn handle_control(&mut self, leg: Leg, msg: ControlMsg) -> Option<ControlMsg> {
         let now = msg.now;
-        self.enter(leg, Item::Control(msg), now);
+        let item = self.state.out.control_item(msg);
+        self.enter(leg, item, now);
         None
     }
 

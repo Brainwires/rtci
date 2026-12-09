@@ -4,7 +4,7 @@ use super::pacer::Pacer as LeakyBucket;
 use crate::StreamInfo;
 use crate::cc::probe::{ProbeFill, ProbeRequest};
 use crate::keyframe::LocalKeyFrameRequest;
-use crate::stage::Boxed;
+use crate::stage::PacketBox;
 use crate::{
     AttributedPacket, Context, ControlPass, Interceptor, Interest, Packet, PacketFlags, Pass,
     RtpPacket, TaggedPacket, TargetBitrateChanged,
@@ -15,6 +15,9 @@ use shared::error::Error;
 use shared::marshal::MarshalSize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
+
+/// A packet the pacer holds: its box, as the chain handed it in.
+type Held = PacketBox<RtpPacket>;
 
 /// Rate used when none is configured: 1 Mb/s.
 pub const DEFAULT_BITRATE: f64 = 1_000_000.0;
@@ -481,10 +484,10 @@ pub struct PacerInterceptor {
     /// ([`MinimumTarget`](crate::MinimumTarget)), to ride with the target this pacer announces
     /// itself when a pause begins or ends.
     minimum: Option<crate::MinimumTarget>,
-    queue: VecDeque<TaggedPacket>,
+    queue: VecDeque<Held>,
     /// Padding-only packets, released only while `queue` is empty (see the order of service),
     /// each with the probe cluster it was written for (the one being sent when it arrived).
-    padding: VecDeque<(Option<u32>, TaggedPacket)>,
+    padding: VecDeque<(Option<u32>, Held)>,
     /// Padding discarded: left over when its cluster ended, or refused by a full queue.
     padding_discarded: u64,
     /// When the cluster that ended last was asked for: its padding is written at that instant
@@ -536,7 +539,7 @@ pub struct PacerInterceptor {
     /// Audio packets above their stream's share, waiting for their turn (see the order of
     /// service, 1), oldest first. Not in `queue`, `queued_bits` or the pause: what a source
     /// above its share writes is the source's to bring down, and audio is never flushed.
-    held_audio: VecDeque<TaggedPacket>,
+    held_audio: VecDeque<Held>,
     /// The streams' weights ([`PacerPriorities`]), by media SSRC.
     priorities: Vec<(u32, f64)>,
     /// The flows of the share by priority since the queue last held no new media (see the
@@ -560,13 +563,13 @@ pub struct PacerInterceptor {
     departed: Vec<(u32, u16)>,
     retransmissions_dropped: Vec<(u32, u16)>,
     /// Packets the budget has released, waiting to join the belt.
-    released: VecDeque<TaggedPacket>,
+    released: VecDeque<Held>,
     /// Inbound packets ready for the next interceptor, and the control messages made among
     /// them (targets, discards, flushes), in order.
     read_queue: crate::control::Outbox,
     /// Outbound packets ready for the next interceptor: what passed through, plus
     /// anything this one generated.
-    write_queue: VecDeque<TaggedPacket>,
+    write_queue: VecDeque<Held>,
 }
 
 impl PacerInterceptor {
@@ -712,7 +715,7 @@ impl PacerInterceptor {
     fn oldest_new_media(&self) -> Option<Instant> {
         self.queue
             .iter()
-            .find(|queued| !queued.message.has_flags(PacketFlags::RETRANSMISSION))
+            .find(|queued| !queued.meta.flags.contains(PacketFlags::RETRANSMISSION))
             .map(|oldest| oldest.now)
     }
 
@@ -763,20 +766,17 @@ impl PacerInterceptor {
     }
 
     /// Whether `packet` is padding only: an RTP packet with the padding bit and no payload.
-    fn is_padding(packet: &TaggedPacket) -> bool {
-        matches!(&packet.message.packet, Packet::Rtp(rtp) if rtp.header.padding && rtp.payload.is_empty())
+    fn is_padding(packet: &Held) -> bool {
+        packet.rtp.header.padding && packet.rtp.payload.is_empty()
     }
 
-    fn is_audio(&self, packet: &TaggedPacket) -> bool {
-        matches!(&packet.message.packet, Packet::Rtp(rtp) if self.audio.contains(&rtp.header.ssrc))
+    fn is_audio(&self, packet: &Held) -> bool {
+        self.audio.contains(&packet.rtp.header.ssrc)
     }
 
     /// The size of a packet on the wire, in bits — the unit the budget is kept in.
-    fn bits_of(packet: &TaggedPacket) -> f64 {
-        match &packet.message.packet {
-            Packet::Rtp(rtp) => (rtp.marshal_size() * 8) as f64,
-            Packet::Rtcp(_) => 0.0,
-        }
+    fn bits_of(packet: &Held) -> f64 {
+        (packet.rtp.marshal_size() * 8) as f64
     }
 
     /// The flow of the stream `ssrc` in the share by priority: the media stream a bound repair
@@ -789,10 +789,8 @@ impl PacerInterceptor {
     }
 
     /// The index in `flows` of the RTP packet's flow, if it has one yet.
-    fn flow_of(&self, packet: &TaggedPacket) -> Option<usize> {
-        let Packet::Rtp(rtp) = &packet.message.packet else {
-            return None;
-        };
+    fn flow_of(&self, packet: &Held) -> Option<usize> {
+        let rtp = &packet.rtp;
         let key = self.flow_key(rtp.header.ssrc);
         self.flows.iter().position(|flow| flow.ssrc == key)
     }
@@ -827,10 +825,8 @@ impl PacerInterceptor {
 
     /// New media joins the queue: counted to its flow. With no new media waiting before it, a
     /// new share starts (nothing that left before counts in it).
-    fn count_queued(&mut self, packet: &TaggedPacket) {
-        let Packet::Rtp(rtp) = &packet.message.packet else {
-            return;
-        };
+    fn count_queued(&mut self, packet: &Held) {
+        let rtp = &packet.rtp;
         if (self.queue.is_empty() && self.held_audio.is_empty())
             || self.flows.iter().all(|flow| flow.queued == 0)
         {
@@ -843,8 +839,8 @@ impl PacerInterceptor {
     }
 
     /// Queued new media leaves the queue without being sent (discarded or dropped).
-    fn uncount(&mut self, packet: &TaggedPacket) {
-        if packet.message.has_flags(PacketFlags::RETRANSMISSION) {
+    fn uncount(&mut self, packet: &Held) {
+        if packet.meta.flags.contains(PacketFlags::RETRANSMISSION) {
             return;
         }
         if let Some(index) = self.flow_of(packet) {
@@ -858,12 +854,10 @@ impl PacerInterceptor {
     /// its finish tag the start plus the octets over the weight). New media also moves the
     /// virtual time to its start tag; a retransmission does not (it went ahead of its turn,
     /// and the other streams are not to lose theirs for it).
-    fn charge(&mut self, packet: &TaggedPacket) {
-        let Packet::Rtp(rtp) = &packet.message.packet else {
-            return;
-        };
+    fn charge(&mut self, packet: &Held) {
+        let rtp = &packet.rtp;
         let octets = rtp.payload.len() as f64;
-        let repair = packet.message.has_flags(PacketFlags::RETRANSMISSION);
+        let repair = packet.meta.flags.contains(PacketFlags::RETRANSMISSION);
         let key = self.flow_key(rtp.header.ssrc);
         let index = self.flow_index(key);
         let virtual_time = self.virtual_time;
@@ -889,7 +883,7 @@ impl PacerInterceptor {
         let Some(front) = self.queue.front() else {
             return 0;
         };
-        if front.message.has_flags(PacketFlags::RETRANSMISSION) {
+        if front.meta.flags.contains(PacketFlags::RETRANSMISSION) {
             return 0;
         }
         let mut waiting = 0;
@@ -919,10 +913,8 @@ impl PacerInterceptor {
     /// packet of its stream is held already (each stream leaves in the order written), or
     /// other streams have packets waiting and its start tag is past the lowest of theirs.
     /// Nothing waits while nothing else does.
-    fn audio_waits(&self, packet: &TaggedPacket) -> bool {
-        let Packet::Rtp(rtp) = &packet.message.packet else {
-            return false;
-        };
+    fn audio_waits(&self, packet: &Held) -> bool {
+        let rtp = &packet.rtp;
         let key = self.flow_key(rtp.header.ssrc);
         let virtual_time = self.virtual_time;
         let mut own = virtual_time;
@@ -944,13 +936,11 @@ impl PacerInterceptor {
     /// wait, or when it was held, its payload octets are charged to its stream's share and the
     /// virtual time moves to its start tag, as for new media (see [`Self::charge`]). With
     /// nothing waiting it is not counted (nothing is shared out).
-    fn charge_audio(&mut self, packet: &TaggedPacket, held: bool) {
+    fn charge_audio(&mut self, packet: &Held, held: bool) {
         if !held && self.flows.iter().all(|flow| flow.queued == 0) {
             return;
         }
-        let Packet::Rtp(rtp) = &packet.message.packet else {
-            return;
-        };
+        let rtp = &packet.rtp;
         let octets = rtp.payload.len() as f64;
         let key = self.flow_key(rtp.header.ssrc);
         let index = self.flow_index(key);
@@ -968,7 +958,7 @@ impl PacerInterceptor {
     /// service, 1). A full hold (the queue limit) lets its oldest packet go first.
     #[cold]
     #[inline(never)]
-    fn hold_audio(&mut self, msg: TaggedPacket) {
+    fn hold_audio(&mut self, msg: Held) {
         if self.held_audio.len() >= self.queue_limit
             && let Some(oldest) = self.held_audio.pop_front()
         {
@@ -976,7 +966,8 @@ impl PacerInterceptor {
             self.unhold(&oldest);
             self.discard_audio(now, vec![oldest]);
         }
-        if let Packet::Rtp(rtp) = &msg.message.packet {
+        {
+            let rtp = &msg.rtp;
             let key = self.flow_key(rtp.header.ssrc);
             let index = self.flow_index(key);
             self.flows[index].queued += 1;
@@ -985,7 +976,7 @@ impl PacerInterceptor {
     }
 
     /// A held audio packet leaves the hold without being sent.
-    fn unhold(&mut self, packet: &TaggedPacket) {
+    fn unhold(&mut self, packet: &Held) {
         if let Some(index) = self.flow_of(packet) {
             let flow = &mut self.flows[index];
             flow.queued = flow.queued.saturating_sub(1);
@@ -996,13 +987,10 @@ impl PacerInterceptor {
     /// key-frame request.
     #[cold]
     #[inline(never)]
-    fn discard_audio(&mut self, now: Instant, packets: Vec<TaggedPacket>) {
-        let mut streams: Vec<(u32, Vec<TaggedPacket>)> = Vec::new();
+    fn discard_audio(&mut self, now: Instant, packets: Vec<Held>) {
+        let mut streams: Vec<(u32, Vec<Held>)> = Vec::new();
         for packet in packets {
-            let Packet::Rtp(rtp) = &packet.message.packet else {
-                continue;
-            };
-            let ssrc = rtp.header.ssrc;
+            let ssrc = packet.rtp.header.ssrc;
             match streams.iter_mut().find(|(stream, _)| *stream == ssrc) {
                 Some((_, held)) => held.push(packet),
                 None => streams.push((ssrc, vec![packet])),
@@ -1184,15 +1172,15 @@ impl PacerInterceptor {
     }
 
     /// A packet leaves at `now`: marked as part of the probe cluster while one is being sent.
-    fn release(&mut self, mut packet: TaggedPacket, bits: f64) {
-        if packet.message.has_flags(PacketFlags::RETRANSMISSION)
+    fn release(&mut self, mut packet: Held, bits: f64) {
+        if packet.meta.flags.contains(PacketFlags::RETRANSMISSION)
             && !Self::is_padding(&packet)
             && let Some(key) = self.retransmission_key(&packet)
         {
             self.departed.push(key);
         }
         if let Some(probe) = self.probe.as_mut() {
-            packet.message.meta.probe_cluster = Some(probe.cluster);
+            packet.meta.probe_cluster = Some(probe.cluster);
             probe.remaining_bits -= bits;
             if probe.remaining_bits <= 0.0 {
                 self.end_probe();
@@ -1204,10 +1192,8 @@ impl PacerInterceptor {
     /// The packet a retransmission repairs, as (SSRC on the wire, sequence number repaired): on
     /// an RTX stream the original sequence number ahead of the payload (RFC 4588 section 4),
     /// otherwise (a retransmission under the media SSRC) its own sequence number.
-    fn retransmission_key(&self, packet: &TaggedPacket) -> Option<(u32, u16)> {
-        let Packet::Rtp(rtp) = &packet.message.packet else {
-            return None;
-        };
+    fn retransmission_key(&self, packet: &Held) -> Option<(u32, u16)> {
+        let rtp = &packet.rtp;
         let ssrc = rtp.header.ssrc;
         // A FlexFEC retransmission (RFC 8627 section 4.2.2.3): its payload is the source
         // packet, whose SSRC and sequence number name it.
@@ -1227,18 +1213,18 @@ impl PacerInterceptor {
 
     /// Whether a retransmission of the packet `packet` repairs already waits in the queue
     /// (retransmissions wait at its front).
-    fn retransmission_waits(&self, packet: &TaggedPacket) -> bool {
+    fn retransmission_waits(&self, packet: &Held) -> bool {
         let Some(key) = self.retransmission_key(packet) else {
             return false;
         };
         self.queue
             .iter()
-            .take_while(|queued| queued.message.has_flags(PacketFlags::RETRANSMISSION))
+            .take_while(|queued| queued.meta.flags.contains(PacketFlags::RETRANSMISSION))
             .any(|queued| self.retransmission_key(queued) == Some(key))
     }
 
     /// Records a retransmission dropped from the queue, for [`RetransmissionsLeft`].
-    fn retransmission_dropped(&mut self, packet: &TaggedPacket) {
+    fn retransmission_dropped(&mut self, packet: &Held) {
         if let Some(key) = self.retransmission_key(packet) {
             self.retransmissions_dropped.push(key);
         }
@@ -1344,12 +1330,13 @@ impl PacerInterceptor {
     /// stream, the NACK responder told to forget what was sent before ([`PacerFlush`]), and
     /// a key frame asked of every video stream.
     fn flush(&mut self, now: Instant) {
-        let mut streams: Vec<(u32, Vec<TaggedPacket>)> = Vec::new();
+        let mut streams: Vec<(u32, Vec<Held>)> = Vec::new();
         for packet in std::mem::take(&mut self.queue) {
-            if packet.message.has_flags(PacketFlags::RETRANSMISSION) {
+            if packet.meta.flags.contains(PacketFlags::RETRANSMISSION) {
                 self.retransmission_dropped(&packet);
                 self.dropped += 1;
-            } else if let Packet::Rtp(rtp) = &packet.message.packet {
+            } else {
+                let rtp = &packet.rtp;
                 let ssrc = rtp.header.ssrc;
                 match streams.iter_mut().find(|(stream, _)| *stream == ssrc) {
                     Some((_, packets)) => packets.push(packet),
@@ -1407,8 +1394,8 @@ impl PacerInterceptor {
     /// Whether the queued `packet` is discarded once it has waited the queue time bound
     /// ([`QueueOverflow::Drop`]): a retransmission, and new media a pausing source would not
     /// have written.
-    fn ages_out(&self, packet: &TaggedPacket) -> bool {
-        packet.message.has_flags(PacketFlags::RETRANSMISSION)
+    fn ages_out(&self, packet: &Held) -> bool {
+        packet.meta.flags.contains(PacketFlags::RETRANSMISSION)
             || !self.written_before_pause(packet.now)
     }
 
@@ -1492,16 +1479,16 @@ impl PacerInterceptor {
     }
 
     /// Whether `packet` is RTP of a stream that may not send ([`StreamsNotSending`]).
-    fn is_not_sending(&self, packet: &TaggedPacket) -> bool {
-        matches!(&packet.message.packet, Packet::Rtp(rtp) if self.not_sending.contains(&rtp.header.ssrc))
+    fn is_not_sending(&self, packet: &Held) -> bool {
+        self.not_sending.contains(&packet.rtp.header.ssrc)
     }
 
     /// Counts a packet of a stream that may not send as dropped (a retransmission for
     /// [`RetransmissionsLeft`] too).
     #[cold]
     #[inline(never)]
-    fn drop_not_sending(&mut self, packet: &TaggedPacket) {
-        if packet.message.has_flags(PacketFlags::RETRANSMISSION) && !Self::is_padding(packet) {
+    fn drop_not_sending(&mut self, packet: &Held) {
+        if packet.meta.flags.contains(PacketFlags::RETRANSMISSION) && !Self::is_padding(packet) {
             self.retransmission_dropped(packet);
         }
         self.not_sending_dropped += 1;
@@ -1572,17 +1559,14 @@ impl PacerInterceptor {
     }
 
     /// Whether `packet` is new media (not a retransmission) of the stream `ssrc`.
-    fn is_new_media_of(packet: &TaggedPacket, ssrc: u32) -> bool {
-        matches!(&packet.message.packet, Packet::Rtp(rtp) if rtp.header.ssrc == ssrc)
-            && !packet.message.has_flags(PacketFlags::RETRANSMISSION)
+    fn is_new_media_of(packet: &Held, ssrc: u32) -> bool {
+        (packet.rtp.header.ssrc == ssrc) && !packet.meta.flags.contains(PacketFlags::RETRANSMISSION)
     }
 
     /// The stream of `packet` when it belongs to the frame discarded last on that stream; a
     /// packet of a later frame ends that frame's discard.
-    fn continues_discard(&mut self, packet: &TaggedPacket) -> Option<u32> {
-        let Packet::Rtp(rtp) = &packet.message.packet else {
-            return None;
-        };
+    fn continues_discard(&mut self, packet: &Held) -> Option<u32> {
+        let rtp = &packet.rtp;
         let ssrc = rtp.header.ssrc;
         let discarded = *self.discarded_frame.get(&ssrc)?;
         if discarded == rtp.header.timestamp {
@@ -1595,8 +1579,7 @@ impl PacerInterceptor {
     /// Discards the frame of the queued new-media packet at `index` and every other queued
     /// frame of its stream (see "Discarding media" on [`PacerInterceptor`]).
     fn discard_stream_of(&mut self, now: Instant, index: usize) {
-        let Some(Packet::Rtp(rtp)) = self.queue.get(index).map(|packet| &packet.message.packet)
-        else {
+        let Some(rtp) = self.queue.get(index).map(|packet| &packet.rtp) else {
             return;
         };
         let ssrc = rtp.header.ssrc;
@@ -1622,19 +1605,14 @@ impl PacerInterceptor {
     /// the chain application-ward: the NACK responder and the application through
     /// [`PacerDiscard`], and the application a key frame is needed (the request carrying
     /// `why`, [`LocalKeyFrameRequest`]).
-    fn discard(
-        &mut self,
-        now: Instant,
-        ssrc: u32,
-        packets: &[TaggedPacket],
-        why: LocalKeyFrameRequest,
-    ) {
+    fn discard(&mut self, now: Instant, ssrc: u32, packets: &[Held], why: LocalKeyFrameRequest) {
         let mut sequence_numbers = Vec::with_capacity(packets.len());
         let mut octets = 0usize;
         let mut frames = 0u32;
         let mut newest = self.discarded_frame.get(&ssrc).copied();
         for packet in packets {
-            if let Packet::Rtp(rtp) = &packet.message.packet {
+            {
+                let rtp = &packet.rtp;
                 sequence_numbers.push(rtp.header.sequence_number);
                 octets += rtp.marshal_size();
                 if newest != Some(rtp.header.timestamp) {
@@ -1869,6 +1847,61 @@ struct ActiveProbe {
 }
 
 impl PacerInterceptor {
+    /// Forgets the local stream `info` (its media and repair flows) in the pacer's sets.
+    fn forget_stream(&mut self, info: &StreamInfo) {
+        self.video.remove(&info.ssrc);
+        for ssrc in crate::twcc::flow_ssrcs(info) {
+            self.audio.remove(&ssrc);
+            self.discarded_frame.remove(&ssrc);
+            self.ceased.remove(&ssrc);
+        }
+        for ssrc in info.ssrc_rtx.into_iter().chain(info.ssrc_fec) {
+            self.repair_flows.remove(&ssrc);
+            self.flexfec_flows.remove(&ssrc);
+            self.repaired_by.retain(|(repair, _)| *repair != ssrc);
+        }
+    }
+
+    /// Drops everything held here of the flows `ssrcs` (a stream that ended): queued media and
+    /// retransmissions, held audio, padding, and what was released but not handed on.
+    fn drop_stream(&mut self, ssrcs: &[u32]) {
+        let ends = |packet: &Held| ssrcs.contains(&packet.rtp.header.ssrc);
+        let mut kept = VecDeque::with_capacity(self.queue.len());
+        for packet in std::mem::take(&mut self.queue) {
+            if ends(&packet) {
+                self.queued_bits = (self.queued_bits - Self::bits_of(&packet)).max(0.0);
+                self.uncount(&packet);
+                self.drop_not_sending(&packet);
+            } else {
+                kept.push_back(packet);
+            }
+        }
+        self.queue = kept;
+        if self.queue.is_empty() {
+            self.queued_bits = 0.0;
+        }
+        for packet in std::mem::take(&mut self.held_audio) {
+            if ends(&packet) {
+                self.unhold(&packet);
+                self.drop_not_sending(&packet);
+            } else {
+                self.held_audio.push_back(packet);
+            }
+        }
+        let padding = self.padding.len();
+        self.padding.retain(|(_, packet)| !ends(packet));
+        self.padding_discarded += (padding - self.padding.len()) as u64;
+        for packet in std::mem::take(&mut self.released) {
+            if ends(&packet) {
+                self.drop_not_sending(&packet);
+            } else {
+                self.released.push_back(packet);
+            }
+        }
+    }
+}
+
+impl PacerInterceptor {
     /// Hands on what the call made, in the order made: on the read leg the notices (targets,
     /// discards, flushes, retransmissions that left) and the key-frame requests for the
     /// application; on the write leg what was released, unpaced traffic first.
@@ -1888,28 +1921,24 @@ impl PacerInterceptor {
             }
         }
         while let Some(packet) = self.write_queue.pop_front() {
-            cx.emit_tagged(crate::Leg::Write, packet, false);
+            cx.emit_write_rtp(packet);
         }
         while let Some(packet) = self.released.pop_front() {
-            cx.emit_tagged(crate::Leg::Write, packet, false);
+            cx.emit_write_rtp(packet);
         }
     }
 }
 
 impl PacerInterceptor {
     /// A packet written: released, queued, or discarded.
-    fn enqueue(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+    fn enqueue(&mut self, msg: Held) -> Result<(), Error> {
         // No estimate is read here. It was, once — but the congestion controller sits wire-*ward*
         // of the pacer, so on the write leg it never sees a packet before this interceptor does and
         // the branch had no possible producer. If an application-set target is ever wanted it comes
         // back with its own `RTCEvent` variant, and a test.
 
-        // RTCP is control traffic and mostly time-sensitive — feedback is only useful while it is
-        // fresh — so it is not paced.
-        if matches!(msg.message.packet, Packet::Rtcp(_)) {
-            crate::enqueue(&mut self.write_queue, msg);
-            return Ok(());
-        }
+        // RTCP, control traffic and mostly time-sensitive (feedback is only useful while it is
+        // fresh), does not come here: the pacer is not interested in it, so it is not paced.
 
         // A stream that may not send (`StreamsNotSending`): written after its direction
         // changed (a retransmission, padding, FEC), it does not leave.
@@ -1923,8 +1952,7 @@ impl PacerInterceptor {
         // application keeps writing took 76 of a 100 kbit/s target that the video then
         // could not use (`tests/capacity_cap_video_rtc2rtc.rs`'s path), for packets that
         // never left.
-        if matches!(&msg.message.packet, Packet::Rtp(rtp) if self.ceased.contains(&rtp.header.ssrc))
-        {
+        if self.ceased.contains(&msg.rtp.header.ssrc) {
             self.released.push_back(msg);
             return Ok(());
         }
@@ -1965,7 +1993,7 @@ impl PacerInterceptor {
         }
 
         // The rest of a frame already discarded is worth nothing either.
-        let new_media = !padding && !msg.message.has_flags(PacketFlags::RETRANSMISSION);
+        let new_media = !padding && !msg.meta.flags.contains(PacketFlags::RETRANSMISSION);
         if new_media && let Some(ssrc) = self.continues_discard(&msg) {
             self.discard(
                 msg.now,
@@ -2018,7 +2046,7 @@ impl PacerInterceptor {
             let retransmission = self
                 .queue
                 .front()
-                .is_some_and(|oldest| oldest.message.has_flags(PacketFlags::RETRANSMISSION));
+                .is_some_and(|oldest| oldest.meta.flags.contains(PacketFlags::RETRANSMISSION));
             match self.queue_overflow {
                 QueueOverflow::Drop if !retransmission => {
                     self.discard_stream_of(msg.now, 0);
@@ -2060,11 +2088,11 @@ impl PacerInterceptor {
         // retransmissions before new media").
         let now = msg.now;
         self.queued_bits += Self::bits_of(&msg);
-        if msg.message.has_flags(PacketFlags::RETRANSMISSION) {
+        if msg.meta.flags.contains(PacketFlags::RETRANSMISSION) {
             let end = self
                 .queue
                 .iter()
-                .position(|queued| !queued.message.has_flags(PacketFlags::RETRANSMISSION))
+                .position(|queued| !queued.meta.flags.contains(PacketFlags::RETRANSMISSION))
                 .unwrap_or(self.queue.len());
             // Among the retransmissions of one stream the oldest packet goes first, whenever
             // it was asked for: a receiver that plays in order waits for the oldest gap, and
@@ -2143,7 +2171,7 @@ impl PacerInterceptor {
                 if self.queue_overflow == QueueOverflow::Drop {
                     // A retransmission is dropped alone; new media with every queued frame
                     // of its stream (see "Discarding media").
-                    if head.message.has_flags(PacketFlags::RETRANSMISSION) {
+                    if head.meta.flags.contains(PacketFlags::RETRANSMISSION) {
                         if let Some(dropped) = self.queue.pop_front() {
                             self.retransmission_dropped(&dropped);
                         }
@@ -2206,13 +2234,10 @@ impl Interceptor for PacerInterceptor {
     /// The packet is taken: released at once (on its way on behind this call), queued or
     /// discarded.
     fn write_rtp(&mut self, packet: Pass<'_, RtpPacket>, cx: &mut Context<'_>) {
-        let mut packet = packet.take();
+        // Its box is what waits in the queues, and what leaves.
+        let packet = packet.take();
         let now = packet.now;
-        // Queued as the 0.6 interceptor queued it: the pacer's queues hold `TaggedPacket`s
-        // until the RTP header takes its 0.7 form.
-        let msg = Boxed::take_tagged(&mut *packet);
-        cx.recycle_rtp(packet);
-        if let Err(err) = self.enqueue(msg) {
+        if let Err(err) = self.enqueue(packet) {
             log::warn!("pacer: {err}");
         }
         self.tell_application_ward(now);
@@ -2253,18 +2278,22 @@ impl Interceptor for PacerInterceptor {
         }
     }
 
+    /// The stream ended: what it still has here (queued media, retransmissions and padding
+    /// on its repair flows, what was released and not handed on yet) is dropped. RFC 3550
+    /// section 6.6: its BYE is the last thing it sends, and the RTCP session sends that BYE
+    /// the next time it is called (a timeout, a packet passing it); a packet released from
+    /// here afterwards would follow the BYE, which way round depending only on when the
+    /// pacer's budget and the session's timers fell.
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
-        self.video.remove(&info.ssrc);
-        for ssrc in crate::twcc::flow_ssrcs(info) {
-            self.audio.remove(&ssrc);
-            self.discarded_frame.remove(&ssrc);
-            self.ceased.remove(&ssrc);
-        }
-        for ssrc in info.ssrc_rtx.into_iter().chain(info.ssrc_fec) {
-            self.repair_flows.remove(&ssrc);
-            self.flexfec_flows.remove(&ssrc);
-            self.repaired_by.retain(|(repair, _)| *repair != ssrc);
-        }
+        let flows: Vec<u32> = crate::twcc::flow_ssrcs(info).collect();
+        self.drop_stream(&flows);
+        self.forget_stream(info);
+    }
+
+    /// A stream moving to another RTP session leaves this pacer without ending: what it has
+    /// queued here still leaves, on this session's transport.
+    fn move_local_stream_out(&mut self, info: &StreamInfo) {
+        self.forget_stream(info);
     }
 
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}

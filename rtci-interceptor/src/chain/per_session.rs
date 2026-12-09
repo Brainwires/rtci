@@ -53,8 +53,8 @@
 use crate::control::{Control, ControlMsg, Leg, SessionId};
 use crate::legacy::LegacyInterceptor;
 use crate::stage::{
-    Boxed, Context, ControlPass, Emissions, Interceptor, Interest, Item, PacketBox, Pass,
-    RtcpCompound, RtpPacket, Slot,
+    Boxed, Context, ControlBox, ControlPass, Emissions, Interceptor, Interest, Item, PacketBox,
+    Pass, RtcpCompound, RtpPacket, Slot, keep_control_in,
 };
 use crate::stream_info::StreamInfo;
 use shared::error::Error;
@@ -105,6 +105,59 @@ fn wants(leg: Leg, kind: usize) -> Interest {
         (Leg::Write, 0) => Interest::WRITE_RTP,
         (Leg::Read, _) => Interest::READ_RTCP,
         (Leg::Write, _) => Interest::WRITE_RTCP,
+    }
+}
+
+/// What the stage and its 0.7 instances hold of what an instance hands on: a packet in its box,
+/// or a control message (the chain's work queue holds it in a box of its own, taken only when
+/// it is handed to the chain).
+pub(crate) enum Out {
+    Rtp(PacketBox<RtpPacket>),
+    Rtcp(PacketBox<RtcpCompound>),
+    Control(ControlMsg),
+}
+
+impl Out {
+    /// An item of the chain's work queue as one of these, its control message's box kept.
+    fn of(item: Item, out: &mut Emissions) -> Self {
+        Self::kept(item, &mut out.control_pool)
+    }
+
+    /// As [`of`](Self::of), with the chain's boxes for control messages.
+    fn kept(item: Item, pool: &mut Vec<ControlBox>) -> Self {
+        match item {
+            Item::Rtp(packet) => Self::Rtp(packet),
+            Item::Rtcp(packet) => Self::Rtcp(packet),
+            Item::Control(mut slot) => {
+                let msg = slot.take();
+                keep_control_in(pool, slot);
+                match msg {
+                    Some(msg) => Self::Control(msg),
+                    None => unreachable!("a control message on the work queue is held"),
+                }
+            }
+        }
+    }
+
+    /// A packet as one of these (no control message to unbox).
+    fn packet<T: Boxed>(packet: PacketBox<T>) -> Self {
+        match T::item(packet) {
+            Item::Rtp(packet) => Self::Rtp(packet),
+            Item::Rtcp(packet) => Self::Rtcp(packet),
+            Item::Control(_) => unreachable!("a packet is not a control message"),
+        }
+    }
+
+    /// Hands this on along `leg` from the stage `cx` calls, ahead of the visited item or not.
+    fn emit(self, leg: Leg, ahead: bool, cx: &mut Context<'_>) {
+        match (self, ahead) {
+            (Self::Rtp(packet), false) => cx.emit(leg, Item::Rtp(packet)),
+            (Self::Rtp(packet), true) => cx.emit_ahead(leg, Item::Rtp(packet)),
+            (Self::Rtcp(packet), false) => cx.emit(leg, Item::Rtcp(packet)),
+            (Self::Rtcp(packet), true) => cx.emit_ahead(leg, Item::Rtcp(packet)),
+            (Self::Control(msg), false) => cx.emit_control(leg, msg),
+            (Self::Control(msg), true) => cx.emit_control_ahead(leg, msg),
+        }
     }
 }
 
@@ -164,9 +217,9 @@ pub(crate) struct Native {
     /// A stream was bound or unbound since it was last asked for external input.
     flush_pending: bool,
     read_controls: VecDeque<ControlMsg>,
-    read_packets: VecDeque<Item>,
+    read_packets: VecDeque<Out>,
     write_controls: VecDeque<ControlMsg>,
-    write_packets: VecDeque<Item>,
+    write_packets: VecDeque<Out>,
 }
 
 impl Native {
@@ -185,10 +238,10 @@ impl Native {
     }
 
     /// `item` came out of the instance's end of `leg`.
-    fn finish(&mut self, leg: Leg, item: Item) {
+    fn finish(&mut self, leg: Leg, item: Out) {
         match (leg, item) {
-            (Leg::Read, Item::Control(msg)) => self.read_controls.push_back(msg),
-            (Leg::Write, Item::Control(msg)) => self.write_controls.push_back(msg),
+            (Leg::Read, Out::Control(msg)) => self.read_controls.push_back(msg),
+            (Leg::Write, Out::Control(msg)) => self.write_controls.push_back(msg),
             (Leg::Read, packet) => self.read_packets.push_back(packet),
             (Leg::Write, packet) => self.write_packets.push_back(packet),
         }
@@ -197,18 +250,24 @@ impl Native {
     /// Takes what the call since `mark` made: the events it handed the application (read-leg
     /// control messages here), what it emitted ahead, the visited item if it went on (`rest`),
     /// what it emitted behind. Whether it asked to be called back.
-    fn collect(&mut self, out: &mut Emissions, mark: Mark, rest: Option<(Leg, Item)>) -> bool {
+    fn collect(&mut self, out: &mut Emissions, mark: Mark, rest: Option<(Leg, Out)>) -> bool {
         for event in out.events.drain(mark.events..) {
             self.read_controls.push_back(event.into_control());
         }
-        for work in out.ahead.drain(mark.ahead..) {
-            self.finish(work.leg, work.item);
+        let Emissions {
+            ahead,
+            emitted,
+            control_pool,
+            ..
+        } = &mut *out;
+        for work in ahead.drain(mark.ahead..) {
+            self.finish(work.leg, Out::kept(work.item, control_pool));
         }
         if let Some((leg, item)) = rest {
             self.finish(leg, item);
         }
-        for work in out.emitted.drain(mark.emitted..) {
-            self.finish(work.leg, work.item);
+        for work in emitted.drain(mark.emitted..) {
+            self.finish(work.leg, Out::kept(work.item, control_pool));
         }
         let deferred = out.deferred.len() > mark.deferred;
         out.deferred.truncate(mark.deferred);
@@ -222,7 +281,7 @@ impl Native {
         call: &mut Call<'_>,
         session: SessionId,
         mark: Mark,
-        rest: Option<(Leg, Item)>,
+        rest: Option<(Leg, Out)>,
     ) {
         let mut deferred = self.collect(call.out, mark, rest);
         while deferred {
@@ -246,7 +305,7 @@ impl Native {
         let now = packet.now();
         self.last_now = Some(now);
         if !self.interest.contains(wants(leg, T::KIND)) {
-            self.finish(leg, T::item(packet));
+            self.finish(leg, Out::packet(packet));
             return;
         }
         let mut slot = Slot::full(packet);
@@ -261,7 +320,7 @@ impl Native {
             let now = spent.now();
             T::pool(call.out).recycle(spent, T::blank(now));
         }
-        let rest = slot.packet.take().map(|packet| (leg, T::item(packet)));
+        let rest = slot.packet.take().map(|packet| (leg, Out::packet(packet)));
         self.after_call(call, session, mark, rest);
     }
 
@@ -273,7 +332,7 @@ impl Native {
             Leg::Write => Interest::WRITE_CONTROL,
         };
         if !self.interest.contains(want) {
-            self.finish(leg, Item::Control(msg));
+            self.finish(leg, Out::Control(msg));
             return;
         }
         let mut slot = Some(msg);
@@ -283,7 +342,7 @@ impl Native {
             ControlPass::new(&mut slot),
             &mut Context::new(now, call.stage, Some(session), call.out),
         );
-        let rest = slot.map(|msg| (leg, Item::Control(msg)));
+        let rest = slot.map(|msg| (leg, Out::Control(msg)));
         self.after_call(call, session, mark, rest);
     }
 
@@ -345,7 +404,7 @@ impl Native {
         }
     }
 
-    fn poll_packet(&mut self, leg: Leg, session: SessionId, call: &mut Call<'_>) -> Option<Item> {
+    fn poll_packet(&mut self, leg: Leg, session: SessionId, call: &mut Call<'_>) -> Option<Out> {
         let empty = match leg {
             Leg::Read => self.read_packets.is_empty(),
             Leg::Write => self.write_packets.is_empty(),
@@ -446,7 +505,7 @@ impl Instance {
         }
     }
 
-    fn poll_packet(&mut self, leg: Leg, session: SessionId, call: &mut Call<'_>) -> Option<Item> {
+    fn poll_packet(&mut self, leg: Leg, session: SessionId, call: &mut Call<'_>) -> Option<Out> {
         match self {
             Self::Native(native) => native.poll_packet(leg, session, call),
             Self::Legacy(inner) => {
@@ -454,7 +513,8 @@ impl Instance {
                     Leg::Read => inner.poll_read(),
                     Leg::Write => inner.poll_write(),
                 }?;
-                Some(call.out.boxed(tagged))
+                let item = call.out.boxed(tagged);
+                Some(Out::of(item, call.out))
             }
         }
     }
@@ -529,11 +589,11 @@ impl Instance {
 /// queued before it.
 #[derive(Default)]
 pub(crate) struct Outbox {
-    items: VecDeque<Item>,
+    items: VecDeque<Out>,
 }
 
 impl Outbox {
-    fn push(&mut self, item: Item) {
+    fn push(&mut self, item: Out) {
         crate::enqueue(&mut self.items, item);
     }
 
@@ -542,20 +602,20 @@ impl Outbox {
     }
 
     fn pop_control(&mut self) -> Option<ControlMsg> {
-        if !matches!(self.items.front(), Some(Item::Control(_))) {
+        if !matches!(self.items.front(), Some(Out::Control(_))) {
             return None;
         }
         match self.items.pop_front() {
-            Some(Item::Control(msg)) => Some(msg),
+            Some(Out::Control(msg)) => Some(msg),
             _ => None,
         }
     }
 
-    fn pop_packet(&mut self) -> Option<Item> {
+    fn pop_packet(&mut self) -> Option<Out> {
         let index = self
             .items
             .iter()
-            .position(|item| !matches!(item, Item::Control(_)))?;
+            .position(|item| !matches!(item, Out::Control(_)))?;
         self.items.remove(index)
     }
 
@@ -572,7 +632,7 @@ pub(crate) trait Routed: Boxed {
     /// A packet read on a transport teaches the stage what belongs to that session.
     fn learn(&self, stage: &mut PerSession, session: SessionId, call: &mut Call<'_>);
     /// `item`, when it is a packet of this kind.
-    fn from_item(item: Item) -> Option<PacketBox<Self>>;
+    fn from_item(item: Out) -> Option<PacketBox<Self>>;
 }
 
 impl Routed for RtpPacket {
@@ -594,9 +654,9 @@ impl Routed for RtpPacket {
         }
     }
 
-    fn from_item(item: Item) -> Option<PacketBox<Self>> {
+    fn from_item(item: Out) -> Option<PacketBox<Self>> {
         match item {
-            Item::Rtp(packet) => Some(packet),
+            Out::Rtp(packet) => Some(packet),
             _ => None,
         }
     }
@@ -639,9 +699,9 @@ impl Routed for RtcpCompound {
         }
     }
 
-    fn from_item(item: Item) -> Option<PacketBox<Self>> {
+    fn from_item(item: Out) -> Option<PacketBox<Self>> {
         match item {
-            Item::Rtcp(packet) => Some(packet),
+            Out::Rtcp(packet) => Some(packet),
             _ => None,
         }
     }
@@ -676,7 +736,7 @@ pub(crate) struct PerSession {
     /// A control message was handed in since the instances' output was last taken.
     deferred: bool,
     /// What was taken on the leg being visited, kept between calls for its buffer.
-    scratch: Vec<Item>,
+    scratch: Vec<Out>,
     /// The lists for a call that comes without the chain's (a stream call that makes a
     /// session, or ends one).
     spare: Emissions,
@@ -869,20 +929,20 @@ impl PerSession {
     }
 
     /// An item an instance hands on, tagged with its session.
-    fn emit(session: SessionId, item: Item, queue: &mut Outbox) {
+    fn emit(session: SessionId, item: Out, queue: &mut Outbox) {
         match item {
-            Item::Control(msg) => Self::emit_control(session, msg, queue),
-            Item::Rtp(mut packet) => {
+            Out::Control(msg) => Self::emit_control(session, msg, queue),
+            Out::Rtp(mut packet) => {
                 if packet.meta.session().is_none() {
                     packet.meta.set_session(Some(session));
                 }
-                queue.push(Item::Rtp(packet));
+                queue.push(Out::Rtp(packet));
             }
-            Item::Rtcp(mut packet) => {
+            Out::Rtcp(mut packet) => {
                 if packet.meta.session().is_none() {
                     packet.meta.set_session(Some(session));
                 }
-                queue.push(Item::Rtcp(packet));
+                queue.push(Out::Rtcp(packet));
             }
         }
     }
@@ -896,14 +956,14 @@ impl PerSession {
                 return;
             }
             if msg.extras.remove::<Passthrough>() {
-                queue.push(Item::Control(msg));
+                queue.push(Out::Control(msg));
                 return;
             }
         }
         if msg.session.is_none() {
             msg.session = Some(session);
         }
-        queue.push(Item::Control(msg));
+        queue.push(Out::Control(msg));
     }
 
     /// Takes what `instance` has ready on each leg, control messages and packets in turn.
@@ -974,7 +1034,7 @@ impl PerSession {
             let (session, ssrcs) = (assignment.session, assignment.ssrcs.clone());
             self.reassign(session, &ssrcs, call);
             // Every per-session stage on the way takes note: it goes on as it came.
-            self.queue(leg).push(Item::Control(msg));
+            self.queue(leg).push(Out::Control(msg));
             return;
         }
         match msg.session {
@@ -1023,7 +1083,7 @@ impl PerSession {
                 self.drain(call);
             }
             if let Some(msg) = self.queue(leg).pop_control() {
-                self.scratch.push(Item::Control(msg));
+                self.scratch.push(Out::Control(msg));
                 continue;
             }
             if self.queue(leg).is_empty() {
@@ -1048,11 +1108,7 @@ impl PerSession {
             },
         );
         for item in self.scratch.drain(..) {
-            if ahead {
-                cx.emit_ahead(leg, item);
-            } else {
-                cx.emit(leg, item);
-            }
+            item.emit(leg, ahead, cx);
         }
     }
 
@@ -1088,15 +1144,13 @@ impl PerSession {
         let first = self
             .scratch
             .iter()
-            .position(|item| matches!((item, T::KIND), (Item::Rtp(_), 0) | (Item::Rtcp(_), 1)));
+            .position(|item| matches!((item, T::KIND), (Out::Rtp(_), 0) | (Out::Rtcp(_), 1)));
         for (index, item) in self.scratch.drain(..).enumerate() {
             if Some(index) == first {
                 // Of the visited kind: `first` is the first such packet.
                 slot.packet = T::from_item(item);
-            } else if first.is_some_and(|first| index < first) {
-                cx.emit_ahead(leg, item);
             } else {
-                cx.emit(leg, item);
+                item.emit(leg, first.is_some_and(|first| index < first), cx);
             }
         }
         self.hand_on(other(leg), false, cx);
