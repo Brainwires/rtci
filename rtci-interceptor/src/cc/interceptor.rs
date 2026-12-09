@@ -1658,6 +1658,10 @@ impl<E: BandwidthEstimator> Interceptor for CongestionControlInterceptor<E> {
         true
     }
 
+    fn write_quiescent(&self) -> bool {
+        self.write_queue.is_empty()
+    }
+
     fn bind_local_stream(&mut self, info: &StreamInfo) {
         // Tracked whether or not it negotiated transport-wide CC: RFC 8888 reports against the RTP
         // sequence number and needs no extension, so a stream without one is still worth recording.

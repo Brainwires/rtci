@@ -425,6 +425,10 @@ impl Interceptor for RembGeneratorInterceptor {
         true
     }
 
+    fn write_quiescent(&self) -> bool {
+        self.write_queue.is_empty()
+    }
+
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         if !wants_remb(info) {
             self.streams.remove(&info.ssrc);
@@ -473,6 +477,9 @@ pub struct AbsSendTimeInterceptor {
     first: crate::first_transmission::FirstTransmissions<[u8; 3]>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
+    /// Reusable slab backing the 3-byte abs-send-time extension slices (~1 allocation per
+    /// 1365 packets instead of 1 per packet).
+    ext_slab: bytes::BytesMut,
 }
 
 impl AbsSendTimeInterceptor {
@@ -531,9 +538,12 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for AbsSendTimeInterceptor {
                     stamp
                 }
             };
-            let _ = packet
-                .header
-                .set_extension_upgrading(id, bytes::Bytes::copy_from_slice(&stamp));
+            if self.ext_slab.capacity() < stamp.len() {
+                self.ext_slab = bytes::BytesMut::with_capacity(4096);
+            }
+            self.ext_slab.extend_from_slice(&stamp);
+            let ext_bytes = self.ext_slab.split().freeze();
+            let _ = packet.header.set_extension_upgrading(id, ext_bytes);
         }
         crate::enqueue(&mut self.write_queue, msg);
         Ok(())
@@ -556,6 +566,10 @@ impl Interceptor for AbsSendTimeInterceptor {
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true
+    }
+
+    fn write_quiescent(&self) -> bool {
+        self.write_queue.is_empty()
     }
 
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}

@@ -144,6 +144,10 @@ impl Interceptor for RemoteBitrateLimitInterceptor {
         true
     }
 
+    fn write_quiescent(&self) -> bool {
+        self.write_queue.is_empty()
+    }
+
     fn bind_local_stream(&mut self, _info: &StreamInfo) {}
     fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}

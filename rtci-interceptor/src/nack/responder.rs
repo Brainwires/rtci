@@ -2986,7 +2986,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
                     }
                 }
             }
-            stream.send_buffer.add(rtp_packet.clone());
+            stream.send_buffer.add_cloned(rtp_packet);
             stream.last_sent = Some((rtp_packet.header.sequence_number, msg.now));
             stream.written += 1;
             let slot = usize::from(rtp_packet.header.sequence_number) % stream.sent_at.len();
@@ -3063,6 +3063,10 @@ impl Interceptor for NackResponderInterceptor {
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true
+    }
+
+    fn write_quiescent(&self) -> bool {
+        self.write_queue.is_empty()
     }
 
     fn bind_local_stream(&mut self, info: &StreamInfo) {

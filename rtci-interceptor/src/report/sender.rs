@@ -379,6 +379,10 @@ impl Interceptor for SenderReportInterceptor {
         true
     }
 
+    fn write_quiescent(&self) -> bool {
+        self.write_queue.is_empty() && self.departing.is_empty()
+    }
+
     /// A stream unbound a moment ago (since the chain was last polled) and bound again with the
     /// same SSRC is the same stream re-bound by a renegotiation: it keeps its packet and octet
     /// counts and RTP / NTP timing, takes the new clock rate, and its goodbye is withdrawn.

@@ -1336,8 +1336,7 @@ impl<'a>
                 }
             }
 
-            let mut sctp_events: BTreeMap<AssociationHandle, VecDeque<AssociationEvent>> =
-                BTreeMap::new();
+            let mut routed_event: Option<(AssociationHandle, AssociationEvent)> = None;
             if let Some((ch, event)) = routed {
                 // `ch` is the association this datagram belongs to — the only safe key for
                 // remembering its 5-tuple.
@@ -1351,7 +1350,7 @@ impl<'a>
                         self.ctx.sctp_transport.lost = false;
                     }
                     DatagramEvent::AssociationEvent(event) => {
-                        sctp_events.entry(ch).or_default().push_back(event);
+                        routed_event = Some((ch, event));
                     }
                     _ => {}
                 }
@@ -1363,16 +1362,12 @@ impl<'a>
                 let mut endpoint_events: Vec<(AssociationHandle, EndpointEvent)> = vec![];
 
                 for (ch, conn) in sctp_associations.iter_mut() {
-                    for (event_ch, conn_events) in sctp_events.iter_mut() {
-                        if ch == event_ch {
-                            for event in conn_events.drain(..) {
-                                debug!(
-                                    "association_handle {} handle_event for Datagram from {}",
-                                    ch.0, msg.transport.peer_addr
-                                );
-                                conn.handle_event(event);
-                            }
-                        }
+                    if let Some((event_ch, event)) = routed_event.take_if(|(ech, _)| ech == ch) {
+                        debug!(
+                            "association_handle {} handle_event for Datagram from {}",
+                            event_ch.0, msg.transport.peer_addr
+                        );
+                        conn.handle_event(event);
                     }
 
                     Self::process_association_events(

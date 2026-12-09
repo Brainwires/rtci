@@ -297,6 +297,10 @@ impl Interceptor for ReceiverReportInterceptor {
         true
     }
 
+    fn write_quiescent(&self) -> bool {
+        self.write_queue.is_empty()
+    }
+
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         let mut stream = ReceiverStream::new(info.ssrc, info.clock_rate);
         stream.set_payload_clock_rates(&info.payload_clock_rates);

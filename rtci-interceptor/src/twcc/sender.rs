@@ -9,7 +9,6 @@ use rtcp::transport_feedbacks::transport_layer_cc::TransportLayerCc;
 use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
-use shared::marshal::Marshal;
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -174,6 +173,9 @@ pub struct TwccSenderInterceptor {
     /// remembered, oldest first, in `retransmission_order`.
     retransmissions: BTreeMap<u16, ReportedRetransmission>,
     retransmission_order: VecDeque<(u16, Instant)>,
+    /// Reusable slab backing the 2-byte transport-wide sequence number extension slices
+    /// (~1 allocation per 2048 packets instead of 1 per packet).
+    ext_slab: bytes::BytesMut,
 }
 
 impl TwccSenderInterceptor {
@@ -333,17 +335,17 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
                 }
             }
 
-            let tcc_ext = rtp::extension::transport_cc_extension::TransportCcExtension {
-                transport_sequence: seq,
-            };
-            if let Ok(ext_data) = tcc_ext.marshal() {
-                // The number goes on every packet of the stream, so when its negotiated ID
-                // needs the two-byte form (an ID above 14, RFC 8285 section 4.2) every packet
-                // is converted and the stream stays in one form (section 4.1.2).
-                let _ = rtp_packet
-                    .header
-                    .set_extension_upgrading(stream.hdr_ext_id, ext_data.freeze());
+            if self.ext_slab.capacity() < 2 {
+                self.ext_slab = bytes::BytesMut::with_capacity(4096);
             }
+            self.ext_slab.extend_from_slice(&seq.to_be_bytes());
+            let ext_bytes = self.ext_slab.split().freeze();
+            // The number goes on every packet of the stream, so when its negotiated ID
+            // needs the two-byte form (an ID above 14, RFC 8285 section 4.2) every packet
+            // is converted and the stream stays in one form (section 4.1.2).
+            let _ = rtp_packet
+                .header
+                .set_extension_upgrading(stream.hdr_ext_id, ext_bytes);
         }
         // Over the count, or the numbering now half a cycle on: the oldest go.
         self.forget_old_retransmissions(now);
@@ -369,6 +371,10 @@ impl Interceptor for TwccSenderInterceptor {
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true
+    }
+
+    fn write_quiescent(&self) -> bool {
+        self.write_queue.is_empty()
     }
 
     /// The media SSRC and the repair flows that go with it: the retransmission (RTX) SSRC and

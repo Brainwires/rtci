@@ -720,6 +720,10 @@ impl Interceptor for RedAudioInterceptor {
         true
     }
 
+    fn write_quiescent(&self) -> bool {
+        self.write_queue.is_empty()
+    }
+
     fn bind_local_stream(&mut self, info: &StreamInfo) {
         match self.red_mode(info) {
             Some((red_payload_type, on_loss)) => {

@@ -202,6 +202,13 @@ impl Chain {
     /// for whatever wakes the driver next, since no interceptor's own deadline covers what it
     /// has queued for `poll_write`.
     fn collect_read_writes(&mut self) {
+        if self
+            .interceptors
+            .iter()
+            .all(|interceptor| interceptor.write_quiescent())
+        {
+            return;
+        }
         let moved = Self::walk(
             self.interceptors.iter_mut().rev(),
             &mut self.belt,

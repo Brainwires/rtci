@@ -3726,6 +3726,10 @@ impl Interceptor for RtcpSessionInterceptor {
         true
     }
 
+    fn write_quiescent(&self) -> bool {
+        self.write_queue.is_empty()
+    }
+
     /// A stream this endpoint sends: its SSRC reports from now on, and its RTX and FEC SSRCs
     /// from their first packet. A stream unbound a moment ago and bound again with the same
     /// SSRC (a renegotiation) carries on: no BYE, and its counts are kept. A stream bound under

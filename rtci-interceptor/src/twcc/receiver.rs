@@ -366,6 +366,10 @@ impl Interceptor for TwccReceiverInterceptor {
         true
     }
 
+    fn write_quiescent(&self) -> bool {
+        self.write_queue.is_empty()
+    }
+
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         // One feedback mechanism per stream: a stream that negotiated RFC 8888 is reported by
         // the RFC 8888 recorder and not here as well.

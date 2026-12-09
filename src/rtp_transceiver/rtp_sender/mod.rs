@@ -1060,9 +1060,6 @@ impl RTCRtpSender<'_> {
         if self.peer_connection.rtp_transceivers[self.id.0].sframe_refused() {
             return Err(Error::ErrSFrameRefused);
         }
-        let mid = self.peer_connection.rtp_transceivers[self.id.0]
-            .mid()
-            .clone();
         let pass_unnegotiated_extensions = self
             .peer_connection
             .setting_engine
@@ -1126,20 +1123,17 @@ impl RTCRtpSender<'_> {
         // Only with `with_ssrc_per_clock_rate(true)`: by default one SSRC.
         if from_application && ssrc_per_clock_rate {
             let stream_ssrc = packet.header.ssrc;
-            let chosen = sender
-                .get_send_codecs()
-                .iter()
-                .find(|codec| {
-                    codec.payload_type == packet.header.payload_type
-                        && !crate::peer_connection::handler::endpoint::is_auxiliary_mime_type(
-                            &codec.rtp_codec.mime_type,
-                        )
-                })
-                .cloned()
-                .filter(|codec| {
-                    sender.clock_rate_step(stream_ssrc, codec.rtp_codec.clock_rate)
-                        == internal::ClockRateStep::Move
-                });
+            let codec_idx = sender.get_send_codecs().iter().position(|codec| {
+                codec.payload_type == packet.header.payload_type
+                    && !crate::peer_connection::handler::endpoint::is_auxiliary_mime_type(
+                        &codec.rtp_codec.mime_type,
+                    )
+            });
+            let chosen = codec_idx.and_then(|idx| {
+                let clock_rate = sender.get_send_codecs()[idx].rtp_codec.clock_rate;
+                (sender.clock_rate_step(stream_ssrc, clock_rate) == internal::ClockRateStep::Move)
+                    .then(|| sender.get_send_codecs()[idx].clone())
+            });
             if let Some(codec) = chosen
                 && let Some(new) = self.peer_connection.move_sender_to_clock_rate(
                     self.id.0,
@@ -1456,32 +1450,34 @@ impl RTCRtpSender<'_> {
         // RFC 8285 section 4.1.2: an element in a stream has a negotiated id. One that has
         // not is taken out (upstream's 1f1b0874 refuses the packet instead), or passed through
         // with `SettingEngineBuilder::with_unnegotiated_header_extensions`.
-        let unnegotiated: Vec<u8> = packet
-            .header
-            .extensions
-            .iter()
-            .map(|ext| ext.id)
-            .filter(|id| {
-                !parameters
-                    .rtp_parameters
-                    .header_extensions
-                    .iter()
-                    .any(|negotiated| u8::try_from(negotiated.id).ok() == Some(*id))
-            })
-            .collect();
-        for id in unnegotiated {
-            trace!(
-                "rtp_sender {:?} RTP ssrc {} carries header extension id {id} that is not negotiated on this sender leg; {}",
-                self.id,
-                packet.header.ssrc,
-                if pass_unnegotiated_extensions {
-                    "passing it through"
-                } else {
-                    "removed"
-                },
-            );
-            if !pass_unnegotiated_extensions {
-                packet.header.del_extension(id)?;
+        if !packet.header.extensions.is_empty() {
+            let unnegotiated: Vec<u8> = packet
+                .header
+                .extensions
+                .iter()
+                .map(|ext| ext.id)
+                .filter(|id| {
+                    !parameters
+                        .rtp_parameters
+                        .header_extensions
+                        .iter()
+                        .any(|negotiated| u8::try_from(negotiated.id).ok() == Some(*id))
+                })
+                .collect();
+            for id in unnegotiated {
+                trace!(
+                    "rtp_sender {:?} RTP ssrc {} carries header extension id {id} that is not negotiated on this sender leg; {}",
+                    self.id,
+                    packet.header.ssrc,
+                    if pass_unnegotiated_extensions {
+                        "passing it through"
+                    } else {
+                        "removed"
+                    },
+                );
+                if !pass_unnegotiated_extensions {
+                    packet.header.del_extension(id)?;
+                }
             }
         }
 
@@ -1494,36 +1490,6 @@ impl RTCRtpSender<'_> {
         // starts to listen or the SSRC changes. A value the application put there itself is
         // left alone. The NACK responder turns the RtpStreamId of a packet it retransmits
         // into RepairedRtpStreamId.
-        let stamps = [
-            (::sdp::extmap::SDES_MID_URI, mid.as_deref().unwrap_or("")),
-            (
-                ::sdp::extmap::SDES_RTP_STREAM_ID_URI,
-                encoding.rtp_coding_parameters.rid.as_str(),
-            ),
-        ];
-        for (uri, value) in stamps {
-            if value.is_empty() {
-                continue;
-            }
-            let Some(id) = parameters
-                .rtp_parameters
-                .header_extensions
-                .iter()
-                .find(|negotiated| negotiated.uri == uri)
-                .and_then(|negotiated| u8::try_from(negotiated.id).ok())
-            else {
-                continue;
-            };
-            if packet.header.get_extension(id).is_none() {
-                // The element may need the two-byte form (an id above 14, a value over 16
-                // bytes): the packet takes it. It is on every packet of the stream, so the
-                // stream stays in one form without mixing too (RFC 8285 section 4.1.2).
-                packet
-                    .header
-                    .set_extension_upgrading(id, bytes::Bytes::copy_from_slice(value.as_bytes()))?;
-            }
-        }
-
         let sdes_ids = {
             let id = |uri: &str| {
                 parameters
@@ -1541,6 +1507,11 @@ impl RTCRtpSender<'_> {
             }
         };
 
+        let app_set_sdes = (sdes_ids.mid != 0
+            && packet.header.get_extension(sdes_ids.mid).is_some())
+            || (sdes_ids.rid != 0 && packet.header.get_extension(sdes_ids.rid).is_some())
+            || (sdes_ids.rrid != 0 && packet.header.get_extension(sdes_ids.rrid).is_some());
+
         // RFC 8285 sections 4.1.2 and 6: without `a=extmap-allow-mixed` on both sides, a
         // stream is all one-byte or all two-byte. It is two-byte throughout when the session
         // negotiated an id above 14 for it (section 4.1.2: a transmitter that intends the
@@ -1550,20 +1521,12 @@ impl RTCRtpSender<'_> {
         let in_dtmf_stream = encodings
             .first()
             .is_some_and(|first| first.rtp_coding_parameters.ssrc == Some(packet.header.ssrc));
-        if !mixed && packet.header.extension {
-            let two_byte_ids = parameters
+        let two_byte_ids = !mixed
+            && parameters
                 .rtp_parameters
                 .header_extensions
                 .iter()
                 .any(|negotiated| negotiated.id > 14);
-            if two_byte_ids || two_byte_stream {
-                packet.header.upgrade_to_two_byte()?;
-            }
-            if packet.header.extension_form() == Some(rtp::header::ExtensionForm::TwoByte) {
-                sender.set_two_byte_stream(packet.header.ssrc);
-            }
-        }
-
         // RFC 4733 section 2.5.1.2: DTMF events share the stream's sequence numbers. The
         // first encoding's stream carries them; the application's packets there move past
         // the event packets sent before them.
@@ -1571,25 +1534,90 @@ impl RTCRtpSender<'_> {
             sender.dtmf.on_media_packet(now, &mut packet);
         }
 
-        let track_id = sender.track().track_id().to_string();
+        // Fast path: borrow mid & rid directly from the transceiver without cloning, and if
+        // the receiver has already acknowledged these exact MID/RID values, skip stamping +
+        // stripping completely.
+        let transceiver = &self.peer_connection.rtp_transceivers[self.id.0];
+        let mid_bytes = transceiver
+            .mid()
+            .as_deref()
+            .filter(|v| !v.is_empty() && sdes_ids.mid != 0)
+            .map(str::as_bytes);
+        let rid_bytes = (sdes_ids.rid != 0)
+            .then(|| {
+                transceiver.sender().as_ref().and_then(|s| {
+                    s.send_encodings()
+                        .iter()
+                        .find(|e| e.rtp_coding_parameters.ssrc == Some(packet.header.ssrc))
+                        .map(|e| e.rtp_coding_parameters.rid.as_str())
+                        .filter(|rid| !rid.is_empty())
+                        .map(str::as_bytes)
+                })
+            })
+            .flatten();
+        let sdes_already_acked = !app_set_sdes
+            && self
+                .peer_connection
+                .pipeline_context
+                .interceptor_handler_context
+                .sdes_send_policy
+                .is_acknowledged_for(
+                    packet.header.ssrc,
+                    packet.header.sequence_number,
+                    mid_bytes,
+                    rid_bytes,
+                );
+        if !sdes_already_acked {
+            let mid_to_stamp = (!app_set_sdes)
+                .then_some(mid_bytes)
+                .flatten()
+                .map(|b| (sdes_ids.mid, b));
+            let rid_to_stamp = (!app_set_sdes)
+                .then_some(rid_bytes)
+                .flatten()
+                .map(|b| (sdes_ids.rid, b));
+            for (id, value) in [mid_to_stamp, rid_to_stamp].into_iter().flatten() {
+                if packet.header.get_extension(id).is_none() {
+                    // The element may need the two-byte form (an id above 14, a value over 16
+                    // bytes): the packet takes it. It is on every packet of the stream, so the
+                    // stream stays in one form without mixing too (RFC 8285 section 4.1.2).
+                    packet
+                        .header
+                        .set_extension_upgrading(id, bytes::Bytes::copy_from_slice(value))?;
+                }
+            }
+        }
 
-        // RFC 7941 sections 4.2.3 and 4.2.4: the MID and RID leave the packets of an SSRC its
-        // receiver has reported on (`handler::sdes_send_policy`). Decided here, before the
-        // interceptor chain, so that what the chain keeps and builds from the packet is the
-        // packet as it goes out: the FEC that protects it (RFC 5109, FlexFEC: the header
-        // extension is protected data), the copy the NACK responder sends again as it was
-        // (SRTP protects one packet index once, RFC 3711 3.3.1), the sizes the pacer and the
-        // congestion controller count. After the DTMF renumbering: the sequence number is
-        // the one on the wire. The RTX stream takes them back (the NACK responder).
-        self.peer_connection
-            .pipeline_context
-            .interceptor_handler_context
-            .sdes_send_policy
-            .on_send(&mut packet.header, sdes_ids);
+        if !mixed && packet.header.extension {
+            if two_byte_ids || two_byte_stream {
+                packet.header.upgrade_to_two_byte()?;
+            }
+            if packet.header.extension_form() == Some(rtp::header::ExtensionForm::TwoByte) {
+                self.sender_mut().set_two_byte_stream(packet.header.ssrc);
+            }
+        }
+
+        if !sdes_already_acked {
+            // RFC 7941 sections 4.2.3 and 4.2.4: the MID and RID leave the packets of an SSRC its
+            // receiver has reported on (`handler::sdes_send_policy`). Decided here, before the
+            // interceptor chain, so that what the chain keeps and builds from the packet is the
+            // packet as it goes out: the FEC that protects it (RFC 5109, FlexFEC: the header
+            // extension is protected data), the copy the NACK responder sends again as it was
+            // (SRTP protects one packet index once, RFC 3711 3.3.1), the sizes the pacer and the
+            // congestion controller count. After the DTMF renumbering: the sequence number is
+            // the one on the wire. The RTX stream takes them back (the NACK responder).
+            self.peer_connection
+                .pipeline_context
+                .interceptor_handler_context
+                .sdes_send_policy
+                .on_send(&mut packet.header, sdes_ids);
+        }
 
         self.peer_connection.handle_write(TaggedRTCMessage {
             now,
-            message: RTCMessage::RtpPacket(track_id, packet),
+            // Outbound `handle_write` ignores the track id (`handler/mod.rs`), so avoid an
+            // unnecessary heap `String` allocation on every RTP packet.
+            message: RTCMessage::RtpPacket(String::new(), packet),
         })?;
         if let Some(another_codec) = rewritten {
             self.sender_mut()

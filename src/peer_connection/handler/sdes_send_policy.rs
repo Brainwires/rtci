@@ -97,6 +97,35 @@ impl SdesSendPolicy {
         }
     }
 
+    /// Fast-path check before stamping MID/RID on an outbound RTP packet: returns `true` (and
+    /// advances `highest`) when the receiver of `ssrc` has already acknowledged these exact
+    /// `(mid, rid)` values (with no `rrid`) so the caller can skip allocating and stamping
+    /// extensions that [`Self::on_send`] would immediately strip.
+    pub(crate) fn is_acknowledged_for(
+        &mut self,
+        ssrc: SSRC,
+        sequence_number: u16,
+        mid: Option<&[u8]>,
+        rid: Option<&[u8]>,
+    ) -> bool {
+        if self.every_packet {
+            return false;
+        }
+        let Some(stream) = self.streams.get_mut(&ssrc) else {
+            return false;
+        };
+        if !stream.acknowledged
+            || stream.values[0].as_deref() != mid
+            || stream.values[1].as_deref() != rid
+            || stream.values[2].is_some()
+        {
+            return false;
+        }
+        let extended = extend(stream.highest, sequence_number);
+        stream.highest = stream.highest.max(extended);
+        true
+    }
+
     /// An RTP packet on its way to the transport: its SDES elements are taken out when its
     /// SSRC's receiver has acknowledged the values they carry. Returns whether it took any.
     pub(crate) fn on_send(&mut self, header: &mut rtp::Header, ids: SdesExtensionIds) -> bool {

@@ -44,6 +44,57 @@ impl SendBuffer {
         })
     }
 
+    /// Add a copy of `packet` to the buffer, reusing the evicted slot's `csrc` and `extensions`
+    /// `Vec` allocations when overwriting an occupied ring slot (0 heap allocations in steady
+    /// state).
+    pub(crate) fn add_cloned(&mut self, packet: &rtp::Packet) {
+        let seq = packet.header.sequence_number;
+
+        if !self.started {
+            self.packets[(seq & self.mask) as usize] = Some(packet.clone());
+            self.highest_added = seq;
+            self.started = true;
+            return;
+        }
+
+        let diff = seq.wrapping_sub(self.highest_added);
+        if diff == 0 {
+            return;
+        } else if diff < UINT16_SIZE_HALF {
+            let mut i = self.highest_added.wrapping_add(1);
+            while i != seq {
+                let idx = (i & self.mask) as usize;
+                self.packets[idx] = None;
+                i = i.wrapping_add(1);
+            }
+            self.highest_added = seq;
+        }
+
+        let idx = (seq & self.mask) as usize;
+        if let Some(dst) = self.packets[idx].as_mut() {
+            dst.header.version = packet.header.version;
+            dst.header.padding = packet.header.padding;
+            dst.header.extension = packet.header.extension;
+            dst.header.marker = packet.header.marker;
+            dst.header.payload_type = packet.header.payload_type;
+            dst.header.sequence_number = packet.header.sequence_number;
+            dst.header.timestamp = packet.header.timestamp;
+            dst.header.ssrc = packet.header.ssrc;
+            dst.header.extension_profile = packet.header.extension_profile;
+            dst.header.extensions_padding = packet.header.extensions_padding;
+            dst.header.padding_size = packet.header.padding_size;
+            dst.header.csrc.clear();
+            dst.header.csrc.extend_from_slice(&packet.header.csrc);
+            dst.header.extensions.clear();
+            dst.header
+                .extensions
+                .extend_from_slice(&packet.header.extensions);
+            dst.payload = packet.payload.clone();
+        } else {
+            self.packets[idx] = Some(packet.clone());
+        }
+    }
+
     /// Add an RTP packet to the buffer.
     pub(crate) fn add(&mut self, packet: rtp::Packet) {
         let seq = packet.header.sequence_number;

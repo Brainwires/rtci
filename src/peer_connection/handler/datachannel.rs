@@ -27,6 +27,9 @@ use std::time::{Duration, Instant};
 
 pub(crate) struct DataChannelHandlerContext {
     pub(crate) read_outs: VecDeque<TaggedRTCMessageInternal>,
+    /// Application writes (`DataChannelEvent::Message` / `Close`) queued directly for
+    /// [`DataChannelHandler`], bypassing `Endpoint`, `Interceptor`, and `SRTP`.
+    pub(crate) pending_writes: VecDeque<TaggedRTCMessageInternal>,
     pub(crate) write_outs: VecDeque<TaggedRTCMessageInternal>,
     pub(crate) event_outs: VecDeque<TaggedRTCEventInternal>,
 
@@ -43,6 +46,7 @@ impl DataChannelHandlerContext {
     pub(crate) fn new(now: Instant) -> Self {
         Self {
             read_outs: VecDeque::new(),
+            pending_writes: VecDeque::new(),
             write_outs: VecDeque::new(),
             event_outs: VecDeque::new(),
             now,
