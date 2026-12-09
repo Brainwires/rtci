@@ -2191,10 +2191,10 @@ impl Association {
             r.skipped_on_absent_streams = FxHashMap::default();
         }
         let threshold_before = self.partial_delivery_threshold();
-        let ids: Vec<StreamId> = self.numbering_dirty.take_all();
-        for id in &ids {
+        let ids = std::mem::take(&mut self.numbering_dirty);
+        for id in ids {
             work(1);
-            if let Some(s) = self.streams.get_mut(id) {
+            if let Some(s) = self.streams.get_mut(&id) {
                 let changes = s.reassembly_queue.reset_changes_held_data();
                 let bytes_before = s.get_num_bytes_in_reassembly_queue();
                 s.reassembly_queue.reset_sequence_numbers();
@@ -2202,9 +2202,9 @@ impl Association {
                 if changes {
                     if s.reassembly_queue.is_readable() {
                         self.events
-                            .push_back(Event::Stream(StreamEvent::Readable { id: *id }));
+                            .push_back(Event::Stream(StreamEvent::Readable { id }));
                     }
-                    self.reindex_stream(*id, bytes_before);
+                    self.reindex_stream(id, bytes_before);
                 }
             }
         }

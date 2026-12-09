@@ -605,7 +605,34 @@ impl<'a> Iterator for SmallStreamSetIter<'a> {
             Self::Many(it) => it.next(),
         }
     }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Empty => (0, Some(0)),
+            Self::One(slot) => {
+                let n = usize::from(slot.is_some());
+                (n, Some(n))
+            }
+            Self::Many(it) => it.size_hint(),
+        }
+    }
+
+    #[inline]
+    fn fold<B, F>(self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        match self {
+            Self::Empty => init,
+            Self::One(Some(id)) => f(init, id),
+            Self::One(None) => init,
+            Self::Many(it) => it.fold(init, f),
+        }
+    }
 }
+
+impl ExactSizeIterator for SmallStreamSetIter<'_> {}
 
 impl<'a> IntoIterator for &'a SmallStreamSet {
     type Item = &'a StreamId;
@@ -692,11 +719,192 @@ impl SmallStreamSet {
         }
     }
 
-    pub(crate) fn take_all(&mut self) -> Vec<StreamId> {
-        match std::mem::take(self) {
-            Self::Empty => Vec::new(),
-            Self::One(id) => vec![id],
-            Self::Many(set) => set.into_iter().collect(),
+    pub(crate) fn shrink_idle(&mut self) {
+        if let Self::Many(set) = self {
+            if set.is_empty() {
+                *self = Self::Empty;
+            } else if set.len() == 1
+                && let Some(&id) = set.first()
+            {
+                *self = Self::One(id);
+            }
+        }
+    }
+}
+
+/// Unordered set of [`StreamId`]s storing a single stream inline with zero heap allocation,
+/// spilling to a boxed `FxHashSet<StreamId>` when 2 or more streams are present so multi-thousand
+/// stream operations stay O(1).
+#[derive(Debug, Default)]
+pub(crate) enum SmallHashStreamSet {
+    #[default]
+    Empty,
+    One(StreamId),
+    #[allow(clippy::box_collection)]
+    Many(Box<FxHashSet<StreamId>>),
+}
+
+pub(crate) enum SmallHashStreamSetIter<'a> {
+    Empty,
+    One(Option<&'a StreamId>),
+    Many(std::collections::hash_set::Iter<'a, StreamId>),
+}
+
+impl<'a> Iterator for SmallHashStreamSetIter<'a> {
+    type Item = &'a StreamId;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(slot) => slot.take(),
+            Self::Many(it) => it.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Empty => (0, Some(0)),
+            Self::One(slot) => {
+                let n = usize::from(slot.is_some());
+                (n, Some(n))
+            }
+            Self::Many(it) => it.size_hint(),
+        }
+    }
+
+    #[inline]
+    fn fold<B, F>(self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        match self {
+            Self::Empty => init,
+            Self::One(Some(id)) => f(init, id),
+            Self::One(None) => init,
+            Self::Many(it) => it.fold(init, f),
+        }
+    }
+}
+
+impl ExactSizeIterator for SmallHashStreamSetIter<'_> {}
+
+pub(crate) enum SmallHashStreamSetIntoIter {
+    Empty,
+    One(Option<StreamId>),
+    Many(std::collections::hash_set::IntoIter<StreamId>),
+}
+
+impl Iterator for SmallHashStreamSetIntoIter {
+    type Item = StreamId;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(slot) => slot.take(),
+            Self::Many(it) => it.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Empty => (0, Some(0)),
+            Self::One(slot) => {
+                let n = usize::from(slot.is_some());
+                (n, Some(n))
+            }
+            Self::Many(it) => it.size_hint(),
+        }
+    }
+
+    #[inline]
+    fn fold<B, F>(self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        match self {
+            Self::Empty => init,
+            Self::One(Some(id)) => f(init, id),
+            Self::One(None) => init,
+            Self::Many(it) => it.fold(init, f),
+        }
+    }
+}
+
+impl ExactSizeIterator for SmallHashStreamSetIntoIter {}
+
+impl IntoIterator for SmallHashStreamSet {
+    type Item = StreamId;
+    type IntoIter = SmallHashStreamSetIntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => SmallHashStreamSetIntoIter::Empty,
+            Self::One(id) => SmallHashStreamSetIntoIter::One(Some(id)),
+            Self::Many(set) => SmallHashStreamSetIntoIter::Many((*set).into_iter()),
+        }
+    }
+}
+
+impl SmallHashStreamSet {
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(_) => false,
+            Self::Many(set) => set.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, id: StreamId) -> bool {
+        match self {
+            Self::Empty => {
+                *self = Self::One(id);
+                true
+            }
+            &mut Self::One(existing) => {
+                if existing == id {
+                    false
+                } else {
+                    let mut set = Box::new(FxHashSet::default());
+                    set.insert(existing);
+                    set.insert(id);
+                    *self = Self::Many(set);
+                    true
+                }
+            }
+            Self::Many(set) => set.insert(id),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, id: &StreamId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(existing) => {
+                if existing == id {
+                    *self = Self::Empty;
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Many(set) => set.remove(id),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> SmallHashStreamSetIter<'_> {
+        match self {
+            Self::Empty => SmallHashStreamSetIter::Empty,
+            Self::One(id) => SmallHashStreamSetIter::One(Some(id)),
+            Self::Many(set) => SmallHashStreamSetIter::Many(set.iter()),
         }
     }
 
@@ -705,7 +913,7 @@ impl SmallStreamSet {
             if set.is_empty() {
                 *self = Self::Empty;
             } else if set.len() == 1
-                && let Some(&id) = set.first()
+                && let Some(&id) = set.iter().next()
             {
                 *self = Self::One(id);
             }
@@ -835,7 +1043,7 @@ pub struct Association {
     /// The streams whose sequence numbers (either way) or reassembly queue may have changed
     /// since the last SSN/TSN reset: every other stream's numbers are 0 (a superset; see
     /// `reset_all_sequence_numbers`).
-    numbering_dirty: SmallStreamSet,
+    numbering_dirty: SmallHashStreamSet,
     /// The request sequence numbers accepted from the peer: the lowest still acceptable and
     /// the next one expected. `None` until the peer's initial TSN is known.
     peer_rsn_window: Option<(u32, u32)>,
@@ -1070,7 +1278,7 @@ pub struct Association {
     part_readable_streams: SmallStreamSet,
     /// Streams whose reassembly queue holds anything at all; the only ones a FORWARD TSN can
     /// change.
-    streams_with_data: SmallStreamSet,
+    streams_with_data: SmallHashStreamSet,
 
     events: VecDeque<Event>,
     endpoint_events: VecDeque<EndpointEventInner>,
@@ -1173,7 +1381,7 @@ impl Default for Association {
             // Reconfig
             my_next_rsn: 0,
             reconfig_in_progress: false,
-            numbering_dirty: SmallStreamSet::Empty,
+            numbering_dirty: SmallHashStreamSet::Empty,
             peer_rsn_window: None,
             peer_supports_reconfig: true,
             held_reset_data: held_reset::HeldResetData::default(),
@@ -1289,7 +1497,7 @@ impl Default for Association {
             reassembly_bytes: 0,
             readable_streams: SmallStreamSet::Empty,
             part_readable_streams: SmallStreamSet::Empty,
-            streams_with_data: SmallStreamSet::Empty,
+            streams_with_data: SmallHashStreamSet::Empty,
 
             events: VecDeque::default(),
             endpoint_events: VecDeque::default(),
