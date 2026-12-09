@@ -104,9 +104,22 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
         self.order.push_back((tsn, seq));
         if CAP.is_power_of_two() {
             if self.ring.is_empty() {
-                self.ring = vec![None; CAP];
+                self.ring = vec![None; CAP.min(16)];
             }
-            let slot = (tsn as usize) & (CAP - 1);
+            let mut slot = (tsn as usize) & (self.ring.len() - 1);
+            if let Some((r_tsn, _, _)) = self.ring[slot]
+                && r_tsn != tsn
+                && self.ring.len() < CAP
+            {
+                let new_len = (self.ring.len() * 2).min(CAP);
+                let new_mask = new_len - 1;
+                let mut grown = vec![None; new_len];
+                for entry in self.ring.drain(..).flatten() {
+                    grown[(entry.0 as usize) & new_mask] = Some(entry);
+                }
+                self.ring = grown;
+                slot = (tsn as usize) & new_mask;
+            }
             if self.ring[slot].is_none() && !self.live.contains_key(&tsn) {
                 self.ring[slot] = Some((tsn, seq, value));
             } else {
@@ -139,7 +152,7 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
                 continue;
             }
             if !self.ring.is_empty() {
-                let slot = (tsn as usize) & (CAP - 1);
+                let slot = (tsn as usize) & (self.ring.len() - 1);
                 if let Some((r_tsn, r_seq, _)) = self.ring[slot]
                     && r_tsn == tsn
                     && r_seq == seq
@@ -166,7 +179,7 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
     /// Takes out the oldest entry of `tsn`, if one is held, and gives its value.
     pub(crate) fn take(&mut self, tsn: u32) -> Option<V> {
         if !self.ring.is_empty() {
-            let slot = (tsn as usize) & (CAP - 1);
+            let slot = (tsn as usize) & (self.ring.len() - 1);
             if let Some((r_tsn, r_seq, r_val)) = self.ring[slot]
                 && r_tsn == tsn
             {
