@@ -30,8 +30,33 @@ mod test_support;
 mod wrap_soak_test;
 
 use std::collections::{HashMap, VecDeque};
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use std::sync::Arc;
+
+/// Fast non-cryptographic hasher for internal `u32` SSRC keys.
+#[derive(Default)]
+struct FastU32Hasher(u64);
+
+impl Hasher for FastU32Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+type FastU32Map<V> = HashMap<u32, V, BuildHasherDefault<FastU32Hasher>>;
 
 use crypto::{RTCCrypto, RTCCryptoProvider};
 use shared::replay_detector::*;
@@ -291,8 +316,8 @@ pub struct Context {
     provider: Option<Arc<dyn RTCCryptoProvider>>,
     key_lifetime: KeyLifetime,
 
-    srtp_ssrc_states: HashMap<u32, SrtpSsrcState>,
-    srtcp_ssrc_states: HashMap<u32, SrtcpSsrcState>,
+    srtp_ssrc_states: FastU32Map<SrtpSsrcState>,
+    srtcp_ssrc_states: FastU32Map<SrtcpSsrcState>,
 
     new_srtp_replay_detector: ContextOption,
     new_srtcp_replay_detector: ContextOption,
@@ -425,8 +450,8 @@ impl Context {
             key_derivation_rate: keying.key_derivation_rate,
             provider,
             key_lifetime: profile.default_key_lifetime(),
-            srtp_ssrc_states: HashMap::new(),
-            srtcp_ssrc_states: HashMap::new(),
+            srtp_ssrc_states: FastU32Map::default(),
+            srtcp_ssrc_states: FastU32Map::default(),
             new_srtp_replay_detector: srtp_ctx_opt
                 .unwrap_or_else(|| srtp_window(DEFAULT_REPLAY_PROTECTION_WINDOW)),
             new_srtcp_replay_detector: srtcp_ctx_opt
@@ -863,8 +888,8 @@ impl Context {
             key_derivation_rate: KeyDerivationRate::ZERO,
             provider: None,
             key_lifetime: profile.default_key_lifetime(),
-            srtp_ssrc_states: HashMap::new(),
-            srtcp_ssrc_states: HashMap::new(),
+            srtp_ssrc_states: FastU32Map::default(),
+            srtcp_ssrc_states: FastU32Map::default(),
             new_srtp_replay_detector: srtp_window(DEFAULT_REPLAY_PROTECTION_WINDOW),
             new_srtcp_replay_detector: srtcp_window(DEFAULT_REPLAY_PROTECTION_WINDOW),
             cryptex: Cryptex::default(),

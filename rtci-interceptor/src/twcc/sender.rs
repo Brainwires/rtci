@@ -9,6 +9,7 @@ use rtcp::transport_feedbacks::transport_layer_cc::TransportLayerCc;
 use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
+use shared::marshal::MarshalSize;
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -63,30 +64,29 @@ pub(crate) const REMEMBERED: usize = 1024;
 struct LocalStream {
     /// Header extension ID for transport-wide CC.
     hdr_ext_id: u8,
-    /// RTP sequence number → the transport-wide number it was given, for the last
-    /// [`REMEMBERED`] packets of the stream.
-    numbers: BTreeMap<u16, u16>,
-    /// The same packets in the order they were numbered, oldest first.
-    order: VecDeque<u16>,
+    /// Fixed power-of-2 ring mapping RTP sequence number → transport-wide sequence number
+    /// for the last [`REMEMBERED`] packets of the stream (O(1), zero steady-state allocations).
+    slots: Box<[Option<(u16, u16)>]>,
 }
 
 impl LocalStream {
     fn new(hdr_ext_id: u8) -> Self {
         Self {
             hdr_ext_id,
-            numbers: BTreeMap::new(),
-            order: VecDeque::new(),
+            slots: vec![None; REMEMBERED].into_boxed_slice(),
         }
     }
 
+    #[inline]
+    fn get(&self, rtp_sequence_number: u16) -> Option<u16> {
+        self.slots[(rtp_sequence_number as usize) & (REMEMBERED - 1)]
+            .and_then(|(seq, twcc)| (seq == rtp_sequence_number).then_some(twcc))
+    }
+
+    #[inline]
     fn remember(&mut self, rtp_sequence_number: u16, transport_sequence: u16) {
-        if self.order.len() == REMEMBERED
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.numbers.remove(&oldest);
-        }
-        self.numbers.insert(rtp_sequence_number, transport_sequence);
-        self.order.push_back(rtp_sequence_number);
+        self.slots[(rtp_sequence_number as usize) & (REMEMBERED - 1)] =
+            Some((rtp_sequence_number, transport_sequence));
     }
 }
 
@@ -211,6 +211,44 @@ impl TwccSenderInterceptor {
         }
     }
 
+    /// Returns `true` when no local stream negotiated TWCC.
+    pub(crate) fn streams_is_empty(&self) -> bool {
+        self.streams.is_empty()
+    }
+
+    /// Direct fast path for a steady-state outbound RTP packet (not a retransmission).
+    pub(crate) fn on_write_rtp_direct(
+        &mut self,
+        now: Instant,
+        rtp_packet: &mut rtp::Packet,
+        wire_len: &mut usize,
+    ) {
+        self.forget_old_retransmissions(now);
+        if let Some(stream) = self.streams.get_mut(&rtp_packet.header.ssrc) {
+            let seq = match stream.get(rtp_packet.header.sequence_number) {
+                Some(seq) => seq,
+                None => {
+                    let seq = self.next_sequence_number;
+                    self.next_sequence_number = self.next_sequence_number.wrapping_add(1);
+                    stream.remember(rtp_packet.header.sequence_number, seq);
+                    self.retransmissions.remove(&seq);
+                    seq
+                }
+            };
+            if self.ext_slab.capacity() < 2 {
+                self.ext_slab = bytes::BytesMut::with_capacity(4096);
+            }
+            self.ext_slab.extend_from_slice(&seq.to_be_bytes());
+            let ext_bytes = self.ext_slab.split().freeze();
+            let before_hdr = rtp_packet.header.marshal_size();
+            let _ = rtp_packet
+                .header
+                .set_extension_upgrading(stream.hdr_ext_id, ext_bytes);
+            let after_hdr = rtp_packet.header.marshal_size();
+            *wire_len = (*wire_len + after_hdr).saturating_sub(before_hdr);
+        }
+    }
+
     /// How many retransmissions are remembered for the feedback.
     #[cfg(test)]
     fn remembered_retransmissions(&self) -> usize {
@@ -291,8 +329,8 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
             // retransmission would be dropped below this interceptor, after the congestion
             // controller recorded it as sent. An RTX retransmission never comes here with the
             // original's SSRC and sequence number: it is a new packet and gets a new number.
-            let seq = match stream.numbers.get(&rtp_packet.header.sequence_number) {
-                Some(seq) => *seq,
+            let seq = match stream.get(rtp_packet.header.sequence_number) {
+                Some(seq) => seq,
                 None => {
                     let seq = self.next_sequence_number;
                     self.next_sequence_number = self.next_sequence_number.wrapping_add(1);

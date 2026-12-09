@@ -2,8 +2,39 @@
 
 use super::acknowledgement::{Acknowledgement, PacketReport};
 use rtcp::transport_feedbacks::cc_feedback_report::Ecn;
-use std::collections::BTreeMap;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::time::{Duration, Instant};
+
+/// Fast non-cryptographic hasher for internal integer keys (`u16`, `(u32, u16)`).
+#[derive(Default)]
+struct FastIntHasher(u64);
+
+impl Hasher for FastIntHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastIntHasher>>;
 
 /// Records outgoing packets and matches incoming feedback against them.
 ///
@@ -14,9 +45,13 @@ use std::time::{Duration, Instant};
 pub struct History {
     /// Monotonic id, so reports come out in send order however sequence numbers wrap.
     next_id: u64,
-    packets: BTreeMap<u64, Sent>,
-    twcc_index: BTreeMap<u16, u64>,
-    ssrc_sequence_index: BTreeMap<(u32, u16), u64>,
+    /// Monotonic id corresponding to `packets[0]`.
+    base_id: u64,
+    /// Number of live `Some` entries in `packets`.
+    live_count: usize,
+    packets: VecDeque<Option<Sent>>,
+    twcc_index: FastMap<u16, u64>,
+    ssrc_sequence_index: FastMap<(u32, u16), u64>,
     /// Highest id acknowledged so far.
     highest_acknowledged: Option<u64>,
     /// Lowest id not yet reported to the consumer.
@@ -60,12 +95,47 @@ impl History {
 
     /// How many packets are being tracked.
     pub fn len(&self) -> usize {
-        self.packets.len()
+        self.live_count
     }
 
     /// Whether nothing is being tracked.
     pub fn is_empty(&self) -> bool {
-        self.packets.is_empty()
+        self.live_count == 0
+    }
+
+    #[inline]
+    fn get_packet(&self, id: u64) -> Option<&Sent> {
+        if id < self.base_id {
+            return None;
+        }
+        self.packets
+            .get((id - self.base_id) as usize)
+            .and_then(Option::as_ref)
+    }
+
+    #[inline]
+    fn get_packet_mut(&mut self, id: u64) -> Option<&mut Sent> {
+        if id < self.base_id {
+            return None;
+        }
+        self.packets
+            .get_mut((id - self.base_id) as usize)
+            .and_then(Option::as_mut)
+    }
+
+    #[inline]
+    fn remove_packet(&mut self, id: u64) -> Option<Sent> {
+        if id < self.base_id {
+            return None;
+        }
+        let idx = (id - self.base_id) as usize;
+        let removed = self.packets.get_mut(idx)?.take()?;
+        self.live_count -= 1;
+        while matches!(self.packets.front(), Some(None)) {
+            self.packets.pop_front();
+            self.base_id += 1;
+        }
+        Some(removed)
     }
 
     /// Record a packet as it leaves.
@@ -89,7 +159,7 @@ impl History {
 
         if is_twcc
             && let Some(previous) = self.twcc_index.insert(twcc_sequence_number, id)
-            && let Some(earlier) = self.packets.get_mut(&previous)
+            && let Some(earlier) = self.get_packet_mut(previous)
         {
             // The same transport-wide number again: a retransmission sent as it was (no RTX),
             // which keeps its number. The receiver reports a number once, so its verdict goes
@@ -100,24 +170,29 @@ impl History {
         self.ssrc_sequence_index
             .insert((ssrc, rtp_sequence_number), id);
 
-        self.packets.insert(
-            id,
-            Sent {
-                report: PacketReport {
-                    ssrc,
-                    id,
-                    rtp_sequence_number,
-                    is_twcc,
-                    twcc_sequence_number,
-                    size,
-                    arrived: false,
-                    departure,
-                    arrival: None,
-                    ecn: Ecn::NotEct,
-                },
-                covered: false,
+        if self.packets.is_empty() {
+            self.base_id = id;
+        }
+        let expected_idx = (id - self.base_id) as usize;
+        if expected_idx > self.packets.len() {
+            self.packets.resize_with(expected_idx, || None);
+        }
+        self.packets.push_back(Some(Sent {
+            report: PacketReport {
+                ssrc,
+                id,
+                rtp_sequence_number,
+                is_twcc,
+                twcc_sequence_number,
+                size,
+                arrived: false,
+                departure,
+                arrival: None,
+                ecn: Ecn::NotEct,
             },
-        );
+            covered: false,
+        }));
+        self.live_count += 1;
 
         id
     }
@@ -142,8 +217,7 @@ impl History {
         };
         if acknowledgement.arrived
             && self
-                .packets
-                .get(&id)
+                .get_packet(id)
                 .is_some_and(|sent| sent.covered && !sent.report.arrived)
         {
             log::debug!(
@@ -175,8 +249,7 @@ impl History {
         };
         if acknowledgement.arrived
             && self
-                .packets
-                .get(&id)
+                .get_packet(id)
                 .is_some_and(|sent| sent.covered && !sent.report.arrived)
         {
             log::debug!(
@@ -193,15 +266,17 @@ impl History {
         id: u64,
         acknowledgement: Acknowledgement,
     ) -> Option<Duration> {
-        let sent = self.packets.get_mut(&id)?;
+        let sent = self.get_packet_mut(id)?;
         sent.covered = true;
         let packet = &mut sent.report;
 
         packet.arrived = acknowledgement.arrived;
         packet.arrival = acknowledgement.arrival;
         packet.ecn = acknowledgement.ecn;
+        let arrived = packet.arrived;
+        let departure = packet.departure;
 
-        if packet.arrived {
+        if arrived {
             self.highest_acknowledged = Some(match self.highest_acknowledged {
                 Some(highest) => highest.max(id),
                 None => id,
@@ -210,7 +285,7 @@ impl History {
 
         // Round trip: this feedback arrived now, and the packet left then. Both instants are on
         // this endpoint's clock, so unlike the arrival times this is a real duration.
-        Some(received_at.saturating_duration_since(packet.departure))
+        Some(received_at.saturating_duration_since(departure))
     }
 
     /// Note the feedback packet count of a TWCC feedback just read, and return how many feedback
@@ -311,7 +386,7 @@ impl History {
         for id in self.next_to_report..=highest {
             // Held only while a later feedback can still name it: a transmission superseded
             // under the same number never will.
-            let held = self.packets.get(&id).is_some_and(|sent| {
+            let held = self.get_packet(id).is_some_and(|sent| {
                 let packet = &sent.report;
                 let reachable = if packet.is_twcc {
                     self.twcc_index.get(&packet.twcc_sequence_number) == Some(&id)
@@ -344,7 +419,7 @@ impl History {
 
     /// Take a packet out of the history and its indexes.
     fn release(&mut self, id: u64) -> Option<Sent> {
-        let sent = self.packets.remove(&id)?;
+        let sent = self.remove_packet(id)?;
         let packet = &sent.report;
         if packet.is_twcc && self.twcc_index.get(&packet.twcc_sequence_number) == Some(&id) {
             self.twcc_index.remove(&packet.twcc_sequence_number);
@@ -368,6 +443,8 @@ impl History {
     /// them later matches nothing, as for a packet pruned.
     pub fn forget_sent(&mut self) {
         self.packets.clear();
+        self.base_id = self.next_id;
+        self.live_count = 0;
         self.twcc_index.clear();
         self.ssrc_sequence_index.clear();
         self.pending_losses.clear();
@@ -402,25 +479,35 @@ impl History {
     /// Without this the history grows without bound on a lossy path: an unacknowledged packet is
     /// never reported and never removed, so nothing else would ever release it.
     pub fn prune_before(&mut self, cutoff: Instant) {
-        let stale: Vec<u64> = self
-            .packets
-            .iter()
-            .filter(|(_, sent)| sent.report.departure < cutoff && !sent.report.arrived)
-            .map(|(&id, _)| id)
-            .collect();
-
-        for id in stale {
-            if let Some(sent) = self.packets.remove(&id) {
+        for slot in self.packets.iter_mut() {
+            if slot
+                .as_ref()
+                .is_some_and(|sent| sent.report.departure < cutoff && !sent.report.arrived)
+                && let Some(sent) = slot.take()
+            {
+                self.live_count -= 1;
                 let packet = sent.report;
                 // Only a TWCC packet has an entry under its transport-wide sequence number. A
                 // non-TWCC packet carries whatever the caller passed — typically 0 — and removing
                 // that key would evict whichever real TWCC packet holds it.
-                if packet.is_twcc {
+                if packet.is_twcc
+                    && self.twcc_index.get(&packet.twcc_sequence_number) == Some(&packet.id)
+                {
                     self.twcc_index.remove(&packet.twcc_sequence_number);
                 }
-                self.ssrc_sequence_index
-                    .remove(&(packet.ssrc, packet.rtp_sequence_number));
+                if self
+                    .ssrc_sequence_index
+                    .get(&(packet.ssrc, packet.rtp_sequence_number))
+                    == Some(&packet.id)
+                {
+                    self.ssrc_sequence_index
+                        .remove(&(packet.ssrc, packet.rtp_sequence_number));
+                }
             }
+        }
+        while matches!(self.packets.front(), Some(None)) {
+            self.packets.pop_front();
+            self.base_id += 1;
         }
     }
 }

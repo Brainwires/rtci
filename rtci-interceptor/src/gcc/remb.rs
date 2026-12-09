@@ -283,6 +283,11 @@ pub struct RembGeneratorInterceptor {
 }
 
 impl RembGeneratorInterceptor {
+    /// Returns `true` when no remote stream negotiated REMB.
+    pub(crate) fn streams_is_empty(&self) -> bool {
+        self.streams.is_empty()
+    }
+
     fn record(&mut self, msg: &TaggedPacket) {
         let Packet::Rtp(packet) = &msg.message.packet else {
             return;
@@ -486,6 +491,29 @@ impl AbsSendTimeInterceptor {
     /// An interceptor with no stream bound yet.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Direct fast path for a steady-state outbound RTP packet (not a retransmission).
+    pub(crate) fn on_write_rtp_direct(
+        &mut self,
+        now: Instant,
+        packet: &mut rtp::Packet,
+        wire_len: &mut usize,
+    ) {
+        if let Some(id) = self.ids.get(&packet.header.ssrc).copied() {
+            let (ssrc, sequence_number) = (packet.header.ssrc, packet.header.sequence_number);
+            let stamp = self.stamp(now);
+            self.first.remember(ssrc, sequence_number, stamp);
+            if self.ext_slab.capacity() < stamp.len() {
+                self.ext_slab = bytes::BytesMut::with_capacity(4096);
+            }
+            self.ext_slab.extend_from_slice(&stamp);
+            let ext_bytes = self.ext_slab.split().freeze();
+            let before_hdr = packet.header.marshal_size();
+            let _ = packet.header.set_extension_upgrading(id, ext_bytes);
+            let after_hdr = packet.header.marshal_size();
+            *wire_len = (*wire_len + after_hdr).saturating_sub(before_hdr);
+        }
     }
 
     /// The extension's value at `now`: seconds since the first packet stamped, 6.18

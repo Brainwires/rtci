@@ -859,6 +859,13 @@ fn receipt_times_block(
     }
 }
 
+impl XrReportInterceptor {
+    /// Returns `true` when no remote stream negotiated RTCP XR.
+    pub(crate) fn streams_is_empty(&self) -> bool {
+        self.streams.is_empty()
+    }
+}
+
 impl Protocol<TaggedPacket, TaggedPacket, ()> for XrReportInterceptor {
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;

@@ -801,12 +801,10 @@ fn with_rtcp_session(registry: Registry, setting_engine: &SettingEngine) -> Regi
     if registry.holds(interceptor::Slot::Redundancy) {
         registry
     } else {
-        configuration::interceptor_registry::configure_audio_redundancy_with_builder(
-            registry,
-            interceptor::RedAudioBuilder::new()
-                .with_audio_redundancy(setting_engine.audio_redundancy)
-                .with_redundancy(setting_engine.audio_redundancy_depth)
-                .with_redundancy_on_loss(setting_engine.audio_redundancy_on_loss),
+        registry.with_default_audio_redundancy(
+            setting_engine.audio_redundancy,
+            setting_engine.audio_redundancy_depth,
+            setting_engine.audio_redundancy_on_loss,
         )
     }
 }

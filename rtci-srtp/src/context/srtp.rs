@@ -134,11 +134,15 @@ impl Context {
             }
             _ => cipher.decrypt_rtp_in_place(buf, header, roc, options)?,
         }
-        {
-            let is_new = !self.srtp_ssrc_states.contains_key(&header.ssrc);
+        if let Some(state) = self.srtp_ssrc_states.get_mut(&header.ssrc) {
+            if let Some(replay_detector) = &mut state.replay_detector {
+                replay_detector.accept();
+            }
+            state.update_rollover_count(header.sequence_number, diff);
+        } else {
             let state = self.get_srtp_ssrc_state(header.ssrc)?;
             if let Some(replay_detector) = &mut state.replay_detector
-                && (!is_new || replay_detector.check(header.sequence_number as u64))
+                && replay_detector.check(header.sequence_number as u64)
             {
                 replay_detector.accept();
             }

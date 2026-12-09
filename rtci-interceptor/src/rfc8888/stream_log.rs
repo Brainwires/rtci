@@ -4,8 +4,7 @@ use crate::jitterbuffer::sequence::SequenceExtender;
 use rtcp::transport_feedbacks::cc_feedback_report::{
     CcFeedbackMetricBlock, CcFeedbackReportBlock, Ecn,
 };
-use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// The most packets one report block can describe, from the 16-bit `num_reports` field.
@@ -65,7 +64,10 @@ pub(crate) struct StreamLog {
     /// span, which a peer can stretch at will by jumping its sequence numbers.
     arrivals_waiting: u64,
     initialised: bool,
-    log: BTreeMap<u64, PacketReport>,
+    /// Extended sequence number corresponding to `log[0]`.
+    base: u64,
+    /// Dense arrival ring indexed by `extended - base` (O(1), zero steady-state allocations).
+    log: VecDeque<Option<PacketReport>>,
 }
 
 impl StreamLog {
@@ -80,8 +82,31 @@ impl StreamLog {
             reported_high: 0,
             arrivals_waiting: 0,
             initialised: false,
-            log: BTreeMap::new(),
+            base: 0,
+            log: VecDeque::new(),
         }
+    }
+
+    #[inline]
+    fn get(&self, extended: u64) -> Option<PacketReport> {
+        if extended < self.base {
+            return None;
+        }
+        let idx = (extended - self.base) as usize;
+        self.log.get(idx).copied().flatten()
+    }
+
+    fn advance_base(&mut self, new_base: u64) {
+        if new_base <= self.base {
+            return;
+        }
+        let drop_count = (new_base - self.base) as usize;
+        if drop_count >= self.log.len() {
+            self.log.clear();
+        } else {
+            self.log.drain(..drop_count);
+        }
+        self.base = new_base;
     }
 
     /// Record a packet's arrival.
@@ -98,6 +123,8 @@ impl StreamLog {
             self.next_to_report = extended;
             self.floor = extended;
             self.highest_received = extended;
+            self.base = extended;
+            self.log.clear();
         }
         // Below the floor, or from before the stream's first packet across the wrap: the
         // extender has no cycle below the first one and clamps such a packet to 0, where it
@@ -106,16 +133,38 @@ impl StreamLog {
             return;
         }
 
-        match self.log.entry(extended) {
-            Entry::Occupied(mut first) => {
-                if ecn == Ecn::Ce && first.get().ecn != Ecn::Ce {
-                    first.get_mut().ecn = Ecn::Ce;
+        if extended < self.base {
+            // Reordered packet below current base (can only happen if base jumped past a gap).
+            return;
+        }
+
+        let offset = extended - self.base;
+        if offset >= MAX_REPORTS_PER_BLOCK as u64 {
+            // Large forward jump: anything older than `extended + 1 - MAX_REPORTS_PER_BLOCK`
+            // can never appear in a report block. Advance `base` to keep the ring bounded.
+            let min_keep = extended + 1 - MAX_REPORTS_PER_BLOCK as u64;
+            if self.log.is_empty() || min_keep >= self.base + self.log.len() as u64 {
+                self.log.clear();
+                self.base = extended;
+            } else {
+                self.advance_base(min_keep);
+            }
+        }
+
+        let idx = (extended - self.base) as usize;
+        if idx >= self.log.len() {
+            self.log.resize(idx + 1, None);
+        }
+        match &mut self.log[idx] {
+            Some(first) => {
+                if ecn == Ecn::Ce && first.ecn != Ecn::Ce {
+                    first.ecn = Ecn::Ce;
                     // The mark changed what the sender must be told about this packet.
                     self.next_to_report = self.next_to_report.min(extended);
                 }
             }
-            Entry::Vacant(slot) => {
-                slot.insert(PacketReport { arrival, ecn });
+            slot @ None => {
+                *slot = Some(PacketReport { arrival, ecn });
                 self.next_to_report = self.next_to_report.min(extended);
                 if extended >= self.reported_high {
                     self.arrivals_waiting += 1;
@@ -139,8 +188,7 @@ impl StreamLog {
         let floor = floor.min(self.next_to_report);
         if floor > self.floor {
             self.floor = floor;
-            self.log
-                .retain(|&sequence_number, _| sequence_number >= floor);
+            self.advance_base(floor);
         }
     }
 
@@ -181,8 +229,7 @@ impl StreamLog {
             let new_next = self.highest_received + 1 - MAX_REPORTS_PER_BLOCK as u64;
             self.next_to_report = new_next;
             self.floor = self.floor.max(new_next);
-            self.log
-                .retain(|&sequence_number, _| sequence_number >= new_next);
+            self.advance_base(new_next);
         }
 
         let begin = self.next_to_report;
@@ -190,7 +237,7 @@ impl StreamLog {
         let end = begin + count;
 
         let metric_blocks = (begin..end)
-            .map(|extended| match self.log.get(&extended) {
+            .map(|extended| match self.get(extended) {
                 Some(report) => CcFeedbackMetricBlock {
                     received: true,
                     ecn: report.ecn,
@@ -203,12 +250,16 @@ impl StreamLog {
         self.next_to_report = end;
         self.reported.push_back((reference, end));
         self.reported_high = self.reported_high.max(end);
-        let reported_high = self.reported_high;
-        self.arrivals_waiting = self
-            .log
-            .keys()
-            .filter(|&&sequence_number| sequence_number >= reported_high)
-            .count() as u64;
+        let start = self.reported_high.saturating_sub(self.base) as usize;
+        self.arrivals_waiting = if start >= self.log.len() {
+            0
+        } else {
+            self.log
+                .iter()
+                .skip(start)
+                .filter(|slot| slot.is_some())
+                .count() as u64
+        };
 
         CcFeedbackReportBlock {
             media_ssrc: self.ssrc,

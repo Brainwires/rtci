@@ -375,6 +375,44 @@ impl Rfc8888Interceptor {
     }
 }
 
+impl Rfc8888Interceptor {
+    /// Direct fast path for a steady-state inbound RTP packet with empty attributes.
+    ///
+    /// Returns `true` if any feedback was queued into `self.write_queue`.
+    pub(crate) fn on_read_rtp_direct(
+        &mut self,
+        now: Instant,
+        rtp_packet: &rtp::Packet,
+        wire_len: usize,
+        ecn: Option<shared::EcnCodepoint>,
+    ) -> bool {
+        let frame_ended = self
+            .cadence
+            .on_rtp_direct(now, &rtp_packet.header, wire_len);
+        if let (Some(due), Some(next)) = (self.cadence.stretched_deadline(now), self.next_timeout)
+            && due < next
+        {
+            self.next_timeout = Some(due.max(now));
+        }
+        let (ssrc, sequence_number) = (rtp_packet.header.ssrc, rtp_packet.header.sequence_number);
+        if self.streams.contains(&ssrc) {
+            self.recorder
+                .add_packet(now, ssrc, sequence_number, ecn_of(ecn));
+            self.arm(now);
+            if frame_ended {
+                self.next_timeout = Some(now + self.cadence.interval(now));
+                self.build_reports(now);
+            } else if !self.cadence.is_off() && self.recorder.fills_a_report(self.max_report_size) {
+                let early = self
+                    .last_report
+                    .map_or(now, |last| now.max(last + MIN_EARLY_REPORT_SPACING));
+                self.next_timeout = Some(self.next_timeout.map_or(early, |due| due.min(early)));
+            }
+        }
+        !self.write_queue.is_empty()
+    }
+}
+
 impl Protocol<TaggedPacket, TaggedPacket, ()> for Rfc8888Interceptor {
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;
