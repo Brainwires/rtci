@@ -587,7 +587,7 @@ pub struct Association {
     configured_outbound_streams: u16,
     my_cookie: Option<ParamStateCookie>,
     /// What the INIT answered with `my_cookie` said, applied when the cookie is echoed.
-    cookie_tcb: Option<CookieTcb>,
+    cookie_tcb: Option<Box<CookieTcb>>,
     /// Makes this association's State Cookies with a MAC (RFC 9260 5.1.3), when the endpoint
     /// was given a crypto provider for it. Without one a cookie is random bytes, good only
     /// because this association remembers them.
@@ -599,7 +599,7 @@ pub struct Association {
     /// Without a cookie signer: the State Cookie of the INIT ACK that answered an
     /// unexpected INIT, what it stands for, and when it was made. Its COOKIE ECHO restarts
     /// the association (5.2.4 action A).
-    restart_cookie: Option<(Bytes, CookieFields, Instant)>,
+    restart_cookie: Option<Box<(Bytes, CookieFields, Instant)>>,
     /// The configuration the association was made with, for a restart.
     transport_config: Option<Arc<TransportConfig>>,
     /// Where the random values come from: the initial TSN, an unauthenticated State Cookie,
@@ -2815,7 +2815,7 @@ impl Association {
                 None => ParamStateCookie::random(&self.random),
             });
         }
-        self.cookie_tcb = Some(tcb);
+        self.cookie_tcb = Some(Box::new(tcb));
 
         let mut init_ack = ChunkInit {
             is_ack: true,
@@ -2968,7 +2968,7 @@ impl Association {
             destination_port: fields.destination_port,
         };
         self.apply_cookie_tcb(&tcb);
-        self.cookie_tcb = Some(tcb);
+        self.cookie_tcb = Some(Box::new(tcb));
         self.my_cookie = Some(ParamStateCookie { cookie });
         self.cookie_signer = Some(signer);
     }
@@ -3049,7 +3049,7 @@ impl Association {
             None => {
                 let cookie = ParamStateCookie::random(&self.random).cookie;
                 let kept = fields(0);
-                self.restart_cookie = Some((cookie.clone(), kept, now));
+                self.restart_cookie = Some(Box::new((cookie.clone(), kept, now)));
                 cookie
             }
         };
@@ -3104,7 +3104,7 @@ impl Association {
                 (fields, now.checked_sub(age).unwrap_or(now))
             }
             None => {
-                let (kept, fields, created_at) = self.restart_cookie.as_ref()?;
+                let (kept, fields, created_at) = self.restart_cookie.as_deref()?;
                 if !constant_time_eq(kept, cookie) {
                     return None;
                 }
@@ -3246,7 +3246,7 @@ impl Association {
             destination_port: fields.destination_port,
         };
         fresh.apply_cookie_tcb(&tcb);
-        fresh.cookie_tcb = Some(tcb);
+        fresh.cookie_tcb = Some(Box::new(tcb));
         fresh.handshake_completed = true;
         fresh.set_state(AssociationState::Established);
         fresh.start_heartbeat_timer(now);
@@ -3388,6 +3388,9 @@ impl Association {
             return Ok(vec![]);
         };
 
+        // Detach the cookie from the caller's receive buffer (e.g. a shared 128 KiB RecvSlab)
+        // so retaining `stored_cookie_echo` across handshake RTTs cannot pin an entire slab.
+        let cookie = Bytes::copy_from_slice(&cookie);
         self.stored_cookie_echo = Some(ChunkCookieEcho { cookie });
 
         if params.unrecognized.is_empty() {
@@ -4349,8 +4352,6 @@ impl Association {
 
     /// Brings stream `id`'s entries in `held_index` and `orphan_index` up to date.
     pub(crate) fn note_stream_index(&mut self, id: StreamId) {
-        let cum = self.index_tsn_keys.key32(self.peer_last_tsn);
-        self.index_tsn_keys.note(cum);
         let (held, orphan, forward) = self.streams.get(&id).map_or((None, None, None), |s| {
             (
                 s.reassembly_queue.max_held_tsn(),
@@ -4358,6 +4359,18 @@ impl Association {
                 s.reassembly_queue.unordered_forward_tsn(),
             )
         });
+        // Fast path: complete in-order messages leave all three TSN indexes empty.
+        if held.is_none()
+            && orphan.is_none()
+            && forward.is_none()
+            && self.forward_noted.is_empty()
+            && self.held_noted.is_empty()
+            && self.orphan_noted.is_empty()
+        {
+            return;
+        }
+        let cum = self.index_tsn_keys.key32(self.peer_last_tsn);
+        self.index_tsn_keys.note(cum);
         let forward = forward.map(|tsn| self.index_key(tsn));
         if let Some(old) = self.forward_noted.remove(&id) {
             self.forward_index.remove(&(old, id));
@@ -4434,13 +4447,13 @@ impl Association {
             }
             self.events.push_back(Event::DatagramReceived);
             let bytes_before = s.get_num_bytes_in_reassembly_queue();
-            let orphans_before = s.reassembly_queue.orphans_dropped;
+            let orphans_before = s.reassembly_queue.orphans_dropped();
             if s.handle_received(d, cumulative_tsn) && s.reassembly_queue.is_readable() {
                 self.events.push_back(Event::Stream(StreamEvent::Readable {
                     id: s.stream_identifier,
                 }));
             }
-            let dropped = s.reassembly_queue.orphans_dropped - orphans_before;
+            let dropped = s.reassembly_queue.orphans_dropped() - orphans_before;
             self.reindex_stream(d.stream_identifier, bytes_before);
             if dropped == 0 {
                 // Nothing dropped.
@@ -4479,14 +4492,11 @@ impl Association {
                     "stream {id}: {} bytes, ordered sets {:?} (next ssn {} mid {}), {} unordered \
                      messages, {} unordered fragments, in partial delivery: {}",
                     q.get_num_bytes(),
-                    q.ordered
-                        .values()
-                        .map(|c| (c.ssn, c.mid, c.fragment_count(), c.is_complete()))
-                        .collect::<Vec<_>>(),
-                    q.next_ssn,
-                    q.next_mid,
-                    q.unordered.len(),
-                    q.unordered_chunks.len(),
+                    q.ordered_summary(),
+                    q.next_ssn(),
+                    q.next_mid(),
+                    q.unordered_len(),
+                    q.unordered_chunks_len(),
                     q.in_partial_delivery(),
                 )
             })
@@ -4629,9 +4639,11 @@ impl Association {
         // information to determine if SACK chunk loss is occurring." A TSN this side sent
         // again on a retransmission timeout and that the peer reports as a duplicate had
         // reached the peer before: the SACK that said so was lost (or came after the RTO).
-        for tsn in &d.duplicate_tsn {
-            if self.t3_retransmitted.take(*tsn).is_some() {
-                self.stats.inc_sack_losses();
+        if !self.t3_retransmitted.is_empty() {
+            for tsn in &d.duplicate_tsn {
+                if self.t3_retransmitted.take(*tsn).is_some() {
+                    self.stats.inc_sack_losses();
+                }
             }
         }
 
@@ -5151,33 +5163,39 @@ impl Association {
         // against every block). The TSNs reneged on are those gap-acknowledged in the offsets
         // between the ranges covered, found in the index (perf-1, Batch C: every TSN
         // gap-acknowledged was checked, per SACK).
-        let coverage = gap_coverage(&d.gap_ack_blocks);
-        self.gap_block_work += d.gap_ack_blocks.len();
-        let reneged: Vec<u32> = if self.acknowledging_by_shutdown {
-            vec![]
+        if d.gap_ack_blocks.is_empty() && !self.inflight_queue.has_gap_acknowledged() {
+            self.gap_block_work += 1;
+            self.reneged_in_last_sack.clear();
         } else {
-            self.inflight_queue
-                .gap_acknowledged_outside(d.cumulative_tsn_ack, &coverage)
-        };
-        self.gap_block_work += reneged.len() + coverage.len() + 1;
-        for tsn in &reneged {
-            if self.inflight_queue.renege(*tsn) {
-                debug!("[{}] SACK: the peer reneged on TSN {}", self.side, tsn);
-                if let Some(mut c) = self.inflight_queue.get_mut(*tsn)
-                    && c.miss_indicator < 3
-                {
-                    c.miss_indicator += 1;
-                    if c.miss_indicator == 3 {
-                        self.fast_retransmit_marked.push(*tsn);
+            let coverage = gap_coverage(&d.gap_ack_blocks);
+            self.gap_block_work += d.gap_ack_blocks.len();
+            let reneged: Vec<u32> = if self.acknowledging_by_shutdown {
+                vec![]
+            } else {
+                self.inflight_queue
+                    .gap_acknowledged_outside(d.cumulative_tsn_ack, &coverage)
+            };
+            self.gap_block_work += reneged.len() + coverage.len() + 1;
+            for tsn in &reneged {
+                if self.inflight_queue.renege(*tsn) {
+                    debug!("[{}] SACK: the peer reneged on TSN {}", self.side, tsn);
+                    if let Some(mut c) = self.inflight_queue.get_mut(*tsn)
+                        && c.miss_indicator < 3
+                    {
+                        c.miss_indicator += 1;
+                        if c.miss_indicator == 3 {
+                            self.fast_retransmit_marked.push(*tsn);
+                        }
                     }
                 }
             }
+            if !reneged.is_empty() {
+                self.timers
+                    .start_if_idle(Timer::T3RTX, now, self.rto_mgr.get_rto());
+            }
+            self.reneged_in_last_sack.clear();
+            self.reneged_in_last_sack.extend(reneged);
         }
-        if !reneged.is_empty() {
-            self.timers
-                .start_if_idle(Timer::T3RTX, now, self.rto_mgr.get_rto());
-        }
-        self.reneged_in_last_sack = reneged.into_iter().collect();
 
         // Record peer acknowledgments independently of local payload release. Each block in the
         // order received, and of it only the TSNs no block before it covered: walking those
@@ -5371,6 +5389,9 @@ impl Association {
     /// The wire bytes of the chunks a SACK reports as duplicates (RFC 9260 7.2.2), each chunk
     /// this side saw acknowledged counted once.
     fn duplicate_bytes(&mut self, duplicates: &[u32]) -> u32 {
+        if self.recently_acknowledged.is_empty() {
+            return 0;
+        }
         let mut bytes = 0u32;
         for tsn in duplicates {
             if let Some(wire) = self.recently_acknowledged.take(*tsn) {
@@ -5592,6 +5613,22 @@ impl Association {
         if self.endpoint_events.is_empty() && self.endpoint_events.capacity() > 0 {
             self.endpoint_events = VecDeque::new();
         }
+        self.payload_queue.shrink_idle();
+        self.inflight_queue.shrink_idle();
+        self.pending_queue.shrink_idle();
+        self.recently_acknowledged.shrink_idle();
+        for stream in self.streams.values_mut() {
+            stream.reassembly_queue.shrink_idle();
+            if stream.held_writes.is_empty() && stream.held_writes.capacity() > 0 {
+                stream.held_writes = Vec::new();
+            }
+        }
+        if self.draining_streams.is_empty() {
+            self.draining_streams = BTreeSet::new();
+        }
+        if self.undrained_streams.is_empty() {
+            self.undrained_streams = BTreeSet::new();
+        }
     }
 
     /// create_packet wraps chunks in a packet.
@@ -5649,7 +5686,7 @@ impl Association {
         s.generation = self.next_stream_generation;
         self.next_stream_generation = self.next_stream_generation.wrapping_add(1);
         self.closed_stream_bytes_dequeued.remove(&stream_identifier);
-        s.reassembly_queue.interleaved = self.use_interleaving;
+        s.reassembly_queue.set_interleaved(self.use_interleaving);
         // A FORWARD TSN / I-FORWARD-TSN skipped messages of this stream before it existed:
         // it starts after them.
         for unordered in [false, true] {

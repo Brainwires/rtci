@@ -523,7 +523,7 @@ impl RTCRtpReceiver<'_> {
             ));
         }
 
-        let track_id = receiver.track().track_id().to_string();
+        let track_id = receiver.track().track_id().clone();
         self.peer_connection.handle_write(TaggedRTCMessage {
             now,
             message: RTCMessage::RtcpPacket(track_id, packets),

@@ -154,7 +154,7 @@ impl Conn13 {
         if offer.early_data.is_some() {
             conn.early_data_accepted = Some(false);
         }
-        conn.offer = Some(offer);
+        conn.offer = Some(Box::new(offer));
         conn.next_send_seq = client_hello_message_seq.wrapping_add(1);
         conn.set_plaintext_send_sequence(next_plaintext_sequence);
         conn.address_verified = true;
@@ -177,8 +177,8 @@ impl Conn13 {
             // The HelloRetryRequest was message 0 of this server.
             conn.next_send_seq = 1;
         }
-        conn.verified_retry = start.verified_retry;
-        conn.retry_keys = start.retry_keys;
+        conn.verified_retry = start.verified_retry.map(Box::new);
+        conn.retry_keys = start.retry_keys.map(Box::new);
         if let Err(refusal) = conn.on_client_hello(client_hello) {
             conn.refuse(refusal);
         }
@@ -318,9 +318,9 @@ impl Conn13 {
         let hash = self.transcript_hash()?;
         let provider = self.provider.clone();
         let keeps = if self.is_client {
-            self.cfg.session_store.is_some()
+            self.cfg().session_store.is_some()
         } else {
-            self.cfg.ticket_issuer.is_some()
+            self.cfg().ticket_issuer.is_some()
         };
         if let Some(schedule) = self.schedule.as_mut() {
             let secret = schedule
@@ -349,10 +349,10 @@ impl Conn13 {
     ///   (`ClientAuthType::NoClientCert`): the first handshake had none either, and the
     ///   check never ran on that client.
     fn verify_resumed_peer(&self, external: bool) -> std::result::Result<(), Refusal> {
-        if let Some(verify_peer_certificate) = &self.cfg.verify_peer_certificate {
+        if let Some(verify_peer_certificate) = &self.cfg().verify_peer_certificate {
             if self.peer_certificates.is_empty() {
                 if external
-                    || (!self.is_client && self.cfg.client_auth == ClientAuthType::NoClientCert)
+                    || (!self.is_client && self.cfg().client_auth == ClientAuthType::NoClientCert)
                 {
                     return Ok(());
                 }
@@ -403,7 +403,7 @@ impl Conn13 {
 
     /// The signature schemes this side lists, as code points.
     fn local_scheme_codes(&self) -> Vec<u16> {
-        self.cfg
+        self.cfg()
             .local_signature_schemes
             .iter()
             .map(SignatureHashAlgorithm::scheme_code)
@@ -456,7 +456,7 @@ impl Conn13 {
             return Err(illegal(Error::ErrInvalidCompressionMethod));
         }
         let suite = Some(CipherSuiteId::from(hello.cipher_suite))
-            .filter(|suite| self.cfg.local_tls13_cipher_suites.contains(suite))
+            .filter(|suite| self.cfg().local_tls13_cipher_suites.contains(suite))
             .and_then(Suite13::for_id)
             .ok_or_else(|| illegal(Error::ErrInvalidCipherSuite))?;
         // After a HelloRetryRequest the ServerHello keeps its cipher suite (4.1.4).
@@ -518,7 +518,7 @@ impl Conn13 {
                     .nth(usize::from(index))
                     .ok_or_else(|| illegal(Error::ErrInvalidExtensionType))?;
                 if psk.suite.hash() != suite.hash()
-                    || (key_share.is_none() && !self.cfg.psk_without_key_exchange)
+                    || (key_share.is_none() && !self.cfg().psk_without_key_exchange)
                 {
                     return Err(illegal(Error::ErrInvalidCipherSuite));
                 }
@@ -542,7 +542,7 @@ impl Conn13 {
                 // A client that requires a post-quantum key exchange sent shares for the
                 // hybrid groups alone, so the check above already refuses anything else;
                 // this says so on its own, should the offer ever carry another share.
-                if self.cfg.require_post_quantum_key_exchange && !keypair.curve.is_tls13_only() {
+                if self.cfg().require_post_quantum_key_exchange && !keypair.curve.is_tls13_only() {
                     return Err(illegal(Error::ErrInvalidNamedCurve));
                 }
                 let secret = keypair
@@ -622,6 +622,11 @@ impl Conn13 {
         if cookie.is_none() && group.is_none() {
             return Err(illegal(Error::ErrCookieMismatch));
         }
+        let group_allowed = group.is_none_or(|group| {
+            self.cfg()
+                .local_tls13_groups
+                .contains(&NamedCurve::from(group))
+        });
         let offer = self
             .offer
             .as_mut()
@@ -630,7 +635,7 @@ impl Conn13 {
         if let Some(group) = group {
             // Section 4.2.8: the group is one this client supports and sent no share for.
             let curve = NamedCurve::from(group);
-            if !self.cfg.local_tls13_groups.contains(&curve)
+            if !group_allowed
                 || offer
                     .key_shares
                     .iter()
@@ -725,7 +730,7 @@ impl Conn13 {
                 EXT_ALPN => {
                     let protocols = crate::extension::parse_alpn(data).map_err(decode_error)?;
                     match protocols.as_slice() {
-                        [protocol] if self.cfg.alpn_protocols.contains(protocol) => {
+                        [protocol] if self.cfg().alpn_protocols.contains(protocol) => {
                             self.application_protocol = Some(protocol.clone());
                         }
                         _ => return Err(illegal(Error::ErrInvalidExtensionType)),
@@ -742,7 +747,7 @@ impl Conn13 {
                         [profile] => SrtpProtectionProfile::from(*profile),
                         _ => return Err(illegal(Error::ErrInvalidUseSrtpAnswer)),
                     };
-                    if !self.cfg.local_srtp_protection_profiles.contains(&profile) {
+                    if !self.cfg().local_srtp_protection_profiles.contains(&profile) {
                         return Err(illegal(Error::ErrClientNoMatchingSrtpProfile));
                     }
                     self.srtp_profile = profile;
@@ -752,8 +757,8 @@ impl Conn13 {
         }
         // As with DTLS 1.2: a client that asked for DTLS-SRTP does not go on without it,
         // unless its configuration says the association may do without.
-        if !self.cfg.local_srtp_protection_profiles.is_empty()
-            && !self.cfg.use_srtp_optional
+        if !self.cfg().local_srtp_protection_profiles.is_empty()
+            && !self.cfg().use_srtp_optional
             && self.srtp_profile == SrtpProtectionProfile::Unsupported
         {
             return Err(refuse(
@@ -778,7 +783,7 @@ impl Conn13 {
         if !context.is_empty() {
             return Err(illegal(Error::ErrLengthMismatch));
         }
-        self.certificate_requested = Some((schemes, oid_filters, authorities));
+        self.certificate_requested = Some(Box::new((schemes, oid_filters, authorities)));
         self.transcript.add(CERTIFICATE_REQUEST, body);
         self.state = HandshakeState::ClientWaitCertificate;
         Ok(())
@@ -808,11 +813,11 @@ impl Conn13 {
             // Section 4.4.2.4: no certificate, where one is required, is a
             // certificate_required.
             if matches!(
-                self.cfg.client_auth,
+                self.cfg().client_auth,
                 ClientAuthType::RequireAnyClientCert | ClientAuthType::RequireAndVerifyClientCert
             ) {
                 // RFC 8122 section 6.2 (SDP offer/answer): bad_certificate.
-                let alert = if self.cfg.bad_certificate_for_a_missing_client_certificate {
+                let alert = if self.cfg().bad_certificate_for_a_missing_client_certificate {
                     alert::BAD_CERTIFICATE
                 } else {
                     alert::CERTIFICATE_REQUIRED
@@ -832,7 +837,7 @@ impl Conn13 {
         let scheme = SignatureHashAlgorithm::from_scheme_code(code);
         // RFC 8446 section 4.4.3: one of the schemes this side listed, and one TLS 1.3
         // signs with (never RSA PKCS#1 v1.5 or SHA-1).
-        if !scheme.is_tls13_signature() || !self.cfg.local_signature_schemes.contains(&scheme) {
+        if !scheme.is_tls13_signature() || !self.cfg().local_signature_schemes.contains(&scheme) {
             return Err(illegal(Error::ErrNoAvailableSignatureSchemes));
         }
         let from_server = self.is_client;
@@ -841,18 +846,18 @@ impl Conn13 {
         if from_server {
             self.verify_certificate_signature(scheme, signature, true)?;
             let mut chains = vec![];
-            if !self.cfg.insecure_skip_verify {
+            if !self.cfg().insecure_skip_verify {
                 refuse_sha1(&self.peer_certificates)?;
-                let verifier = self.cfg.server_cert_verifier.as_ref().ok_or_else(|| {
+                let verifier = self.cfg().server_cert_verifier.as_ref().ok_or_else(|| {
                     bad_certificate(Error::Crypto(
                         "CA-chain verification has no configured verifier adapter".to_owned(),
                     ))
                 })?;
                 chains =
-                    verify_server_cert(&self.peer_certificates, verifier, &self.cfg.server_name)
+                    verify_server_cert(&self.peer_certificates, verifier, &self.cfg().server_name)
                         .map_err(bad_certificate)?;
             }
-            if let Some(verify_peer_certificate) = &self.cfg.verify_peer_certificate {
+            if let Some(verify_peer_certificate) = &self.cfg().verify_peer_certificate {
                 verify_peer_certificate(&self.peer_certificates, &chains)
                     .map_err(bad_certificate)?;
             }
@@ -862,9 +867,9 @@ impl Conn13 {
             // callback (the WebRTC fingerprint check) does not depend on the signature and,
             // being far cheaper, runs first.
             let verifies_chain =
-                self.cfg.client_auth as u8 >= ClientAuthType::VerifyClientCertIfGiven as u8;
+                self.cfg().client_auth as u8 >= ClientAuthType::VerifyClientCertIfGiven as u8;
             if !verifies_chain
-                && let Some(verify_peer_certificate) = &self.cfg.verify_peer_certificate
+                && let Some(verify_peer_certificate) = &self.cfg().verify_peer_certificate
             {
                 verify_peer_certificate(&self.peer_certificates, &[]).map_err(bad_certificate)?;
             }
@@ -872,13 +877,13 @@ impl Conn13 {
             if verifies_chain {
                 refuse_sha1(&self.peer_certificates)?;
                 let verifier = self
-                    .cfg
+                    .cfg()
                     .client_cert_verifier
                     .as_ref()
                     .ok_or_else(|| bad_certificate(Error::ErrInvalidCertificate))?;
                 let chains = verify_client_cert(&self.peer_certificates, verifier)
                     .map_err(bad_certificate)?;
-                if let Some(verify_peer_certificate) = &self.cfg.verify_peer_certificate {
+                if let Some(verify_peer_certificate) = &self.cfg().verify_peer_certificate {
                     verify_peer_certificate(&self.peer_certificates, &chains)
                         .map_err(bad_certificate)?;
                 }
@@ -908,7 +913,8 @@ impl Conn13 {
         // for, and its Finished.
         let mut flight = Flight::new(FlightKind::ClientFinal);
         let authenticates = self.certificate_requested.is_some();
-        if let Some((schemes, oid_filters, authorities)) = self.certificate_requested.take() {
+        if let Some(boxed) = self.certificate_requested.take() {
+            let (schemes, oid_filters, authorities) = *boxed;
             match self.client_credentials(&schemes, &oid_filters, &authorities) {
                 Some((certificate, scheme)) => {
                     let chain: Vec<&[u8]> = certificate
@@ -989,7 +995,7 @@ impl Conn13 {
                 Error::ErrUnsupportedProtocolVersion,
             ));
         }
-        let cfg = self.cfg.clone();
+        let cfg = self.cfg().clone();
         let negotiated = negotiate(&cfg, &hello)?;
         let suite = negotiated.suite;
 
@@ -998,7 +1004,7 @@ impl Conn13 {
         let retry = match hello.extension(EXT_COOKIE) {
             Some(data) => {
                 let cookie = parse_cookie(data).map_err(decode_error)?;
-                let opened = match self.verified_retry.take() {
+                let opened = match self.verified_retry.take().map(|b| *b) {
                     Some((verified, opened)) if verified == cookie => Some(opened),
                     Some(_) => None,
                     None => match (&self.retry_keys, &self.cookie_secret) {
@@ -1241,7 +1247,7 @@ impl Conn13 {
         flight: &mut Flight,
         negotiated: &Negotiated,
     ) -> std::result::Result<(), Refusal> {
-        if self.cfg.client_auth as u8 > ClientAuthType::NoClientCert as u8 {
+        if self.cfg().client_auth as u8 > ClientAuthType::NoClientCert as u8 {
             let request = certificate_request(&[], &self.local_scheme_codes());
             self.add_to_flight(flight, EPOCH_HANDSHAKE, CERTIFICATE_REQUEST, request);
             self.client_certificate_expected = true;
@@ -1307,12 +1313,12 @@ impl Conn13 {
         let without_key_exchange =
             if modes.contains(&PSK_DHE_KE) && negotiated.client_share.is_some() {
                 false
-            } else if modes.contains(&PSK_KE) && self.cfg.psk_without_key_exchange {
+            } else if modes.contains(&PSK_KE) && self.cfg().psk_without_key_exchange {
                 true
             } else {
                 return Ok(None);
             };
-        let cfg = self.cfg.clone();
+        let cfg = self.cfg().clone();
         let provider = self.provider.clone();
         let requires_certificate = matches!(
             cfg.client_auth,
@@ -1428,7 +1434,7 @@ impl Conn13 {
     /// after the client's Finished: to a client that offered a PSK key exchange mode this
     /// server takes (section 4.2.9), each with its own nonce and ticket_age_add.
     fn send_session_tickets(&mut self) -> std::result::Result<(), Refusal> {
-        let cfg = self.cfg.clone();
+        let cfg = self.cfg().clone();
         let (Some(issuer), Some(now), Some(secret)) = (
             cfg.ticket_issuer.as_ref(),
             self.clock,
@@ -1496,7 +1502,9 @@ impl Conn13 {
         body: &[u8],
     ) -> std::result::Result<(), Refusal> {
         let ticket = super::psk::parse_new_session_ticket(body).map_err(decode_error)?;
-        let cfg = self.cfg.clone();
+        let Some(cfg) = self.cfg.clone() else {
+            return Ok(());
+        };
         let (Some(store), Some(secret), Some(now)) = (
             cfg.session_store.as_ref(),
             self.resumption_secret.as_ref(),
@@ -1635,7 +1643,7 @@ impl Conn13 {
             client_chain_acceptable, issued_by_one_of, matches_oid_filters,
         };
 
-        let certificate = self.cfg.get_certificate(&self.cfg.server_name).ok()?;
+        let certificate = self.cfg().get_certificate(&self.cfg().server_name).ok()?;
         let pairs: Vec<SignatureHashAlgorithm> = schemes
             .iter()
             .map(|code| SignatureHashAlgorithm::from_scheme_code(*code))
@@ -1649,7 +1657,7 @@ impl Conn13 {
         {
             return None;
         }
-        self.cfg
+        self.cfg()
             .local_signature_schemes
             .iter()
             .find(|scheme| {
@@ -1839,31 +1847,31 @@ impl Conn13 {
                 transcript.add(CERTIFICATE, body);
                 if chain.is_empty()
                     && matches!(
-                        self.cfg.client_auth,
+                        self.cfg().client_auth,
                         ClientAuthType::RequireAnyClientCert
                             | ClientAuthType::RequireAndVerifyClientCert
                     )
                 {
                     // RFC 8122 section 6.2 (SDP offer/answer): bad_certificate.
-                    let alert = if self.cfg.bad_certificate_for_a_missing_client_certificate {
+                    let alert = if self.cfg().bad_certificate_for_a_missing_client_certificate {
                         alert::BAD_CERTIFICATE
                     } else {
                         alert::CERTIFICATE_REQUIRED
                     };
                     return Err(refuse(alert, Error::ErrClientCertificateRequired));
                 }
-                self.client_authentication = Some(ClientAuthentication {
+                self.client_authentication = Some(Box::new(ClientAuthentication {
                     verified: chain.is_empty(),
                     chain,
                     transcript,
-                });
+                }));
                 Ok(())
             }
             (CERTIFICATE_VERIFY, Some(mut answer)) if !answer.verified => {
                 let (code, signature) = parse_certificate_verify(body).map_err(decode_error)?;
                 let scheme = SignatureHashAlgorithm::from_scheme_code(code);
                 if !scheme.is_tls13_signature()
-                    || !self.cfg.local_signature_schemes.contains(&scheme)
+                    || !self.cfg().local_signature_schemes.contains(&scheme)
                 {
                     return Err(illegal(Error::ErrNoAvailableSignatureSchemes));
                 }
@@ -1872,16 +1880,16 @@ impl Conn13 {
                 // As in the handshake: the CA chain if the configuration verifies one, and
                 // the application's check.
                 let mut chains = vec![];
-                if self.cfg.client_auth as u8 >= ClientAuthType::VerifyClientCertIfGiven as u8 {
+                if self.cfg().client_auth as u8 >= ClientAuthType::VerifyClientCertIfGiven as u8 {
                     let verifier = self
-                        .cfg
+                        .cfg()
                         .client_cert_verifier
                         .as_ref()
                         .ok_or_else(|| bad_certificate(Error::ErrInvalidCertificate))?;
                     chains =
                         verify_client_cert(&answer.chain, verifier).map_err(bad_certificate)?;
                 }
-                if let Some(verify_peer_certificate) = &self.cfg.verify_peer_certificate {
+                if let Some(verify_peer_certificate) = &self.cfg().verify_peer_certificate {
                     verify_peer_certificate(&answer.chain, &chains).map_err(bad_certificate)?;
                 }
                 answer.transcript.add(CERTIFICATE_VERIFY, body);

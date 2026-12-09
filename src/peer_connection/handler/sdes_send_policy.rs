@@ -232,6 +232,23 @@ impl SdesSendPolicy {
             }
         }
     }
+
+    /// Zero-allocation fast path for validated compound RTCP packets (`SR | RR | SDES | XR`).
+    pub(crate) fn on_raw_rtcp(&mut self, wire: &[u8]) {
+        if self.every_packet || self.streams.is_empty() {
+            return;
+        }
+        interceptor::rtcp_wire::for_each_subpacket(wire, |sub| {
+            if matches!(
+                sub.pt,
+                interceptor::rtcp_wire::PT_SR | interceptor::rtcp_wire::PT_RR
+            ) {
+                interceptor::rtcp_wire::for_each_report_block(sub, |report| {
+                    self.on_report_block(report.ssrc, report.last_sequence_number);
+                });
+            }
+        });
+    }
 }
 
 #[cfg(test)]

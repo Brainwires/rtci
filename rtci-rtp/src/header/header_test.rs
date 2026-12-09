@@ -42,7 +42,8 @@ fn test_one_byte_extension_payload_zero_length() {
         extensions: vec![Extension {
             id: 1,
             payload: Bytes::new(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let err = marshal_header(&header).unwrap_err();
@@ -60,7 +61,8 @@ fn test_one_byte_extension_payload_too_large() {
         extensions: vec![Extension {
             id: 1,
             payload: Bytes::from(vec![0u8; 17]),
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let err = marshal_header(&header).unwrap_err();
@@ -79,7 +81,8 @@ fn test_valid_one_byte_extension_boundaries() {
         extensions: vec![Extension {
             id: 1,
             payload: Bytes::from(vec![0u8; 1]),
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     assert!(marshal_header(&header_min).is_ok());
@@ -91,7 +94,8 @@ fn test_valid_one_byte_extension_boundaries() {
         extensions: vec![Extension {
             id: 1,
             payload: Bytes::from(vec![0u8; 16]),
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     assert!(marshal_header(&header_max).is_ok());
@@ -107,7 +111,8 @@ fn test_two_byte_extension_payload_too_large() {
         extensions: vec![Extension {
             id: 1,
             payload: Bytes::from(vec![0u8; 256]),
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let err = marshal_header(&header).unwrap_err();
@@ -125,7 +130,8 @@ fn test_valid_two_byte_extension_boundary() {
         extensions: vec![Extension {
             id: 1,
             payload: Bytes::from(vec![0u8; 255]),
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     assert!(marshal_header(&header).is_ok());
@@ -141,7 +147,8 @@ fn test_one_byte_extension_id_zero_rejected() {
         extensions: vec![Extension {
             id: 0,
             payload: Bytes::from(vec![0xAB]),
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let err = marshal_header(&header).unwrap_err();
@@ -159,7 +166,8 @@ fn test_one_byte_extension_id_fifteen_rejected() {
         extensions: vec![Extension {
             id: 15,
             payload: Bytes::from(vec![0xAB]),
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let err = marshal_header(&header).unwrap_err();
@@ -177,7 +185,8 @@ fn test_one_byte_extension_id_fourteen_valid() {
         extensions: vec![Extension {
             id: 14,
             payload: Bytes::from(vec![0xAB]),
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     assert!(marshal_header(&header).is_ok());
@@ -193,7 +202,8 @@ fn test_two_byte_extension_id_zero_rejected() {
         extensions: vec![Extension {
             id: 0,
             payload: Bytes::from(vec![0xAB]),
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let err = marshal_header(&header).unwrap_err();
@@ -211,7 +221,8 @@ fn test_two_byte_extension_id_one_valid() {
         extensions: vec![Extension {
             id: 1,
             payload: Bytes::from(vec![0xAB]),
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     assert!(marshal_header(&header).is_ok());
@@ -225,7 +236,8 @@ fn test_two_byte_extension_id_255_valid() {
         extensions: vec![Extension {
             id: 255,
             payload: Bytes::from(vec![0xAB]),
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     assert!(marshal_header(&header).is_ok());
@@ -241,7 +253,8 @@ fn test_two_byte_extension_zero_length_payload_valid() {
         extensions: vec![Extension {
             id: 1,
             payload: Bytes::new(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     assert!(marshal_header(&header).is_ok());
@@ -280,7 +293,7 @@ fn test_extension_payload_total_overflow() {
     let header = Header {
         extension: true,
         extension_profile: EXTENSION_PROFILE_TWO_BYTE,
-        extensions,
+        extensions: extensions.into(),
         ..Default::default()
     };
     let err = marshal_header(&header).unwrap_err();

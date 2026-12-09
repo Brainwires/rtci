@@ -20,11 +20,14 @@ mod rtcp_reports;
 mod rtcp_reports_test;
 mod rtp_stream;
 mod seal;
+mod small_str_map;
 mod transport;
 mod transports;
 
 pub(crate) use ccfb::CcfbTally;
-pub(crate) use certificate::{CertificateStatsAccumulator, base64_encode};
+pub(crate) use certificate::CertificateStatsAccumulator;
+#[cfg(test)]
+pub(crate) use certificate::base64_encode;
 pub(crate) use codec::{CodecDirection, CodecStatsAccumulator};
 pub(crate) use data_channel::DataChannelStatsAccumulator;
 pub(crate) use ice_candidate::IceCandidateAccumulator;
@@ -36,6 +39,7 @@ pub(crate) use peer_connection::PeerConnectionStatsAccumulator;
 pub(crate) use rtp_stream::inbound::InboundRtpStreamAccumulator;
 pub(crate) use rtp_stream::outbound::OutboundRtpStreamAccumulator;
 pub(crate) use seal::Seal;
+pub(crate) use small_str_map::SmallStrMap;
 pub(crate) use transport::TransportStatsAccumulator;
 
 use crate::data_channel::RTCDataChannelId;
@@ -72,9 +76,15 @@ impl Hasher for FastSsrcHasher {
     fn write_u32(&mut self, i: u32) {
         self.0 = u64::from(i).wrapping_mul(0x517cc1b727220a95);
     }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (i as u64).wrapping_mul(0x517cc1b727220a95);
+    }
 }
 
 pub(crate) type FastSsrcMap<V> = HashMap<SSRC, V, BuildHasherDefault<FastSsrcHasher>>;
+pub(crate) type FastUsizeMap<V> = HashMap<usize, V, BuildHasherDefault<FastSsrcHasher>>;
 
 /// Master statistics accumulator for a peer connection.
 ///
@@ -110,22 +120,22 @@ pub(crate) struct RTCStatsAccumulator {
     transports: transports::ParkedTransports,
 
     /// ICE candidate pairs keyed by pair ID.
-    pub(crate) ice_candidate_pairs: HashMap<String, IceCandidatePairAccumulator>,
+    pub(crate) ice_candidate_pairs: SmallStrMap<IceCandidatePairAccumulator>,
 
     /// Local ICE candidates keyed by candidate ID.
-    pub(crate) local_candidates: HashMap<String, IceCandidateAccumulator>,
+    pub(crate) local_candidates: SmallStrMap<IceCandidateAccumulator>,
 
     /// Remote ICE candidates keyed by candidate ID.
-    pub(crate) remote_candidates: HashMap<String, IceCandidateAccumulator>,
+    pub(crate) remote_candidates: SmallStrMap<IceCandidateAccumulator>,
 
     /// Certificate stats keyed by fingerprint.
-    pub(crate) certificates: HashMap<String, CertificateStatsAccumulator>,
+    pub(crate) certificates: SmallStrMap<CertificateStatsAccumulator>,
 
     /// Codec stats keyed by codec ID.
-    pub(crate) codecs: HashMap<String, CodecStatsAccumulator>,
+    pub(crate) codecs: SmallStrMap<CodecStatsAccumulator>,
 
     /// Data channel stats keyed by channel ID.
-    pub(crate) data_channels: HashMap<RTCDataChannelId, DataChannelStatsAccumulator>,
+    pub(crate) data_channels: FastUsizeMap<DataChannelStatsAccumulator>,
 
     /// The closed channels whose stats objects are kept, oldest first (at most
     /// [`MAX_CLOSED_DATA_CHANNEL_STATS`]).
@@ -899,17 +909,19 @@ impl RTCStatsAccumulator {
         local_id: &str,
         remote_id: &str,
     ) -> &mut IceCandidatePairAccumulator {
-        self.ice_candidate_pairs
-            .entry(candidate_pair_stats_id(local_id, remote_id))
-            .or_insert_with(|| IceCandidatePairAccumulator {
-                transport_id: self.transport.transport_id.clone(),
+        let transport_id = self.transport.transport_id.clone();
+        self.ice_candidate_pairs.get_or_insert_with(
+            candidate_pair_stats_id(local_id, remote_id),
+            || IceCandidatePairAccumulator {
+                transport_id,
                 // W3C RTCIceCandidatePairStats: localCandidateId / remoteCandidateId are the ids
                 // of the local-candidate / remote-candidate stats objects, which are registered
                 // under these names (`add_ice_local_candidate` / `add_ice_remote_candidate`).
                 local_candidate_id: local_candidate_stats_id(local_id),
                 remote_candidate_id: remote_candidate_stats_id(remote_id),
                 ..Default::default()
-            })
+            },
+        )
     }
 
     /// Registers a local ICE candidate.
@@ -948,7 +960,7 @@ impl RTCStatsAccumulator {
             remote_paired.insert(pair.remote_candidate_id.clone());
         }
         // The candidates of the active transport's agent; another transport's are its own.
-        let theirs = |candidates: &HashMap<String, IceCandidateAccumulator>| -> HashSet<String> {
+        let theirs = |candidates: &SmallStrMap<IceCandidateAccumulator>| -> HashSet<String> {
             candidates
                 .iter()
                 .filter(|(_, candidate)| !self.of_active_transport(&candidate.transport_id))

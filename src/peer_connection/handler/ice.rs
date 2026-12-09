@@ -1,5 +1,5 @@
 use crate::peer_connection::event::RTCPeerConnectionEvent;
-use crate::peer_connection::event::{RTCEventInternal, TaggedRTCEventInternal};
+use crate::peer_connection::event::{RTCEventInternal, TaggedRTCEventInternal, queue_event};
 use crate::peer_connection::handler::previous_association_path::{
     PreviousAssociationPath, PreviousPathRoute,
 };
@@ -30,6 +30,9 @@ pub(crate) struct IceHandlerContext {
     /// accumulator up with this key instead of re-`format!`ing it on every packet
     /// — that formatting was a heap allocation on the hot path in both directions.
     pub(crate) selected_pair_key: Option<String>,
+    /// Cached `(generation, index)` into `stats.ice_candidate_pairs` for O(1),
+    /// hash-free packet accounting on the selected candidate pair.
+    pub(crate) selected_pair_slot: Option<(u64, usize)>,
 
     /// How many times the agent has reported another selected candidate pair. The SCTP
     /// transport, which runs on a placeholder address and so cannot see the path change under
@@ -83,6 +86,7 @@ impl IceHandlerContext {
             event_outs: VecDeque::new(),
 
             selected_pair_key: None,
+            selected_pair_slot: None,
             selected_pair_changes: 0,
             selected_pair_changes_told_chain: 0,
             lite_candidate_update: None,
@@ -248,6 +252,14 @@ impl<'a> IceHandler<'a> {
             if self.ctx.early_dtls.len() == MAX_EARLY_DTLS_DATAGRAMS {
                 self.ctx.early_dtls.pop_front();
             }
+            // Detach from any shared receive slab so pre-pair DTLS packets held across turns
+            // never pin a 128 KiB slab alive.
+            if let RTCMessageInternal::Dtls(
+                crate::peer_connection::message::internal::DTLSMessage::Raw(ref mut buf),
+            ) = msg.message
+            {
+                *buf = bytes::BytesMut::from(&buf[..]);
+            }
             self.ctx.early_dtls.push_back(msg);
         } else {
             // Media written with no path to send it on is lost: counted, so that it does not
@@ -300,6 +312,104 @@ impl<'a> IceHandler<'a> {
         "IceHandler"
     }
 
+    /// Direct fast path for a steady-state inbound non-STUN datagram (RTP/RTCP or DTLS) when
+    /// `early_dtls` is empty and no previous-association demuxing is active. Returns `Ok(Some(msg))`
+    /// on the stack without touching `self.ctx.read_outs`, or falls back to `self.handle_read(msg)`.
+    pub(crate) fn read_direct(
+        &mut self,
+        mut msg: TaggedRTCMessageInternal,
+    ) -> Result<Option<TaggedRTCMessageInternal>> {
+        if matches!(msg.message, RTCMessageInternal::Stun(_))
+            || !self.ctx.early_dtls.is_empty()
+            || self.ctx.previous_association_path.is_some()
+            || !self
+                .ctx
+                .ice_transport
+                .previous_association_addresses
+                .is_empty()
+        {
+            sansio::Protocol::handle_read(self, msg)?;
+            return Ok(self.ctx.read_outs.pop_front());
+        }
+        if self.ctx.ice_transport.agent.media_path().is_some() {
+            let other_pair = match self.ctx.ice_transport.agent.data_path(msg.transport) {
+                None => {
+                    trace!(
+                        "drop non-STUN message from {:?}: not from a valid pair",
+                        msg.transport.peer_addr
+                    );
+                    let _ = self
+                        .ctx
+                        .ice_transport
+                        .agent
+                        .handle_non_stun_before_validation(msg.now, msg.transport);
+                    return Ok(None);
+                }
+                Some(::ice::DataPath::InUse) => None,
+                Some(::ice::DataPath::Valid(local, remote)) => {
+                    Some((local.id().to_owned(), remote.id().to_owned()))
+                }
+            };
+            let bytes = msg.message.len();
+            let now = msg.now;
+            match other_pair {
+                None => self.count_on_pair_in_use(|pair| pair.on_packet_received(bytes, now)),
+                Some((local_id, remote_id)) => self
+                    .stats
+                    .get_or_create_candidate_pair(&local_id, &remote_id)
+                    .on_packet_received(bytes, now),
+            }
+            let ecn = if matches!(msg.message, RTCMessageInternal::Rtp(_)) {
+                msg.transport.ecn
+            } else {
+                None
+            };
+            msg.transport = TransportContext {
+                ecn,
+                ..TransportContext::default()
+            };
+            return Ok(Some(msg));
+        }
+        sansio::Protocol::handle_read(self, msg)?;
+        Ok(self.ctx.read_outs.pop_front())
+    }
+
+    /// Direct fast path for a steady-state outbound datagram (SRTP/SRTCP or DTLS) returning the
+    /// path-stamped message on the stack without touching `self.ctx.write_outs`.
+    pub(crate) fn write_direct(
+        &mut self,
+        mut msg: TaggedRTCMessageInternal,
+    ) -> Result<Option<TaggedRTCMessageInternal>> {
+        if matches!(
+            msg.message,
+            RTCMessageInternal::Dtls(DTLSMessage::PreviousAssociation(_))
+        ) {
+            sansio::Protocol::handle_write(self, msg)?;
+            return Ok(self.ctx.write_outs.pop_front());
+        }
+        if let Some(path) = self.ctx.ice_transport.agent.media_path() {
+            msg.transport.local_addr = path.local_addr;
+            msg.transport.peer_addr = path.peer_addr;
+            msg.transport.transport_protocol = path.transport_protocol;
+            if matches!(msg.message, RTCMessageInternal::Dtls(_))
+                && let Some(previous) = self.ctx.previous_association_path.as_mut()
+            {
+                previous.sent_current(&path);
+            }
+            if !matches!(msg.message, RTCMessageInternal::Rtp(_))
+                || path.transport_protocol != shared::TransportProtocol::UDP
+            {
+                msg.transport.ecn = None;
+            }
+            let bytes = msg.message.len();
+            let now = msg.now;
+            self.count_on_pair_in_use(|pair| pair.on_packet_sent(bytes, now));
+            return Ok(Some(msg));
+        }
+        sansio::Protocol::handle_write(self, msg)?;
+        Ok(self.ctx.write_outs.pop_front())
+    }
+
     /// Counts a datagram on the candidate pair it travels on (webrtc-stats
     /// `RTCIceCandidatePairStats.packetsSent` / `packetsReceived`: the packets "on this candidate
     /// pair", every one of them).
@@ -311,23 +421,44 @@ impl<'a> IceHandler<'a> {
     /// pair with statistics, it is filled from the agent's selected pair. (During an ICE
     /// restart the agent has none and the path is the previous pair's, which the cache still
     /// names.)
+    #[inline]
     fn count_on_pair_in_use(&mut self, count: impl FnOnce(&mut IceCandidatePairAccumulator)) {
-        if let Some(key) = &self.ctx.selected_pair_key
-            && let Some(pair) = self.stats.ice_candidate_pairs.get_mut(key)
+        if let Some((generation, index)) = self.ctx.selected_pair_slot
+            && let Some(pair) = self
+                .stats
+                .ice_candidate_pairs
+                .get_index_mut(generation, index)
         {
             count(pair);
             return;
         }
-        if let Some((local, remote)) = self.ctx.ice_transport.agent.get_selected_candidate_pair() {
-            let (local_id, remote_id) = (local.id().to_owned(), remote.id().to_owned());
-            self.stats
-                .get_or_create_candidate_pair(&local_id, &remote_id);
-            self.ctx.selected_pair_key = Some(candidate_pair_stats_id(&local_id, &remote_id));
-            if let Some(key) = &self.ctx.selected_pair_key
-                && let Some(pair) = self.stats.ice_candidate_pairs.get_mut(key)
+        if let Some(key) = &self.ctx.selected_pair_key
+            && let Some(index) = self.stats.ice_candidate_pairs.index_of(key)
+        {
+            let generation = self.stats.ice_candidate_pairs.generation();
+            self.ctx.selected_pair_slot = Some((generation, index));
+            if let Some(pair) = self
+                .stats
+                .ice_candidate_pairs
+                .get_index_mut(generation, index)
             {
                 count(pair);
+                return;
             }
+        }
+        if let Some((local, remote)) = self.ctx.ice_transport.agent.get_selected_candidate_pair() {
+            let (local_id, remote_id) = (local.id().to_owned(), remote.id().to_owned());
+            let pair = self
+                .stats
+                .get_or_create_candidate_pair(&local_id, &remote_id);
+            count(pair);
+            let key = candidate_pair_stats_id(&local_id, &remote_id);
+            self.ctx.selected_pair_slot = self
+                .stats
+                .ice_candidate_pairs
+                .index_of(&key)
+                .map(|idx| (self.stats.ice_candidate_pairs.generation(), idx));
+            self.ctx.selected_pair_key = Some(key);
         }
     }
 }
@@ -488,14 +619,17 @@ impl<'a>
                         self.stats.on_selected_candidate_pair(None);
                     }
 
-                    self.ctx.event_outs.push_back(TaggedRTCEventInternal {
-                        now,
-                        event: RTCEventInternal::RTCPeerConnectionEvent(
-                            RTCPeerConnectionEvent::OnIceConnectionStateChangeEvent(
-                                ice_connection_state,
+                    queue_event(
+                        &mut self.ctx.event_outs,
+                        TaggedRTCEventInternal {
+                            now,
+                            event: RTCEventInternal::RTCPeerConnectionEvent(
+                                RTCPeerConnectionEvent::OnIceConnectionStateChangeEvent(
+                                    ice_connection_state,
+                                ),
                             ),
-                        ),
-                    });
+                        },
+                    );
                 }
                 // A selection announced before an ICE restart applied since then is no longer
                 // the agent's: a rolled-back local offer's restart is taken back (the agent
@@ -546,15 +680,23 @@ impl<'a>
                     // the accumulator up by borrow instead of re-formatting (and
                     // allocating) the key on every read/write.
                     let key = candidate_pair_stats_id(local.id(), remote.id());
+                    self.ctx.selected_pair_slot = self
+                        .stats
+                        .ice_candidate_pairs
+                        .index_of(&key)
+                        .map(|idx| (self.stats.ice_candidate_pairs.generation(), idx));
                     self.ctx.selected_pair_key = Some(key.clone());
                     self.ctx.selected_pair_changes += 1;
                     // Update transport stats for selected candidate pair change
                     self.stats.on_selected_candidate_pair(Some(key));
 
-                    self.ctx.event_outs.push_back(TaggedRTCEventInternal {
-                        now,
-                        event: RTCEventInternal::ICESelectedCandidatePairChange,
-                    });
+                    queue_event(
+                        &mut self.ctx.event_outs,
+                        TaggedRTCEventInternal {
+                            now,
+                            event: RTCEventInternal::ICESelectedCandidatePairChange,
+                        },
+                    );
                 }
                 // The nomination selected the pair data already went on: the pair in use is
                 // the same (no selected-pair change); its statistics say it is nominated now
@@ -571,21 +713,27 @@ impl<'a>
                 }
                 ::ice::Event::CandidatePairAdded(local, remote) => {
                     let pair = self.ctx.ice_transport.exposed_pair(&local, &remote);
-                    self.ctx.event_outs.push_back(TaggedRTCEventInternal {
-                        now,
-                        event: RTCEventInternal::RTCPeerConnectionEvent(
-                            RTCPeerConnectionEvent::OnIceCandidatePairAdd(pair),
-                        ),
-                    });
+                    queue_event(
+                        &mut self.ctx.event_outs,
+                        TaggedRTCEventInternal {
+                            now,
+                            event: RTCEventInternal::RTCPeerConnectionEvent(
+                                RTCPeerConnectionEvent::OnIceCandidatePairAdd(pair),
+                            ),
+                        },
+                    );
                 }
                 ::ice::Event::CandidatePairNominationProposed(local, remote) => {
                     let pair = self.ctx.ice_transport.exposed_pair(&local, &remote);
-                    self.ctx.event_outs.push_back(TaggedRTCEventInternal {
-                        now,
-                        event: RTCEventInternal::RTCPeerConnectionEvent(
-                            RTCPeerConnectionEvent::OnIceCandidatePairNominate(pair),
-                        ),
-                    });
+                    queue_event(
+                        &mut self.ctx.event_outs,
+                        TaggedRTCEventInternal {
+                            now,
+                            event: RTCEventInternal::RTCPeerConnectionEvent(
+                                RTCPeerConnectionEvent::OnIceCandidatePairNominate(pair),
+                            ),
+                        },
+                    );
                 }
                 ::ice::Event::CandidatePairRemoved(local, remote) => {
                     // The selected pair may be the one removed (the application removed it,
@@ -602,12 +750,15 @@ impl<'a>
                         self.stats.on_selected_candidate_pair(None);
                     }
                     let pair = self.ctx.ice_transport.exposed_pair(&local, &remote);
-                    self.ctx.event_outs.push_back(TaggedRTCEventInternal {
-                        now,
-                        event: RTCEventInternal::RTCPeerConnectionEvent(
-                            RTCPeerConnectionEvent::OnIceCandidatePairRemove(pair),
-                        ),
-                    });
+                    queue_event(
+                        &mut self.ctx.event_outs,
+                        TaggedRTCEventInternal {
+                            now,
+                            event: RTCEventInternal::RTCPeerConnectionEvent(
+                                RTCPeerConnectionEvent::OnIceCandidatePairRemove(pair),
+                            ),
+                        },
+                    );
                 }
                 ::ice::Event::RoleChange(is_controlling) => {
                     self.stats.transport.on_ice_role_changed(is_controlling);
@@ -626,18 +777,21 @@ impl<'a>
                     ) {
                         known.address = Some(rtc_candidate.address.clone());
                     }
-                    self.ctx.event_outs.push_back(TaggedRTCEventInternal {
-                        now,
-                        event: RTCEventInternal::RTCPeerConnectionEvent(
-                            RTCPeerConnectionEvent::OnIceCandidateEvent(
-                                crate::peer_connection::event::RTCPeerConnectionIceEvent {
-                                    candidate: Some(rtc_candidate),
-                                    url: None,
-                                    ice_transport: Some(self.ctx.ice_transport.id),
-                                },
+                    queue_event(
+                        &mut self.ctx.event_outs,
+                        TaggedRTCEventInternal {
+                            now,
+                            event: RTCEventInternal::RTCPeerConnectionEvent(
+                                RTCPeerConnectionEvent::OnIceCandidateEvent(
+                                    crate::peer_connection::event::RTCPeerConnectionIceEvent {
+                                        candidate: Some(rtc_candidate),
+                                        url: None,
+                                        ice_transport: Some(self.ctx.ice_transport.id),
+                                    },
+                                ),
                             ),
-                        ),
-                    });
+                        },
+                    );
                 }
                 ::ice::Event::LiteCandidateUpdate(local, remote) => {
                     // The peer connection makes the updated offer (`check_negotiation_needed`).

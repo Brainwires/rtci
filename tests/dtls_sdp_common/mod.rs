@@ -266,11 +266,13 @@ impl World {
                         RTCMessage::RtpPacket(track, packet) => {
                             peer.rtp
                                 .push((packet.header.payload_type, packet.header.ssrc));
-                            peer.packets.push((track, packet.header));
+                            peer.packets.push((track.to_string(), packet.header));
                         }
-                        RTCMessage::RtcpPacket(track, packets) => peer
-                            .rtcp
-                            .extend(packets.into_iter().map(|packet| (track.clone(), packet))),
+                        RTCMessage::RtcpPacket(track, packets) => peer.rtcp.extend(
+                            packets
+                                .into_iter()
+                                .map(|packet| (track.to_string(), packet)),
+                        ),
                         _ => {}
                     }
                 }

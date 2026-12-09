@@ -132,7 +132,7 @@ impl Flight for Flight1 {
                 state.clock,
                 &std::mem::take(&mut state.early_data),
             ) {
-                Ok(offer) => state.tls13_offer = Some(offer),
+                Ok(offer) => state.tls13_offer = Some(Box::new(offer)),
                 Err(error) => return Err((None, Some(error))),
             }
         }
@@ -153,7 +153,7 @@ impl Flight for Flight1 {
         }
         let extensions = client_hello_extensions(
             cfg,
-            state.tls13_offer.as_ref(),
+            state.tls13_offer.as_deref(),
             state.connection_id_offer.as_deref(),
             state.session_ticket_offer.as_deref(),
         );
@@ -168,7 +168,8 @@ impl Flight for Flight1 {
             compression_methods: default_compression_methods(),
             extensions,
         };
-        if let Err(error) = bind_client_hello(cfg, state.tls13_offer.as_ref(), &mut client_hello) {
+        if let Err(error) = bind_client_hello(cfg, state.tls13_offer.as_deref(), &mut client_hello)
+        {
             return Err((None, Some(error)));
         }
         // RFC 9147 section 6.1: the 0-RTT data, in epoch 1, goes out after the ClientHello.

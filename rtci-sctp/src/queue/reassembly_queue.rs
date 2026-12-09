@@ -1264,8 +1264,10 @@ struct SetFacts {
     unfinished: bool,
 }
 
+/// Full reassembly queue state, lazily boxed inside [`ReassemblyQueue`] so idle streams and
+/// streams that only receive in-order unfragmented ordered messages pay ~96 B instead of ~980 B.
 #[derive(Default, Debug)]
-pub(crate) struct ReassemblyQueue {
+pub(crate) struct ReassemblyQueueCore {
     pub(crate) si: StreamId,
     pub(crate) next_ssn: u16,
     /// expected SSN for next ordered chunk
@@ -1331,14 +1333,52 @@ pub(crate) struct ReassemblyQueue {
     pub(crate) placement_work: usize,
 }
 
-impl ReassemblyQueue {
+impl ReassemblyQueueCore {
+    /// Releases idle capacity in empty reassembly containers so quiescent streams do not
+    /// pin heap buffers or empty B-tree root leaves.
+    pub(crate) fn shrink_idle(&mut self) {
+        if self.ready_ordered.is_empty() && self.ready_ordered.capacity() > 0 {
+            self.ready_ordered = VecDeque::new();
+        }
+        if self.unordered.is_empty() && self.unordered.capacity() > 0 {
+            self.unordered = VecDeque::new();
+        }
+        if self.ordered.is_empty() {
+            self.ordered = BTreeMap::new();
+            if self.ordered_noted.is_empty() && self.ordered_noted.capacity() > 0 {
+                self.ordered_noted = FxHashMap::default();
+            }
+            if self.ordered_highest.is_empty() {
+                self.ordered_highest = BTreeSet::new();
+            }
+            if self.ordered_headless.is_empty() {
+                self.ordered_headless = BTreeSet::new();
+            }
+            if self.ordered_unfinished.is_empty() {
+                self.ordered_unfinished = BTreeSet::new();
+            }
+        }
+        if self.unordered_partial.is_empty() {
+            self.unordered_partial = BTreeMap::new();
+            if self.partial_noted.is_empty() && self.partial_noted.capacity() > 0 {
+                self.partial_noted = FxHashMap::default();
+            }
+            if self.partial_highest.is_empty() {
+                self.partial_highest = BTreeSet::new();
+            }
+            if self.partial_headless.is_empty() {
+                self.partial_headless = BTreeSet::new();
+            }
+        }
+    }
+
     /// From RFC 4960 Sec 6.5:
     ///   The Stream Sequence Number in all the streams MUST start from 0 when
     ///   the association is Established.  Also, when the Stream Sequence
     ///   Number reaches the value 65535 the next Stream Sequence Number MUST
     ///   be set to 0.
     pub(crate) fn new(si: StreamId) -> Self {
-        ReassemblyQueue {
+        ReassemblyQueueCore {
             si,
             next_ssn: 0, // From RFC 4960 Sec 6.5:
             ordered: BTreeMap::new(),
@@ -2722,6 +2762,460 @@ impl ReassemblyQueue {
             && self.unordered.is_empty()
             && self.unordered_chunks.is_empty()
             && self.unordered_partial.is_empty()
+    }
+}
+
+/// Compact per-stream reassembly queue wrapper.
+///
+/// In-order, unfragmented ordered messages (including DCEP OPEN/ACK and typical ordered data
+/// channels) stay in the inline `ready_ordered` ring without ever allocating the ~900 B
+/// [`ReassemblyQueueCore`] needed for out-of-order, fragmented, unordered, or partial delivery.
+/// On idle streams (`shrink_idle`), an empty `core` is dropped back to `None`.
+#[derive(Debug, Default)]
+pub(crate) struct ReassemblyQueue {
+    pub(crate) si: StreamId,
+    next_ssn: u16,
+    interleaved: bool,
+    next_mid: u32,
+    n_bytes: usize,
+    orphans_dropped: usize,
+    forward_passes: usize,
+    placement_work: usize,
+    ready_ordered: VecDeque<(u64, ChunkPayloadData)>,
+    next_arrival: u64,
+    core: Option<Box<ReassemblyQueueCore>>,
+}
+
+impl ReassemblyQueue {
+    pub(crate) fn new(si: StreamId) -> Self {
+        Self {
+            si,
+            next_ssn: 0,
+            interleaved: false,
+            next_mid: 0,
+            n_bytes: 0,
+            orphans_dropped: 0,
+            forward_passes: 0,
+            placement_work: 0,
+            ready_ordered: VecDeque::new(),
+            next_arrival: 0,
+            core: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_interleaved(&self) -> bool {
+        match self.core.as_deref() {
+            Some(c) => c.interleaved,
+            None => self.interleaved,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_interleaved(&mut self, interleaved: bool) {
+        self.interleaved = interleaved;
+        if let Some(c) = self.core.as_deref_mut() {
+            c.interleaved = interleaved;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn orphans_dropped(&self) -> usize {
+        match self.core.as_deref() {
+            Some(c) => c.orphans_dropped,
+            None => self.orphans_dropped,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn next_ssn(&self) -> u16 {
+        match self.core.as_deref() {
+            Some(c) => c.next_ssn,
+            None => self.next_ssn,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn set_next_ssn(&mut self, next_ssn: u16) {
+        self.next_ssn = next_ssn;
+        if let Some(c) = self.core.as_deref_mut() {
+            c.next_ssn = next_ssn;
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn next_mid(&self) -> u32 {
+        match self.core.as_deref() {
+            Some(c) => c.next_mid,
+            None => self.next_mid,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn set_next_mid(&mut self, next_mid: u32) {
+        self.next_mid = next_mid;
+        if let Some(c) = self.core.as_deref_mut() {
+            c.next_mid = next_mid;
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn forward_passes(&self) -> usize {
+        match self.core.as_deref() {
+            Some(c) => c.forward_passes,
+            None => self.forward_passes,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn placement_work(&self) -> usize {
+        match self.core.as_deref() {
+            Some(c) => c.placement_work,
+            None => self.placement_work,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn materialize_core(&mut self) -> &mut ReassemblyQueueCore {
+        let mut c = Box::new(ReassemblyQueueCore::new(self.si));
+        c.next_ssn = self.next_ssn;
+        c.interleaved = self.interleaved;
+        c.next_mid = self.next_mid;
+        c.n_bytes = self.n_bytes;
+        c.orphans_dropped = self.orphans_dropped;
+        c.forward_passes = self.forward_passes;
+        c.placement_work = self.placement_work;
+        c.next_arrival = self.next_arrival;
+        c.ready_ordered = std::mem::take(&mut self.ready_ordered);
+        self.core.insert(c)
+    }
+
+    #[inline]
+    fn core_mut(&mut self) -> &mut ReassemblyQueueCore {
+        if self.core.is_some() {
+            return self.core.as_deref_mut().expect("core materialized");
+        }
+        self.materialize_core()
+    }
+
+    pub(crate) fn shrink_idle(&mut self) {
+        if self.ready_ordered.is_empty() && self.ready_ordered.capacity() > 0 {
+            self.ready_ordered = VecDeque::new();
+        }
+        if let Some(c) = self.core.as_deref_mut() {
+            c.shrink_idle();
+            if c.is_empty() && c.partial_aborted.is_none() {
+                self.next_ssn = c.next_ssn;
+                self.interleaved = c.interleaved;
+                self.next_mid = c.next_mid;
+                self.n_bytes = c.n_bytes;
+                self.orphans_dropped = c.orphans_dropped;
+                self.forward_passes = c.forward_passes;
+                self.placement_work = c.placement_work;
+                self.next_arrival = c.next_arrival;
+                self.core = None;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, chunk: ChunkPayloadData) -> bool {
+        self.push_received(chunk, None)
+    }
+
+    #[inline]
+    pub(crate) fn push_received(
+        &mut self,
+        chunk: ChunkPayloadData,
+        cumulative_tsn: Option<u32>,
+    ) -> bool {
+        if let Some(c) = self.core.as_deref_mut() {
+            return c.push_received(chunk, cumulative_tsn);
+        }
+        if chunk.stream_identifier != self.si {
+            return false;
+        }
+        if !chunk.unordered && chunk.beginning_fragment && chunk.ending_fragment {
+            if self.interleaved {
+                if sna32lt(chunk.mid, self.next_mid) {
+                    return false;
+                }
+                if chunk.mid == self.next_mid.wrapping_add(self.ready_ordered.len() as u32) {
+                    self.placement_work += 1;
+                    self.n_bytes += chunk.user_data.len();
+                    let arrival = self.next_arrival;
+                    self.next_arrival += 1;
+                    self.ready_ordered.push_back((arrival, chunk));
+                    return true;
+                }
+            } else {
+                if sna16lt(chunk.stream_sequence_number, self.next_ssn) {
+                    return false;
+                }
+                if chunk.stream_sequence_number
+                    == self.next_ssn.wrapping_add(self.ready_ordered.len() as u16)
+                {
+                    self.n_bytes += chunk.user_data.len();
+                    self.placement_work += 1;
+                    let arrival = self.next_arrival;
+                    self.next_arrival += 1;
+                    self.ready_ordered.push_back((arrival, chunk));
+                    return true;
+                }
+            }
+        }
+        self.materialize_core().push_received(chunk, cumulative_tsn)
+    }
+
+    pub(crate) fn is_readable(&self) -> bool {
+        match self.core.as_deref() {
+            Some(c) => c.is_readable(),
+            None => !self.ready_ordered.is_empty(),
+        }
+    }
+
+    pub(crate) fn read(&mut self) -> Option<Chunks> {
+        if let Some(c) = self.core.as_deref_mut() {
+            return c.read();
+        }
+        let (arrival, chunk) = self.ready_ordered.pop_front()?;
+        let len = chunk.user_data.len();
+        if self.interleaved {
+            self.next_mid = chunk.mid.wrapping_add(1);
+        } else {
+            self.next_ssn = chunk.stream_sequence_number.wrapping_add(1);
+        }
+        self.subtract_num_bytes(len);
+        Some(ReassemblyQueueCore::chunk_into_chunks(arrival, chunk))
+    }
+
+    pub(crate) fn read_part_payload(&mut self, threshold: usize) -> Option<ReadyMessagePart> {
+        if let Some(c) = self.core.as_deref_mut() {
+            return c.read_part_payload(threshold);
+        }
+        let (_, chunk) = self.ready_ordered.pop_front()?;
+        let len = chunk.user_data.len();
+        if self.interleaved {
+            self.next_mid = chunk.mid.wrapping_add(1);
+        } else {
+            self.next_ssn = chunk.stream_sequence_number.wrapping_add(1);
+        }
+        self.subtract_num_bytes(len);
+        let ppid = chunk.ppid();
+        Some(ReadyMessagePart::Whole {
+            ppi: chunk.payload_type,
+            ppid,
+            unordered: false,
+            payload: chunk.user_data,
+        })
+    }
+
+    pub(crate) fn read_part(&mut self, threshold: usize) -> Option<MessagePart> {
+        if let Some(c) = self.core.as_deref_mut() {
+            return c.read_part(threshold);
+        }
+        let chunks = self.read()?;
+        Some(MessagePart {
+            chunks,
+            unordered: false,
+            first: true,
+            end_of_record: true,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn part_readable(&mut self, threshold: usize) -> bool {
+        match self.core.as_deref_mut() {
+            Some(c) => c.part_readable(threshold),
+            None => !self.ready_ordered.is_empty(),
+        }
+    }
+
+    pub(crate) fn forward_mid(&mut self, unordered: bool, mid: u32) {
+        if let Some(c) = self.core.as_deref_mut() {
+            c.forward_mid(unordered, mid);
+            return;
+        }
+        if self.ready_ordered.is_empty() {
+            if !unordered && sna32lte(self.next_mid, mid) {
+                self.next_mid = mid.wrapping_add(1);
+            }
+            return;
+        }
+        self.materialize_core().forward_mid(unordered, mid);
+    }
+
+    pub(crate) fn forward_tsn_for_ordered(&mut self, last_ssn: u16) {
+        if let Some(c) = self.core.as_deref_mut() {
+            c.forward_tsn_for_ordered(last_ssn);
+            return;
+        }
+        if self.ready_ordered.is_empty() {
+            if sna16lte(self.next_ssn, last_ssn) {
+                self.next_ssn = last_ssn.wrapping_add(1);
+            }
+            return;
+        }
+        self.materialize_core().forward_tsn_for_ordered(last_ssn);
+    }
+
+    pub(crate) fn forward_tsn_for_unordered(&mut self, new_cumulative_tsn: u32) {
+        if let Some(c) = self.core.as_deref_mut() {
+            c.forward_tsn_for_unordered(new_cumulative_tsn);
+        }
+    }
+
+    pub(crate) fn reset_changes_held_data(&self) -> bool {
+        match self.core.as_deref() {
+            Some(c) => c.reset_changes_held_data(),
+            None => !self.ready_ordered.is_empty(),
+        }
+    }
+
+    pub(crate) fn reset_sequence_numbers(&mut self) {
+        if let Some(c) = self.core.as_deref_mut() {
+            c.reset_sequence_numbers();
+            return;
+        }
+        if self.ready_ordered.is_empty() {
+            self.next_ssn = 0;
+            self.next_mid = 0;
+            return;
+        }
+        self.materialize_core().reset_sequence_numbers();
+    }
+
+    pub(crate) fn discard_orphans(&mut self, cumulative_tsn: u32) -> usize {
+        match self.core.as_deref_mut() {
+            Some(c) => c.discard_orphans(cumulative_tsn),
+            None => 0,
+        }
+    }
+
+    pub(crate) fn max_held_tsn(&self) -> Option<u32> {
+        match self.core.as_deref() {
+            Some(c) => c.max_held_tsn(),
+            None => self
+                .ready_ordered
+                .iter()
+                .map(|(_, c)| c.tsn)
+                .reduce(|a, b| if sna32lt(a, b) { b } else { a }),
+        }
+    }
+
+    pub(crate) fn unordered_forward_tsn(&self) -> Option<u32> {
+        self.core.as_deref().and_then(|c| c.unordered_forward_tsn())
+    }
+
+    pub(crate) fn orphan_candidate_tsn(&self) -> Option<u32> {
+        self.core.as_deref().and_then(|c| c.orphan_candidate_tsn())
+    }
+
+    pub(crate) fn is_held_for_reordering(&self, tsn: u32) -> bool {
+        match self.core.as_deref() {
+            Some(c) => c.is_held_for_reordering(tsn),
+            None => self.ready_ordered.iter().any(|(_, c)| c.tsn == tsn),
+        }
+    }
+
+    pub(crate) fn remove_held(&mut self, tsn: u32) -> Option<usize> {
+        if let Some(c) = self.core.as_deref_mut() {
+            return c.remove_held(tsn);
+        }
+        if !self.ready_ordered.iter().any(|(_, c)| c.tsn == tsn) {
+            return None;
+        }
+        self.core_mut().remove_held(tsn)
+    }
+
+    pub(crate) fn subtract_num_bytes(&mut self, n_bytes: usize) {
+        if let Some(c) = self.core.as_deref_mut() {
+            c.subtract_num_bytes(n_bytes);
+            return;
+        }
+        if self.n_bytes >= n_bytes {
+            self.n_bytes -= n_bytes;
+        } else {
+            self.n_bytes = 0;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_num_bytes(&self) -> usize {
+        match self.core.as_deref() {
+            Some(c) => c.n_bytes,
+            None => self.n_bytes,
+        }
+    }
+
+    pub(crate) fn take_partial_abort(&mut self) -> Option<PartialAbort> {
+        self.core
+            .as_deref_mut()
+            .and_then(|c| c.take_partial_abort())
+    }
+
+    pub(crate) fn in_partial_delivery(&self) -> bool {
+        self.core
+            .as_deref()
+            .is_some_and(|c| c.in_partial_delivery())
+    }
+
+    pub(crate) fn holds_whole_message(&self) -> bool {
+        match self.core.as_deref() {
+            Some(c) => c.holds_whole_message(),
+            None => !self.ready_ordered.is_empty(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        match self.core.as_deref() {
+            Some(c) => c.is_empty(),
+            None => self.n_bytes == 0 && self.ready_ordered.is_empty(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ordered_summary(&self) -> Vec<(u16, u32, usize, bool)> {
+        self.core.as_deref().map_or_else(Vec::new, |c| {
+            c.ordered
+                .values()
+                .map(|a| (a.ssn, a.mid, a.fragment_count(), a.is_complete()))
+                .collect()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ordered_len(&self) -> usize {
+        self.core.as_deref().map_or(0, |c| c.ordered.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unordered_len(&self) -> usize {
+        self.core.as_deref().map_or(0, |c| c.unordered.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unordered_at(&self, index: usize) -> &Chunks {
+        &self.core.as_deref().expect("core materialized").unordered[index]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unordered_chunks_len(&self) -> usize {
+        self.core.as_deref().map_or(0, |c| c.unordered_chunks.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unordered_chunks_is_empty(&self) -> bool {
+        self.core
+            .as_deref()
+            .is_none_or(|c| c.unordered_chunks.is_empty())
     }
 }
 

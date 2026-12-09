@@ -21,7 +21,8 @@ fn benchmark_packet(c: &mut Criterion) {
                     id: 2,
                     payload: Bytes::from_static(&[5, 6]),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         },
         payload: Bytes::from_static(&[0xFFu8; 15]), //vec![0x07, 0x08, 0x09, 0x0a], //MTU=1500

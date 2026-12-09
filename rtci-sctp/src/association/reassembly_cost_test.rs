@@ -64,7 +64,7 @@ fn fragment(
 fn placement_work(a: &Association) -> usize {
     a.streams
         .get(&STREAM)
-        .map_or(0, |s| s.reassembly_queue.placement_work)
+        .map_or(0, |s| s.reassembly_queue.placement_work())
 }
 
 fn held(a: &Association) -> usize {
@@ -488,7 +488,7 @@ fn a_fragment_in_reverse_order_costs_one_descent_and_few_index_writes() {
         ("unordered I-DATA", true, true, 12 * n, 6 * n),
     ] {
         let mut q = ReassemblyQueue::new(0);
-        q.interleaved = interleaved;
+        q.set_interleaved(interleaved);
         let (visits_before, writes_before, walked_before) =
             (visits(), index_writes(), fragments_walked());
         for (i, position) in (1..=N).rev().enumerate() {

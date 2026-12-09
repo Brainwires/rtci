@@ -338,9 +338,16 @@ impl History {
     /// path earlier than every packet reported received over it, and reported as not received,
     /// has no verdict either: see [`before_the_path_carried`](Self::before_the_path_carried).
     pub fn take_reports(&mut self) -> Vec<PacketReport> {
-        let mut reports = self.take_described();
+        let mut reports = Vec::new();
+        self.take_reports_into(&mut reports);
+        reports
+    }
+
+    /// Zero-allocation variant of [`Self::take_reports`] that reuses `reports`'s buffer.
+    pub(crate) fn take_reports_into(&mut self, reports: &mut Vec<PacketReport>) {
+        self.take_described_into(reports);
         if let Some(path_begins) = self.path_begins {
-            for report in &reports {
+            for report in reports.iter() {
                 if report.arrived && report.id >= path_begins {
                     self.first_arrival = Some(
                         self.first_arrival
@@ -357,31 +364,32 @@ impl History {
             });
             self.before_the_path_carried += (before - reports.len()) as u64;
         }
-        reports
     }
 
-    /// Every packet a feedback described since the last call, in send order.
-    fn take_described(&mut self) -> Vec<PacketReport> {
-        let mut reports = Vec::new();
+    /// Every packet a feedback described since the last call, in send order, appended into `reports`.
+    fn take_described_into(&mut self, reports: &mut Vec<PacketReport>) {
+        reports.clear();
         // The losses the previous call held back: lost after all, or received meanwhile. A
         // packet received late is reported as received but without its arrival time: it
         // counts for the loss fraction, while the delay model, which reads reports in send
         // order, does not see an old packet among new ones.
-        for id in std::mem::take(&mut self.pending_losses) {
-            if let Some(sent) = self.release(id) {
-                let mut packet = sent.report;
-                if packet.arrived {
-                    self.recovered += 1;
-                    packet.arrival = None;
+        if !self.pending_losses.is_empty() {
+            for id in std::mem::take(&mut self.pending_losses) {
+                if let Some(sent) = self.release(id) {
+                    let mut packet = sent.report;
+                    if packet.arrived {
+                        self.recovered += 1;
+                        packet.arrival = None;
+                    }
+                    reports.push(packet);
                 }
-                reports.push(packet);
             }
         }
         let Some(highest) = self.highest_acknowledged else {
-            return reports;
+            return;
         };
         if self.next_to_report > highest {
-            return reports;
+            return;
         }
         for id in self.next_to_report..=highest {
             // Held only while a later feedback can still name it: a transmission superseded
@@ -413,8 +421,6 @@ impl History {
             }
         }
         self.next_to_report = highest + 1;
-
-        reports
     }
 
     /// Take a packet out of the history and its indexes.

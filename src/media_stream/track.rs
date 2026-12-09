@@ -21,8 +21,148 @@ use crate::rtp_transceiver::{RtpStreamId, SSRC};
 
 /// Unique identifier for a media stream track.
 ///
+/// Backed by `Arc<str>` so cloning a track id on every inbound RTP packet is a
+/// zero-allocation reference-count increment. Derefs to `&str` and converts
+/// from `&str`, `String`, and `Arc<str>`.
+///
 /// As defined in [MediaStreamTrack.id](https://www.w3.org/TR/mediacapture-streams/#dom-mediastreamtrack-id).
-pub type MediaStreamTrackId = String;
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MediaStreamTrackId(std::sync::Arc<str>);
+
+impl MediaStreamTrackId {
+    /// Creates a new track id from any string-like value.
+    #[inline]
+    pub fn new(id: impl Into<Self>) -> Self {
+        id.into()
+    }
+
+    /// Returns the track id as a string slice.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for MediaStreamTrackId {
+    #[inline]
+    fn default() -> Self {
+        static EMPTY: std::sync::OnceLock<std::sync::Arc<str>> = std::sync::OnceLock::new();
+        Self(std::sync::Arc::clone(
+            EMPTY.get_or_init(|| std::sync::Arc::from("")),
+        ))
+    }
+}
+
+impl std::ops::Deref for MediaStreamTrackId {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for MediaStreamTrackId {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<str> for MediaStreamTrackId {
+    #[inline]
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for MediaStreamTrackId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl std::fmt::Display for MediaStreamTrackId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl From<String> for MediaStreamTrackId {
+    #[inline]
+    fn from(s: String) -> Self {
+        Self(std::sync::Arc::from(s))
+    }
+}
+
+impl From<&str> for MediaStreamTrackId {
+    #[inline]
+    fn from(s: &str) -> Self {
+        Self(std::sync::Arc::from(s))
+    }
+}
+
+impl From<std::sync::Arc<str>> for MediaStreamTrackId {
+    #[inline]
+    fn from(s: std::sync::Arc<str>) -> Self {
+        Self(s)
+    }
+}
+
+impl From<MediaStreamTrackId> for String {
+    #[inline]
+    fn from(id: MediaStreamTrackId) -> Self {
+        id.0.to_string()
+    }
+}
+
+impl PartialEq<str> for MediaStreamTrackId {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        &*self.0 == other
+    }
+}
+
+impl PartialEq<&str> for MediaStreamTrackId {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        &*self.0 == *other
+    }
+}
+
+impl PartialEq<String> for MediaStreamTrackId {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        &*self.0 == other.as_str()
+    }
+}
+
+impl PartialEq<MediaStreamTrackId> for String {
+    #[inline]
+    fn eq(&self, other: &MediaStreamTrackId) -> bool {
+        self.as_str() == &*other.0
+    }
+}
+
+impl PartialEq<MediaStreamTrackId> for &str {
+    #[inline]
+    fn eq(&self, other: &MediaStreamTrackId) -> bool {
+        *self == &*other.0
+    }
+}
+
+impl serde::Serialize for MediaStreamTrackId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for MediaStreamTrackId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(Self::from(s))
+    }
+}
 
 /// Represents a single media track within a media stream.
 ///
@@ -169,14 +309,14 @@ impl MediaStreamTrack {
     /// ```
     pub fn new(
         stream_id: MediaStreamId,
-        track_id: MediaStreamTrackId,
+        track_id: impl Into<MediaStreamTrackId>,
         label: String,
         kind: RtpCodecKind,
         codings: Vec<RTCRtpEncodingParameters>,
     ) -> Self {
         Self {
             stream_id,
-            track_id,
+            track_id: track_id.into(),
             label,
             kind,
             codings,
@@ -219,7 +359,7 @@ impl MediaStreamTrack {
     /// [`clone_track`](Self::clone_track), in the stream `stream_id`.
     pub(crate) fn clone_track_into(&self, stream_id: MediaStreamId) -> Self {
         let mut clone = self.clone();
-        clone.track_id = crate::media_stream::generate_id();
+        clone.track_id = crate::media_stream::generate_id().into();
         clone.stream_id = stream_id;
         clone
     }

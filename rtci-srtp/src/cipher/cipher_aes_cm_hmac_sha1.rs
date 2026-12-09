@@ -478,25 +478,19 @@ impl Cipher for CipherAesCmHmacSha1 {
         Ok(writer)
     }
 
-    fn encrypt_rtcp(
+    fn encrypt_rtcp_in_place(
         &mut self,
-        decrypted: &[u8],
+        buf: &mut BytesMut,
         srtcp_index: usize,
         ssrc: u32,
         encrypt: bool,
         mki: &[u8],
-    ) -> Result<BytesMut> {
+    ) -> Result<()> {
         let tag_len = self.rtcp_auth_tag_len();
-        if decrypted.len() < HEADER_LENGTH + SSRC_LENGTH {
+        if buf.len() < HEADER_LENGTH + SSRC_LENGTH {
             return Err(Error::ErrTooShortRtcp);
         }
         let keys = self.srtcp_keys(srtcp_index)?;
-
-        let mut writer =
-            BytesMut::with_capacity(decrypted.len() + SRTCP_INDEX_SIZE + mki.len() + tag_len);
-
-        // Write the decrypted to the destination buffer.
-        writer.extend_from_slice(decrypted);
 
         // Encrypt everything after header. The E flag says whether the packet was encrypted
         // (RFC 3711 section 3.4): it is clear when the caller asked for an unencrypted packet,
@@ -512,30 +506,49 @@ impl Cipher for CipherAesCmHmacSha1 {
             apply_keystream(
                 cipher.as_mut(),
                 &counter,
-                &mut writer[HEADER_LENGTH + SSRC_LENGTH..],
+                &mut buf[HEADER_LENGTH + SSRC_LENGTH..],
             )?;
             esrtcp |= RTCP_ENCRYPTION_FLAG;
         }
 
+        buf.reserve(SRTCP_INDEX_SIZE + mki.len() + tag_len);
         // Add SRTCP index and the Encryption bit
-        writer.put_u32(esrtcp);
+        buf.put_u32(esrtcp);
 
         // Generate the auth tag; the MKI goes between the authenticated portion and the tag.
-        let full_auth_tag = keys.tag(&writer)?;
-        writer.extend_from_slice(mki);
-        writer.extend_from_slice(&full_auth_tag[..tag_len]);
+        let full_auth_tag = keys.tag(buf)?;
+        buf.extend_from_slice(mki);
+        buf.extend_from_slice(&full_auth_tag[..tag_len]);
+        Ok(())
+    }
 
+    fn encrypt_rtcp(
+        &mut self,
+        decrypted: &[u8],
+        srtcp_index: usize,
+        ssrc: u32,
+        encrypt: bool,
+        mki: &[u8],
+    ) -> Result<BytesMut> {
+        let tag_len = self.rtcp_auth_tag_len();
+        if decrypted.len() < HEADER_LENGTH + SSRC_LENGTH {
+            return Err(Error::ErrTooShortRtcp);
+        }
+        let mut writer =
+            BytesMut::with_capacity(decrypted.len() + SRTCP_INDEX_SIZE + mki.len() + tag_len);
+        writer.extend_from_slice(decrypted);
+        self.encrypt_rtcp_in_place(&mut writer, srtcp_index, ssrc, encrypt, mki)?;
         Ok(writer)
     }
 
-    fn decrypt_rtcp(
+    fn decrypt_rtcp_in_place(
         &mut self,
-        encrypted: &[u8],
+        buf: &mut BytesMut,
         srtcp_index: usize,
         ssrc: u32,
         mki_len: usize,
-    ) -> Result<BytesMut> {
-        let encrypted_len = encrypted.len();
+    ) -> Result<()> {
+        let encrypted_len = buf.len();
         let tag_len = self.rtcp_auth_tag_len();
         let trailer_len = tag_len + mki_len + SRTCP_INDEX_SIZE;
         if encrypted_len < trailer_len {
@@ -549,8 +562,8 @@ impl Cipher for CipherAesCmHmacSha1 {
         let keys = self.srtcp_keys(srtcp_index)?;
 
         // Split the auth tag and the authenticated portion (through the E flag and the index).
-        let actual_tag = &encrypted[encrypted_len - tag_len..];
-        let authenticated = &encrypted[..tail_offset + SRTCP_INDEX_SIZE];
+        let actual_tag = &buf[encrypted_len - tag_len..];
+        let authenticated = &buf[..tail_offset + SRTCP_INDEX_SIZE];
 
         // Generate the auth tag we expect to see from the ciphertext.
         let full_expected_tag = keys.tag(authenticated)?;
@@ -561,14 +574,12 @@ impl Cipher for CipherAesCmHmacSha1 {
             return Err(Error::RtcpFailedToVerifyAuthTag);
         }
 
-        let mut writer = BytesMut::with_capacity(tail_offset);
-        writer.extend_from_slice(&encrypted[0..tail_offset]);
-
         // RFC 3711 §3.4: SRTCP is authenticated whether or not it is encrypted, so the E flag
         // (which the tag covers) is read only once the tag has verified.
-        let is_encrypted = encrypted[tail_offset] >> 7;
+        let is_encrypted = buf[tail_offset] >> 7;
+        buf.truncate(tail_offset);
         if is_encrypted == 0 {
-            return Ok(writer);
+            return Ok(());
         }
 
         let counter = keys.counter(srtcp_index, ssrc);
@@ -576,10 +587,22 @@ impl Cipher for CipherAesCmHmacSha1 {
             apply_keystream(
                 cipher.as_mut(),
                 &counter,
-                &mut writer[HEADER_LENGTH + SSRC_LENGTH..],
+                &mut buf[HEADER_LENGTH + SSRC_LENGTH..],
             )?;
         }
 
+        Ok(())
+    }
+
+    fn decrypt_rtcp(
+        &mut self,
+        encrypted: &[u8],
+        srtcp_index: usize,
+        ssrc: u32,
+        mki_len: usize,
+    ) -> Result<BytesMut> {
+        let mut writer = BytesMut::from(encrypted);
+        self.decrypt_rtcp_in_place(&mut writer, srtcp_index, ssrc, mki_len)?;
         Ok(writer)
     }
 }

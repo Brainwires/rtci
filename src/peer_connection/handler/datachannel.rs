@@ -1054,16 +1054,23 @@ impl<'a>
     }
 
     fn poll_timeout(&mut self) -> Option<Instant> {
-        self.data_channels
-            .values()
-            .filter_map(|dc| {
-                if dc.ready_state == RTCDataChannelState::Connecting {
-                    dc.handshake_deadline
-                } else {
-                    None
+        if !self.data_channels.may_have_connecting {
+            return None;
+        }
+        let mut any_connecting = false;
+        let mut earliest: Option<Instant> = None;
+        for dc in self.data_channels.values() {
+            if dc.ready_state == RTCDataChannelState::Connecting {
+                any_connecting = true;
+                if let Some(deadline) = dc.handshake_deadline {
+                    earliest = Some(earliest.map_or(deadline, |e| e.min(deadline)));
                 }
-            })
-            .min()
+            }
+        }
+        if !any_connecting {
+            self.data_channels.may_have_connecting = false;
+        }
+        earliest
     }
 
     fn close(&mut self) -> Result<()> {

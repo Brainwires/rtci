@@ -3636,6 +3636,9 @@ impl RTCPeerConnection {
     /// `OnTurnAllocationReleased`: its Refresh of LIFETIME 0 was answered (or 437) or timed
     /// out, or the Allocate was answered without an allocation, refused, or timed out.
     pub(crate) fn pump_turn_releases(&mut self, now: Instant) {
+        if self.streams.turn.releases.is_empty() && self.streams.turn.freed.is_empty() {
+            return;
+        }
         for r in self.streams.turn.releases.iter_mut() {
             while let Some(event) = r.client.poll_event() {
                 match event {

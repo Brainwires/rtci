@@ -82,7 +82,7 @@ impl RTCPeerConnection {
     pub(super) fn after_local_description(&mut self, sdp_type: RTCSdpType) {
         let Some(parsed) = self
             .local_description()
-            .and_then(|description| description.parsed)
+            .and_then(|description| description.parsed_owned())
         else {
             self.after_description(sdp_type);
             return;
@@ -157,7 +157,7 @@ impl RTCPeerConnection {
             }
         } else if let Some(parsed) = self
             .remote_description()
-            .and_then(|description| description.parsed.clone())
+            .and_then(|description| description.parsed_owned())
         {
             for (id, index) in associated_sections(&self.rtp_transceivers, &parsed) {
                 let media = &parsed.media_descriptions[index];
@@ -239,7 +239,7 @@ impl RTCPeerConnection {
             return HashSet::new();
         }
         self.remote_description()
-            .and_then(|description| description.parsed.as_ref())
+            .and_then(|description| description.parsed_cow())
             .map(|parsed| {
                 parsed
                     .media_descriptions
@@ -287,16 +287,17 @@ impl RTCPeerConnection {
     /// Queues the events of `changes` in the spec's order. A track that is ended, or already
     /// muted, is not muted again.
     fn announce_remote_track_changes(&mut self, changes: RemoteTrackChanges) {
-        let track_id =
-            |pc: &RTCPeerConnection, id: RTCRtpTransceiverId| -> Option<(String, bool, bool)> {
-                let receiver = pc.rtp_transceivers.get(id)?.receiver().as_ref()?;
-                let track = receiver.track();
-                Some((
-                    track.track_id().clone(),
-                    track.muted(),
-                    track.ready_state() == MediaStreamTrackState::Ended,
-                ))
-            };
+        let track_id = |pc: &RTCPeerConnection,
+                        id: RTCRtpTransceiverId|
+         -> Option<(crate::media_stream::MediaStreamTrackId, bool, bool)> {
+            let receiver = pc.rtp_transceivers.get(id)?.receiver().as_ref()?;
+            let track = receiver.track();
+            Some((
+                track.track_id().clone(),
+                track.muted(),
+                track.ready_state() == MediaStreamTrackState::Ended,
+            ))
+        };
         for id in changes.mute {
             let Some((track, muted, ended)) = track_id(self, id) else {
                 continue;

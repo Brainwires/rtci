@@ -405,6 +405,20 @@ pub(crate) trait Cipher: Send {
         mki: &[u8],
     ) -> Result<BytesMut>;
 
+    /// Protect an RTCP packet in place in `buf`, appending the authentication tag, ESRTCP
+    /// word, and MKI (RFC 3711 section 3.4, RFC 7714 section 9).
+    fn encrypt_rtcp_in_place(
+        &mut self,
+        buf: &mut BytesMut,
+        srtcp_index: usize,
+        ssrc: u32,
+        encrypt: bool,
+        mki: &[u8],
+    ) -> Result<()> {
+        *buf = self.encrypt_rtcp(buf, srtcp_index, ssrc, encrypt, mki)?;
+        Ok(())
+    }
+
     /// Decrypt RTCP payload.
     fn decrypt_rtcp(
         &mut self,
@@ -413,4 +427,17 @@ pub(crate) trait Cipher: Send {
         ssrc: u32,
         mki_len: usize,
     ) -> Result<BytesMut>;
+
+    /// Decrypt an SRTCP packet in place in `buf`, truncating off the trailer (auth tag,
+    /// ESRTCP word, and MKI) on success.
+    fn decrypt_rtcp_in_place(
+        &mut self,
+        buf: &mut BytesMut,
+        srtcp_index: usize,
+        ssrc: u32,
+        mki_len: usize,
+    ) -> Result<()> {
+        *buf = self.decrypt_rtcp(buf, srtcp_index, ssrc, mki_len)?;
+        Ok(())
+    }
 }

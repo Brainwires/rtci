@@ -418,6 +418,10 @@ impl Interceptor for KeyFrameRequestInterceptor {
         true
     }
 
+    fn read_quiescent(&self) -> bool {
+        self.reads.is_empty()
+    }
+
     fn write_quiescent(&self) -> bool {
         self.writes.is_empty()
     }

@@ -235,7 +235,7 @@ impl TwccSenderInterceptor {
                     seq
                 }
             };
-            if self.ext_slab.capacity() < 2 {
+            if self.ext_slab.capacity() < 2 && !self.ext_slab.try_reclaim(2) {
                 self.ext_slab = bytes::BytesMut::with_capacity(4096);
             }
             self.ext_slab.extend_from_slice(&seq.to_be_bytes());
@@ -373,7 +373,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
                 }
             }
 
-            if self.ext_slab.capacity() < 2 {
+            if self.ext_slab.capacity() < 2 && !self.ext_slab.try_reclaim(2) {
                 self.ext_slab = bytes::BytesMut::with_capacity(4096);
             }
             self.ext_slab.extend_from_slice(&seq.to_be_bytes());
@@ -409,6 +409,10 @@ impl Interceptor for TwccSenderInterceptor {
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true
+    }
+
+    fn read_quiescent(&self) -> bool {
+        self.read_queue.is_empty()
     }
 
     fn write_quiescent(&self) -> bool {

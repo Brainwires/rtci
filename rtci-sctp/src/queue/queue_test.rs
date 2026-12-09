@@ -792,7 +792,7 @@ fn test_reassembly_queue_ignores_chunk_with_wrong_si() -> Result<()> {
 #[test]
 fn test_reassembly_queue_ignores_chunk_with_stale_ssn() -> Result<()> {
     let mut rq = ReassemblyQueue::new(0);
-    rq.next_ssn = 7; // forcibly set expected SSN to 7
+    rq.set_next_ssn(7); // forcibly set expected SSN to 7
 
     let org_ppi = PayloadProtocolIdentifier::Binary;
 
@@ -951,7 +951,7 @@ fn test_reassembly_queue_forward_tsn_for_ordered_framents() -> Result<()> {
 
     rq.forward_tsn_for_ordered(ssn_dropped);
 
-    assert_eq!(1, rq.ordered.len(), "there should be one chunk left");
+    assert_eq!(1, rq.ordered_len(), "there should be one chunk left");
     assert_eq!(3, rq.get_num_bytes(), "num bytes mismatch");
 
     Ok(())
@@ -1014,7 +1014,7 @@ fn test_reassembly_queue_forward_tsn_for_unordered_framents() -> Result<()> {
     // As a result, there should be one chunk (tsn=14)
     assert_eq!(
         1,
-        rq.unordered_chunks.len(),
+        rq.unordered_chunks_len(),
         "there should be one chunk kept"
     );
     assert_eq!(3, rq.get_num_bytes(), "num bytes mismatch");
@@ -1242,7 +1242,7 @@ fn unordered_fragment(tsn: u32, beginning: bool, ending: bool) -> ChunkPayloadDa
 /// runners (S11: 200,000 ordered fragments took 5.133 s against 5 s under coverage).
 fn queue_work(rq: &ReassemblyQueue) -> [usize; 4] {
     [
-        rq.placement_work,
+        rq.placement_work(),
         super::reassembly_queue::fragments_walked(),
         super::reassembly_queue::index_writes(),
         super::aug_tree::visits(),
@@ -1283,7 +1283,7 @@ fn test_reassembly_queue_unordered_fragments_are_linear() -> Result<()> {
     for tsn in 1..=N {
         assert!(!rq.push(unordered_fragment(tsn, false, false)));
     }
-    assert_eq!(n, rq.unordered_chunks.len());
+    assert_eq!(n, rq.unordered_chunks_len());
     assert_eq!(n, rq.get_num_bytes());
     bound_queue_work(
         "unordered middle fragments in TSN order",
@@ -1310,23 +1310,23 @@ fn test_reassembly_queue_unordered_completes_in_any_order() -> Result<()> {
             rq.push(unordered_fragment(t(0), true, false)),
             "A completes"
         );
-        assert_eq!(rq.unordered.len(), 1);
-        assert_eq!(rq.unordered[0].chunks.len(), 3);
+        assert_eq!(rq.unordered_len(), 1);
+        assert_eq!(rq.unordered_at(0).chunks.len(), 3);
         assert!(
             rq.push(unordered_fragment(t(4), false, false)),
             "B completes"
         );
-        assert_eq!(rq.unordered.len(), 2);
-        assert_eq!(rq.unordered[1].chunks.len(), 3);
-        assert!(rq.unordered_chunks.is_empty());
+        assert_eq!(rq.unordered_len(), 2);
+        assert_eq!(rq.unordered_at(1).chunks.len(), 3);
+        assert!(rq.unordered_chunks_is_empty());
         // A single-fragment message completes alone.
         assert!(rq.push(unordered_fragment(t(7), true, true)));
         // A message with a missing middle does not.
         assert!(!rq.push(unordered_fragment(t(8), true, false)));
         assert!(!rq.push(unordered_fragment(t(10), false, true)));
-        assert_eq!(rq.unordered.len(), 3);
+        assert_eq!(rq.unordered_len(), 3);
         assert!(rq.push(unordered_fragment(t(9), false, false)));
-        assert_eq!(rq.unordered.len(), 4);
+        assert_eq!(rq.unordered_len(), 4);
     }
     Ok(())
 }

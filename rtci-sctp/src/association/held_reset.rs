@@ -158,9 +158,15 @@ fn last_in(held: &BTreeMap<(u32, u64), ChunkPayloadData>, arc: TsnArc) -> Option
     })
 }
 
-/// The held DATA chunks, per stream, keyed by (TSN, arrival).
+/// The held DATA chunks, per stream, keyed by (TSN, arrival), lazily boxed so associations
+/// with no deferred RFC 6525 stream resets pay 8 bytes instead of ~136 bytes.
 #[derive(Debug, Default)]
 pub(crate) struct HeldResetData {
+    inner: Option<Box<HeldResetDataInner>>,
+}
+
+#[derive(Debug, Default)]
+struct HeldResetDataInner {
     by_stream: FxHashMap<StreamId, BTreeMap<(u32, u64), ChunkPayloadData>>,
     /// Of each stream, among its chunks that no request naming it holds (in its named arc)
     /// and that the every-stream arc does not release, the first after the every-stream
@@ -175,18 +181,20 @@ pub(crate) struct HeldResetData {
 
 impl HeldResetData {
     pub(crate) fn is_empty(&self) -> bool {
-        self.len == 0
+        self.inner.as_deref().is_none_or(|i| i.len == 0)
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.len
+        self.inner.as_deref().map_or(0, |i| i.len)
     }
 
     pub(crate) fn push(&mut self, d: ChunkPayloadData) {
-        let seq = self.next;
-        self.next += 1;
-        self.len += 1;
-        self.by_stream
+        let inner = self.inner.get_or_insert_with(Default::default);
+        let seq = inner.next;
+        inner.next += 1;
+        inner.len += 1;
+        inner
+            .by_stream
             .entry(d.stream_identifier)
             .or_default()
             .insert((d.tsn, seq), d);
@@ -194,16 +202,21 @@ impl HeldResetData {
 
     /// The streams holding a chunk.
     pub(crate) fn streams(&self) -> Vec<StreamId> {
-        self.by_stream.keys().copied().collect()
+        self.inner
+            .as_deref()
+            .map(|i| i.by_stream.keys().copied().collect())
+            .unwrap_or_default()
     }
 
     /// The number of streams holding a chunk.
     pub(crate) fn stream_count(&self) -> usize {
-        self.by_stream.len()
+        self.inner.as_deref().map_or(0, |i| i.by_stream.len())
     }
 
     pub(crate) fn holds_stream(&self, stream: StreamId) -> bool {
-        self.by_stream.contains_key(&stream)
+        self.inner
+            .as_deref()
+            .is_some_and(|i| i.by_stream.contains_key(&stream))
     }
 
     /// Brings the reps of `stream` up to date: `every` is the arc the every-stream requests
@@ -215,23 +228,26 @@ impl HeldResetData {
     /// widening for each stream it released chunks of; narrowing `every` changes no rep,
     /// since the chunks it gives up were released (none of them is held).
     pub(crate) fn set_reps(&mut self, stream: StreamId, every: TsnArc, named: TsnArc) {
-        if let Some((first, last)) = self.reps.remove(&stream) {
-            self.rep_index.remove(&(first, stream));
-            self.rep_index.remove(&(last, stream));
+        let Some(inner) = self.inner.as_deref_mut() else {
+            return;
+        };
+        if let Some((first, last)) = inner.reps.remove(&stream) {
+            inner.rep_index.remove(&(first, stream));
+            inner.rep_index.remove(&(last, stream));
         }
         if every.len == 0 || every.len == CIRCLE {
             return;
         }
-        let Some(held) = self.by_stream.get(&stream) else {
+        let Some(held) = inner.by_stream.get(&stream) else {
             return;
         };
         let parts = every.complement().meet(named);
         let first = parts.iter().find_map(|arc| first_in(held, *arc));
         let last = parts.iter().rev().find_map(|arc| last_in(held, *arc));
         if let (Some(first), Some(last)) = (first, last) {
-            self.reps.insert(stream, (first, last));
-            self.rep_index.insert((first, stream));
-            self.rep_index.insert((last, stream));
+            inner.reps.insert(stream, (first, last));
+            inner.rep_index.insert((first, stream));
+            inner.rep_index.insert((last, stream));
         }
     }
 
@@ -242,12 +258,15 @@ impl HeldResetData {
         arcs: &[TsnArc],
         mut visit: impl FnMut(),
     ) -> Vec<StreamId> {
+        let Some(inner) = self.inner.as_deref() else {
+            return vec![];
+        };
         let mut found = vec![];
         let mut seen = rustc_hash::FxHashSet::default();
         for arc in arcs {
             for (low, high) in arc.ranges() {
                 visit();
-                for &(_, stream) in self.rep_index.range((low, 0)..=(high, StreamId::MAX)) {
+                for &(_, stream) in inner.rep_index.range((low, 0)..=(high, StreamId::MAX)) {
                     visit();
                     if seen.insert(stream) {
                         found.push(stream);
@@ -261,17 +280,20 @@ impl HeldResetData {
     /// Whether `stream` holds a chunk in `arc`.
     #[cfg(test)]
     pub(crate) fn holds_in(&self, stream: StreamId, arc: TsnArc) -> bool {
-        self.by_stream
-            .get(&stream)
-            .is_some_and(|held| first_in(held, arc).is_some())
+        self.inner.as_deref().is_some_and(|i| {
+            i.by_stream
+                .get(&stream)
+                .is_some_and(|held| first_in(held, arc).is_some())
+        })
     }
 
     /// Takes out every chunk (in no particular order).
     pub(crate) fn take_all(&mut self) -> Vec<ChunkPayloadData> {
-        self.len = 0;
-        self.reps.clear();
-        self.rep_index.clear();
-        std::mem::take(&mut self.by_stream)
+        let Some(inner) = self.inner.take() else {
+            return vec![];
+        };
+        inner
+            .by_stream
             .into_values()
             .flat_map(BTreeMap::into_values)
             .collect()
@@ -285,7 +307,10 @@ impl HeldResetData {
         arc: TsnArc,
         mut visit: impl FnMut(),
     ) -> Vec<ChunkPayloadData> {
-        let Some(held) = self.by_stream.get_mut(&stream) else {
+        let Some(inner) = self.inner.as_deref_mut() else {
+            return vec![];
+        };
+        let Some(held) = inner.by_stream.get_mut(&stream) else {
             return vec![];
         };
         let mut taken = vec![];
@@ -303,9 +328,9 @@ impl HeldResetData {
             }
         }
         if held.is_empty() {
-            self.by_stream.remove(&stream);
+            inner.by_stream.remove(&stream);
         }
-        self.len -= taken.len();
+        inner.len -= taken.len();
         taken
     }
 }

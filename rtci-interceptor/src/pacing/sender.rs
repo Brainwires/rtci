@@ -2343,12 +2343,24 @@ impl PacerInterceptor {
         }
         self.follow_queue(now);
     }
+    pub(crate) fn needs_timeout(&self) -> bool {
+        !self.queue.is_empty()
+            || !self.held_audio.is_empty()
+            || !self.padding.is_empty()
+            || self.paused
+            || !self.departed.is_empty()
+            || !self.retransmissions_dropped.is_empty()
+    }
 }
 
 impl Interceptor for PacerInterceptor {
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true
+    }
+
+    fn read_quiescent(&self) -> bool {
+        self.read_queue.is_empty()
     }
 
     fn write_quiescent(&self) -> bool {

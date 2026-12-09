@@ -25,6 +25,9 @@ pub(crate) struct SctpHandlerContext {
     pub(crate) read_outs: VecDeque<TaggedRTCMessageInternal>,
     pub(crate) write_outs: VecDeque<TaggedRTCMessageInternal>,
     pub(crate) event_outs: VecDeque<TaggedRTCEventInternal>,
+    /// Direct buffer-release accounting `(stream_id, n_bytes)` drained inline by the pipeline
+    /// into `data_channels` without waking an 8-handler `pump_events` sweep on every SACK.
+    pub(crate) buffer_releases: Vec<(StreamId, usize)>,
 
     // Batch-drain state: handle_read/handle_write/handle_timeout only INGEST (set
     // `flush_dirty`); the single transmit flush runs in poll_write, once per driver
@@ -107,15 +110,10 @@ pub(crate) struct SctpHandlerContext {
 
     /// Transport context of the most recent inbound datagram, **per association**.
     ///
-    /// A resumed drain has no triggering packet to copy this from. A single `last_transport`
-    /// would be wrong the moment the endpoint carries more than one association — and it can:
-    /// `sctp_associations` is a map, and `establish_two()` in the tests builds exactly that
-    /// case. Messages resumed for association A would then be stamped with B's peer address.
-    ///
-    /// Keyed by association because the 5-tuple is a property of the association, not of the
-    /// stream. An association with no entry has never received a datagram, so it cannot have
-    /// parked data either.
-    association_transport: BTreeMap<AssociationHandle, TransportContext>,
+    /// Stored as a compact exact-sized `Vec` rather than a `BTreeMap` because WebRTC peer
+    /// connections almost always have a single SCTP association (a 1-entry `BTreeMap` allocates
+    /// an 11-slot ~848 B leaf node).
+    association_transport: Vec<(AssociationHandle, TransportContext)>,
 
     /// What lies under the associations may have changed (ICE selected a candidate pair, or a
     /// DTLS handshake completed and with it a cipher suite): the peer connection, which sees
@@ -159,6 +157,7 @@ impl SctpHandlerContext {
             read_outs: VecDeque::new(),
             write_outs: VecDeque::new(),
             event_outs: VecDeque::new(),
+            buffer_releases: Vec::new(),
             flush_dirty: false,
             abort_requested: false,
             pending_readable: BTreeSet::new(),
@@ -166,13 +165,45 @@ impl SctpHandlerContext {
             peer_opened_streams: BTreeSet::new(),
             ordered_until_reply: BTreeMap::new(),
             unannounced: BTreeSet::new(),
-            association_transport: BTreeMap::new(),
+            association_transport: Vec::new(),
             path_dirty: false,
             route: None,
             selected_pair_changes: 0,
             reassembly: InboundReassembly::default(),
             messages_scratch: Vec::new(),
             now,
+        }
+    }
+
+    #[inline]
+    fn get_association_transport(&self, ch: AssociationHandle) -> Option<TransportContext> {
+        self.association_transport
+            .iter()
+            .find_map(|&(h, t)| (h == ch).then_some(t))
+    }
+
+    fn set_association_transport(&mut self, ch: AssociationHandle, transport: TransportContext) {
+        if let Some((_, existing)) = self
+            .association_transport
+            .iter_mut()
+            .find(|(h, _)| *h == ch)
+        {
+            *existing = transport;
+            return;
+        }
+        if self.association_transport.capacity() == 0 {
+            self.association_transport.reserve_exact(1);
+        }
+        self.association_transport.push((ch, transport));
+    }
+
+    fn remove_association_transport(&mut self, ch: AssociationHandle) {
+        if let Some(pos) = self
+            .association_transport
+            .iter()
+            .position(|(h, _)| *h == ch)
+        {
+            self.association_transport.swap_remove(pos);
         }
     }
 
@@ -646,6 +677,7 @@ impl<'a> SctpHandler<'a> {
         ch: AssociationHandle,
         now: Instant,
         event_outs: &mut VecDeque<TaggedRTCEventInternal>,
+        buffer_releases: &mut Vec<(StreamId, usize)>,
         pending_readable: &mut BTreeSet<(AssociationHandle, StreamId)>,
         peer_opened: &mut BTreeSet<(AssociationHandle, StreamId)>,
         ordered_until_reply: &mut BTreeMap<(AssociationHandle, StreamId), (ReliabilityType, u32)>,
@@ -863,13 +895,9 @@ impl<'a> SctpHandler<'a> {
                     });
                 }
                 Event::Stream(StreamEvent::BufferedAmountReleased { id, n_bytes }) => {
-                    // Forward the exact released byte count so the data
-                    // channel handler can decrement its synchronous
-                    // send back-pressure counter (see DataChannelHandler).
-                    event_outs.push_back(TaggedRTCEventInternal {
-                        now,
-                        event: RTCEventInternal::SCTPBufferReleased(ch.0, id, n_bytes),
-                    });
+                    // Record directly for the pipeline's inline `data_channels` decrement so
+                    // steady-state SACKs never trigger an 8-handler `pump_events` sweep.
+                    buffer_releases.push((id, n_bytes));
                 }
                 _ => {}
             }
@@ -988,7 +1016,7 @@ impl<'a> SctpHandler<'a> {
             if budget == 0 {
                 break;
             }
-            let Some(transport) = self.ctx.association_transport.get(&ch).copied() else {
+            let Some(transport) = self.ctx.get_association_transport(ch) else {
                 // Never received a datagram, so it cannot have parked data.
                 self.ctx.pending_readable.remove(&(ch, id));
                 continue;
@@ -999,7 +1027,7 @@ impl<'a> SctpHandler<'a> {
                 // — so this drops the transport entry too rather than leaving the one map to
                 // outlive the other.
                 self.ctx.pending_readable.remove(&(ch, id));
-                self.ctx.association_transport.remove(&ch);
+                self.ctx.remove_association_transport(ch);
                 continue;
             };
 
@@ -1061,7 +1089,7 @@ impl<'a> SctpHandler<'a> {
             && self.read_budget() > 0
             && self.ctx.pending_readable.iter().any(|(ch, _)| {
                 !self.ctx.unannounced.contains(ch)
-                    && self.ctx.association_transport.contains_key(ch)
+                    && self.ctx.get_association_transport(*ch).is_some()
                     && self
                         .ctx
                         .sctp_transport
@@ -1411,6 +1439,7 @@ impl<'a>
                         *ch,
                         now,
                         &mut self.ctx.event_outs,
+                        &mut self.ctx.buffer_releases,
                         &mut self.ctx.pending_readable,
                         &mut self.ctx.peer_opened_streams,
                         &mut self.ctx.ordered_until_reply,
@@ -1454,7 +1483,7 @@ impl<'a>
                     sctp_associations.remove(&ch);
                     // Drop the per-association bookkeeping with it, or a long-lived endpoint
                     // accumulates entries for associations that no longer exist.
-                    self.ctx.association_transport.remove(&ch);
+                    self.ctx.association_transport.retain(|(h, _)| *h != ch);
                     self.ctx.pending_readable.retain(|(pch, _)| *pch != ch);
                     self.ctx.peer_opened_streams.retain(|(pch, _)| *pch != ch);
                     self.ctx
@@ -1509,7 +1538,7 @@ impl<'a>
             if let Some((ch, transport)) = inbound_transport
                 && self.ctx.sctp_transport.sctp_associations.contains_key(&ch)
             {
-                self.ctx.association_transport.insert(ch, transport);
+                self.ctx.set_association_transport(ch, transport);
             }
 
             // The application may have drained while this packet was in flight, so retry
@@ -1774,7 +1803,7 @@ impl<'a>
         self.ctx.observe(now);
 
         // DTLSHandshakeComplete is not terminated here since SRTP handler needs it
-        if matches!(&evt.event, RTCEventInternal::DTLSHandshakeComplete(_, _)) {
+        if matches!(&evt.event, RTCEventInternal::DTLSHandshakeComplete(_)) {
             debug!("sctp recv dtls handshake complete");
             self.ctx.sctp_transport.dtls_connected = true;
             // The cipher suite, and so the record overhead, is known from now on.
@@ -1842,6 +1871,7 @@ impl<'a>
                 *ch,
                 now,
                 &mut self.ctx.event_outs,
+                &mut self.ctx.buffer_releases,
                 &mut self.ctx.pending_readable,
                 &mut self.ctx.peer_opened_streams,
                 &mut self.ctx.ordered_until_reply,
@@ -1856,8 +1886,8 @@ impl<'a>
             let transport = self
                 .ctx
                 .association_transport
-                .get(ch)
-                .copied()
+                .iter()
+                .find_map(|&(h, t)| (h == *ch).then_some(t))
                 .unwrap_or_default();
             for message in messages {
                 if let SctpMessage::Inbound(message) = message {
@@ -1895,7 +1925,7 @@ impl<'a>
         for (ch, event) in endpoint_events {
             sctp_endpoint.handle_event(ch, event); // handle drain event
             sctp_associations.remove(&ch);
-            self.ctx.association_transport.remove(&ch);
+            self.ctx.association_transport.retain(|(h, _)| *h != ch);
             self.ctx.pending_readable.retain(|(pch, _)| *pch != ch);
             self.ctx.peer_opened_streams.retain(|(pch, _)| *pch != ch);
             self.ctx
@@ -3275,7 +3305,7 @@ mod tests {
             handler
                 .handle_event(TaggedRTCEventInternal {
                     now: t(7),
-                    event: RTCEventInternal::DTLSHandshakeComplete(None, None),
+                    event: RTCEventInternal::DTLSHandshakeComplete(None),
                 })
                 .expect("handle_event");
         }
@@ -5242,7 +5272,7 @@ mod tests {
         SctpHandler::new(ctx, 0)
             .handle_event(TaggedRTCEventInternal {
                 now,
-                event: RTCEventInternal::DTLSHandshakeComplete(None, None),
+                event: RTCEventInternal::DTLSHandshakeComplete(None),
             })
             .expect("handle_event");
     }

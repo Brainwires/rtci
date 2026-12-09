@@ -165,11 +165,7 @@ pub(crate) fn mutable_extension_ids(info: &crate::StreamInfo) -> Vec<u8> {
 /// `packet` with the values of the extensions `ids` zeroed (their lengths kept).
 pub(crate) fn with_extensions_zeroed(packet: &rtp::Packet, ids: &[u8]) -> rtp::Packet {
     let mut copy = packet.clone();
-    for extension in copy.header.extensions.iter_mut() {
-        if ids.contains(&extension.id) {
-            extension.payload = bytes::Bytes::from(vec![0u8; extension.payload.len()]);
-        }
-    }
+    copy.header.extensions.zero_matching(ids);
     copy
 }
 

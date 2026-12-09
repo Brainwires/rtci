@@ -78,7 +78,8 @@ fn test_packetizer_abs_send_time() -> Result<()> {
             extensions: vec![Extension {
                 id: 1,
                 payload: Bytes::from_static(&[0x40, 0, 0]),
-            }],
+            }]
+            .into(),
             extensions_padding: 0,
             padding_size: 0,
         },
@@ -132,7 +133,15 @@ fn test_packetizer_abs_send_time_comes_from_the_caller() -> Result<()> {
     );
     packetizer.enable_abs_send_time(1);
 
-    let abs_send_time = |packets: &[Packet]| packets[0].header.extensions[0].payload.clone();
+    let abs_send_time = |packets: &[Packet]| {
+        packets[0]
+            .header
+            .extensions
+            .get(0)
+            .unwrap()
+            .payload
+            .to_vec()
+    };
 
     let first = abs_send_time(&packetizer.packetize(t(10), &payload, 2000)?);
     let same_instant = abs_send_time(&packetizer.packetize(t(10), &payload, 2000)?);

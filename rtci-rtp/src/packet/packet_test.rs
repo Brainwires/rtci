@@ -33,7 +33,8 @@ fn test_basic() -> Result<()> {
             extensions: vec![Extension {
                 id: 0,
                 payload: Bytes::from_static(&[0xFF, 0xFF, 0xFF, 0xFF]),
-            }],
+            }]
+            .into(),
             ..Default::default()
         },
         payload: Bytes::from_static(&[0x98, 0x36, 0xbe, 0x88, 0x9e]),
@@ -104,7 +105,8 @@ fn test_extension() -> Result<()> {
             extensions: vec![Extension {
                 id: 0,
                 payload: Bytes::from_static(&[0]),
-            }],
+            }]
+            .into(),
             ..Default::default()
         },
         payload: Bytes::from_static(&[]),
@@ -156,7 +158,8 @@ fn test_packet_marshal_unmarshal() -> Result<()> {
                     id: 2,
                     payload: Bytes::from_static(&[5, 6]),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         },
         payload: Bytes::from_static(&[0xFFu8; 15]),
@@ -187,7 +190,8 @@ fn test_rfc_8285_one_byte_extension() -> Result<()> {
             extensions: vec![Extension {
                 id: 5,
                 payload: Bytes::from_static(&[0xAA]),
-            }],
+            }]
+            .into(),
             version: 2,
             payload_type: 96,
             sequence_number: 27023,
@@ -253,7 +257,8 @@ fn test_rfc_8285_one_byte_two_extension_of_two_bytes() -> Result<()> {
                     id: 2,
                     payload: Bytes::from_static(&[0xBB]),
                 },
-            ],
+            ]
+            .into(),
             version: 2,
             payload_type: 96,
             sequence_number: 27023,
@@ -389,7 +394,8 @@ fn test_rfc_8285_one_byte_multiple_extension() -> Result<()> {
                     id: 3,
                     payload: Bytes::from_static(&[0xCC, 0xCC, 0xCC, 0xCC]),
                 },
-            ],
+            ]
+            .into(),
             version: 2,
             payload_type: 96,
             sequence_number: 27023,
@@ -432,7 +438,8 @@ fn test_rfc_8285_two_byte_extension() -> Result<()> {
                     0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
                     0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
                 ]),
-            }],
+            }]
+            .into(),
             version: 2,
             payload_type: 96,
             sequence_number: 27023,
@@ -545,7 +552,8 @@ fn test_rfc8285_two_byte_multiple_extension_with_large_extension() -> Result<()>
                         0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
                     ]),
                 },
-            ],
+            ]
+            .into(),
             version: 2,
             payload_type: 96,
             sequence_number: 27023,
@@ -610,7 +618,8 @@ fn test_rfc8285_del_extension() -> Result<()> {
             extensions: vec![Extension {
                 id: 1,
                 payload: Bytes::from_static(&[0xAA]),
-            }],
+            }]
+            .into(),
             version: 2,
             payload_type: 96,
             sequence_number: 27023,
@@ -657,7 +666,8 @@ fn test_rfc8285_get_extension_ids() {
                     id: 2,
                     payload: Bytes::from_static(&[0xBB]),
                 },
-            ],
+            ]
+            .into(),
             version: 2,
             payload_type: 96,
             sequence_number: 27023,
@@ -820,7 +830,8 @@ fn test_rfc8285_set_extension_should_update_existing_extension() -> Result<()> {
             extensions: vec![Extension {
                 id: 1,
                 payload: Bytes::from_static(&[0xAA]),
-            }],
+            }]
+            .into(),
             version: 2,
             payload_type: 96,
             sequence_number: 27023,
@@ -862,7 +873,8 @@ fn test_rfc8285_one_byte_set_extension_should_error_when_invalid_id_provided() {
             extensions: vec![Extension {
                 id: 1,
                 payload: Bytes::from_static(&[0xAA]),
-            }],
+            }]
+            .into(),
             version: 2,
             payload_type: 96,
             sequence_number: 27023,
@@ -926,7 +938,8 @@ fn test_rfc8285_one_byte_set_extension_should_error_when_payload_too_large() {
             extensions: vec![Extension {
                 id: 1,
                 payload: Bytes::from_static(&[0xAAu8]),
-            }],
+            }]
+            .into(),
             version: 2,
             payload_type: 96,
             sequence_number: 27023,
@@ -1010,7 +1023,8 @@ fn test_rfc8285_two_byte_set_extension_should_update_existing_extension() -> Res
             extensions: vec![Extension {
                 id: 1,
                 payload: Bytes::from_static(&[0xAA]),
-            }],
+            }]
+            .into(),
             version: 2,
             payload_type: 96,
             sequence_number: 27023,
@@ -1052,7 +1066,8 @@ fn test_rfc8285_two_byte_set_extension_should_error_when_payload_too_large() {
             extensions: vec![Extension {
                 id: 1,
                 payload: Bytes::from_static(&[0xAA]),
-            }],
+            }]
+            .into(),
             version: 2,
             payload_type: 96,
             sequence_number: 27023,
@@ -1107,7 +1122,8 @@ fn test_rfc3550_set_extension_should_error_when_non_zero() -> Result<()> {
             extensions: vec![Extension {
                 id: 1,
                 payload: Bytes::from_static(&[0xAA]),
-            }],
+            }]
+            .into(),
             version: 2,
             payload_type: 96,
             sequence_number: 27023,
@@ -1330,11 +1346,9 @@ fn test_unmarshal_extension_item_past_its_block_is_an_error() {
     let packet = Packet::unmarshal(&mut &one_byte[..]).expect("a block that fits");
     assert_eq!(packet.header.extension_profile, 0xbede);
     assert_eq!(packet.header.extensions.len(), 1);
-    assert_eq!(packet.header.extensions[0].id, 1);
-    assert_eq!(
-        &packet.header.extensions[0].payload[..],
-        &[0xaa, 0xbb, 0xcc]
-    );
+    let ext0 = packet.header.extensions.get(0).unwrap();
+    assert_eq!(ext0.id, 1);
+    assert_eq!(ext0.payload, &[0xaa, 0xbb, 0xcc]);
     assert_eq!(
         &packet.payload[..],
         &[0xbe, 0xde, 0x00, 0x01, 0x20, 0x11, 0x00, 0x00]
@@ -1349,7 +1363,10 @@ fn test_unmarshal_extension_item_past_its_block_is_an_error() {
     ];
     let packet = Packet::unmarshal(&mut &two_byte[..]).expect("a block that fits");
     assert_eq!(packet.header.extensions.len(), 1);
-    assert_eq!(&packet.header.extensions[0].payload[..], &[0xaa, 0xbb]);
+    assert_eq!(
+        packet.header.extensions.get(0).unwrap().payload,
+        &[0xaa, 0xbb]
+    );
     assert_eq!(&packet.payload[..], &[0xdd, 0xee, 0xff]);
     assert_eq!(packet.header.marshal_size(), 20);
 }

@@ -264,6 +264,9 @@ pub(crate) mod remote_bitrate_limit;
 pub(crate) mod report;
 pub(crate) mod rfc8888;
 pub(crate) mod rtcp_session;
+/// Internal zero-allocation wire-level RTCP compound parser and classifier.
+#[doc(hidden)]
+pub mod rtcp_wire;
 pub(crate) mod rtp_session;
 pub(crate) mod rtpfb;
 pub(crate) mod stream_info;
@@ -619,6 +622,51 @@ pub trait Interceptor:
         }
         self.handle_read(msg)
     }
+
+    /// Whether this interceptor chain supports the direct raw-RTCP read fast path for
+    /// single-session compound packets (`SR | RR | SDES | XR(RRTR/DLRR)`).
+    #[doc(hidden)]
+    fn supports_raw_rtcp_read(&self) -> bool {
+        false
+    }
+
+    /// Process a validated, decrypted compound RTCP wire buffer directly without unmarshalling
+    /// into `Vec<Box<dyn rtcp::Packet>>`. Only called when [`Self::supports_raw_rtcp_read`] is
+    /// `true` and [`rtcp_wire::is_fast_path_rtcp`] returned `true`.
+    #[doc(hidden)]
+    fn handle_read_raw_rtcp(
+        &mut self,
+        _now: Instant,
+        _transport: shared::TransportContext,
+        _raw: &[u8],
+    ) -> Result<(), shared::error::Error> {
+        Ok(())
+    }
+
+    /// Poll the next outbound item from the chain, allowing raw RTCP compound wire buffers to
+    /// bypass `Vec<Box<dyn rtcp::Packet>>` construction and marshalling.
+    #[doc(hidden)]
+    fn poll_write_raw(&mut self) -> Option<WritePoll> {
+        self.poll_write().map(WritePoll::Packet)
+    }
+}
+
+/// Outbound item emitted by [`Interceptor::poll_write_raw`].
+#[doc(hidden)]
+#[allow(clippy::large_enum_variant)]
+pub enum WritePoll {
+    /// A normal RTP or RTCP packet.
+    Packet(TaggedPacket),
+    /// A complete compound RTCP packet already serialized in wire format, typically with spare
+    /// tail capacity for in-place SRTCP encryption.
+    RawRtcp {
+        /// Timestamp when the compound packet was produced.
+        now: Instant,
+        /// Transport context for the compound packet.
+        transport: shared::TransportContext,
+        /// Serialized compound RTCP bytes.
+        bytes: bytes::BytesMut,
+    },
 }
 
 /// An interceptor whose concrete type has been erased.
@@ -666,6 +714,23 @@ impl<P: Interceptor + ?Sized> Interceptor for Box<P> {
         msg: TaggedPacket,
     ) -> Result<(), shared::error::Error> {
         (**self).handle_read_session(session, msg)
+    }
+
+    fn supports_raw_rtcp_read(&self) -> bool {
+        (**self).supports_raw_rtcp_read()
+    }
+
+    fn handle_read_raw_rtcp(
+        &mut self,
+        now: Instant,
+        transport: shared::TransportContext,
+        raw: &[u8],
+    ) -> Result<(), shared::error::Error> {
+        (**self).handle_read_raw_rtcp(now, transport, raw)
+    }
+
+    fn poll_write_raw(&mut self) -> Option<WritePoll> {
+        (**self).poll_write_raw()
     }
 }
 
@@ -718,6 +783,23 @@ impl<P: Interceptor + ?Sized> Interceptor for &mut P {
         msg: TaggedPacket,
     ) -> Result<(), shared::error::Error> {
         (**self).handle_read_session(session, msg)
+    }
+
+    fn supports_raw_rtcp_read(&self) -> bool {
+        (**self).supports_raw_rtcp_read()
+    }
+
+    fn handle_read_raw_rtcp(
+        &mut self,
+        now: Instant,
+        transport: shared::TransportContext,
+        raw: &[u8],
+    ) -> Result<(), shared::error::Error> {
+        (**self).handle_read_raw_rtcp(now, transport, raw)
+    }
+
+    fn poll_write_raw(&mut self) -> Option<WritePoll> {
+        (**self).poll_write_raw()
     }
 }
 

@@ -112,16 +112,19 @@ impl FeedbackTimeline {
         )
     }
 
+    /// Unwraps and extends an RFC 8888 report timestamp into the receiver's monotonic clock.
+    pub(crate) fn extend_ccfb_timestamp(&mut self, report_timestamp: u32) -> Duration {
+        let units = self.ccfb_timestamp.extend(report_timestamp);
+        Duration::from_secs_f64(units as f64 / CCFB_TIMESTAMP_DENOMINATOR)
+    }
+
     /// Convert an RFC 8888 report, placing its arrivals after those of the reports before it.
     pub fn convert_ccfb(
         &mut self,
         feedback: &CcFeedbackReport,
     ) -> (Duration, BTreeMap<u32, Vec<Acknowledgement>>) {
-        let units = self.ccfb_timestamp.extend(feedback.report_timestamp);
-        ccfb_acknowledgements(
-            feedback,
-            Duration::from_secs_f64(units as f64 / CCFB_TIMESTAMP_DENOMINATOR),
-        )
+        let report_time = self.extend_ccfb_timestamp(feedback.report_timestamp);
+        ccfb_acknowledgements(feedback, report_time)
     }
 }
 

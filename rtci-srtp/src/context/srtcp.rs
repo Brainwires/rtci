@@ -5,6 +5,116 @@ use shared::{error::Result, marshal::Unmarshal};
 use bytes::BytesMut;
 
 impl Context {
+    /// Overhead added by SRTCP protection (ESRTCP index + auth tag + MKI).
+    #[must_use]
+    pub fn srtcp_protection_overhead(&self) -> usize {
+        SRTCP_INDEX_SIZE
+            + self.profile.rtcp_auth_tag_len()
+            + self.profile.aead_auth_tag_len()
+            + self.keys[self.sending_key].mki.len()
+    }
+
+    /// Decrypts an SRTCP packet in place in `buf`, truncating off the trailer on success.
+    ///
+    /// Preserves the backing allocation of `buf` (including shared slab slices) with zero
+    /// heap allocation.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::decrypt_rtcp`].
+    pub fn decrypt_rtcp_in_place(&mut self, buf: &mut BytesMut) -> Result<()> {
+        let ssrc_hint = buf
+            .get(4..8)
+            .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+        let tail = self.profile.rtcp_auth_tag_len() + self.mki_field_len();
+        let index_hint = buf
+            .len()
+            .checked_sub(tail + SRTCP_INDEX_SIZE)
+            .and_then(|at| buf.get(at..at + SRTCP_INDEX_SIZE))
+            .map_or(0, |b| {
+                u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]) & 0x7fff_ffff)
+            });
+        let result = self.unprotect_rtcp_in_place(buf);
+        let (ssrc, index) = match &result {
+            Err(Error::SrtcpSsrcDuplicated(ssrc, index)) => (*ssrc, *index as u64),
+            _ => (ssrc_hint, index_hint),
+        };
+        self.note_unprotect_result(PacketKind::Rtcp, ssrc, index, result)
+    }
+
+    fn unprotect_rtcp_in_place(&mut self, buf: &mut BytesMut) -> Result<()> {
+        let auth_tag_len = self.profile.rtcp_auth_tag_len();
+        let mki_len = self.mki_field_len();
+        let min_len =
+            8 + SRTCP_INDEX_SIZE + mki_len + auth_tag_len + self.profile.aead_auth_tag_len();
+        if buf.len() < min_len {
+            return Err(Error::ErrTooShortRtcp);
+        }
+
+        let mut hdr_slice = &buf[..];
+        rtcp::Header::unmarshal(&mut hdr_slice)?;
+
+        let key = self.receiving_key(buf, auth_tag_len)?;
+        self.check_key_lifetime(key, PacketKind::Rtcp)?;
+
+        let index = self.keys[key].cipher.get_rtcp_index(buf, mki_len);
+        let ssrc = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+
+        if let Some(state) = self.srtcp_ssrc_states.get_mut(&ssrc)
+            && let Some(replay_detector) = &mut state.replay_detector
+            && !replay_detector.check(index as u64)
+        {
+            return Err(Error::SrtcpSsrcDuplicated(ssrc, index));
+        }
+        self.check_srtcp_ssrc_capacity(ssrc)?;
+
+        self.keys[key]
+            .cipher
+            .decrypt_rtcp_in_place(buf, index, ssrc, mki_len)?;
+
+        let is_new = !self.srtcp_ssrc_states.contains_key(&ssrc);
+        if let Some(replay_detector) = &mut self.get_srtcp_ssrc_state(ssrc)?.replay_detector
+            && (!is_new || replay_detector.check(index as u64))
+        {
+            replay_detector.accept();
+        }
+        self.count_packet(key, PacketKind::Rtcp);
+        Ok(())
+    }
+
+    /// Protects an RTCP packet in place in `buf`, appending the SRTCP trailer.
+    ///
+    /// When `buf` already has at least [`Self::srtcp_protection_overhead`] bytes of spare
+    /// capacity (e.g. from a pre-sized slab), performs zero heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::encrypt_rtcp`].
+    pub fn encrypt_rtcp_in_place(&mut self, buf: &mut BytesMut) -> Result<()> {
+        if buf.len() < 8 {
+            return Err(Error::ErrTooShortRtcp);
+        }
+
+        let mut hdr_slice = &buf[..];
+        rtcp::Header::unmarshal(&mut hdr_slice)?;
+
+        let ssrc = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+
+        let key = self.sending_key;
+        self.check_key_lifetime(key, PacketKind::Rtcp)?;
+
+        let index = self.get_srtcp_ssrc_state(ssrc)?.srtcp_index;
+        let encrypt = self.srtcp_encryption;
+        let master_key = &mut self.keys[key];
+        master_key
+            .cipher
+            .encrypt_rtcp_in_place(buf, index, ssrc, encrypt, &master_key.mki)?;
+
+        self.get_srtcp_ssrc_state(ssrc)?.srtcp_index = (index + 1) & MAX_SRTCP_INDEX;
+        self.count_packet(key, PacketKind::Rtcp);
+        Ok(())
+    }
+
     /// DecryptRTCP decrypts a RTCP packet with an encrypted payload
     ///
     /// The packet is authenticated whatever its E flag says, and decrypted only when the flag

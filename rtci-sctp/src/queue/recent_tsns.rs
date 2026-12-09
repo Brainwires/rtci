@@ -45,6 +45,11 @@ impl<V: Copy> TsnEntries<V> {
 #[derive(Debug, Clone)]
 pub(crate) struct RecentTsns<V, const CAP: usize> {
     order: VecDeque<(u32, u64)>,
+    /// Direct-mapped fast ring (allocated lazily when `CAP.is_power_of_two()`) storing unique
+    /// entries at `(tsn as usize) & (CAP - 1)` with O(1) array indexing and zero hashing.
+    ring: Vec<Option<(u32, u64, V)>>,
+    /// Overflow map used only when two live entries collide on the same ring slot (e.g.
+    /// duplicate TSNs or non-power-of-two CAP).
     live: FxHashMap<u32, TsnEntries<V>>,
     dead: FxHashSet<u64>,
     next: u64,
@@ -55,6 +60,7 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
     pub(crate) fn new() -> Self {
         RecentTsns {
             order: VecDeque::new(),
+            ring: Vec::new(),
             live: FxHashMap::default(),
             dead: FxHashSet::default(),
             next: 0,
@@ -64,6 +70,29 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
 
     pub(crate) fn len(&self) -> usize {
         self.len
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn shrink_idle(&mut self) {
+        if self.len == 0 {
+            self.order = VecDeque::new();
+            self.ring = Vec::new();
+            self.live = FxHashMap::default();
+            self.dead = FxHashSet::default();
+        } else {
+            if self.dead.is_empty() && self.dead.capacity() > 0 {
+                self.dead = FxHashSet::default();
+            }
+            if self.live.is_empty() && self.live.capacity() > 0 {
+                self.live = FxHashMap::default();
+            }
+            if self.order.capacity() > self.order.len() {
+                self.order.shrink_to_fit();
+            }
+        }
     }
 
     /// Remembers `tsn`, dropping the oldest entry first when full.
@@ -77,10 +106,40 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
         let seq = self.next;
         self.next += 1;
         self.order.push_back((tsn, seq));
-        match self.live.get_mut(&tsn) {
-            Some(entries) => entries.push_back(seq, value),
-            None => {
-                self.live.insert(tsn, TsnEntries::One(seq, value));
+        if CAP.is_power_of_two() {
+            if self.ring.is_empty() {
+                self.ring = vec![None; CAP.min(16)];
+            }
+            let mut slot = (tsn as usize) & (self.ring.len() - 1);
+            if let Some((r_tsn, _, _)) = self.ring[slot]
+                && r_tsn != tsn
+                && self.ring.len() < CAP
+            {
+                let new_len = (self.ring.len() * 2).min(CAP);
+                let new_mask = new_len - 1;
+                let mut grown = vec![None; new_len];
+                for entry in self.ring.drain(..).flatten() {
+                    grown[(entry.0 as usize) & new_mask] = Some(entry);
+                }
+                self.ring = grown;
+                slot = (tsn as usize) & new_mask;
+            }
+            if self.ring[slot].is_none() && !self.live.contains_key(&tsn) {
+                self.ring[slot] = Some((tsn, seq, value));
+            } else {
+                match self.live.get_mut(&tsn) {
+                    Some(entries) => entries.push_back(seq, value),
+                    None => {
+                        self.live.insert(tsn, TsnEntries::One(seq, value));
+                    }
+                }
+            }
+        } else {
+            match self.live.get_mut(&tsn) {
+                Some(entries) => entries.push_back(seq, value),
+                None => {
+                    self.live.insert(tsn, TsnEntries::One(seq, value));
+                }
             }
         }
         self.len += 1;
@@ -93,8 +152,19 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
 
     fn evict_oldest(&mut self) {
         while let Some((tsn, seq)) = self.order.pop_front() {
-            if self.dead.remove(&seq) {
+            if !self.dead.is_empty() && self.dead.remove(&seq) {
                 continue;
+            }
+            if !self.ring.is_empty() {
+                let slot = (tsn as usize) & (self.ring.len() - 1);
+                if let Some((r_tsn, r_seq, _)) = self.ring[slot]
+                    && r_tsn == tsn
+                    && r_seq == seq
+                {
+                    self.ring[slot] = None;
+                    self.len -= 1;
+                    return;
+                }
             }
             let remove = if let Some(entries) = self.live.get_mut(&tsn) {
                 let (_, empty) = entries.pop_front();
@@ -111,7 +181,29 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
     }
 
     /// Takes out the oldest entry of `tsn`, if one is held, and gives its value.
+    #[inline]
     pub(crate) fn take(&mut self, tsn: u32) -> Option<V> {
+        if self.len == 0 {
+            return None;
+        }
+        if !self.ring.is_empty() {
+            let slot = (tsn as usize) & (self.ring.len() - 1);
+            if let Some((r_tsn, r_seq, r_val)) = self.ring[slot]
+                && r_tsn == tsn
+            {
+                // The ring always holds an entry pushed earlier than any `live` overflow entry
+                // for the same `tsn` (since `push` only inserts into `ring` when `live` has none
+                // for `tsn`), EXCEPT if a previous `take` emptied `ring[slot]` while `live` still
+                // had entries (prevented because `push` checks `!self.live.contains_key(&tsn)`).
+                self.ring[slot] = None;
+                self.dead.insert(r_seq);
+                self.len -= 1;
+                return Some(r_val);
+            }
+        }
+        if self.live.is_empty() {
+            return None;
+        }
         let ((seq, value), empty) = self.live.get_mut(&tsn)?.pop_front();
         if empty {
             self.live.remove(&tsn);

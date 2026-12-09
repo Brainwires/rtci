@@ -503,6 +503,11 @@ struct Request {
 }
 
 impl NackGeneratorInterceptor {
+    /// Direct fast path for an RTT measurement from `RtcpSession`.
+    pub(crate) fn on_rtt_direct(&mut self, rtt: Duration) {
+        self.round_trip_time = Some(rtt);
+    }
+
     /// Direct fast path for a steady-state inbound RTP packet with empty attributes.
     ///
     /// Returns `true` if a NACK was queued into `self.write_queue`.
@@ -703,6 +708,10 @@ impl Interceptor for NackGeneratorInterceptor {
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true
+    }
+
+    fn read_quiescent(&self) -> bool {
+        self.read_queue.is_empty()
     }
 
     fn write_quiescent(&self) -> bool {

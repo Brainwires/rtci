@@ -116,8 +116,8 @@ pub(super) struct DescriptionSnapshot {
     last_answer: String,
     negotiation_needed_state: NegotiationNeededState,
     is_negotiation_ongoing: bool,
-    last_stable_state: Option<LastStableState>,
-    pending_remote_transport: Option<PendingRemoteTransport>,
+    last_stable_state: Option<Box<LastStableState>>,
+    pending_remote_transport: Option<Box<PendingRemoteTransport>>,
     events: usize,
     /// The remote description's declared CNAMEs and the declarations found contradicted
     /// (`InterceptorHandlerContext::declared_cnames`, `contradicted_declarations`).
@@ -301,7 +301,7 @@ impl RTCPeerConnection {
         now: Instant,
         mut configuration: RTCConfiguration,
         mut media_engine: MediaEngine,
-        mut setting_engine: SettingEngine,
+        setting_engine: std::sync::Arc<SettingEngine>,
         interceptor: Box<dyn Interceptor>,
     ) -> Result<Self> {
         configuration.validate()?;
@@ -334,7 +334,7 @@ impl RTCPeerConnection {
         // built-in here, once, at construction. Everything downstream —
         // ICE, DTLS, SRTP, STUN, certificates — receives it explicitly, so no library code
         // reaches for a default behind the caller's back.
-        let crypto_provider = match setting_engine.crypto_provider.take() {
+        let crypto_provider = match setting_engine.crypto_provider.clone() {
             Some(crypto_provider) => crypto_provider,
             None => crypto::default_provider().map_err(|error| {
                 Error::Crypto(format!(
@@ -342,9 +342,6 @@ impl RTCPeerConnection {
                 ))
             })?,
         };
-        // Record the resolution so `SettingEngine::crypto_provider` reports the provider this
-        // connection actually uses, not merely what was requested.
-        setting_engine.crypto_provider = Some(crypto_provider.clone());
         // The `o=` line of every description this peer connection generates (RFC 9429 section
         // 5.2.1): its version the time the peer connection is built, on the wall clock the
         // application gave or the system's, read here once.
@@ -578,7 +575,7 @@ impl RTCPeerConnection {
             always_negotiate_data_channels: always_negotiate,
             announced: super::states_events::AnnouncedStates::new(),
             last_data_dscp: None,
-            dscp_fallback: Default::default(),
+            dscp_fallback: None,
             data_channel_coupling: Default::default(),
             streams: super::streams::EngineStreams::new(
                 streams_settings,
@@ -714,9 +711,9 @@ impl RTCPeerConnection {
                 .map(|(local, _)| (local.address().to_owned(), local.port()))
         } else if self.setting_engine.candidates.ice_lite {
             self.remote_description()
-                .and_then(|r| r.parsed.as_ref())
+                .and_then(|r| r.parsed_cow())
                 .filter(|parsed| is_lite_set(parsed))
-                .and_then(|parsed| remote_candidates(parsed).ok())
+                .and_then(|parsed| remote_candidates(&parsed).ok())
                 .and_then(|named| named.into_iter().next())
         } else {
             None
@@ -764,8 +761,8 @@ impl RTCPeerConnection {
                 .answer_destination_from_remote_candidates
             && let Some((address, port)) = self
                 .remote_description()
-                .and_then(|r| r.parsed.as_ref())
-                .and_then(|parsed| remote_candidates(parsed).ok())
+                .and_then(|r| r.parsed_cow())
+                .and_then(|parsed| remote_candidates(&parsed).ok())
                 .and_then(|named| named.into_iter().next())
             && let Ok(ip) = address.parse::<std::net::IpAddr>()
             && ice
@@ -844,10 +841,10 @@ impl RTCPeerConnection {
         {
             return false;
         }
-        let Some(remote) = self.remote_description().and_then(|r| r.parsed.as_ref()) else {
+        let Some(remote) = self.remote_description().and_then(|r| r.parsed_cow()) else {
             return false;
         };
-        if remote_ice_options(remote)
+        if remote_ice_options(&remote)
             .iter()
             .any(|option| option == "ice2")
         {
@@ -856,16 +853,17 @@ impl RTCPeerConnection {
         let Some((local, _)) = ice.agent.get_selected_candidate_pair() else {
             return false;
         };
-        let Some(section) = self
+        let Some(local_parsed) = self
             .current_local_description
             .as_ref()
-            .and_then(|d| d.parsed.as_ref())
-            .and_then(|parsed| {
-                parsed
-                    .media_descriptions
-                    .iter()
-                    .find(|m| !is_rejected_media(m))
-            })
+            .and_then(|d| d.parsed_cow())
+        else {
+            return false;
+        };
+        let Some(section) = local_parsed
+            .media_descriptions
+            .iter()
+            .find(|m| !is_rejected_media(m))
         else {
             return false;
         };
@@ -1058,10 +1056,7 @@ impl RTCPeerConnection {
         let initial_remote_offer = !include_unmatched && self.is_initial_exchange();
 
         // Extract the description to avoid borrowing conflicts
-        let remote_parsed = self
-            .remote_description()
-            .and_then(|r| r.parsed.as_ref())
-            .cloned();
+        let remote_parsed = self.remote_description().and_then(|r| r.parsed_owned());
         let media_descriptions = remote_parsed
             .as_ref()
             .map(|parsed| parsed.media_descriptions.clone());
@@ -1442,7 +1437,7 @@ impl RTCPeerConnection {
             .into_iter()
             .flatten()
             .find(|d| d.sdp_type == RTCSdpType::Answer)
-            .and_then(|d| d.parsed.as_ref())
+            .and_then(|d| d.parsed_cow())
             .map_or_else(
                 || {
                     // No answer yet: as an initial offer, with the FEC sessions' sections
@@ -1463,14 +1458,15 @@ impl RTCPeerConnection {
                             .filter_map(|t| t.mid().clone())
                             .collect()
                     };
-                    BundleMode::following(answer).with_requests(&requested(false), &requested(true))
+                    BundleMode::following(&answer)
+                        .with_requests(&requested(false), &requested(true))
                 },
             )
         } else {
             // The offered BUNDLE group, whatever other `a=group` lines the offer has
             // (RFC 9429 section 5.3.1); none when the offer has none.
             remote_parsed
-                .as_ref()
+                .as_deref()
                 .map_or(BundleMode::Answer(vec![]), BundleMode::answering)
         };
 
@@ -1485,10 +1481,8 @@ impl RTCPeerConnection {
                 self.offers_sctp_over_tcp(&candidates),
             )
         } else {
-            let offered = self
-                .remote_description()
-                .and_then(|d| d.parsed.as_ref())
-                .and_then(get_application_media);
+            let offered_parsed = self.remote_description().and_then(|d| d.parsed_cow());
+            let offered = offered_parsed.as_deref().and_then(get_application_media);
             let offered_port = offered
                 .and_then(|media| {
                     get_application_media_section_sctp_port(media)
@@ -1522,7 +1516,7 @@ impl RTCPeerConnection {
             rtcp_mux_only_renegotiated: self.setting_engine.rtcp_mux_only_in_subsequent_offers,
             offered_tag_rtcp_mux_only: !include_unmatched
                 && remote_parsed
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(offerer_tagged_section_is_rtcp_mux_only),
             bundle: match_bundle_group,
             sctp_max_message_size: self.setting_engine.sctp_max_message_size.as_usize(),
@@ -1545,7 +1539,7 @@ impl RTCPeerConnection {
                 answer_ice_options(
                     self.setting_engine.answer_ice_options,
                     &remote_parsed
-                        .as_ref()
+                        .as_deref()
                         .map(remote_ice_options)
                         .unwrap_or_default(),
                 )
@@ -1558,11 +1552,11 @@ impl RTCPeerConnection {
                 .into_iter()
                 .flatten()
                 .find(|d| d.sdp_type == RTCSdpType::Answer)
-                .and_then(|d| d.parsed.as_ref())
-                .map(ls_groups)
+                .and_then(|d| d.parsed_cow())
+                .map(|p| ls_groups(&p))
                 .unwrap_or_default()
             } else {
-                remote_parsed.as_ref().map(ls_groups).unwrap_or_default()
+                remote_parsed.as_deref().map(ls_groups).unwrap_or_default()
             },
             selected_destination,
             remote_candidates,
@@ -1582,14 +1576,14 @@ impl RTCPeerConnection {
             self.plan_offer_transports(&d)?;
         } else if let Some(offer) = self
             .remote_description()
-            .and_then(|remote| remote.parsed.as_ref())
+            .and_then(|remote| remote.parsed_cow())
         {
             // RFC 5583 section 6.1: the offered decoding dependencies, kept for what the
             // answer accepts.
-            crate::peer_connection::sdp::answer_decoding_dependencies(offer, &mut d);
+            crate::peer_connection::sdp::answer_decoding_dependencies(&offer, &mut d);
             // RFC 5888 section 9.3: empty `a=group` lines of the offer are answered with this
             // endpoint's.
-            crate::peer_connection::sdp::answer_group_capabilities(offer, &mut d);
+            crate::peer_connection::sdp::answer_group_capabilities(&offer, &mut d);
             // RFC 3264 section 6: "The 't=' line in the answer MUST be equal to the ones in
             // the offer" (a WebRTC offer says `t=0 0`, which the answer has already).
             if !offer.time_descriptions.is_empty() {
@@ -1658,7 +1652,7 @@ impl RTCPeerConnection {
             Some(RTCSessionDescription {
                 sdp_type: sd.sdp_type,
                 sdp: parsed.marshal(),
-                parsed: Some(parsed),
+                parsed: Some(Box::new(parsed)),
             })
         } else {
             None
@@ -1801,20 +1795,20 @@ impl RTCPeerConnection {
             && op == StateChangeOp::SetRemote
             && self.signaling_state == RTCSignalingState::Stable
         {
-            self.last_stable_state = Some(LastStableState {
+            self.last_stable_state = Some(Box::new(LastStableState {
                 media_engine: self.media_engine.clone(),
                 rtp_transceivers: self.rtp_transceivers.clone(),
                 can_trickle_ice_candidates: self.can_trickle_ice_candidates,
-            });
+            }));
         }
 
         // RFC 3264 section 8.3.2: every payload type number the description gives a format keeps
         // meaning it for the rest of the session (`MediaEngine::payload_type_history`). A
         // rolled-back remote offer's go with the media engine the rollback restores.
         if sd.sdp_type != RTCSdpType::Rollback
-            && let Some(parsed) = sd.parsed.as_ref()
+            && let Some(parsed) = sd.parsed_cow()
         {
-            self.media_engine.record_payload_types(parsed);
+            self.media_engine.record_payload_types(&parsed);
         }
 
         match (op, sd.sdp_type) {
@@ -2196,7 +2190,7 @@ impl RTCPeerConnection {
     /// answer rejects every section its offer rejected, and may reject more).
     pub(super) fn rejected_in_current_description(&self, mid: &str) -> bool {
         let rejected_in = |desc: Option<&RTCSessionDescription>| {
-            desc.and_then(|d| d.parsed.as_ref()).is_some_and(|parsed| {
+            desc.and_then(|d| d.parsed_cow()).is_some_and(|parsed| {
                 parsed.media_descriptions.iter().any(|media| {
                     get_mid_value(media).is_some_and(|m| m == mid) && is_rejected_media(media)
                 })
@@ -2970,7 +2964,7 @@ impl RTCPeerConnection {
             self.pending_local_description
                 .as_ref()
                 .or(self.current_local_description.as_ref())
-                .and_then(|d| d.parsed.as_ref())
+                .and_then(|d| d.parsed_cow())
                 .map(|d| {
                     d.media_descriptions
                         .iter()
@@ -3028,7 +3022,7 @@ impl RTCPeerConnection {
         ]
         .into_iter()
         .flatten()
-        .filter_map(|d| d.parsed.as_ref())
+        .filter_map(|d| d.parsed_cow())
         .any(|parsed| {
             parsed
                 .media_descriptions
@@ -3046,7 +3040,7 @@ impl RTCPeerConnection {
         .into_iter()
         .flatten()
         {
-            if let Some(parsed) = desc.parsed.as_ref() {
+            if let Some(parsed) = desc.parsed_cow() {
                 for media in &parsed.media_descriptions {
                     if let Some(mid) = get_mid_value(media)
                         && !mid.is_empty()
@@ -3071,7 +3065,7 @@ impl RTCPeerConnection {
         .into_iter()
         .flatten()
         {
-            if let Some(parsed) = desc.parsed.as_ref() {
+            if let Some(parsed) = desc.parsed_cow() {
                 for media in &parsed.media_descriptions {
                     if let Some(mid) = get_mid_value(media)
                         && !mid.is_empty()
@@ -3306,20 +3300,20 @@ impl RTCPeerConnection {
         let mid = mid?;
         let local = self.current_local_description.as_ref()?;
         let remote = self.current_remote_description.as_ref()?;
-        fn section<'a>(
-            d: &'a RTCSessionDescription,
+        let local_parsed = local.parsed_cow()?;
+        let remote_parsed = remote.parsed_cow()?;
+        fn find_media<'a>(
+            parsed: &'a SessionDescription,
             mid: &str,
-        ) -> Option<(&'a SessionDescription, &'a MediaDescription)> {
-            let parsed = d.parsed.as_ref()?;
-            let media = parsed
+        ) -> Option<&'a MediaDescription> {
+            parsed
                 .media_descriptions
                 .iter()
-                .find(|m| get_mid_value(m).map(String::as_str) == Some(mid))?;
-            Some((parsed, media))
+                .find(|m| get_mid_value(m).map(String::as_str) == Some(mid))
         }
         ecn::negotiated_initiation(
-            section(local, mid)?,
-            section(remote, mid)?,
+            (&local_parsed, find_media(&local_parsed, mid)?),
+            (&remote_parsed, find_media(&remote_parsed, mid)?),
             local.sdp_type == RTCSdpType::Answer,
         )
     }
@@ -3335,7 +3329,8 @@ impl RTCPeerConnection {
             }
         }
 
-        let incoming_tracks = if let Some(parsed) = &remote_desc.parsed {
+        let remote_parsed = remote_desc.parsed_cow();
+        let incoming_tracks = if let Some(parsed) = remote_parsed.as_deref() {
             track_details_from_sdp(parsed, self.setting_engine.rid_id_grammar())
         } else {
             vec![]
@@ -3346,9 +3341,8 @@ impl RTCPeerConnection {
         self.pipeline_context
             .interceptor_handler_context
             .set_declared_cnames(
-                remote_desc
-                    .parsed
-                    .as_ref()
+                remote_parsed
+                    .as_deref()
                     .map(sdp::declared_cnames)
                     .unwrap_or_default(),
             );
@@ -3394,7 +3388,7 @@ impl RTCPeerConnection {
                 let mut incoming_track = incoming_track;
                 if incoming_track.track_id.is_empty() {
                     incoming_track.track_id = if receiver.track().track_id().is_empty() {
-                        math_rand_alpha(16)
+                        math_rand_alpha(16).into()
                     } else {
                         receiver.track().track_id().clone()
                     };
@@ -3677,9 +3671,9 @@ impl RTCPeerConnection {
         if let Some(local) = self
             .current_local_description
             .as_ref()
-            .and_then(|d| d.parsed.as_ref())
+            .and_then(|d| d.parsed_cow())
         {
-            let described = described_ssrcs(local);
+            let described = described_ssrcs(&local);
             if self.rtp_transceivers.iter().any(|transceiver| {
                 transceiver.sender().as_ref().is_some_and(|sender| {
                     sender.replacement_ssrcs().any(|ssrc| {
@@ -3736,7 +3730,7 @@ impl RTCPeerConnection {
                     };
                     let rejected_in = |desc: Option<&RTCSessionDescription>| {
                         desc.and_then(|desc| get_by_mid(mid, desc))
-                            .is_none_or(is_rejected_media)
+                            .is_none_or(|m| is_rejected_media(&m))
                     };
                     if rejected_in(Some(local_desc))
                         && rejected_in(self.current_remote_description.as_ref())
@@ -3797,8 +3791,8 @@ impl RTCPeerConnection {
                                     .as_ref()
                                     .and_then(|mid| get_by_mid(mid.as_str(), remote_desc))
                                 {
-                                    if get_peer_direction(m) != transceiver.direction()
-                                        && get_peer_direction(rm)
+                                    if get_peer_direction(&m) != transceiver.direction()
+                                        && get_peer_direction(&rm)
                                             != transceiver.direction().reverse()
                                     {
                                         return true;
@@ -3819,7 +3813,7 @@ impl RTCPeerConnection {
                                 .and_then(|(remote_desc, mid)| {
                                     get_by_mid(mid.as_str(), remote_desc)
                                 })
-                                .map(get_peer_direction);
+                                .map(|m| get_peer_direction(&m));
                             let expected = match offered {
                                 Some(offered) => {
                                     answered_direction(transceiver.direction(), offered)
@@ -4161,8 +4155,8 @@ impl RTCPeerConnection {
             &self.current_remote_description,
             &self.pending_remote_description,
         ] {
-            if let Some(parsed) = description.as_ref().and_then(|d| d.parsed.as_ref()) {
-                taken.extend(described_ssrcs(parsed));
+            if let Some(parsed) = description.as_ref().and_then(|d| d.parsed_cow()) {
+                taken.extend(described_ssrcs(&parsed));
             }
         }
         // RFC 5576 sections 5 and 8: nor one a local stream used before.
@@ -5068,7 +5062,7 @@ impl RTCPeerConnection {
                 let sender = transceiver.sender().as_ref()?;
                 Some((
                     transceiver_id,
-                    sender.attached_track()?.track_id().clone(),
+                    sender.attached_track()?.track_id().as_str().to_owned(),
                     sender.kind(),
                 ))
             })
@@ -5210,7 +5204,7 @@ impl RTCPeerConnection {
             .as_ref()?;
         Some((
             transceiver_id,
-            sender.attached_track()?.track_id().clone(),
+            sender.attached_track()?.track_id().as_str().to_owned(),
             sender.kind(),
         ))
     }
@@ -5721,7 +5715,7 @@ impl RTCPeerConnection {
 /// Whether the description has m-sections and rejects every one (port 0): a completed
 /// offer/answer like that leaves no transport (RFC 8843 §7.1.3, RFC 9429 §5.10).
 fn rejects_every_media_section(desc: &RTCSessionDescription) -> bool {
-    desc.parsed.as_ref().is_some_and(|parsed| {
+    desc.parsed_cow().is_some_and(|parsed| {
         !parsed.media_descriptions.is_empty()
             && parsed.media_descriptions.iter().all(is_rejected_media)
     })
@@ -6283,7 +6277,7 @@ fn describes_sctp_association(sd: &RTCSessionDescription) -> (bool, bool) {
         .attributes
         .iter()
         .any(|a| a.key == "sctp-port" && a.value.as_deref().map(str::trim) == Some("0"));
-    let closed = is_rejected_media(section) || zero_port;
+    let closed = is_rejected_media(&section) || zero_port;
     (!closed, closed)
 }
 

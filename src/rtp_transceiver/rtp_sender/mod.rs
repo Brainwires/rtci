@@ -580,7 +580,7 @@ impl RTCRtpSender<'_> {
             .clone();
         let attributes = mid
             .and_then(|mid| {
-                let parsed = self.peer_connection.remote_description()?.parsed.as_ref()?;
+                let parsed = self.peer_connection.remote_description()?.parsed_cow()?;
                 parsed
                     .media_descriptions
                     .iter()
@@ -624,7 +624,7 @@ impl RTCRtpSender<'_> {
             .mid()
             .clone();
         let section = mid.and_then(|mid| {
-            let parsed = self.peer_connection.remote_description()?.parsed.as_ref()?;
+            let parsed = self.peer_connection.remote_description()?.parsed_cow()?;
             parsed
                 .media_descriptions
                 .iter()
@@ -1537,9 +1537,12 @@ impl RTCRtpSender<'_> {
 
         self.peer_connection.handle_write(TaggedRTCMessage {
             now,
-            // Outbound `handle_write` ignores the track id (`handler/mod.rs`), so avoid an
-            // unnecessary heap `String` allocation on every RTP packet.
-            message: RTCMessage::RtpPacket(String::new(), packet),
+            // Outbound `handle_write` ignores the track id (`handler/mod.rs`), so reuse the
+            // zero-alloc static empty `MediaStreamTrackId` on every RTP packet.
+            message: RTCMessage::RtpPacket(
+                crate::media_stream::MediaStreamTrackId::default(),
+                packet,
+            ),
         })?;
         if let Some(another_codec) = rewritten {
             self.sender_mut()
@@ -1582,7 +1585,7 @@ impl RTCRtpSender<'_> {
             ));
         }
 
-        let track_id = self.sender().track().track_id().to_string();
+        let track_id = self.sender().track().track_id().clone();
         self.peer_connection.handle_write(TaggedRTCMessage {
             now,
             message: RTCMessage::RtcpPacket(track_id, packets),

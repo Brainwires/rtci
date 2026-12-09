@@ -495,6 +495,48 @@ struct Retired {
 }
 
 impl PendingQueue {
+    /// Releases idle capacity in empty scheduling maps/trees/deques on quiescent associations.
+    pub(crate) fn shrink_idle(&mut self) {
+        if self.queue_len == 0 && self.resets.is_empty() {
+            if !self.streams.is_empty() {
+                self.streams.retain(|_, sq| !sq.entries.is_empty());
+            }
+            if self.streams.is_empty() && self.streams.capacity() > 0 {
+                self.streams = FxHashMap::default();
+            }
+            if self.heads.is_empty() {
+                self.heads = BTreeSet::new();
+            }
+            if self.resets.is_empty() {
+                self.resets = BTreeSet::new();
+            }
+            if self.part_sent.is_empty() && self.part_sent.capacity() > 0 {
+                self.part_sent = FxHashSet::default();
+            }
+            if self.unnumbered.is_empty() && self.unnumbered.capacity() > 0 {
+                self.unnumbered = FxHashMap::default();
+            }
+            if self.retired.is_empty() {
+                self.retired = BTreeMap::new();
+            }
+            if self.numbered_heads.is_empty() {
+                self.numbered_heads = BTreeSet::new();
+            }
+            if self.groups.is_empty() {
+                self.groups = BTreeMap::new();
+            }
+            if self.groups_ready.is_empty() {
+                self.groups_ready = BTreeSet::new();
+            }
+            if self.closed_since.is_empty() && self.closed_since.capacity() > 0 {
+                self.closed_since = FxHashMap::default();
+            }
+            if self.priorities.is_empty() && self.priorities.capacity() > 0 {
+                self.priorities = FxHashMap::default();
+            }
+        }
+    }
+
     pub(crate) fn new() -> Self {
         PendingQueue::default()
     }

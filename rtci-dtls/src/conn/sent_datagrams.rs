@@ -24,6 +24,16 @@ pub(crate) struct SentDatagrams {
 }
 
 impl SentDatagrams {
+    pub(crate) fn shrink_idle(&mut self) {
+        if self.starts.capacity() > 0 {
+            self.starts = Vec::new();
+        }
+        if self.lengths.capacity() > 0 {
+            self.lengths = Vec::new();
+        }
+        self.next = 0;
+    }
+
     pub(crate) fn record(&mut self, datagram: &[u8]) {
         let kept = datagram.len().min(KEPT);
         if self.starts.len() < DATAGRAMS {

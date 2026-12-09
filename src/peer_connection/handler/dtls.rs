@@ -1,5 +1,7 @@
 use crate::peer_connection::configuration::setting_engine::ReplayProtection;
-use crate::peer_connection::event::{RTCEventInternal, TaggedRTCEventInternal};
+use crate::peer_connection::event::{
+    DeferredSrtpKeys, RTCEventInternal, SrtpKeyMaterial, TaggedRTCEventInternal,
+};
 use crate::peer_connection::message::internal::{
     DTLSMessage, RTCMessageInternal, TaggedRTCMessageInternal,
 };
@@ -9,9 +11,7 @@ use crate::peer_connection::transport::dtls::state::RTCDtlsTransportState;
 use crate::peer_connection::transport::dtls::{
     DTLS_SRTP_FLIGHT_INTERVAL, DtlsTransport, PreviousAssociation, SrtpRekeying,
 };
-use crate::statistics::accumulator::{
-    CertificateStatsAccumulator, RTCStatsAccumulator, base64_encode,
-};
+use crate::statistics::accumulator::{CertificateStatsAccumulator, RTCStatsAccumulator};
 use crypto::RTCCryptoProvider;
 use dtls::endpoint::EndpointEvent;
 use dtls::extension::extension_use_srtp::SrtpProtectionProfile;
@@ -494,7 +494,8 @@ impl<'a> DtlsHandler<'a> {
                         CertificateStatsAccumulator {
                             fingerprint: fp.value.clone(),
                             fingerprint_algorithm: fp.algorithm.clone(),
-                            base64_certificate: base64_encode(der.as_ref()),
+                            base64_certificate: String::new(),
+                            der: Some(std::sync::Arc::from(der.as_ref())),
                             issuer_certificate_id,
                         },
                     );
@@ -522,7 +523,8 @@ impl<'a> DtlsHandler<'a> {
                 CertificateStatsAccumulator {
                     fingerprint,
                     fingerprint_algorithm: "sha-256".to_string(),
-                    base64_certificate: base64_encode(peer_cert_der),
+                    base64_certificate: String::new(),
+                    der: Some(std::sync::Arc::from(peer_cert_der.as_slice())),
                     issuer_certificate_id,
                 },
             );
@@ -571,7 +573,8 @@ impl<'a> DtlsHandler<'a> {
                 CertificateStatsAccumulator {
                     fingerprint,
                     fingerprint_algorithm: "sha-256".to_string(),
-                    base64_certificate: base64_encode(der),
+                    base64_certificate: String::new(),
+                    der: Some(std::sync::Arc::from(der)),
                     issuer_certificate_id,
                 },
             );
@@ -718,7 +721,7 @@ impl<'a>
                                     Ok(None)
                                 }
                             } else {
-                                DtlsHandler::update_srtp_contexts(
+                                DtlsHandler::export_deferred_srtp_keys(
                                     state,
                                     &self.ctx.dtls_transport.replay_protection,
                                     self.ctx.dtls_transport.srtp_key_lifetime,
@@ -841,14 +844,16 @@ impl<'a>
                     warn!("dtls: a later handshake may resume the session: {err}");
                 }
 
-                let (local_srtp_context, remote_srtp_context) = srtp_contexts.unzip();
-                self.ctx.event_outs.push_back(TaggedRTCEventInternal {
-                    now: msg.now,
-                    event: RTCEventInternal::DTLSHandshakeComplete(
-                        local_srtp_context.map(Box::new),
-                        remote_srtp_context.map(Box::new),
-                    ),
-                });
+                crate::peer_connection::event::queue_event(
+                    &mut self.ctx.event_outs,
+                    TaggedRTCEventInternal {
+                        now: msg.now,
+                        event: RTCEventInternal::DTLSHandshakeComplete(
+                            srtp_contexts
+                                .map(|deferred| SrtpKeyMaterial::Deferred(Box::new(deferred))),
+                        ),
+                    },
+                );
             }
 
             // A ticket for the connection's session may have come with this datagram.
@@ -1071,16 +1076,10 @@ impl<'a>
             .flatten()
             .min();
         if let Some(dtls_endpoint) = self.ctx.dtls_transport.dtls_endpoint.as_ref() {
-            let mut eto = deadline;
-
-            let remotes = dtls_endpoint.get_connections_keys();
-            for remote in remotes {
-                if let Some(timeout) = dtls_endpoint.poll_timeout(remote) {
-                    eto = Some(eto.map_or(timeout, |e: Instant| e.min(timeout)));
-                }
+            match (deadline, dtls_endpoint.next_timeout()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
             }
-
-            eto
         } else {
             deadline
         }
@@ -1109,7 +1108,7 @@ impl<'a> DtlsHandler<'a> {
     ) {
         self.fail_transport(now);
         if self.ctx.dtls_transport.state == RTCDtlsTransportState::Failed {
-            self.ctx.dtls_transport.failure = Some(error);
+            self.ctx.dtls_transport.failure = Some(Box::new(error));
         }
     }
 
@@ -1122,7 +1121,7 @@ impl<'a> DtlsHandler<'a> {
         }
         warn!("dtls transport failed");
         self.close_previous_association(now);
-        self.ctx.dtls_transport.failure = Some(self.ctx.dtls_transport.failure_error());
+        self.ctx.dtls_transport.failure = Some(Box::new(self.ctx.dtls_transport.failure_error()));
         self.ctx
             .dtls_transport
             .state_change(RTCDtlsTransportState::Failed);
@@ -1170,12 +1169,12 @@ impl<'a> DtlsHandler<'a> {
         }
     }
 
-    pub(crate) fn update_srtp_contexts(
+    pub(crate) fn export_deferred_srtp_keys(
         state: &State,
         replay_protection: &ReplayProtection,
         key_lifetime: Option<srtp::keying::KeyLifetime>,
         crypto_provider: &Arc<dyn RTCCryptoProvider>,
-    ) -> Result<(srtp::context::Context, srtp::context::Context)> {
+    ) -> Result<DeferredSrtpKeys> {
         // The DTLS-SRTP code point names the profile (RFC 5764 section 4.1.2, RFC 7714
         // section 14.2). A NULL-cipher profile protects nothing from eavesdroppers and is
         // never taken (RFC 8827 section 6.5: media is encrypted).
@@ -1190,17 +1189,18 @@ impl<'a> DtlsHandler<'a> {
             profile,
             ..Default::default()
         };
-        if replay_protection.srtp != 0 {
-            srtp_config.remote_rtp_options = Some(srtp::option::srtp_replay_protection(
-                replay_protection.srtp,
-            )?);
-        }
-
-        if replay_protection.srtcp != 0 {
-            srtp_config.remote_rtcp_options = Some(srtp::option::srtcp_replay_protection(
-                replay_protection.srtcp,
-            )?);
-        }
+        srtp_config.remote_rtp_options =
+            Some(srtp_replay_protection(if replay_protection.srtp != 0 {
+                replay_protection.srtp
+            } else {
+                Self::DEFAULT_SESSION_SRTP_REPLAY_PROTECTION_WINDOW
+            })?);
+        srtp_config.remote_rtcp_options =
+            Some(srtcp_replay_protection(if replay_protection.srtcp != 0 {
+                replay_protection.srtcp
+            } else {
+                Self::DEFAULT_SESSION_SRTCP_REPLAY_PROTECTION_WINDOW
+            })?);
 
         let keying_material = state.export_keying_material(
             srtp::config::LABEL_EXTRACTOR_DTLS_SRTP,
@@ -1210,47 +1210,35 @@ impl<'a> DtlsHandler<'a> {
         srtp_config
             .set_session_keys_from_keying_material(keying_material.as_ref(), state.is_client())?;
 
-        let local_context = srtp::context::Context::new(
-            &srtp_config.keys.local_master_key,
-            &srtp_config.keys.local_master_salt,
-            srtp_config.profile,
-            srtp_config.local_rtp_options,
-            srtp_config.local_rtcp_options,
-            crypto_provider.crypto(),
+        Ok(DeferredSrtpKeys {
+            config: srtp_config,
+            key_lifetime: Self::key_lifetime(profile, key_lifetime),
+            crypto_provider: Arc::clone(crypto_provider),
+        })
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn update_srtp_contexts(
+        state: &State,
+        replay_protection: &ReplayProtection,
+        key_lifetime: Option<srtp::keying::KeyLifetime>,
+        crypto_provider: &Arc<dyn RTCCryptoProvider>,
+    ) -> Result<(srtp::context::Context, srtp::context::Context)> {
+        let deferred = Self::export_deferred_srtp_keys(
+            state,
+            replay_protection,
+            key_lifetime,
+            crypto_provider,
         )?;
-
-        let mut local_context = local_context;
-        local_context.set_key_lifetime(Self::key_lifetime(profile, key_lifetime))?;
-
-        let remote_context = srtp::context::Context::new(
-            &srtp_config.keys.remote_master_key,
-            &srtp_config.keys.remote_master_salt,
-            srtp_config.profile,
-            if srtp_config.remote_rtp_options.is_none() {
-                Some(srtp_replay_protection(
-                    Self::DEFAULT_SESSION_SRTP_REPLAY_PROTECTION_WINDOW,
-                )?)
-            } else {
-                srtp_config.remote_rtp_options
-            },
-            if srtp_config.remote_rtcp_options.is_none() {
-                Some(srtcp_replay_protection(
-                    Self::DEFAULT_SESSION_SRTCP_REPLAY_PROTECTION_WINDOW,
-                )?)
-            } else {
-                srtp_config.remote_rtcp_options
-            },
-            crypto_provider.crypto(),
-        )?;
-        let mut remote_context = remote_context;
-        remote_context.set_key_lifetime(Self::key_lifetime(profile, key_lifetime))?;
-
-        Ok((local_context, remote_context))
+        let (local, remote) = deferred.materialize()?;
+        Ok((*local, *remote))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::statistics::accumulator::base64_encode;
     /// RFC 5764 section 4.1.2: a DTLS-SRTP key of the AES-CM profiles lives for 2^31 packets;
     /// the AEAD profiles (RFC 7714) for what RFC 3711 allows; a configured lifetime wins.
     #[test]
@@ -1466,12 +1454,16 @@ mod tests {
             "the peer's three and the transport's own"
         );
         let mut id = stats.transport.remote_certificate_id.clone();
+        let now = Instant::now();
         for der in &peer_chain {
             let certificate = stats
                 .certificates
                 .get(&id)
                 .unwrap_or_else(|| panic!("no certificate object {id}"));
-            assert_eq!(certificate.base64_certificate, base64_encode(der));
+            assert_eq!(
+                certificate.snapshot(now, &id).base64_certificate,
+                base64_encode(der)
+            );
             assert_eq!(certificate.fingerprint_algorithm, "sha-256");
             id = certificate.issuer_certificate_id.clone();
         }
@@ -1672,10 +1664,9 @@ mod tests {
             );
             assert_eq!(pair.context.dtls_transport.srtp_negotiated, Some(false));
             assert!(
-                pair.events.iter().any(|event| matches!(
-                    event,
-                    RTCEventInternal::DTLSHandshakeComplete(None, None)
-                )),
+                pair.events
+                    .iter()
+                    .any(|event| matches!(event, RTCEventInternal::DTLSHandshakeComplete(None))),
                 "{role}: the handshake completed without SRTP contexts"
             );
             assert_eq!(pair.stats.transport.srtp_cipher, "", "{role}");
@@ -1706,10 +1697,11 @@ mod tests {
                 RTCDtlsTransportState::Connected
             );
             assert_eq!(pair.context.dtls_transport.srtp_negotiated, Some(true));
-            assert!(pair.events.iter().any(|event| matches!(
-                event,
-                RTCEventInternal::DTLSHandshakeComplete(Some(_), Some(_))
-            )));
+            assert!(
+                pair.events
+                    .iter()
+                    .any(|event| matches!(event, RTCEventInternal::DTLSHandshakeComplete(Some(_))))
+            );
             assert_eq!(
                 pair.stats.transport.srtp_cipher,
                 "SRTP_AES128_CM_HMAC_SHA1_80"
@@ -2279,7 +2271,7 @@ mod tests {
                 !pair
                     .events
                     .iter()
-                    .any(|event| matches!(event, RTCEventInternal::DTLSHandshakeComplete(_, _))),
+                    .any(|event| matches!(event, RTCEventInternal::DTLSHandshakeComplete(_))),
                 "{role}"
             );
             assert!(

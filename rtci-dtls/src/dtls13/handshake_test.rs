@@ -928,7 +928,7 @@ fn a_certificate_request_with_a_context_in_the_handshake_is_an_illegal_parameter
     );
     assert_eq!(
         conn.certificate_requested
-            .as_ref()
+            .as_deref()
             .map(|(schemes, _, _)| schemes.clone()),
         Some(vec![0x0403])
     );
@@ -975,7 +975,7 @@ fn a_certificate_request_without_signature_algorithms_is_a_missing_extension() -
     );
     assert_eq!(
         conn.certificate_requested
-            .as_ref()
+            .as_deref()
             .map(|(schemes, _, _)| schemes.clone()),
         Some(vec![0x0403, 0x0807])
     );

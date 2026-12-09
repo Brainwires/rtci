@@ -188,6 +188,66 @@ pub(crate) struct InterceptorHandlerContext {
     /// (RFC 8108 section 6.2: "If an endpoint needs to restart an RTP stream after sending an
     /// RTCP BYE for its SSRC, it needs to generate a new SSRC value for that stream").
     pub(crate) retired_reporting_ssrcs: Vec<SSRC>,
+    /// Lazily populated O(1) cache of `MediaEngine` PT clock rates and hot header extension IDs
+    /// (allocated only on first inbound RTP packet, so 0 bytes on DataChannel-only peers).
+    media_hot_cache: Option<Box<MediaHotCache>>,
+}
+
+/// Cached O(1) per-packet lookup table derived from `MediaEngine`.
+struct MediaHotCache {
+    key: (u64, u32, usize),
+    /// Non-zero clock rate for non-auxiliary payload types `0..128`; `0` otherwise.
+    pt_clock_rates: [u32; 128],
+    /// Video corruption-detection extension ID (`0` if not negotiated for video).
+    corruption_detection_video_id: u8,
+    /// RFC 6051 64-bit in-band NTP extension ID (`0` if not negotiated).
+    ntp_64_id: u8,
+    /// RFC 6051 56-bit in-band NTP extension ID (`0` if not negotiated).
+    ntp_56_id: u8,
+    /// Audio-level extension ID (`0` if not negotiated for audio).
+    audio_level_id: u8,
+}
+
+impl MediaHotCache {
+    fn build(media_engine: &MediaEngine, key: (u64, u32, usize)) -> Self {
+        let mut pt_clock_rates = [0u32; 128];
+        for pt in 0u8..128u8 {
+            if let Some((codec, _)) = media_engine.codec_by_payload(pt)
+                && !super::endpoint::is_auxiliary_mime_type(&codec.rtp_codec.mime_type)
+            {
+                pt_clock_rates[pt as usize] = codec.rtp_codec.clock_rate;
+            }
+        }
+        let (cd_id, _, cd_video) =
+            media_engine.header_extension_id(rtp::extension::CORRUPTION_DETECTION_URI);
+        let corruption_detection_video_id = if cd_video && cd_id != 0 {
+            cd_id as u8
+        } else {
+            0
+        };
+        let (n64_id, n64_a, n64_v) = media_engine.header_extension_id(rtp::extension::NTP_64_URI);
+        let ntp_64_id = if (n64_a || n64_v) && n64_id != 0 {
+            n64_id as u8
+        } else {
+            0
+        };
+        let (n56_id, n56_a, n56_v) = media_engine.header_extension_id(rtp::extension::NTP_56_URI);
+        let ntp_56_id = if (n56_a || n56_v) && n56_id != 0 {
+            n56_id as u8
+        } else {
+            0
+        };
+        let (al_id, al_a, _) = media_engine.header_extension_id(rtp::extension::AUDIO_LEVEL_URI);
+        let audio_level_id = if al_a && al_id != 0 { al_id as u8 } else { 0 };
+        Self {
+            key,
+            pt_clock_rates,
+            corruption_detection_video_id,
+            ntp_64_id,
+            ntp_56_id,
+            audio_level_id,
+        }
+    }
 }
 
 impl InterceptorHandlerContext {
@@ -266,6 +326,7 @@ impl Default for InterceptorHandlerContext {
             rtx_requests: Default::default(),
             departed_declared: Default::default(),
             retired_reporting_ssrcs: Vec::new(),
+            media_hot_cache: None,
         }
     }
 }
@@ -303,6 +364,94 @@ impl<'a> InterceptorHandler<'a> {
 
     pub(crate) fn name(&self) -> &'static str {
         "InterceptorHandler"
+    }
+
+    /// Process incoming raw RTCP compound wire bytes and update stats with zero heap allocations.
+    fn process_read_raw_rtcp_for_stats(&mut self, wire: &[u8], now: Instant) {
+        self.stats.on_raw_rtcp_received(wire, now);
+        for (ssrc, failure) in self.stats.take_ecn_failures() {
+            self.ctx.event_outs.push_back(TaggedRTCEventInternal {
+                now,
+                event: RTCEventInternal::RTCPeerConnectionEvent(
+                    RTCPeerConnectionEvent::OnEcnFailure { ssrc, failure },
+                ),
+            });
+        }
+    }
+
+    /// Zero-allocation fast path for [`Self::process_sdes_mids`] on validated compound RTCP wire
+    /// bytes.
+    fn process_raw_sdes_mids(&mut self, wire: &[u8]) {
+        use interceptor::rtcp_wire;
+        let is_rid = |rid: &str| {
+            !rid.is_empty() && rid.len() <= 255 && rid.bytes().all(|b| b.is_ascii_alphanumeric())
+        };
+        rtcp_wire::for_each_subpacket(wire, |sub| {
+            if sub.pt != rtcp_wire::PT_SDES {
+                return;
+            }
+            rtcp_wire::for_each_sdes_item(sub, |source, item_type, raw_text| {
+                if !matches!(
+                    item_type,
+                    rtcp_wire::SDES_MID | rtcp_wire::SDES_RID | rtcp_wire::SDES_RRID
+                ) {
+                    return;
+                }
+                let Ok(text) = std::str::from_utf8(raw_text) else {
+                    return;
+                };
+                match item_type {
+                    rtcp_wire::SDES_MID => {
+                        if self.ctx.sdes_mids.get(&source).map(String::as_str) == Some(text) {
+                            return;
+                        }
+                        let known = self
+                            .rtp_transceivers
+                            .iter()
+                            .any(|t| t.mid().as_deref() == Some(text));
+                        if known
+                            && (self.ctx.sdes_mids.len() < MAX_REMOTE_CNAMES
+                                || self.ctx.sdes_mids.contains_key(&source))
+                        {
+                            self.ctx.sdes_mids.insert(source, text.to_owned());
+                        }
+                    }
+                    rtcp_wire::SDES_RID | rtcp_wire::SDES_RRID if is_rid(text) => {
+                        if self.ctx.sdes_rids.len() >= MAX_REMOTE_CNAMES
+                            && !self.ctx.sdes_rids.contains_key(&source)
+                        {
+                            return;
+                        }
+                        let ids = self.ctx.sdes_rids.entry(source).or_default();
+                        if item_type == rtcp_wire::SDES_RID {
+                            if ids.0 != text {
+                                text.clone_into(&mut ids.0);
+                            }
+                        } else if ids.1 != text {
+                            text.clone_into(&mut ids.1);
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        });
+    }
+
+    #[inline]
+    fn media_hot_cache(&mut self) -> &MediaHotCache {
+        let key = self.media_engine.hot_cache_key();
+        let needs_rebuild = self
+            .ctx
+            .media_hot_cache
+            .as_deref()
+            .is_none_or(|c| c.key != key);
+        if needs_rebuild {
+            self.ctx.media_hot_cache = Some(Box::new(MediaHotCache::build(self.media_engine, key)));
+        }
+        self.ctx
+            .media_hot_cache
+            .as_deref()
+            .expect("media hot cache populated")
     }
 
     /// Process incoming RTCP packets and update stats (see `RTCStatsAccumulator::on_rtcp_received`).
@@ -1755,23 +1904,30 @@ impl<'a> InterceptorHandler<'a> {
 
     /// RFC 6051 section 3.3: the `ntp-64` or `ntp-56` timestamp `packet` carries, if its
     /// stream negotiated either, as the stream's newest RTP-to-NTP mapping.
-    fn record_in_band_ntp(&mut self, packet: &rtp::Packet, now: Instant) {
+    fn record_in_band_ntp(
+        &mut self,
+        packet: &rtp::Packet,
+        now: Instant,
+        ntp_64_id: u8,
+        ntp_56_id: u8,
+    ) {
         use shared::marshal::Unmarshal;
-        let id = |uri: &str| {
-            let (id, audio, video) = self.media_engine.header_extension_id(uri);
-            ((audio || video) && id != 0).then_some(id as u8)
-        };
+        if packet.header.extensions.is_empty() {
+            return;
+        }
         let Some(stream) = self.stats.inbound_rtp_streams.get_mut(&packet.header.ssrc) else {
             return;
         };
-        let ntp = if let Some(value) =
-            id(rtp::extension::NTP_64_URI).and_then(|id| packet.header.get_extension(id))
+        let ntp = if let Some(value) = (ntp_64_id != 0)
+            .then_some(ntp_64_id)
+            .and_then(|id| packet.header.get_extension(id))
         {
             rtp::extension::ntp_timestamp_extension::Ntp64Extension::unmarshal(&mut value.as_ref())
                 .ok()
                 .map(|extension| extension.ntp_time)
-        } else if let Some(value) =
-            id(rtp::extension::NTP_56_URI).and_then(|id| packet.header.get_extension(id))
+        } else if let Some(value) = (ntp_56_id != 0)
+            .then_some(ntp_56_id)
+            .and_then(|id| packet.header.get_extension(id))
         {
             let report = stream.remote_ntp_time;
             rtp::extension::ntp_timestamp_extension::Ntp56Extension::unmarshal(&mut value.as_ref())
@@ -2998,6 +3154,49 @@ impl<'a>
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedRTCMessageInternal) -> Result<()> {
+        if self.ctx.is_dtls_handshake_complete {
+            // Fast path for decrypted, framing-validated compound RTCP wire bytes.
+            if let RTCMessageInternal::Rtp(RTPMessage::RawRtcp(raw)) = msg.message {
+                if self.rtp_session.is_none()
+                    && self.interceptor.supports_raw_rtcp_read()
+                    && interceptor::rtcp_wire::is_fast_path_rtcp(&raw)
+                {
+                    self.process_read_raw_rtcp_for_stats(&raw, msg.now);
+                    self.process_raw_sdes_mids(&raw);
+                    self.ctx.sdes_send_policy.on_raw_rtcp(&raw);
+                    self.interceptor
+                        .handle_read_raw_rtcp(msg.now, msg.transport, &raw)?;
+                    return Ok(());
+                }
+                // Fallback: non-fast-path RTCP (CCFB/TWCC/NACK/PLI/BYE/ECN-XR) or multi-transport
+                // or custom interceptor chain -> unmarshal and run the full `Packet::Rtcp` path.
+                let rtcp_packets = rtcp::packet::unmarshal_lenient(&mut &raw[..])?;
+                if rtcp_packets.is_empty() {
+                    return Err(Error::Other("empty rtcp_packets".to_string()));
+                }
+                let packet = Packet::Rtcp(rtcp_packets);
+                if let Some(session) = self.rtp_session
+                    && let Some(fec) = self.ctx.fec_session_transports.get(&session).copied()
+                {
+                    return self.read_of_fec_session(msg.now, msg.transport, session, fec, packet);
+                }
+                if let Packet::Rtcp(ref rtcp_packets) = packet {
+                    self.process_read_rtcp_for_stats(rtcp_packets, msg.now);
+                    self.process_sdes_mids(rtcp_packets);
+                    self.process_goodbyes(msg.now, rtcp_packets);
+                    self.ctx.sdes_send_policy.on_rtcp(rtcp_packets);
+                }
+                self.interceptor.handle_read_session(
+                    self.rtp_session,
+                    TaggedPacket {
+                        now: msg.now,
+                        transport: msg.transport,
+                        message: packet.into(),
+                    },
+                )?;
+                return Ok(());
+            }
+        }
         if self.ctx.is_dtls_handshake_complete
             && let RTCMessageInternal::Rtp(RTPMessage::Packet(mut packet)) = msg.message
         {
@@ -3080,64 +3279,63 @@ impl<'a>
                             payload_bytes,
                             msg.now,
                         );
-                    } else {
+                        if rtp_packet.header.extension {
+                            let cd_id = self.media_hot_cache().corruption_detection_video_id;
+                            if cd_id != 0
+                                && rtp_packet.header.get_extension(cd_id).is_some()
+                                && let Some(stream) = self
+                                    .stats
+                                    .inbound_rtp_streams
+                                    .get_mut(&rtp_packet.header.ssrc)
+                            {
+                                stream.corruption_detection_received = true;
+                            }
+                        }
                         self.stats
-                            .on_rtp_received(ssrc, overhead_bytes, payload_bytes, msg.now);
-                        // RFC 7160 section 3.2: the clock rate this packet's timestamp runs at,
-                        // for placing it against a sender report taken at another one. Comfort
-                        // noise and telephone events ride the stream's clock as they are.
-                        if let Some((codec, _)) = self
-                            .media_engine
-                            .codec_by_payload(rtp_packet.header.payload_type)
-                            && !super::endpoint::is_auxiliary_mime_type(&codec.rtp_codec.mime_type)
-                            && let Some(stream) = self
-                                .stats
-                                .inbound_rtp_streams
-                                .get_mut(&rtp_packet.header.ssrc)
-                        {
-                            stream.on_media_clock(
-                                rtp_packet.header.timestamp,
-                                codec.rtp_codec.clock_rate,
+                            .on_rtp_ecn_received(rtp_packet.header.ssrc, msg.transport.ecn);
+                    } else {
+                        let (clock_rate, cd_id, ntp_64_id, ntp_56_id) = {
+                            let cache = self.media_hot_cache();
+                            let pt = rtp_packet.header.payload_type as usize;
+                            let cr = if pt < 128 {
+                                cache.pt_clock_rates[pt]
+                            } else {
+                                0
+                            };
+                            (
+                                cr,
+                                cache.corruption_detection_video_id,
+                                cache.ntp_64_id,
+                                cache.ntp_56_id,
+                            )
+                        };
+                        let has_cd = rtp_packet.header.extension
+                            && cd_id != 0
+                            && rtp_packet.header.get_extension(cd_id).is_some();
+                        let ecn_enabled = self.stats.ecn;
+                        if let Some(stream) = self.stats.inbound_rtp_streams.get_mut(&ssrc) {
+                            stream.on_rtp_received(overhead_bytes, payload_bytes, msg.now);
+                            if clock_rate != 0 {
+                                stream.on_media_clock(rtp_packet.header.timestamp, clock_rate);
+                            }
+                            if has_cd {
+                                stream.corruption_detection_received = true;
+                            }
+                            if ecn_enabled {
+                                stream.on_ecn_received(msg.transport.ecn);
+                            }
+                        } else {
+                            self.stats.on_rtp_received(
+                                ssrc,
+                                overhead_bytes,
+                                payload_bytes,
+                                msg.now,
                             );
                         }
-                    }
-
-                    // W3C webrtc-stats 8.5 corruptionMeasurements: "If the corruption-detection
-                    // header extension is present in the RTP packets, corruption probability
-                    // measurements MUST be present". The stream's corruption members exist
-                    // from the first such packet that arrives.
-                    if rtp_packet.header.extension {
-                        let (extension_id, _, video) = self
-                            .media_engine
-                            .header_extension_id(rtp::extension::CORRUPTION_DETECTION_URI);
-                        if video
-                            && extension_id != 0
-                            && rtp_packet
-                                .header
-                                .get_extension(extension_id as u8)
-                                .is_some()
-                            && let Some(stream) = self
-                                .stats
-                                .inbound_rtp_streams
-                                .get_mut(&rtp_packet.header.ssrc)
-                        {
-                            stream.corruption_detection_received = true;
+                        if rtp_packet.header.extension && (ntp_64_id != 0 || ntp_56_id != 0) {
+                            self.record_in_band_ntp(rtp_packet, msg.now, ntp_64_id, ntp_56_id);
                         }
                     }
-
-                    // RFC 6051 section 3.3: an in-band NTP-format timestamp is taken "in exactly
-                    // the same way as if an additional RTCP SR packet had been received". The
-                    // 56-bit variant's upper eight bits of seconds come from the stream's SRs,
-                    // so it counts only after one.
-                    if rtp_packet.header.extension && retransmitted.is_none() {
-                        self.record_in_band_ntp(rtp_packet, msg.now);
-                    }
-
-                    // The ECN codepoint the datagram arrived with (from the application's socket
-                    // layer), counted on the stream the packet belongs to, a repaired one
-                    // included.
-                    self.stats
-                        .on_rtp_ecn_received(rtp_packet.header.ssrc, msg.transport.ecn);
                 }
                 Packet::Rtcp(rtcp_packets) => {
                     // Counted here, before the chain, for the same reason as the RTP accounting
@@ -3328,7 +3526,24 @@ impl<'a>
     fn poll_write(&mut self) -> Option<Self::Wout> {
         // As for `poll_read`: the chain is asked once what is queued is out.
         if self.ctx.is_dtls_handshake_complete && self.ctx.write_outs.is_empty() {
-            while let Some(mut packet) = self.interceptor.poll_write() {
+            while let Some(polled) = self.interceptor.poll_write_raw() {
+                let mut packet = match polled {
+                    interceptor::WritePoll::RawRtcp {
+                        now,
+                        transport,
+                        bytes,
+                    } => {
+                        self.stats.on_raw_rtcp_sent(&bytes, now);
+                        self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
+                            now,
+                            transport,
+                            message: RTCMessageInternal::Rtp(RTPMessage::RawRtcp(bytes)),
+                        });
+                        trace!("interceptor write raw rtcp {:?}", transport.peer_addr);
+                        continue;
+                    }
+                    interceptor::WritePoll::Packet(packet) => packet,
+                };
                 // An empty RTCP packet is an attribute carrier (a control message no
                 // interceptor took): nothing to send.
                 if matches!(&packet.message.packet, Packet::Rtcp(packets) if packets.is_empty()) {
@@ -3413,7 +3628,7 @@ impl<'a>
     }
 
     fn handle_event(&mut self, evt: TaggedRTCEventInternal) -> Result<()> {
-        if let RTCEventInternal::DTLSHandshakeComplete(_, _) = &evt.event {
+        if let RTCEventInternal::DTLSHandshakeComplete(_) = &evt.event {
             debug!("interceptor recv dtls handshake complete");
             self.ctx.is_dtls_handshake_complete = true;
             // The RTCP session of the transport joins once it also carries a negotiated RTP

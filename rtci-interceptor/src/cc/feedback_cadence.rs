@@ -354,6 +354,11 @@ impl FeedbackCadence {
             })
     }
 
+    /// Direct fast path for an RTCP bandwidth share update from `RtcpSession`.
+    pub(crate) fn on_rtcp_share_direct(&mut self, share: RtcpBandwidthShare) {
+        self.rtcp_share = Some(share.bits_per_second);
+    }
+
     /// Direct fast path for an inbound RTP packet with empty attributes and precomputed `wire_len`.
     pub(crate) fn on_rtp_direct(
         &mut self,

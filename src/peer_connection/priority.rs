@@ -376,7 +376,7 @@ pub(crate) struct DataChannelCoupling {
     /// What the associations had sent in all, sampled at each timeout: (when, octets).
     samples: std::collections::VecDeque<(std::time::Instant, usize)>,
     /// Whether a bound is set on the associations.
-    bounded: bool,
+    pub(crate) bounded: bool,
 }
 
 impl DataChannelCoupling {
@@ -701,8 +701,11 @@ impl crate::peer_connection::RTCPeerConnection {
                     .send_encodings()
                     .iter()
                     .filter(|e| {
-                        !coding_ssrc(e)
-                            .is_some_and(|ssrc| self.dscp_fallback.blocked.contains(&ssrc))
+                        !coding_ssrc(e).is_some_and(|ssrc| {
+                            self.dscp_fallback
+                                .as_deref()
+                                .is_some_and(|fb| fb.blocked.contains(&ssrc))
+                        })
                     })
                     .map(move |e| (e.network_priority.unwrap_or(e.priority), flow))
                     .collect::<Vec<_>>()
@@ -717,6 +720,14 @@ impl crate::peer_connection::RTCPeerConnection {
             .chain(data)
             .max_by_key(|(priority, flow)| (*priority, *flow == RTCFlowType::Audio))
             .map_or(DSCP_DF, |(priority, flow)| dscp_for(flow, priority))
+    }
+
+    /// Whether ECN reporting is enabled on this connection
+    /// ([`SettingEngineBuilder::with_ecn`](crate::peer_connection::configuration::setting_engine::SettingEngineBuilder::with_ecn)).
+    /// Socket drivers can skip `IP_RECVTOS` / `IPV6_RECVTCLASS` control-message reception when
+    /// this is `false`.
+    pub fn ecn_enabled(&self) -> bool {
+        self.setting_engine.ecn
     }
 
     /// The whole IPv4 TOS / IPv6 Traffic Class byte to send `datagram` with: its
@@ -775,10 +786,10 @@ impl crate::peer_connection::RTCPeerConnection {
         }
         // DTLS (RFC 7983): content types 20 to 63.
         matches!(bytes.first(), Some(20..=63))
-            && !self
-                .pipeline_context
-                .fragmentable_datagrams
-                .contains(&crate::peer_connection::handler::PipelineContext::datagram_hash(bytes))
+            && (self.pipeline_context.fragmentable_datagrams.is_empty()
+                || !self.pipeline_context.fragmentable_datagrams.contains(
+                    &crate::peer_connection::handler::PipelineContext::datagram_hash(bytes),
+                ))
     }
 
     fn video_flow(&self) -> RTCFlowType {
@@ -794,7 +805,11 @@ impl crate::peer_connection::RTCPeerConnection {
     /// marked packets the peer never reported receiving. Its retransmission and FEC streams
     /// are unmarked with it.
     pub fn dscp_blocked_flows(&self) -> Vec<u32> {
-        let mut ssrcs: Vec<u32> = self.dscp_fallback.blocked.iter().copied().collect();
+        let mut ssrcs: Vec<u32> = self
+            .dscp_fallback
+            .as_deref()
+            .map(|fb| fb.blocked.iter().copied().collect())
+            .unwrap_or_default();
         ssrcs.sort_unstable();
         ssrcs
     }
@@ -803,11 +818,17 @@ impl crate::peer_connection::RTCPeerConnection {
     /// once the fallback turned the flow back.
     fn rtp_dscp(&self, ssrc: u32) -> Option<u8> {
         let (primary, dscp) = self.flow_dscp(ssrc)?;
-        Some(if self.dscp_fallback.blocked.contains(&primary) {
-            DSCP_DF
-        } else {
-            dscp
-        })
+        Some(
+            if self
+                .dscp_fallback
+                .as_deref()
+                .is_some_and(|fb| fb.blocked.contains(&primary))
+            {
+                DSCP_DF
+            } else {
+                dscp
+            },
+        )
     }
 
     /// The SSRC of the encoding that sends (or repairs) `ssrc`, and its RFC 8837 codepoint.
@@ -847,9 +868,9 @@ impl crate::peer_connection::RTCPeerConnection {
         if self.setting_engine.dscp_marking != RTCDscpMarking::Rfc8837 {
             return;
         }
-        // A flow already found delivered or blocked is done with (the sets only grow, and the
-        // loop below skips it too): it is not gathered, so that a timeout once every flow is
-        // decided allocates nothing.
+        // A flow already found delivered or blocked, or whose effective DSCP is default-forwarding
+        // (0), needs no blocking check: skip it before allocating `flows` or cloning `mid` so
+        // steady-state timeouts with default DSCP allocate nothing.
         let mut flows = Vec::new();
         for transceiver in &self.rtp_transceivers {
             let Some(sender) = transceiver.sender().as_ref() else {
@@ -857,8 +878,16 @@ impl crate::peer_connection::RTCPeerConnection {
             };
             for encoding in sender.send_encodings() {
                 if let Some(ssrc) = coding_ssrc(encoding) {
-                    let fallback = &self.dscp_fallback;
-                    if fallback.blocked.contains(&ssrc) || fallback.delivered.contains(&ssrc) {
+                    let fallback = self.dscp_fallback.as_deref();
+                    if fallback.is_some_and(|fb| {
+                        fb.blocked.contains(&ssrc) || fb.delivered.contains(&ssrc)
+                    }) {
+                        continue;
+                    }
+                    if self.flow_dscp(ssrc).is_none_or(|(_, dscp)| dscp == DSCP_DF) {
+                        if fallback.is_some_and(|fb| fb.watched.contains_key(&ssrc)) {
+                            flows.push((ssrc, String::new()));
+                        }
                         continue;
                     }
                     flows.push((ssrc, transceiver.mid().clone().unwrap_or_default()));
@@ -866,12 +895,17 @@ impl crate::peer_connection::RTCPeerConnection {
             }
         }
         for (ssrc, mid) in flows {
-            let fallback = &self.dscp_fallback;
-            if fallback.blocked.contains(&ssrc) || fallback.delivered.contains(&ssrc) {
+            if self
+                .dscp_fallback
+                .as_deref()
+                .is_some_and(|fb| fb.blocked.contains(&ssrc) || fb.delivered.contains(&ssrc))
+            {
                 continue;
             }
             if self.flow_dscp(ssrc).is_none_or(|(_, dscp)| dscp == DSCP_DF) {
-                self.dscp_fallback.watched.remove(&ssrc);
+                if let Some(fb) = self.dscp_fallback.as_deref_mut() {
+                    fb.watched.remove(&ssrc);
+                }
                 continue;
             }
             let stats = &self.pipeline_context.stats;
@@ -882,8 +916,9 @@ impl crate::peer_connection::RTCPeerConnection {
                 continue;
             }
             if stream.remote_reports_received > 0 {
-                self.dscp_fallback.watched.remove(&ssrc);
-                self.dscp_fallback.delivered.insert(ssrc);
+                let fb = self.dscp_fallback.get_or_insert_with(Default::default);
+                fb.watched.remove(&ssrc);
+                fb.delivered.insert(ssrc);
                 continue;
             }
             let reports = stats
@@ -891,18 +926,15 @@ impl crate::peer_connection::RTCPeerConnection {
                 .get(&stats.section_transport_key(&mid))
                 .copied()
                 .unwrap_or(0);
-            let (since, at) = *self
-                .dscp_fallback
-                .watched
-                .entry(ssrc)
-                .or_insert((now, reports));
+            let fb = self.dscp_fallback.get_or_insert_with(Default::default);
+            let (since, at) = *fb.watched.entry(ssrc).or_insert((now, reports));
             if now >= since + DSCP_BLOCKED_AFTER && reports >= at + DSCP_BLOCKED_REPORTS {
                 log::warn!(
                     "RFC 8835 4.2: the peer reported none of SSRC {ssrc}'s marked packets in {} reports; the flow goes with DSCP 0",
                     reports - at
                 );
-                self.dscp_fallback.watched.remove(&ssrc);
-                self.dscp_fallback.blocked.insert(ssrc);
+                fb.watched.remove(&ssrc);
+                fb.blocked.insert(ssrc);
                 // The flow's packets go with DSCP 0 from now on: so does its delay signal
                 // (RFC 8836 section 2, requirement 9).
                 if let Err(err) = self.write_flow_codepoints() {

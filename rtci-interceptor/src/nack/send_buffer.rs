@@ -85,10 +85,7 @@ impl SendBuffer {
             dst.header.padding_size = packet.header.padding_size;
             dst.header.csrc.clear();
             dst.header.csrc.extend_from_slice(&packet.header.csrc);
-            dst.header.extensions.clear();
-            dst.header
-                .extensions
-                .extend_from_slice(&packet.header.extensions);
+            dst.header.extensions.clone_from(&packet.header.extensions);
             dst.payload = packet.payload.clone();
         } else {
             self.packets[idx] = Some(packet.clone());

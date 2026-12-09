@@ -3,6 +3,7 @@
 use crate::statistics::stats::certificate::RTCCertificateStats;
 use crate::statistics::stats::{RTCStats, RTCStatsType};
 use shared::time::SystemInstant;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Accumulated certificate statistics.
@@ -15,8 +16,12 @@ pub struct CertificateStatsAccumulator {
     pub fingerprint: String,
     /// The hash algorithm used for the fingerprint (e.g., "sha-256").
     pub fingerprint_algorithm: String,
-    /// The certificate in base64-encoded DER format.
+    /// The certificate in base64-encoded DER format (populated eagerly by callers/tests, or
+    /// lazily from `der` inside [`snapshot`](Self::snapshot)).
     pub base64_certificate: String,
+    /// Raw DER bytes for lazy base64 encoding at `get_stats()` time, avoiding eager base64
+    /// allocations during DTLS handshakes on peers that never snapshot certificate stats.
+    pub(crate) der: Option<Arc<[u8]>>,
     /// ID of the issuer certificate stats (for certificate chains).
     pub issuer_certificate_id: String,
 }
@@ -60,7 +65,11 @@ impl CertificateStatsAccumulator {
             },
             fingerprint: self.fingerprint.clone(),
             fingerprint_algorithm: self.fingerprint_algorithm.clone(),
-            base64_certificate: self.base64_certificate.clone(),
+            base64_certificate: if self.base64_certificate.is_empty() {
+                self.der.as_deref().map(base64_encode).unwrap_or_default()
+            } else {
+                self.base64_certificate.clone()
+            },
             issuer_certificate_id: self.issuer_certificate_id.clone(),
         }
     }
@@ -88,6 +97,7 @@ mod tests {
             fingerprint_algorithm: "sha-256".to_string(),
             base64_certificate: "MIIBkTCB+wIJAKHBfH...".to_string(),
             issuer_certificate_id: "".to_string(),
+            ..Default::default()
         };
 
         let stats = acc.snapshot(now, "RTCCertificate_local");
@@ -112,6 +122,7 @@ mod tests {
             fingerprint_algorithm: "sha-256".to_string(),
             base64_certificate: "MIIB...".to_string(),
             issuer_certificate_id: "RTCCertificate_issuer".to_string(),
+            ..Default::default()
         };
 
         let stats = acc.snapshot(now, "RTCCertificate_end_entity");
@@ -126,6 +137,7 @@ mod tests {
             fingerprint_algorithm: "sha-256".to_string(),
             base64_certificate: "cert_data".to_string(),
             issuer_certificate_id: "".to_string(),
+            ..Default::default()
         };
 
         let cloned = acc.clone();
@@ -143,6 +155,7 @@ mod tests {
             fingerprint_algorithm: "sha-256".to_string(),
             base64_certificate: "MIIBkTCB".to_string(),
             issuer_certificate_id: "".to_string(),
+            ..Default::default()
         };
 
         let stats = acc.snapshot(now, "RTCCertificate_1");

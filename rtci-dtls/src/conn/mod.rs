@@ -218,7 +218,8 @@ pub struct DTLSConnInner {
 
     pub(crate) current_flight: Box<dyn Flight>,
     pub(crate) flights: Option<Vec<Packet>>,
-    pub(crate) handshake_config: Arc<HandshakeConfig>,
+    pub(crate) handshake_config: Option<Arc<HandshakeConfig>>,
+    pub(crate) connection_id_migration: bool,
     pub(crate) retransmit: bool,
     pub(crate) handshake_rx: Option<()>,
     /// Whether the datagram most recently passed to [`Self::read`] carried an accepted handshake
@@ -241,10 +242,10 @@ pub struct DTLSConnInner {
     pub(crate) v13: Option<Box<crate::dtls13::conn::Conn13>>,
     /// Server: the HelloRetryRequest cookie the endpoint verified for the ClientHello this
     /// association was made for (RFC 9147 5.1), with what it holds.
-    pub(crate) verified_retry: Option<(Vec<u8>, crate::dtls13::hello::RetryCookie)>,
+    pub(crate) verified_retry: Option<Box<(Vec<u8>, crate::dtls13::hello::RetryCookie)>>,
     /// Server: the endpoint's cookie secrets and the client's address, for an association
     /// the endpoint made to run the DTLS 1.3 cookie exchange of a fragmented ClientHello.
-    pub(crate) retry_keys: Option<crate::dtls13::hello::RetryKeys>,
+    pub(crate) retry_keys: Option<Box<crate::dtls13::hello::RetryKeys>>,
     /// Server: when the endpoint drops this association if the client's address has not
     /// been verified by then (see `Endpoint`'s `UNVERIFIED_ASSOCIATION_LIFETIME`).
     pub(crate) unverified_until: Option<Instant>,
@@ -475,6 +476,69 @@ impl DTLSConn {
     pub(crate) fn shrink_idle(&mut self) {
         if let Some(v13) = self.v13.as_deref_mut() {
             v13.shrink_idle();
+            if v13.established {
+                if self.inner.incoming_decrypted_packets.is_empty()
+                    && self.inner.incoming_decrypted_packets.capacity() > 0
+                {
+                    self.inner.incoming_decrypted_packets = VecDeque::new();
+                }
+                if self.inner.incoming_encrypted_packets.is_empty()
+                    && self.inner.incoming_encrypted_packets.capacity() > 0
+                {
+                    self.inner.incoming_encrypted_packets = VecDeque::new();
+                }
+                if self.inner.outgoing_packets.is_empty()
+                    && self.inner.outgoing_packets.capacity() > 0
+                {
+                    self.inner.outgoing_packets = VecDeque::new();
+                }
+                if self.inner.outgoing_queued_packets.is_empty()
+                    && self.inner.outgoing_queued_packets.capacity() > 0
+                {
+                    self.inner.outgoing_queued_packets = VecDeque::new();
+                }
+                if self.inner.outgoing_compacted_raw_packets.is_empty()
+                    && self.inner.outgoing_compacted_raw_packets.capacity() > 0
+                {
+                    self.inner.outgoing_compacted_raw_packets = VecDeque::new();
+                }
+                if self.inner.early_dtls13_datagrams.is_empty()
+                    && self.inner.early_dtls13_datagrams.capacity() > 0
+                {
+                    self.inner.early_dtls13_datagrams = Vec::new();
+                }
+                if self.inner.replay_detector.is_empty()
+                    && self.inner.replay_detector.capacity() > 0
+                {
+                    self.inner.replay_detector = Vec::new();
+                }
+                self.inner.fragment_buffer = FragmentBuffer::new();
+                self.inner.cache = HandshakeCache::new();
+                self.inner.state.local_keypair = None;
+                self.inner.state.dtls12_offer = None;
+                self.inner.state.tls13_offer = None;
+                if !self.inner.state.remote_signature_schemes.is_empty() {
+                    self.inner.state.remote_signature_schemes = Vec::new();
+                }
+            }
+        }
+        self.sent_datagrams.shrink_idle();
+    }
+
+    /// Like [`Self::shrink_idle`], and on single-association endpoints drops the retained
+    /// `Arc<HandshakeConfig>` once DTLS 1.3 is established without ticket issuance, session
+    /// store or post-handshake authentication (~1.2 KiB/peer freed).
+    pub(crate) fn shrink_idle_drop_config(&mut self) {
+        self.shrink_idle();
+        if let Some(v13) = self.v13.as_deref_mut()
+            && v13.established
+            && !v13.post_handshake_auth
+            && !v13.has_ticket_issuer
+            && v13.pending_certificate_requests.is_empty()
+            && v13.cfg.as_ref().is_some_and(|c| c.session_store.is_none())
+        {
+            v13.cfg = None;
+            self.inner.handshake_config = None;
         }
     }
 
@@ -630,7 +694,8 @@ impl DTLSConnInner {
 
             current_flight: flight,
             flights: None,
-            handshake_config,
+            connection_id_migration: handshake_config.connection_id_migration,
+            handshake_config: Some(handshake_config),
             retransmit: false,
             handshake_rx: None,
             received_handshake_in_last_datagram: false,
@@ -652,6 +717,13 @@ impl DTLSConnInner {
     /// Whether the association negotiated DTLS 1.3.
     pub fn is_dtls13(&self) -> bool {
         self.v13.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn handshake_config(&self) -> &Arc<HandshakeConfig> {
+        self.handshake_config
+            .as_ref()
+            .expect("HandshakeConfig present for DTLS 1.2 and active handshakes")
     }
 
     /// Copies what the DTLS 1.3 association has reached into the state callers read.
@@ -760,7 +832,7 @@ impl DTLSConnInner {
         let next_sequence = v13.plaintext_send_sequence();
         let clock = self.state.clock;
         self.state.forget_secrets();
-        *self.state = State::new(self.handshake_config.crypto_provider.clone(), true);
+        *self.state = State::new(self.handshake_config().crypto_provider.clone(), true);
         self.state.local_sequence_number = vec![next_sequence];
         self.state.clock = clock;
         self.v13 = None;
@@ -778,9 +850,9 @@ impl DTLSConnInner {
         self.current_handshake_state = HandshakeState::Preparing;
         self.current_retransmit_timer = None;
         self.current_retransmit_count = 0;
-        self.current_retransmit_interval = self.handshake_config.retransmit_interval;
+        self.current_retransmit_interval = self.handshake_config().retransmit_interval;
         self.handshake_mtu = self
-            .handshake_config
+            .handshake_config()
             .maximum_transmission_unit
             .min(self.datagram_limit.unwrap_or(usize::MAX));
         self.fatal_alert_sent = None;
@@ -853,8 +925,7 @@ impl DTLSConnInner {
         let mut connection_ids = vec![];
         for _ in 0..count {
             let mut connection_id = vec![0u8; length];
-            self.handshake_config
-                .provider()
+            v13.provider
                 .random()
                 .fill(&mut connection_id)
                 .map_err(|err| Error::Crypto(err.to_string()))?;
@@ -966,7 +1037,7 @@ impl DTLSConnInner {
         use crate::dtls13::handshake::ServerStart;
         use crate::dtls13::messages;
 
-        let cfg = self.handshake_config.clone();
+        let cfg = self.handshake_config().clone();
         let Some(body) = message.get(HANDSHAKE_HEADER_LENGTH..) else {
             return VersionOutcome::Dtls12;
         };
@@ -986,8 +1057,8 @@ impl DTLSConnInner {
                         message_seq,
                         record_sequence: record.sequence_number,
                         address_verified: self.address_verified,
-                        verified_retry: self.verified_retry.take(),
-                        retry_keys: self.retry_keys.take(),
+                        verified_retry: self.verified_retry.take().map(|b| *b),
+                        retry_keys: self.retry_keys.take().map(|b| *b),
                         now: self.state.clock,
                     };
                     let mut v13 = Conn13::server(cfg, body, start);
@@ -1055,7 +1126,7 @@ impl DTLSConnInner {
                     let next_sequence = self.state.local_sequence_number.first().copied();
                     let mut v13 = Conn13::client(
                         cfg,
-                        offer,
+                        *offer,
                         client_hello_body.to_vec(),
                         client_hello_seq,
                         next_sequence.unwrap_or(0),
@@ -1162,7 +1233,7 @@ impl DTLSConnInner {
         record_sequence: u64,
     ) -> Result<Self> {
         let mut conn = Self::new(handshake_config, false, None);
-        let cfg = conn.handshake_config.clone();
+        let cfg = conn.handshake_config().clone();
 
         // What `Flight0::generate` sets up for a server that runs the cookie exchange itself.
         conn.state.local_epoch = 0;
@@ -1262,7 +1333,7 @@ impl DTLSConnInner {
         let max_datagram = max_datagram.max(FALLBACK_HANDSHAKE_MTU);
         let in_use = self
             .datagram_limit
-            .unwrap_or(self.handshake_config.maximum_transmission_unit);
+            .unwrap_or(self.maximum_transmission_unit);
         if max_datagram >= in_use {
             return Ok(false);
         }
@@ -1304,7 +1375,7 @@ impl DTLSConnInner {
     /// a transport report gave (see [`Self::datagram_too_big`]).
     pub fn max_datagram(&self) -> usize {
         self.datagram_limit
-            .unwrap_or(self.handshake_config.maximum_transmission_unit)
+            .unwrap_or(self.maximum_transmission_unit)
     }
 
     // Write writes p to the DTLS connection
@@ -1477,8 +1548,11 @@ impl DTLSConnInner {
             v13.fail();
         }
         // RFC 5246 7.2, 7.2.2: the session of a failed connection is not resumed.
-        if self.v13.is_none() && !self.failed {
-            crate::resumption::on_failed(&mut self.state, &self.handshake_config);
+        if self.v13.is_none()
+            && !self.failed
+            && let Some(cfg) = self.handshake_config.as_ref()
+        {
+            crate::resumption::on_failed(&mut self.state, cfg);
         }
         self.failed = true;
         self.closed = true;
@@ -1816,8 +1890,10 @@ impl DTLSConnInner {
     pub(crate) fn set_handshake_completed(&mut self) {
         self.handshake_completed = true;
         // DTLS 1.2: the session this handshake made or resumed, kept for the next one.
-        if self.v13.is_none() {
-            crate::resumption::on_completed(&mut self.state, &self.handshake_config);
+        if self.v13.is_none()
+            && let Some(cfg) = self.handshake_config.as_ref()
+        {
+            crate::resumption::on_completed(&mut self.state, cfg);
         }
     }
 
@@ -2080,7 +2156,7 @@ impl DTLSConnInner {
         } else {
             ContentType::ApplicationData
         };
-        if !self.handshake_config.early_data_retransmit
+        if !self.handshake_config().early_data_retransmit
             || self.early_data_retransmit_done
             || h.content_type != expected_type
             || self.current_handshake_state != HandshakeState::Waiting
@@ -2332,7 +2408,7 @@ impl DTLSConnInner {
                             // since whoever sent them is not known to be the peer.
                             self.invalid_records += 1;
                             if self
-                                .handshake_config
+                                .handshake_config()
                                 .invalid_record_limit
                                 .is_some_and(|limit| self.invalid_records > limit)
                             {

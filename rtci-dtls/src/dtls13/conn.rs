@@ -423,9 +423,19 @@ struct RecordOutcome {
 
 /// A DTLS 1.3 association.
 pub(crate) struct Conn13 {
-    pub(crate) cfg: Arc<HandshakeConfig>,
+    pub(crate) cfg: Option<Arc<HandshakeConfig>>,
     pub(crate) provider: Arc<dyn RTCCryptoProvider>,
     pub(crate) is_client: bool,
+    // Scalar copies of post-handshake config values so `cfg` (~1.2 KiB) can be dropped once
+    // established on idle WebRTC associations.
+    pub(crate) replay_protection_window: usize,
+    pub(crate) maximum_retransmit_number: usize,
+    pub(crate) cfg_retransmit_interval: Duration,
+    pub(crate) maximum_retransmit_interval: Duration,
+    pub(crate) handshake_timeout: Option<Duration>,
+    pub(crate) invalid_record_limit: Option<u64>,
+    pub(crate) post_handshake_auth: bool,
+    pub(crate) has_ticket_issuer: bool,
 
     // What was negotiated.
     pub(crate) suite: Option<Suite13>,
@@ -463,7 +473,7 @@ pub(crate) struct Conn13 {
     /// the transcript its answer continues (RFC 8446 section 4.6.2).
     pub(crate) pending_certificate_requests: Vec<(Vec<u8>, Transcript)>,
     /// Server: the answer to one of them, while it comes in.
-    pub(crate) client_authentication: Option<super::handshake::ClientAuthentication>,
+    pub(crate) client_authentication: Option<Box<super::handshake::ClientAuthentication>>,
     /// Server: the client's certificates from its latest post-handshake answer, until the
     /// association's state has taken them.
     pub(crate) post_handshake_peer_certificates: Option<Vec<Vec<u8>>>,
@@ -521,7 +531,7 @@ pub(crate) struct Conn13 {
 
     // Sending the handshake.
     pub(crate) next_send_seq: u16,
-    pub(crate) flight: Option<Flight>,
+    pub(crate) flight: Option<Box<Flight>>,
     pub(crate) post_handshake: Vec<Flight>,
     retransmit_interval: Duration,
     handshake_mtu: usize,
@@ -596,19 +606,19 @@ pub(crate) struct Conn13 {
     pub(crate) invalid_records: u64,
 
     // The client's hello, until the server has answered it.
-    pub(crate) offer: Option<ClientOffer>,
+    pub(crate) offer: Option<Box<ClientOffer>>,
     pub(crate) client_hello: Vec<u8>,
     pub(crate) hello_retry_seen: bool,
     pub(crate) offered_extensions: Vec<u16>,
-    pub(crate) certificate_requested: Option<CertificateRequested>,
+    pub(crate) certificate_requested: Option<Box<CertificateRequested>>,
     pub(crate) peer_signature_scheme: Option<SignatureHashAlgorithm>,
     /// The server's: the secret of the cookies of a cookie exchange it runs itself, and the
     /// cookie a caller has already verified for it.
     pub(crate) cookie_secret: Option<SecretVec>,
     /// Server: the endpoint's cookie secrets and the client's address, when the endpoint
     /// left the cookie exchange to this association (see [`RetryKeys`]).
-    pub(crate) retry_keys: Option<RetryKeys>,
-    pub(crate) verified_retry: Option<(Vec<u8>, RetryCookie)>,
+    pub(crate) retry_keys: Option<Box<RetryKeys>>,
+    pub(crate) verified_retry: Option<Box<(Vec<u8>, RetryCookie)>>,
     pub(crate) address_verified: bool,
     pub(crate) client_certificate_expected: bool,
     /// Limits of the AEAD, which a test lowers to reach them.
@@ -635,9 +645,26 @@ pub(crate) fn protected_record_overhead(suite: Suite13, connection_id_len: usize
 impl Conn13 {
     pub(crate) fn new(cfg: Arc<HandshakeConfig>, is_client: bool, state: HandshakeState) -> Self {
         let provider = cfg.provider().clone();
+        let replay_protection_window = cfg.replay_protection_window;
+        let maximum_retransmit_number = cfg.maximum_retransmit_number;
+        let cfg_retransmit_interval = cfg.retransmit_interval;
+        let maximum_retransmit_interval = cfg.maximum_retransmit_interval;
+        let handshake_timeout = cfg.handshake_timeout;
+        let invalid_record_limit = cfg.invalid_record_limit;
+        let post_handshake_auth = cfg.post_handshake_auth;
+        let has_ticket_issuer = cfg.ticket_issuer.is_some();
+        let maximum_transmission_unit = cfg.maximum_transmission_unit;
         Self {
             provider,
             is_client,
+            replay_protection_window,
+            maximum_retransmit_number,
+            cfg_retransmit_interval,
+            maximum_retransmit_interval,
+            handshake_timeout,
+            invalid_record_limit,
+            post_handshake_auth,
+            has_ticket_issuer,
             suite: None,
             schedule: None,
             transcript: Transcript::default(),
@@ -690,9 +717,9 @@ impl Conn13 {
             next_send_seq: 0,
             flight: None,
             post_handshake: vec![],
-            retransmit_interval: cfg.retransmit_interval,
-            handshake_mtu: cfg.maximum_transmission_unit,
-            datagram_limit: cfg.maximum_transmission_unit,
+            retransmit_interval: cfg_retransmit_interval,
+            handshake_mtu: maximum_transmission_unit,
+            datagram_limit: maximum_transmission_unit,
             resent_for_too_big: false,
             resent_for_unauthenticated: false,
             handshake_started: None,
@@ -742,8 +769,15 @@ impl Conn13 {
             confidentiality_limit: None,
             integrity_limit: None,
             message_epoch: 0,
-            cfg,
+            cfg: Some(cfg),
         }
+    }
+
+    #[inline]
+    pub(crate) fn cfg(&self) -> &Arc<HandshakeConfig> {
+        self.cfg
+            .as_ref()
+            .expect("HandshakeConfig present while handshake or post-handshake features active")
     }
 
     pub(crate) fn set_next_receive_seq(&mut self, message_seq: u16) {
@@ -790,10 +824,7 @@ impl Conn13 {
         self.read.push(ReadEpoch {
             epoch,
             keys,
-            replay: SlidingWindowDetector::new(
-                self.cfg.replay_protection_window,
-                MAX_SEQUENCE_NUMBER,
-            ),
+            replay: SlidingWindowDetector::new(self.replay_protection_window, MAX_SEQUENCE_NUMBER),
             next_expected: 0,
             failures: 0,
             secret: SecretVec::new(secret.to_vec()),
@@ -855,7 +886,7 @@ impl Conn13 {
         let in_use: Vec<u64> = self
             .post_handshake
             .iter()
-            .chain(self.flight.iter())
+            .chain(self.flight.as_deref())
             .flat_map(|flight| flight.messages.iter().map(|message| message.epoch))
             .collect();
         self.write.retain(|write| {
@@ -1273,7 +1304,7 @@ impl Conn13 {
         self.resent_for_too_big = false;
         self.resent_for_unauthenticated = false;
         self.transmit(&mut flight)?;
-        self.flight = Some(flight);
+        self.flight = Some(Box::new(flight));
         // RFC 9147 section 7: what was received of the peer's flight is answered by this
         // one, and the list of records to acknowledge starts again.
         self.received_records.clear();
@@ -1442,7 +1473,7 @@ impl Conn13 {
                 // arrived): what is still missing goes out again at once (section 5.8.1),
                 // out of the flight's budget of retransmissions.
                 let asks = progressed || numbers.is_empty();
-                if asks && flight.retransmissions < self.cfg.maximum_retransmit_number {
+                if asks && flight.retransmissions < self.maximum_retransmit_number {
                     flight.retransmissions += 1;
                     flight.first_sent = None;
                     let _ = self.transmit(&mut flight);
@@ -1457,7 +1488,7 @@ impl Conn13 {
             let progressed = Self::acknowledge(flight, &numbers);
             if flight.acknowledged() {
                 finished.push(flight.kind);
-            } else if progressed && flight.retransmissions < self.cfg.maximum_retransmit_number {
+            } else if progressed && flight.retransmissions < self.maximum_retransmit_number {
                 flight.retransmissions += 1;
                 let _ = self.transmit(flight);
             }
@@ -1585,8 +1616,8 @@ impl Conn13 {
     /// 9147 section 5.8.2).
     pub(crate) fn continue_retransmit_interval(&mut self, interval: Duration) {
         self.retransmit_interval = interval
-            .max(self.cfg.retransmit_interval)
-            .min(self.cfg.maximum_retransmit_interval);
+            .max(self.cfg_retransmit_interval)
+            .min(self.maximum_retransmit_interval);
     }
 
     /// Whether [`Self::drive`] has any state transition, timer or ACK work to do.
@@ -1605,7 +1636,7 @@ impl Conn13 {
             || !self.post_handshake.is_empty()
             || self.ack_now
             || self.ack_delayed
-            || (self.retransmit_interval != self.cfg.retransmit_interval
+            || (self.retransmit_interval != self.cfg_retransmit_interval
                 && self.last_flight_activity.is_some())
     }
 
@@ -1625,14 +1656,14 @@ impl Conn13 {
             let measured = now.saturating_duration_since(first_sent);
             self.retransmit_interval = (measured + measured / 2)
                 .max(MINIMUM_MEASURED_RETRANSMIT_INTERVAL)
-                .min(self.cfg.maximum_retransmit_interval);
+                .min(self.maximum_retransmit_interval);
         }
 
         let asked_unauthenticated = std::mem::take(&mut self.flight_asked_unauthenticated);
         if std::mem::take(&mut self.peer_retransmitted)
             && self.flight.as_ref().is_some_and(|flight| {
                 flight.kind == FlightKind::HelloRetryRequest
-                    || flight.retransmissions < self.cfg.maximum_retransmit_number
+                    || flight.retransmissions < self.maximum_retransmit_number
             })
         {
             // RFC 9147 section 5.8.1: the peer sent its flight again, so ours was lost. This
@@ -1659,7 +1690,8 @@ impl Conn13 {
         // backed-off timer goes back to where it starts.
         let idle = self
             .flight
-            .iter()
+            .as_deref()
+            .into_iter()
             .chain(self.post_handshake.iter())
             .all(|flight| flight.timer.is_none() && flight.retransmissions == 0);
         if idle
@@ -1669,7 +1701,7 @@ impl Conn13 {
                     >= self.retransmit_interval * IDLE_TIMER_RESET_FACTOR
             })
         {
-            self.retransmit_interval = self.cfg.retransmit_interval;
+            self.retransmit_interval = self.cfg_retransmit_interval;
         }
         if std::mem::take(&mut self.flight_activity)
             || self.flight.is_some()
@@ -1679,7 +1711,12 @@ impl Conn13 {
         }
 
         let interval = self.retransmit_interval;
-        for flight in self.flight.iter_mut().chain(self.post_handshake.iter_mut()) {
+        for flight in self
+            .flight
+            .as_deref_mut()
+            .into_iter()
+            .chain(self.post_handshake.iter_mut())
+        {
             if std::mem::take(&mut flight.arm) && flight.kind != FlightKind::HelloRetryRequest {
                 flight.timer = Some(now + interval);
                 if flight.retransmissions == 0 && flight.first_sent.is_none() {
@@ -1702,7 +1739,7 @@ impl Conn13 {
         if self.established || self.failed {
             return None;
         }
-        Some(self.handshake_started? + self.cfg.handshake_timeout?)
+        Some(self.handshake_started? + self.handshake_timeout?)
     }
 
     /// How often the handshake flight under way has been sent again (by its timer or for a
@@ -1717,8 +1754,18 @@ impl Conn13 {
         if self.failed {
             return None;
         }
+        // Steady-state fast path: after handshake completion with no active flight, post-handshake
+        // message, or pending ACK timer, only the server's handshake-keys grace deadline can exist.
+        if self.established
+            && self.flight.is_none()
+            && self.post_handshake.is_empty()
+            && self.ack_timer.is_none()
+        {
+            return self.handshake_keys_deadline;
+        }
         self.flight
-            .iter()
+            .as_deref()
+            .into_iter()
             .chain(self.post_handshake.iter())
             .filter_map(|flight| flight.timer)
             .chain(self.ack_timer)
@@ -1753,8 +1800,8 @@ impl Conn13 {
             self.send_ack();
         }
 
-        let maximum = self.cfg.maximum_retransmit_interval;
-        let floor = self.cfg.retransmit_interval;
+        let maximum = self.maximum_retransmit_interval;
+        let floor = self.cfg_retransmit_interval;
         let mut expired = false;
         if let Some(mut flight) = self.flight.take() {
             if flight.timer.is_some_and(|at| now >= at) {
@@ -1775,7 +1822,7 @@ impl Conn13 {
             }
             if flight.kind == FlightKind::ClientFinal
                 && self.state == HandshakeState::Established
-                && flight.retransmissions > self.cfg.maximum_retransmit_number
+                && flight.retransmissions > self.maximum_retransmit_number
             {
                 // The handshake is complete for this client and nothing has acknowledged
                 // its last flight: it is not sent for ever. The server either has it or
@@ -1791,7 +1838,7 @@ impl Conn13 {
                 flight.timer = None;
                 // A post-handshake message is sent again as often as a flight would be and
                 // then left: the association goes on without what it asked for.
-                if flight.retransmissions < self.cfg.maximum_retransmit_number {
+                if flight.retransmissions < self.maximum_retransmit_number {
                     expired = true;
                     flight.retransmissions += 1;
                     self.transmit(flight)?;
@@ -2177,7 +2224,7 @@ impl Conn13 {
                             Error::Other("more 0-RTT data than max_early_data_size".to_owned()),
                         ));
                     }
-                    self.early_data.push_back(record);
+                    self.early_data.push_back(BytesMut::from(&record[..]));
                     return Ok(());
                 }
                 // RFC 8446 section 5: application data is never protected under the
@@ -2201,7 +2248,8 @@ impl Conn13 {
                     if self.held_application_data.len() < MAX_PRE_HANDSHAKE_APPLICATION_DATA_PACKETS
                         && held + record.len() <= MAX_PRE_HANDSHAKE_APPLICATION_DATA_BYTES
                     {
-                        self.held_application_data.push_back(record);
+                        self.held_application_data
+                            .push_back(BytesMut::from(&record[..]));
                     }
                 }
                 Ok(())
@@ -2221,7 +2269,6 @@ impl Conn13 {
     fn note_invalid_record(&mut self) {
         self.invalid_records += 1;
         if self
-            .cfg
             .invalid_record_limit
             .is_some_and(|limit| self.invalid_records > limit)
         {
@@ -2657,7 +2704,7 @@ impl Conn13 {
             refusal.error
         );
         self.send_alert(refusal.alert);
-        self.fatal_alert_sent = Some((refusal.alert, self.cfg.maximum_retransmit_number));
+        self.fatal_alert_sent = Some((refusal.alert, self.maximum_retransmit_number));
         self.fail();
         refusal.error
     }
@@ -2724,7 +2771,13 @@ impl Conn13 {
     pub(crate) fn establish(&mut self) -> Result<()> {
         self.established = true;
         self.state = HandshakeState::Established;
-        if !(self.is_client && self.cfg.post_handshake_auth)
+        if !self.is_client {
+            // Once the server is established, all further records (including ACKs of
+            // retransmitted client Finished flights per RFC 9147 §7) are sent under
+            // application keys; the server never writes in EPOCH_HANDSHAKE again.
+            self.drop_write_epoch(EPOCH_HANDSHAKE);
+        }
+        if !(self.is_client && self.post_handshake_auth)
             && !(!self.is_client && self.post_handshake_auth_offered())
         {
             self.transcript.release();
@@ -2766,6 +2819,30 @@ impl Conn13 {
         if self.datagrams.is_empty() && self.datagrams.capacity() > 0 {
             self.datagrams = VecDeque::new();
         }
+        if self.established {
+            if !self.has_ticket_issuer && !self.peer_certificates.is_empty() {
+                self.peer_certificates = Vec::new();
+            }
+            if !self.offered_extensions.is_empty() {
+                self.offered_extensions = Vec::new();
+            }
+            if !self.client_psk_modes.is_empty() {
+                self.client_psk_modes = Vec::new();
+            }
+            if self.pending_certificate_requests.is_empty()
+                && self.pending_certificate_requests.capacity() > 0
+            {
+                self.pending_certificate_requests = Vec::new();
+            }
+            if self
+                .post_handshake_peer_certificates
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            {
+                self.post_handshake_peer_certificates = None;
+            }
+            self.cookie_secret = None;
+        }
         if self.incoming.is_empty() && self.incoming.capacity() > 0 {
             self.incoming = VecDeque::new();
         }
@@ -2774,6 +2851,12 @@ impl Conn13 {
         }
         if self.post_handshake.is_empty() && self.post_handshake.capacity() > 0 {
             self.post_handshake = Vec::new();
+        }
+        if self.read.capacity() > self.read.len() {
+            self.read.shrink_to_fit();
+        }
+        if self.write.capacity() > self.write.len() {
+            self.write.shrink_to_fit();
         }
     }
 
@@ -3033,7 +3116,7 @@ impl Conn13 {
         match handshake_type {
             // RFC 8446 section 4.6.2: only to a client that sent post_handshake_auth; to any
             // other it is an unexpected_message (the arm below).
-            CERTIFICATE_REQUEST if self.is_client && self.cfg.post_handshake_auth => {
+            CERTIFICATE_REQUEST if self.is_client && self.post_handshake_auth => {
                 self.on_post_handshake_certificate_request(body)?;
             }
             CERTIFICATE | CERTIFICATE_VERIFY | FINISHED if !self.is_client => {

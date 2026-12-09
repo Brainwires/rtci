@@ -1576,6 +1576,79 @@ impl CircuitBreakerInterceptor {
         }
         true
     }
+
+    /// Direct zero-allocation inbound fast path for validated compound RTCP packets containing
+    /// only `SR | RR | SDES | XR(RRTR/DLRR)`.
+    pub(crate) fn on_read_raw_rtcp_direct(
+        &mut self,
+        now: Instant,
+        reporting_interval: Option<crate::RtcpReportingInterval>,
+        wire: &[u8],
+    ) {
+        self.apply_restarts(now);
+        if let Some(interval) = reporting_interval {
+            self.calculated_interval = Some(interval);
+        }
+        if wire.is_empty() {
+            return;
+        }
+
+        // Pass 1: determine whether any SR/RR is present and whether any report block names one
+        // of our local flows. Zero heap allocations.
+        let mut has_report_packet = false;
+        let mut reports_on_us = false;
+        crate::rtcp_wire::for_each_subpacket(wire, |sub| {
+            if matches!(sub.pt, 200 | 201) {
+                has_report_packet = true;
+                crate::rtcp_wire::for_each_report_block(sub, |report| {
+                    if self.flows.contains_key(&report.ssrc) {
+                        reports_on_us = true;
+                    }
+                });
+            }
+        });
+
+        if !has_report_packet || reports_on_us {
+            self.awaiting_rtcp_since = None;
+        }
+
+        if self.config.automatic_restart && reports_on_us {
+            let mut due_stack = [0u32; 8];
+            let mut due_len = 0usize;
+            for (&ssrc, flow) in &self.flows {
+                if flow.halt.is_some_and(|halt| {
+                    halt.reason == CircuitBreakerReason::RtcpTimeout && now >= halt.restart_after
+                }) && due_len < due_stack.len()
+                {
+                    due_stack[due_len] = ssrc;
+                    due_len += 1;
+                }
+            }
+            for &ssrc in &due_stack[..due_len] {
+                log::info!("RTP circuit breaker: SSRC {ssrc:#x} restarted: RTCP reports again");
+                self.restart(now, ssrc);
+            }
+        }
+
+        // Pass 2: process each report block on the stack.
+        if reports_on_us {
+            crate::rtcp_wire::for_each_subpacket(wire, |sub| {
+                if matches!(sub.pt, 200 | 201)
+                    && let Some(reporter) = crate::rtcp_wire::parse_ssrc(sub.body)
+                {
+                    let in_sr = sub.pt == 200;
+                    crate::rtcp_wire::for_each_report_block(sub, |report| {
+                        self.on_report_block(now, reporter, &report, in_sr);
+                    });
+                }
+            });
+        }
+    }
+
+    pub(crate) fn needs_timeout(&mut self, now: Instant) -> bool {
+        self.shared.has_restarts.load(Ordering::Acquire)
+            || self.poll_timeout().is_some_and(|t| t <= now)
+    }
 }
 
 impl Protocol<TaggedPacket, TaggedPacket, ()> for CircuitBreakerInterceptor {
@@ -1689,6 +1762,10 @@ impl Interceptor for CircuitBreakerInterceptor {
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true
+    }
+
+    fn read_quiescent(&self) -> bool {
+        self.read_queue.is_empty()
     }
 
     fn write_quiescent(&self) -> bool {

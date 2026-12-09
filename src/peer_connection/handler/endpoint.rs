@@ -1043,7 +1043,7 @@ mod rtx_test {
             RTCMessageInternal::Rtp(RTPMessage::TrackPacket(TrackPacket {
                 track_id,
                 packet: Packet::Rtp(packet),
-            })) => Some((track_id, packet)),
+            })) => Some((track_id.to_string(), packet)),
             _ => panic!("expected an RTP TrackPacket"),
         }
     }

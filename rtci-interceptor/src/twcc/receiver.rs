@@ -311,6 +311,16 @@ impl TwccReceiverInterceptor {
         }
         !self.write_queue.is_empty()
     }
+
+    /// Direct fast path for an RTCP bandwidth share update from `RtcpSession`.
+    pub(crate) fn on_rtcp_share_direct(&mut self, now: Instant, share: crate::RtcpBandwidthShare) {
+        self.cadence.on_rtcp_share_direct(share);
+        if let (Some(due), Some(next)) = (self.cadence.stretched_deadline(now), self.next_timeout)
+            && due < next
+        {
+            self.next_timeout = Some(due.max(now));
+        }
+    }
 }
 
 impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccReceiverInterceptor {
@@ -423,6 +433,10 @@ impl Interceptor for TwccReceiverInterceptor {
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true
+    }
+
+    fn read_quiescent(&self) -> bool {
+        self.read_queue.is_empty()
     }
 
     fn write_quiescent(&self) -> bool {

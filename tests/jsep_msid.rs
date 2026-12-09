@@ -42,7 +42,7 @@ fn remote_track(
     Ok((
         receiver.streams().to_vec(),
         receiver.track().stream_id().clone(),
-        receiver.track().track_id().clone(),
+        receiver.track().track_id().to_string(),
     ))
 }
 

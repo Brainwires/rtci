@@ -265,7 +265,7 @@ impl Flight for Flight3 {
         // RFC 6347 4.2.1: the same parameters as the first ClientHello, plus the cookie.
         let extensions = client_hello_extensions(
             cfg,
-            state.tls13_offer.as_ref(),
+            state.tls13_offer.as_deref(),
             state.connection_id_offer.as_deref(),
             state.session_ticket_offer.as_deref(),
         );
@@ -282,7 +282,7 @@ impl Flight for Flight3 {
         };
         // The PSK binders cover the cookie too.
         if let Err(error) =
-            super::flight1::bind_client_hello(cfg, state.tls13_offer.as_ref(), &mut client_hello)
+            super::flight1::bind_client_hello(cfg, state.tls13_offer.as_deref(), &mut client_hello)
         {
             return Err((None, Some(error)));
         }
@@ -332,7 +332,7 @@ fn process_server_hello(
     // with unsupported_extension.
     let offered: Vec<u16> = client_hello_extensions(
         cfg,
-        state.tls13_offer.as_ref(),
+        state.tls13_offer.as_deref(),
         state.connection_id_offer.as_deref(),
         state.session_ticket_offer.as_deref(),
     )

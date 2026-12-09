@@ -50,8 +50,8 @@ pub const TRACING_EVENT_TARGET: &str = "rtci::event";
 /// asked (and, with the `tracing` feature, the connection's span).
 #[derive(Debug)]
 pub(crate) struct ObservabilityState {
-    pub(crate) event_log: Option<EventLogQueue>,
-    pub(crate) capture: Option<CaptureQueue>,
+    pub(crate) event_log: Option<Box<EventLogQueue>>,
+    pub(crate) capture: Option<Box<CaptureQueue>>,
     /// The connection's span (`rtci.peer_connection`).
     #[cfg(feature = "tracing")]
     pub(crate) span: tracing::Span,

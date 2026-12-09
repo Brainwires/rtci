@@ -428,8 +428,8 @@ impl RTCPeerConnection {
         .into_iter()
         .flatten()
         .find(|d| d.sdp_type == RTCSdpType::Answer)
-        .and_then(|d| d.parsed.clone());
-        let groups = answer.as_ref().map(transport_groups).unwrap_or_default();
+        .and_then(|d| d.parsed_owned());
+        let groups = answer.as_deref().map(transport_groups).unwrap_or_default();
         if groups.is_empty() {
             let transports = &self.pipeline_context.transports;
             let default = transports.default_id();
@@ -569,7 +569,7 @@ impl RTCPeerConnection {
         if self.pipeline_context.transports.len() > 1 {
             self.apply_transport_layout(&groups)?;
         }
-        let remote = self.remote_description().and_then(|r| r.parsed.clone());
+        let remote = self.remote_description().and_then(|r| r.parsed_owned());
         if let Some(pending) = self.pending_remote_transport.take()
             && let Some(parsed) = &remote
         {
@@ -687,7 +687,7 @@ impl RTCPeerConnection {
         let negotiated: Vec<String> = self
             .current_local_description
             .as_ref()
-            .and_then(|desc| desc.parsed.as_ref())
+            .and_then(|desc| desc.parsed_cow())
             .map(|parsed| {
                 parsed
                     .media_descriptions
@@ -1143,7 +1143,7 @@ impl RTCPeerConnection {
             .or(self.current_local_description.as_ref())
             .or(self.pending_remote_description.as_ref())
             .or(self.current_remote_description.as_ref())
-            .and_then(|d| d.parsed.as_ref());
+            .and_then(|d| d.parsed_cow());
         let Some(desc) = desc else {
             return vec![];
         };
@@ -1235,9 +1235,9 @@ impl RTCPeerConnection {
             .pending_local_description
             .as_ref()
             .filter(|description| description.sdp_type == RTCSdpType::Offer)
-            .and_then(|description| description.parsed.as_ref())
+            .and_then(|description| description.parsed_cow())
         {
-            for group in bundle_groups(offer) {
+            for group in bundle_groups(&offer) {
                 if group.iter().any(|mid| mids.iter().any(|on| on == mid)) {
                     for mid in group {
                         if !mids.iter().any(|on| on == mid) {

@@ -270,6 +270,8 @@ pub struct TransportHandles {
 
 #[derive(Default)]
 struct TransportHandleTable {
+    session0_cc: Option<CongestionControlHandle>,
+    session0_cb: Option<CircuitBreakerHandle>,
     congestion_control: std::collections::BTreeMap<usize, CongestionControlHandle>,
     circuit_breakers: std::collections::BTreeMap<usize, CircuitBreakerHandle>,
 }
@@ -283,39 +285,71 @@ impl TransportHandles {
 
     /// The RTP session numbers that have a congestion controller.
     pub fn sessions(&self) -> Vec<usize> {
-        self.table().congestion_control.keys().copied().collect()
+        let table = self.table();
+        let mut out = Vec::with_capacity(
+            usize::from(table.session0_cc.is_some()) + table.congestion_control.len(),
+        );
+        if table.session0_cc.is_some() {
+            out.push(0);
+        }
+        out.extend(table.congestion_control.keys().copied());
+        out
     }
 
     /// The congestion controller of the transport of RTP session `session`.
     pub fn congestion_control(&self, session: usize) -> Option<CongestionControlHandle> {
-        self.table().congestion_control.get(&session).cloned()
+        let table = self.table();
+        if session == 0 {
+            table.session0_cc.clone()
+        } else {
+            table.congestion_control.get(&session).cloned()
+        }
     }
 
     /// The circuit breaker of the transport of RTP session `session`.
     pub fn circuit_breaker(&self, session: usize) -> Option<CircuitBreakerHandle> {
-        self.table().circuit_breakers.get(&session).cloned()
+        let table = self.table();
+        if session == 0 {
+            table.session0_cb.clone()
+        } else {
+            table.circuit_breakers.get(&session).cloned()
+        }
     }
 
     /// The connection's target: the sum of the transports' targets, in bits per second.
     pub fn target_bitrate(&self) -> f64 {
-        self.table()
+        let table = self.table();
+        let s0 = table
+            .session0_cc
+            .as_ref()
+            .map_or(0.0, CongestionControlHandle::target_bitrate);
+        s0 + table
             .congestion_control
             .values()
             .map(CongestionControlHandle::target_bitrate)
-            .sum()
+            .sum::<f64>()
     }
 
     /// The circuit breaker handle of `session`, made the first time it is asked for.
     fn breaker_for(&self, session: usize) -> CircuitBreakerHandle {
-        self.table()
-            .circuit_breakers
-            .entry(session)
-            .or_default()
-            .clone()
+        let mut table = self.table();
+        if session == 0 {
+            table
+                .session0_cb
+                .get_or_insert_with(Default::default)
+                .clone()
+        } else {
+            table.circuit_breakers.entry(session).or_default().clone()
+        }
     }
 
     fn insert_congestion_control(&self, session: usize, handle: CongestionControlHandle) {
-        self.table().congestion_control.insert(session, handle);
+        let mut table = self.table();
+        if session == 0 {
+            table.session0_cc = Some(handle);
+        } else {
+            table.congestion_control.insert(session, handle);
+        }
     }
 }
 

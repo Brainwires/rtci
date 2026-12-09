@@ -298,7 +298,7 @@ fn a_forged_plaintext_fatal_alert_after_the_hellos_is_ignored() -> Result<()> {
 #[test]
 fn a_flood_of_plaintext_acks_draws_the_flight_once_and_spends_no_budget() -> Result<()> {
     let (mut pair, flight) = server_after_its_flight()?;
-    let budget = pair.server_conn().cfg.maximum_retransmit_number;
+    let budget = pair.server_conn().maximum_retransmit_number;
     assert!(budget >= 1);
     let server_hello = RecordNumber {
         epoch: 0,

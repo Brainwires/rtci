@@ -394,6 +394,32 @@ impl Candidate {
             && self.priority() == other.priority()
     }
 
+    /// 64-bit fingerprint of every field [`Self::shows_as`] compares, allowing callers to detect
+    /// display changes without cloning and retaining a full `Candidate` (~264 B).
+    pub fn shows_as_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.id.hash(&mut h);
+        self.network_type.hash(&mut h);
+        (self.candidate_type as u8).hash(&mut h);
+        self.component.hash(&mut h);
+        self.address.hash(&mut h);
+        self.port.hash(&mut h);
+        if let Some(rel) = &self.related_address {
+            1u8.hash(&mut h);
+            rel.address.hash(&mut h);
+            rel.port.hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
+        self.hide_related_address.hash(&mut h);
+        (self.tcp_type as u8).hash(&mut h);
+        self.foundation_override.hash(&mut h);
+        self.url.hash(&mut h);
+        self.priority().hash(&mut h);
+        h.finish()
+    }
+
     /// Returns Candidate ID.
     pub fn id(&self) -> &str {
         self.id.as_str()

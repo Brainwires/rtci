@@ -2438,6 +2438,71 @@ impl NackResponderInterceptor {
         report
     }
 
+    /// Direct raw-wire RFC 8888 CCFB repair-reporting fast path for `DefaultMediaChain`.
+    ///
+    /// Returns `true` when any repair was reported and pending requests may have been released.
+    pub(crate) fn on_read_raw_ccfb_direct(&mut self, now: Instant, wire: &[u8]) -> bool {
+        if !self.streams.values().any(|s| !s.repairs_by_rtx.is_empty()) {
+            return false;
+        }
+        let mut report = crate::RetransmissionsReported::default();
+        crate::rtcp_wire::for_each_subpacket(wire, |sub| {
+            if sub.pt == crate::rtcp_wire::PT_RTPFB && sub.count == crate::rtcp_wire::FMT_CCFB {
+                crate::rtcp_wire::for_each_ccfb_block(
+                    sub.body,
+                    |ssrc, begin_seq, num_reports, metrics| {
+                        let streams: Vec<(u32, &LocalStream)> = self
+                            .streams
+                            .iter()
+                            .filter_map(|(media, stream)| {
+                                if stream.ssrc_rtx == Some(ssrc) {
+                                    Some((ssrc, &**stream))
+                                } else if stream.flexfec.is_some_and(|(fec, _)| fec == ssrc) {
+                                    Some((*media, &**stream))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        if streams.is_empty() {
+                            return;
+                        }
+                        for idx in 0..num_reports {
+                            let word = u16::from_be_bytes([metrics[idx * 2], metrics[idx * 2 + 1]]);
+                            let arrived = (word & 0x8000) != 0;
+                            let rtx_seq = begin_seq.wrapping_add(idx as u16);
+                            if let Some((named, &(sequence_number, sent))) =
+                                streams.iter().find_map(|(named, stream)| {
+                                    stream
+                                        .repairs_by_rtx
+                                        .get(&rtx_seq)
+                                        .map(|repair| (*named, repair))
+                                })
+                            {
+                                let reported = crate::ReportedRetransmission {
+                                    ssrc: named,
+                                    sequence_number,
+                                    sent,
+                                };
+                                if arrived {
+                                    report.received.push(reported);
+                                } else {
+                                    report.lost.push(reported);
+                                }
+                            }
+                        }
+                    },
+                );
+            }
+        });
+        if !report.received.is_empty() || !report.lost.is_empty() {
+            self.repairs_reported(now, &report);
+            self.release(now);
+            return !self.write_queue.is_empty();
+        }
+        false
+    }
+
     /// Handle a NACK request by queuing retransmissions.
     fn handle_nack(
         &mut self,
@@ -2725,22 +2790,54 @@ fn padding_packet(
     ssrc_rtx: u32,
     pt_rtx: u8,
 ) -> rtp::Packet {
-    let mut packet = rtx_packet(
-        rtx_sequence_number,
-        rid_extension_ids,
-        identifiers,
-        template,
-        ssrc_rtx,
-        pt_rtx,
-    );
-    packet.payload = bytes::Bytes::new();
-    packet.header.marker = false;
-    packet.header.padding = true;
-    packet.header.padding_size = PROBE_PADDING_OCTETS;
-    packet
+    let (rid_extension_id, repaired_rid_extension_id) = rid_extension_ids;
+    let rtx_seq = *rtx_sequence_number;
+    *rtx_sequence_number = rtx_sequence_number.wrapping_add(1);
+
+    let mut header = template.header.clone();
+    header.version = 2;
+    header.ssrc = ssrc_rtx;
+    header.payload_type = pt_rtx;
+    header.sequence_number = rtx_seq;
+    header.marker = false;
+    header.padding = true;
+    header.padding_size = PROBE_PADDING_OCTETS;
+    for (id, value) in identifiers {
+        if header.get_extension(*id).is_none() {
+            let _ = header.set_extension_upgrading(*id, value.clone());
+        }
+    }
+    if let Some(rid_id) = rid_extension_id
+        && let Some(rid) = header.get_extension(rid_id)
+    {
+        let _ = header.del_extension(rid_id);
+        if let Some(repaired_id) = repaired_rid_extension_id {
+            let _ = header.set_extension(repaired_id, rid);
+        }
+    }
+
+    rtp::Packet {
+        header,
+        payload: bytes::Bytes::new(),
+    }
 }
 
 impl NackResponderInterceptor {
+    /// Direct fast path for an RTT measurement from `RtcpSession`.
+    pub(crate) fn on_rtt_direct(&mut self, rtt: Duration) {
+        self.round_trip_time = Some(rtt);
+        self.release_at = None;
+    }
+
+    /// Returns `true` when `handle_timeout(now)` has pending retransmissions, active reserve,
+    /// or remembered repairs to expire.
+    pub(crate) fn needs_timeout(&mut self, now: Instant) -> bool {
+        !self.pending.is_empty()
+            || self.announced_reserve > 0.0
+            || self.poll_timeout().is_some_and(|t| t <= now)
+            || self.streams.values().any(|s| !s.repairs_order.is_empty())
+    }
+
     /// Direct fast path for a steady-state outbound RTP packet with empty attributes.
     ///
     /// Returns `false` if FlexFEC repair numbering or pending NACK retransmission release
@@ -3116,6 +3213,10 @@ impl Interceptor for NackResponderInterceptor {
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true
+    }
+
+    fn read_quiescent(&self) -> bool {
+        self.read_queue.is_empty()
     }
 
     fn write_quiescent(&self) -> bool {

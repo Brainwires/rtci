@@ -28,23 +28,29 @@ pub struct RecvSlab {
     buf: BytesMut,
     slot_size: usize,
     batch_size: usize,
+    current_slots: usize,
     refill_at: usize,
 }
 
 impl RecvSlab {
-    /// Creates a new slab with `batch_size` slots of `slot_size` bytes each.
+    /// Creates a new slab with up to `batch_size` slots of `slot_size` bytes each, starting
+    /// compactly (`min(batch_size, 8)` slots for standard slabs, `min(batch_size, 2)` for GRO)
+    /// and growing geometrically on bursts so idle shards retain minimal memory.
     #[must_use]
     pub fn new(slot_size: usize, batch_size: usize) -> Self {
         let slot_size = slot_size.max(1);
         let batch_size = batch_size.max(1);
-        let total = slot_size * batch_size;
+        let initial_cap = if slot_size >= GRO_SLOT_SIZE { 2 } else { 8 };
+        let current_slots = batch_size.min(initial_cap);
+        let total = slot_size * current_slots;
         let mut buf = BytesMut::with_capacity(total);
         buf.resize(total, 0);
-        let refill_at = (batch_size / 4).max(1);
+        let refill_at = (current_slots / 4).max(1);
         Self {
             buf,
             slot_size,
             batch_size,
+            current_slots,
             refill_at,
         }
     }
@@ -83,12 +89,23 @@ impl RecvSlab {
     /// initialized slots are available, refilling the slab to `batch_size` slots only when the
     /// remaining slots drop below that threshold.
     pub fn ensure_slots(&mut self, min_slots: usize) -> usize {
-        let floor = min_slots.max(self.refill_at).min(self.batch_size);
+        if min_slots > self.current_slots && self.current_slots < self.batch_size {
+            self.current_slots = (self.current_slots * 2).max(min_slots).min(self.batch_size);
+            self.refill_at = (self.current_slots / 4).max(1);
+        }
+        let floor = min_slots.max(self.refill_at).min(self.current_slots);
         if self.ready_slots() < floor {
-            let target = self.batch_size * self.slot_size;
+            let target = self.current_slots * self.slot_size;
             let needed = target.saturating_sub(self.buf.len());
             if needed > 0 {
-                self.buf.reserve(needed);
+                // Reclaim the existing slab in place whenever all previously split slices have
+                // been dropped (the common steady-state case), falling back to an exact
+                // `target`-sized allocation rather than `BytesMut::reserve`'s capacity doubling.
+                if !self.buf.try_reclaim(needed) {
+                    let mut fresh = BytesMut::with_capacity(target);
+                    fresh.extend_from_slice(&self.buf);
+                    self.buf = fresh;
+                }
                 self.buf.resize(target, 0);
             }
         }
@@ -202,8 +219,6 @@ pub struct BatchIoState {
     send_names: Vec<libc::sockaddr_storage>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     gso_buf: BytesMut,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    last_recv_count: usize,
 }
 
 impl Default for BatchIoState {
@@ -233,7 +248,6 @@ impl BatchIoState {
                 send_iovs: vec![zero_iov; MAX_BATCH],
                 send_names: vec![zero_name; MAX_BATCH],
                 gso_buf: BytesMut::new(),
-                last_recv_count: 8,
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -252,6 +266,18 @@ impl BatchIoState {
 /// # Errors
 ///
 /// Returns any non-`WouldBlock` socket receive error.
+/// Per-socket receive hints so low-rate ping-pong sockets stay on single-shot `recvfrom`
+/// without RTCP traffic on sibling sockets splitting media bursts.
+#[allow(dead_code)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct SocketRecvHint {
+    pub(crate) last_recv_count: usize,
+    pub(crate) burst_mode: bool,
+    pub(crate) ecn_rx: bool,
+    pub(crate) gro_rx: bool,
+}
+
+/// Receives up to `max_batch` datagrams from `socket`, invoking `on_datagram` for each.
 pub fn recv_batch<F>(
     socket: SockRef<'_>,
     slab: &mut RecvSlab,
@@ -262,20 +288,121 @@ pub fn recv_batch<F>(
 where
     F: FnMut(BytesMut, SocketAddr, Option<u8>),
 {
+    let mut hint = SocketRecvHint {
+        last_recv_count: 0,
+        burst_mode: true,
+        ecn_rx: true,
+        gro_rx: true,
+    };
+    let (delivered, _drained) = recv_batch_with_drained(
+        socket,
+        slab,
+        state,
+        &mut hint,
+        max_batch,
+        true,
+        &mut on_datagram,
+    )?;
+    Ok(delivered)
+}
+
+/// Receives up to `max_batch` datagrams from `socket`, returning `(delivered, drained)` where
+/// `drained` is `true` when the kernel reported no more queued datagrams (`WouldBlock` or a
+/// short `recvmmsg` read). When `drain_single_shot` is `false` and the socket has not entered
+/// burst mode, a single `recvfrom`/`recvmsg` is issued so latency-sensitive reactors transmit
+/// replies before issuing the follow-up `WouldBlock` poll.
+pub(crate) fn recv_batch_with_drained<F>(
+    socket: SockRef<'_>,
+    slab: &mut RecvSlab,
+    state: &mut BatchIoState,
+    hint: &mut SocketRecvHint,
+    max_batch: usize,
+    drain_single_shot: bool,
+    on_datagram: &mut F,
+) -> io::Result<(usize, bool)>
+where
+    F: FnMut(BytesMut, SocketAddr, Option<u8>),
+{
     let limit = max_batch.clamp(1, MAX_BATCH.min(slab.batch_size()));
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        recv_batch_linux(socket, slab, state, limit, &mut on_datagram)
+        recv_batch_linux(
+            socket,
+            slab,
+            state,
+            hint,
+            limit,
+            drain_single_shot,
+            on_datagram,
+        )
     }
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     {
-        let _ = state;
-        recv_batch_unix(socket, slab, limit, &mut on_datagram)
+        let _ = (state, hint, drain_single_shot);
+        let n = recv_batch_unix(socket, slab, limit, on_datagram)?;
+        Ok((n, n < limit))
     }
     #[cfg(not(unix))]
     {
-        let _ = state;
-        recv_batch_generic(socket, slab, limit, &mut on_datagram)
+        let _ = (state, hint, drain_single_shot);
+        let n = recv_batch_generic(socket, slab, limit, on_datagram)?;
+        Ok((n, n < limit))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn deliver_linux_msg<F>(
+    hdr: &libc::msghdr,
+    name: &libc::sockaddr_storage,
+    len: usize,
+    slab: &mut RecvSlab,
+    on_datagram: &mut F,
+) -> usize
+where
+    F: FnMut(BytesMut, SocketAddr, Option<u8>),
+{
+    const LINUX_UDP_GRO: libc::c_int = 104;
+    let mut slot = slab.take_slot(len);
+    let Some(from) = sockaddr_to_std(name) else {
+        return 0;
+    };
+
+    let mut ecn = None;
+    let mut stride: usize = 0;
+    // SAFETY: control messages were written into `hdr.msg_control` by `recvmsg`/`recvmmsg` and
+    // are walked with the system `CMSG_*` macros; values are read unaligned.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(hdr);
+        while !cmsg.is_null() {
+            let header = &*cmsg;
+            let data = libc::CMSG_DATA(cmsg);
+            if header.cmsg_level == libc::IPPROTO_IP
+                && (header.cmsg_type == libc::IP_TOS || header.cmsg_type == libc::IP_RECVTOS)
+            {
+                ecn = Some(std::ptr::read_unaligned(data) & 0b11);
+            } else if header.cmsg_level == libc::IPPROTO_IPV6
+                && header.cmsg_type == libc::IPV6_TCLASS
+            {
+                ecn = Some((std::ptr::read_unaligned(data.cast::<libc::c_int>()) as u8) & 0b11);
+            } else if header.cmsg_level == libc::SOL_UDP && header.cmsg_type == LINUX_UDP_GRO {
+                stride = usize::from(std::ptr::read_unaligned(data.cast::<u16>()));
+            }
+            cmsg = libc::CMSG_NXTHDR(hdr, cmsg);
+        }
+    }
+
+    if stride > 0 && stride < slot.len() {
+        let mut delivered = 0;
+        while !slot.is_empty() {
+            let take = stride.min(slot.len());
+            let chunk = slot.split_to(take);
+            on_datagram(chunk, from, ecn);
+            delivered += 1;
+        }
+        delivered
+    } else {
+        on_datagram(slot, from, ecn);
+        1
     }
 }
 
@@ -284,21 +411,180 @@ fn recv_batch_linux<F>(
     socket: SockRef<'_>,
     slab: &mut RecvSlab,
     state: &mut BatchIoState,
+    hint: &mut SocketRecvHint,
     limit: usize,
+    drain_single_shot: bool,
     on_datagram: &mut F,
-) -> io::Result<usize>
+) -> io::Result<(usize, bool)>
 where
     F: FnMut(BytesMut, SocketAddr, Option<u8>),
 {
     use std::os::fd::AsRawFd;
 
-    const LINUX_UDP_GRO: libc::c_int = 104;
-    let mut delivered = 0usize;
-    let mut cap = (state.last_recv_count.saturating_mul(2)).clamp(16, limit);
     let slot_size = slab.slot_size();
+    let need_cmsg = hint.ecn_rx || hint.gro_rx;
+
+    // Low-rate / ping-pong fast path on sockets that haven't seen bursts: use lightweight
+    // `recvfrom` (when no ECN/GRO cmsg is needed) or single `recvmsg` so replies leave before
+    // the follow-up `WouldBlock` poll, and the follow-up `WouldBlock` probe also uses `recvfrom`
+    // without setting up 8+ `mmsghdr` structs.
+    if !hint.burst_mode && hint.last_recv_count <= 1 {
+        if !need_cmsg {
+            let _ = slab.ensure_slots(1);
+            let buf = slab.slots_mut(1);
+            let mut namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            // SAFETY: `buf` and `state.recv_names[0]` are live for the duration of `recvfrom`.
+            let n = unsafe {
+                libc::recvfrom(
+                    socket.as_raw_fd(),
+                    buf.as_mut_ptr().cast(),
+                    slot_size,
+                    libc::MSG_DONTWAIT,
+                    (&mut state.recv_names[0] as *mut libc::sockaddr_storage).cast(),
+                    &mut namelen,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    hint.last_recv_count = 0;
+                    return Ok((0, true));
+                }
+                return Err(err);
+            }
+            let len = (n as usize).min(slot_size);
+            let slot = slab.take_slot(len);
+            if let Some(from) = sockaddr_to_std(&state.recv_names[0]) {
+                on_datagram(slot, from, None);
+            }
+            if !drain_single_shot {
+                hint.last_recv_count = 1;
+                return Ok((1, false));
+            }
+            // A second packet was waiting on the follow-up drain: fall through into `recvmmsg`
+            // with 1 datagram already delivered so bursts promote immediately.
+            let mut delivered = 1usize;
+            let mut drained = false;
+            let mut cap = 8usize.min(limit);
+            while delivered < limit {
+                let remaining = limit - delivered;
+                let ready = slab
+                    .ensure_slots(cap.min(remaining))
+                    .min(cap)
+                    .min(remaining);
+                let buf = slab.slots_mut(ready);
+                let base_ptr = buf.as_mut_ptr();
+                for i in 0..ready {
+                    // SAFETY: `i < ready` and `buf.len() == ready * slot_size`.
+                    let slot_ptr = unsafe { base_ptr.add(i * slot_size) };
+                    state.recv_iovs[i] = libc::iovec {
+                        iov_base: slot_ptr.cast(),
+                        iov_len: slot_size,
+                    };
+                    let hdr = &mut state.recv_msgs[i].msg_hdr;
+                    hdr.msg_name = (&mut state.recv_names[i] as *mut libc::sockaddr_storage).cast();
+                    hdr.msg_namelen =
+                        std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                    hdr.msg_iov = &mut state.recv_iovs[i];
+                    hdr.msg_iovlen = 1;
+                    hdr.msg_control = std::ptr::null_mut();
+                    hdr.msg_controllen = 0;
+                    hdr.msg_flags = 0;
+                    state.recv_msgs[i].msg_len = 0;
+                }
+                // SAFETY: every `mmsghdr` in `state.recv_msgs[..ready]` points into live slots.
+                let n = unsafe {
+                    libc::recvmmsg(
+                        socket.as_raw_fd(),
+                        state.recv_msgs.as_mut_ptr(),
+                        ready as libc::c_uint,
+                        libc::MSG_DONTWAIT,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        drained = true;
+                        break;
+                    }
+                    break;
+                }
+                let count = n as usize;
+                for i in 0..count {
+                    let len = (state.recv_msgs[i].msg_len as usize).min(slot_size);
+                    let slot = slab.take_slot(len);
+                    if let Some(from) = sockaddr_to_std(&state.recv_names[i]) {
+                        on_datagram(slot, from, None);
+                        delivered += 1;
+                    }
+                }
+                if count < ready {
+                    drained = true;
+                    break;
+                }
+                cap = (cap * 2).min(limit);
+            }
+            hint.last_recv_count = delivered;
+            if delivered >= 4 {
+                hint.burst_mode = true;
+            }
+            return Ok((delivered, drained));
+        } else if !drain_single_shot {
+            let _ = slab.ensure_slots(1);
+            let buf = slab.slots_mut(1);
+            state.recv_iovs[0] = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: slot_size,
+            };
+            let hdr = &mut state.recv_msgs[0].msg_hdr;
+            hdr.msg_name = (&mut state.recv_names[0] as *mut libc::sockaddr_storage).cast();
+            hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            hdr.msg_iov = &mut state.recv_iovs[0];
+            hdr.msg_iovlen = 1;
+            hdr.msg_control = state.recv_controls[0].as_mut_ptr().cast();
+            hdr.msg_controllen = std::mem::size_of_val(&state.recv_controls[0]);
+            hdr.msg_flags = 0;
+
+            // SAFETY: `hdr` points into live `slab` and `state` buffers for the duration of `recvmsg`.
+            let n = unsafe { libc::recvmsg(socket.as_raw_fd(), hdr, libc::MSG_DONTWAIT) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    hint.last_recv_count = 0;
+                    return Ok((0, true));
+                }
+                return Err(err);
+            }
+            let len = (n as usize).min(slot_size);
+            let delivered = deliver_linux_msg(
+                &state.recv_msgs[0].msg_hdr,
+                &state.recv_names[0],
+                len,
+                slab,
+                on_datagram,
+            );
+            hint.last_recv_count = delivered;
+            if delivered >= 4 {
+                hint.burst_mode = true;
+            }
+            return Ok((delivered, false));
+        }
+    }
+
+    let mut delivered = 0usize;
+    let mut drained = false;
+    let mut cap = if hint.gro_rx {
+        limit.min(4)
+    } else {
+        (hint.last_recv_count.saturating_mul(2)).clamp(8, limit)
+    };
     while delivered < limit {
         let remaining = limit - delivered;
-        let ready = slab.ensure_slots(1).min(cap).min(remaining);
+        let ready = slab
+            .ensure_slots(cap.min(remaining))
+            .min(cap)
+            .min(remaining);
         let buf = slab.slots_mut(ready);
         let base_ptr = buf.as_mut_ptr();
 
@@ -315,8 +601,13 @@ where
             hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
             hdr.msg_iov = &mut state.recv_iovs[i];
             hdr.msg_iovlen = 1;
-            hdr.msg_control = state.recv_controls[i].as_mut_ptr().cast();
-            hdr.msg_controllen = std::mem::size_of_val(&state.recv_controls[i]);
+            if need_cmsg {
+                hdr.msg_control = state.recv_controls[i].as_mut_ptr().cast();
+                hdr.msg_controllen = std::mem::size_of_val(&state.recv_controls[i]);
+            } else {
+                hdr.msg_control = std::ptr::null_mut();
+                hdr.msg_controllen = 0;
+            }
             hdr.msg_flags = 0;
             state.recv_msgs[i].msg_len = 0;
         }
@@ -335,6 +626,10 @@ where
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::WouldBlock {
+                if delivered == 0 {
+                    hint.last_recv_count = 0;
+                }
+                drained = true;
                 break;
             }
             if delivered > 0 {
@@ -344,62 +639,35 @@ where
         }
 
         let count = n as usize;
-        state.last_recv_count = count;
         for i in 0..count {
             let len = (state.recv_msgs[i].msg_len as usize).min(slot_size);
-            let mut slot = slab.take_slot(len);
-            let Some(from) = sockaddr_to_std(&state.recv_names[i]) else {
-                continue;
-            };
-
-            let mut ecn = None;
-            let mut stride: usize = 0;
-            let hdr = &state.recv_msgs[i].msg_hdr;
-            // SAFETY: control messages were written into `state.recv_controls[i]` by `recvmmsg` and
-            // are walked with the system `CMSG_*` macros; values are read unaligned.
-            unsafe {
-                let mut cmsg = libc::CMSG_FIRSTHDR(hdr);
-                while !cmsg.is_null() {
-                    let header = &*cmsg;
-                    let data = libc::CMSG_DATA(cmsg);
-                    if header.cmsg_level == libc::IPPROTO_IP
-                        && (header.cmsg_type == libc::IP_TOS
-                            || header.cmsg_type == libc::IP_RECVTOS)
-                    {
-                        ecn = Some(std::ptr::read_unaligned(data) & 0b11);
-                    } else if header.cmsg_level == libc::IPPROTO_IPV6
-                        && header.cmsg_type == libc::IPV6_TCLASS
-                    {
-                        ecn = Some(
-                            (std::ptr::read_unaligned(data.cast::<libc::c_int>()) as u8) & 0b11,
-                        );
-                    } else if header.cmsg_level == libc::SOL_UDP
-                        && header.cmsg_type == LINUX_UDP_GRO
-                    {
-                        stride = usize::from(std::ptr::read_unaligned(data.cast::<u16>()));
-                    }
-                    cmsg = libc::CMSG_NXTHDR(hdr, cmsg);
-                }
-            }
-
-            if stride > 0 && stride < slot.len() {
-                while !slot.is_empty() {
-                    let take = stride.min(slot.len());
-                    let chunk = slot.split_to(take);
-                    on_datagram(chunk, from, ecn);
+            if need_cmsg {
+                delivered += deliver_linux_msg(
+                    &state.recv_msgs[i].msg_hdr,
+                    &state.recv_names[i],
+                    len,
+                    slab,
+                    on_datagram,
+                );
+            } else {
+                let slot = slab.take_slot(len);
+                if let Some(from) = sockaddr_to_std(&state.recv_names[i]) {
+                    on_datagram(slot, from, None);
                     delivered += 1;
                 }
-            } else {
-                on_datagram(slot, from, ecn);
-                delivered += 1;
             }
         }
+        hint.last_recv_count = delivered;
+        if delivered >= 4 {
+            hint.burst_mode = true;
+        }
         if count < ready {
+            drained = true;
             break;
         }
         cap = (cap * 2).min(limit);
     }
-    Ok(delivered)
+    Ok((delivered, drained))
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
@@ -491,11 +759,13 @@ where
 /// - `on_sent(idx)`: invoked for each datagram accepted by the OS.
 /// - `on_error(idx, err)`: invoked for each non-`WouldBlock` send error (e.g., `EMSGSIZE`).
 #[allow(clippy::too_many_arguments)]
-pub fn send_batch<A, S, E>(
+pub(crate) fn send_batch_with_sticky_tc<A, S, E>(
     socket: SockRef<'_>,
     datagrams: &[QueuedDatagram],
     state: &mut BatchIoState,
     gso_enabled: &mut bool,
+    sticky_tc: Option<u8>,
+    ipv6: bool,
     mut apply_options: A,
     mut on_sent: S,
     mut on_error: E,
@@ -512,6 +782,8 @@ where
             datagrams,
             state,
             gso_enabled,
+            sticky_tc,
+            ipv6,
             &mut apply_options,
             &mut on_sent,
             &mut on_error,
@@ -519,7 +791,7 @@ where
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
-        let _ = (state, gso_enabled);
+        let _ = (state, gso_enabled, sticky_tc, ipv6);
         send_batch_generic(
             socket,
             datagrams,
@@ -530,6 +802,35 @@ where
     }
 }
 
+/// Sends a slice of queued datagrams over a non-blocking UDP `socket`, batching runs with
+/// identical `(traffic_class, dont_fragment)` via `sendmmsg` (and optional UDP GSO) on Linux.
+pub fn send_batch<A, S, E>(
+    socket: SockRef<'_>,
+    datagrams: &[QueuedDatagram],
+    state: &mut BatchIoState,
+    gso_enabled: &mut bool,
+    apply_options: A,
+    on_sent: S,
+    on_error: E,
+) -> SendBatchStop
+where
+    A: FnMut(Option<u8>, bool),
+    S: FnMut(usize),
+    E: FnMut(usize, io::Error),
+{
+    send_batch_with_sticky_tc(
+        socket,
+        datagrams,
+        state,
+        gso_enabled,
+        None,
+        false,
+        apply_options,
+        on_sent,
+        on_error,
+    )
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(clippy::too_many_arguments)]
 fn send_batch_linux<A, S, E>(
@@ -537,6 +838,8 @@ fn send_batch_linux<A, S, E>(
     datagrams: &[QueuedDatagram],
     state: &mut BatchIoState,
     gso_enabled: &mut bool,
+    sticky_tc: Option<u8>,
+    ipv6: bool,
     apply_options: &mut A,
     on_sent: &mut S,
     on_error: &mut E,
@@ -552,7 +855,6 @@ where
     while i < datagrams.len() {
         let tc = datagrams[i].traffic_class;
         let df = datagrams[i].dont_fragment;
-        apply_options(tc, df);
 
         // Extend run while socket options match.
         let mut run_end = i + 1;
@@ -562,6 +864,38 @@ where
         {
             run_end += 1;
         }
+
+        // Single-datagram DSCP exception (e.g., an RTCP packet with DSCP 0 on a socket sticky
+        // to Video RTP AF41): send via `sendmsg` with an `IP_TOS`/`IPV6_TCLASS` cmsg in one
+        // syscall without flipping the socket's sticky `IP_TOS` option back and forth.
+        if run_end - i == 1
+            && let (Some(want_tc), Some(cur_tc)) = (tc, sticky_tc)
+            && want_tc != cur_tc
+        {
+            apply_options(None, df);
+            let d = &datagrams[i];
+            match send_with_tos_cmsg_linux(
+                socket.as_raw_fd(),
+                &d.data,
+                d.destination,
+                want_tc,
+                ipv6,
+            ) {
+                Ok(()) => {
+                    on_sent(i);
+                    i = run_end;
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return SendBatchStop::WouldBlock(i);
+                }
+                Err(_) => {
+                    // Fall back to setsockopt + sendto below if kernel rejects TOS cmsg.
+                }
+            }
+        }
+
+        apply_options(tc, df);
 
         let mut cursor = i;
         while cursor < run_end {
@@ -733,7 +1067,7 @@ fn send_gso_linux(
     msg.msg_control = control.as_mut_ptr().cast();
     // SAFETY: `CMSG_SPACE` is a pure size macro for a `u16` payload.
     let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as usize };
-    msg.msg_controllen = cmsg_space;
+    msg.msg_controllen = cmsg_space as _;
 
     // SAFETY: `control` is 64 bytes, larger than `CMSG_SPACE(2)`, aligned for `cmsghdr`.
     unsafe {
@@ -742,6 +1076,61 @@ fn send_gso_linux(
         (*cmsg).cmsg_type = LINUX_UDP_SEGMENT;
         (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as _;
         std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<u16>(), segment_size);
+    }
+
+    // SAFETY: every pointer in `msg` points to live stack/slice memory for the duration of
+    // `sendmsg`.
+    let rc = unsafe { libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT) };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn send_with_tos_cmsg_linux(
+    fd: std::os::fd::RawFd,
+    payload: &[u8],
+    destination: SocketAddr,
+    tos: u8,
+    ipv6: bool,
+) -> io::Result<()> {
+    // SAFETY: plain-old-data C struct.
+    let mut name: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let namelen = write_sockaddr(&mut name, destination);
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr().cast_mut().cast(),
+        iov_len: payload.len(),
+    };
+    let mut control = [0u64; 8];
+    // SAFETY: plain-old-data C struct.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_name = (&mut name as *mut libc::sockaddr_storage).cast();
+    msg.msg_namelen = namelen;
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    // SAFETY: `CMSG_SPACE` is a pure size macro for a `c_int` payload.
+    let cmsg_space =
+        unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) as usize };
+    msg.msg_controllen = cmsg_space as _;
+
+    // SAFETY: `control` is 64 bytes, larger than `CMSG_SPACE(sizeof(c_int))`, aligned for `cmsghdr`.
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if ipv6 {
+            (*cmsg).cmsg_level = libc::IPPROTO_IPV6;
+            (*cmsg).cmsg_type = libc::IPV6_TCLASS;
+        } else {
+            (*cmsg).cmsg_level = libc::IPPROTO_IP;
+            (*cmsg).cmsg_type = libc::IP_TOS;
+        }
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _;
+        std::ptr::write_unaligned(
+            libc::CMSG_DATA(cmsg).cast::<libc::c_int>(),
+            libc::c_int::from(tos),
+        );
     }
 
     // SAFETY: every pointer in `msg` points to live stack/slice memory for the duration of

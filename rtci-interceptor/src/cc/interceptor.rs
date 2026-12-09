@@ -338,6 +338,8 @@ impl<E: BandwidthEstimator> CongestionControlBuilder<E> {
             probe_unanswered: false,
             probe_chain_changed: false,
             probe_senders: std::collections::BTreeSet::new(),
+            last_prune: None,
+            reports_scratch: Vec::new(),
             sent: SentWindow::default(),
             last_target: None,
             last_published_stats: None,
@@ -636,6 +638,10 @@ pub struct CongestionControlInterceptor<E: BandwidthEstimator> {
     wall_clock: Option<shared::time::SystemInstant>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
+    /// Last instant `history.prune_before` ran during `handle_timeout`.
+    last_prune: Option<Instant>,
+    /// Reusable scratch buffer for `history.take_reports_into` (zero per-feedback allocation).
+    reports_scratch: Vec<crate::PacketReport>,
 }
 
 /// The most departures [`SentWindow`] keeps.
@@ -1534,6 +1540,174 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
         false
     }
 
+    /// Direct fast path for a validated inbound compound RTCP packet containing
+    /// `SR | RR | SDES | XR(RRTR/DLRR) | RTPFB(CCFB)`.
+    ///
+    /// Returns `Some(carrier)` if a target bitrate announcement must walk stages 2..17.
+    pub(crate) fn on_read_raw_rtcp_direct(
+        &mut self,
+        now: Instant,
+        transport: &shared::TransportContext,
+        wire: &[u8],
+    ) -> Option<TaggedPacket> {
+        let mut reported = false;
+        if !wire.is_empty() {
+            self.observe_path(now, transport);
+            crate::rtcp_wire::for_each_subpacket(wire, |sub| {
+                if matches!(sub.pt, 200 | 201)
+                    && let Some(ssrc) = crate::rtcp_wire::parse_ssrc(sub.body)
+                {
+                    self.tmmbr_owner_seen(now, ssrc);
+                    if !self.per_packet_feedback {
+                        crate::rtcp_wire::for_each_report_block(sub, |report| {
+                            if self.streams.contains_key(&report.ssrc) {
+                                let mut fraction_lost = f64::from(report.fraction_lost) / 256.0;
+                                if let Some(interval) = self
+                                    .never_sent
+                                    .get_mut(&report.ssrc)
+                                    .and_then(|never_sent| {
+                                        never_sent.on_report(
+                                            report.last_sequence_number,
+                                            report.cumulative_lost(),
+                                        )
+                                    })
+                                    && interval.never_sent() > 0
+                                {
+                                    fraction_lost = interval.fraction_lost();
+                                }
+                                self.estimator.on_receiver_report(now, fraction_lost);
+                                lock(&self.shared).feedback += 1;
+                            }
+                        });
+                    }
+                } else if sub.pt == crate::rtcp_wire::PT_RTPFB
+                    && sub.count == crate::rtcp_wire::FMT_CCFB
+                    && let Some((sender_ssrc, report_timestamp)) =
+                        crate::rtcp_wire::parse_ccfb_header(sub.body)
+                {
+                    let report_time = self.timeline.extend_ccfb_timestamp(report_timestamp);
+                    let timing_unused = self.leap_second_window && {
+                        let clock = *self
+                            .wall_clock
+                            .get_or_insert_with(|| shared::time::SystemInstant::shared(now));
+                        crate::rfc8888::sender::report_timestamp_near_leap_second(
+                            report_timestamp,
+                            clock.ntp(now),
+                        )
+                    };
+                    let mut newest_arrival: Option<Duration> = None;
+                    let mut round_trip: Option<Duration> = None;
+                    crate::rtcp_wire::for_each_ccfb_block(
+                        sub.body,
+                        |media_ssrc, begin_seq, num_reports, metrics| {
+                            let skip_cc = self.streams.get(&media_ssrc).is_some_and(|stream| {
+                                stream.feedback == Some(CongestionFeedbackFormat::TransportCc)
+                            });
+                            for idx in 0..num_reports {
+                                let word =
+                                    u16::from_be_bytes([metrics[idx * 2], metrics[idx * 2 + 1]]);
+                                let received = (word & 0x8000) != 0;
+                                let seq = begin_seq.wrapping_add(idx as u16);
+                                let ack = if !received {
+                                    crate::Acknowledgement::lost(seq)
+                                } else {
+                                    let ecn = match ((word >> 13) & 0x03) as u8 {
+                                        0 => rtcp::transport_feedbacks::cc_feedback_report::Ecn::NotEct,
+                                        1 => rtcp::transport_feedbacks::cc_feedback_report::Ecn::Ect1,
+                                        2 => rtcp::transport_feedbacks::cc_feedback_report::Ecn::Ect0,
+                                        _ => rtcp::transport_feedbacks::cc_feedback_report::Ecn::Ce,
+                                    };
+                                    let ato = word & 0x1FFF;
+                                    let arrival = if ato == 0x1FFF || ato == 0x1FFE {
+                                        None
+                                    } else {
+                                        let offset =
+                                            Duration::from_secs_f64(f64::from(ato) / 1024.0);
+                                        newest_arrival = Some(match newest_arrival {
+                                            Some(newest) => newest.min(offset),
+                                            None => offset,
+                                        });
+                                        if timing_unused {
+                                            None
+                                        } else {
+                                            Some(report_time.saturating_sub(offset))
+                                        }
+                                    };
+                                    crate::Acknowledgement::received(seq, arrival, ecn)
+                                };
+                                if !skip_cc
+                                    && let Some(rtt) =
+                                        self.history.on_ccfb_feedback(now, media_ssrc, ack)
+                                    && ack.arrived
+                                {
+                                    round_trip = Some(round_trip.map_or(rtt, |best| best.min(rtt)));
+                                }
+                            }
+                        },
+                    );
+                    if let Some(rtt) = round_trip.filter(|_| !timing_unused) {
+                        let report_delay = newest_arrival.unwrap_or_default();
+                        self.note_round_trip_time(now, rtt.saturating_sub(report_delay));
+                    }
+                    self.tmmbr_owner_seen(now, sender_ssrc);
+                    reported = true;
+                }
+            });
+        }
+        if self.tmmbn_owed {
+            let named = std::mem::take(&mut self.tmmbn_from);
+            self.tmmbn_owed = false;
+            self.send_tmmbn(now, named);
+        }
+        self.send_tmmbr(now);
+        if reported {
+            self.per_packet_feedback = true;
+            let mut reports = std::mem::take(&mut self.reports_scratch);
+            self.history.take_reports_into(&mut reports);
+            self.estimator.on_reports(now, &reports);
+            if !reports.is_empty() {
+                lock(&self.shared).feedback += 1;
+            }
+            self.collect_probe_reports(now, &reports);
+            self.reports_scratch = reports;
+        }
+        self.apply_bounds(now);
+        self.tell_rtcp(now);
+        if let Some(attribute) = self.publish() {
+            let mut message = AttributedPacket::new(Packet::Rtcp(Vec::new())).with(attribute);
+            message.add(self.estimate_attribute());
+            if let Some(minimum) = self.minimum_attribute() {
+                message.add(minimum);
+            }
+            return Some(TaggedPacket {
+                now,
+                transport: *transport,
+                message,
+            });
+        }
+        None
+    }
+
+    /// Returns `true` when `handle_timeout(now)` has due timers, external bound updates, or
+    /// periodic history pruning work to perform.
+    pub(crate) fn needs_timeout(&mut self, now: Instant) -> bool {
+        if self.shared.dirty.load(Ordering::Acquire) {
+            return true;
+        }
+        if self
+            .circuit_breaker
+            .as_ref()
+            .is_some_and(|b| b.rate_limit() != self.last_breaker)
+        {
+            return true;
+        }
+        if self.poll_timeout().is_some_and(|t| t <= now) {
+            return true;
+        }
+        self.last_prune
+            .is_none_or(|p| now.saturating_duration_since(p) >= Duration::from_secs(1))
+    }
+
     pub(crate) fn has_pending_write(&self) -> bool {
         !self.write_queue.is_empty()
     }
@@ -1732,6 +1906,7 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
     }
 
     fn handle_timeout(&mut self, now: Instant) -> Result<(), Self::Error> {
+        self.last_prune = Some(now);
         self.history
             .prune_before(now.checked_sub(self.prune_horizon).unwrap_or(now));
 
@@ -1799,6 +1974,10 @@ impl<E: BandwidthEstimator> Interceptor for CongestionControlInterceptor<E> {
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true
+    }
+
+    fn read_quiescent(&self) -> bool {
+        self.read_queue.is_empty()
     }
 
     fn write_quiescent(&self) -> bool {

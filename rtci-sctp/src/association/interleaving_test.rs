@@ -244,7 +244,7 @@ fn the_i_forward_tsn_chunk_is_encoded_and_decoded() -> Result<()> {
 #[test]
 fn i_data_is_reassembled_by_message_identifier_and_fragment_number() {
     let mut q = ReassemblyQueue::new(1);
-    q.interleaved = true;
+    q.set_interleaved(true);
 
     // Ordered message 1 is complete before message 0: it waits.
     assert!(q.push(i_data(40, 1, 1, 0, (false, true, true))));
@@ -318,7 +318,7 @@ fn an_i_forward_tsn_entry_skips_messages_by_identifier() -> Result<()> {
     })?;
     assert_eq!(tsn(7), a.peer_last_tsn, "TSN 7 was received");
     assert_eq!(1, read_all(&mut a, 1).len(), "message 1 is delivered");
-    assert_eq!(1, a.streams[&1].reassembly_queue.next_mid.wrapping_sub(1));
+    assert_eq!(1, a.streams[&1].reassembly_queue.next_mid().wrapping_sub(1));
     assert_eq!(
         10,
         a.bytes_in_reassembly_queues(),

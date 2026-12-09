@@ -780,6 +780,18 @@ impl Default for TrafficClassMarker {
 impl TrafficClassMarker {
     const REFUSED: u16 = 0x100;
 
+    /// Returns the traffic-class byte currently programmed on the socket, or `None` once the
+    /// platform has refused marking.
+    #[must_use]
+    pub fn current(&self) -> Option<u8> {
+        let cur = self.state.load(Ordering::Relaxed);
+        if cur == Self::REFUSED {
+            None
+        } else {
+            Some(cur as u8)
+        }
+    }
+
     /// Marks `socket` (IPv6 when `ipv6`) with `value` before a datagram: what the datagram
     /// carries (0 once the platform refused).
     pub fn apply(&self, socket: SockRef<'_>, ipv6: bool, value: u8) -> u8 {

@@ -595,6 +595,9 @@ pub struct Agent {
     /// When the controlling agent nominated `nominated_pair`.
     pub(crate) nomination_started: Option<Instant>,
     pub(crate) selected_pair: Option<usize>,
+    /// Monotonic counter bumped whenever `selected_pair`, `preselected_pair`, or any candidate
+    /// display/exposure input to `get_selected_candidate_pair` mutates.
+    pub(crate) selected_pair_version: u64,
     /// The pair data goes on before any pair is selected, with
     /// [`AgentConfig::send_data_before_nomination`] (RFC 8445 Section 12.1): the "selected
     /// candidate pair" of W3C webrtc-pc until the nomination selects one. See
@@ -613,7 +616,7 @@ pub struct Agent {
     /// taken on it ([`RETIRED_MEDIA_PATH_GRACE`]). Nothing is sent on it.
     pub(crate) retired_media_path: Option<(MediaPath, Instant)>,
     /// The credentials and consent state that go with `previous_media_path`.
-    pub(crate) previous_generation: Option<PreviousGeneration>,
+    pub(crate) previous_generation: Option<Box<PreviousGeneration>>,
     /// The type of the local candidate `previous_media_path` leaves from (a learned one's: its
     /// base's), so that a later restart can tell whether the candidate types then allowed
     /// still allow it ([`Agent::set_candidate_types`]).
@@ -938,6 +941,7 @@ impl Agent {
             declined_nominations: Vec::new(),
             nomination_started: None,
             selected_pair: None,
+            selected_pair_version: 0,
             preselected_pair: None,
             preselected_consent_at: None,
             selection_produced: false,
@@ -1349,6 +1353,7 @@ impl Agent {
                 continue;
             };
             self.local_candidates[index].address = address;
+            self.bump_selected_pair_version();
             let c = &self.local_candidates[index];
             let duplicate = self
                 .local_candidates
@@ -2269,6 +2274,7 @@ impl Agent {
             if !self.remote_candidates.iter().any(|cand| cand.equal(&c)) {
                 held += 1;
                 self.remote_candidates.push(c);
+                self.bump_selected_pair_version();
                 let remote_index = self.remote_candidates.len() - 1;
 
                 for local_index in 0..self.local_candidates.len() {
@@ -2306,6 +2312,7 @@ impl Agent {
         }
         let priority = c.priority();
         self.remote_candidates[remote_index] = c;
+        self.bump_selected_pair_version();
         for index in 0..self.candidate_pairs.len() {
             if self.candidate_pairs[index].remote_index == remote_index {
                 let local_index = self.candidate_pairs[index].local_index;
@@ -2946,6 +2953,7 @@ impl Agent {
                 }
                 None => {
                     self.selected_pair = None;
+                    self.bump_selected_pair_version();
                     self.request_connectivity_check();
                 }
             }
@@ -3491,6 +3499,15 @@ impl Agent {
         if self.triggered_queue.is_empty() && self.triggered_queue.capacity() > 0 {
             self.triggered_queue = VecDeque::new();
         }
+        if self.local_candidates.capacity() > self.local_candidates.len() {
+            self.local_candidates.shrink_to_fit();
+        }
+        if self.remote_candidates.capacity() > self.remote_candidates.len() {
+            self.remote_candidates.shrink_to_fit();
+        }
+        if self.candidate_pairs.capacity() > self.candidate_pairs.len() {
+            self.candidate_pairs.shrink_to_fit();
+        }
     }
 
     /// Returns the selected pair (local_candidate, remote_candidate) or none
@@ -3499,6 +3516,19 @@ impl Agent {
     /// data goes on (W3C webrtc-pc `getSelectedCandidatePair`: "the selected candidate pair on
     /// which packets are sent"; libwebrtc's selected connection, chosen before the nomination).
     /// [`Agent::get_nominated_candidate_pair`] is the pair RFC 8445 selected.
+    /// Monotonic counter bumped whenever the selected or preselected candidate pair, or any
+    /// candidate display/exposure input to [`Self::get_selected_candidate_pair`], changes.
+    #[inline]
+    pub fn selected_pair_version(&self) -> u64 {
+        self.selected_pair_version
+    }
+
+    #[inline]
+    pub(crate) fn bump_selected_pair_version(&mut self) {
+        self.selected_pair_version = self.selected_pair_version.wrapping_add(1);
+    }
+
+    /// Returns the currently selected (or preselected) candidate pair, if any.
     pub fn get_selected_candidate_pair(&self) -> Option<(&Candidate, &Candidate)> {
         if let Some(pair_index) = self.get_selected_pair().or(self.preselected_pair) {
             let candidate_pair = &self.candidate_pairs[pair_index];
@@ -3670,7 +3700,7 @@ impl Agent {
                 } else {
                     self.pair_consent(pair_index)
                 };
-                Some(PreviousGeneration {
+                Some(Box::new(PreviousGeneration {
                     local_credentials: self.ufrag_pwd.local_credentials.clone(),
                     remote_credentials: remote_credentials.clone(),
                     priority: self.local_candidates[pair.local_index].peer_reflexive_priority(),
@@ -3697,7 +3727,7 @@ impl Agent {
                         })
                         .collect(),
                     rto: pair.rto,
-                })
+                }))
             }
             _ => self.previous_generation.take(),
         };
@@ -4064,6 +4094,7 @@ impl Agent {
     pub(crate) fn set_selected_pair(&mut self, now: Option<Instant>, selected_pair: Option<usize>) {
         // The nomination ends the time before the selection (and a cleared selection with it).
         let preselected = self.preselected_pair.take();
+        self.bump_selected_pair_version();
         self.preselected_consent_at = None;
         if let Some(pair_index) = selected_pair {
             // The nomination selected the pair data already went on: the pair in use is the
@@ -4207,6 +4238,7 @@ impl Agent {
         }
         let remap = |index: Option<usize>| index.and_then(|i| moved.get(i).copied().flatten());
         self.selected_pair = remap(self.selected_pair);
+        self.bump_selected_pair_version();
         self.nominated_pair = remap(self.nominated_pair);
         self.nomination_proposal = remap(self.nomination_proposal);
         self.declined_nominations = self
@@ -4278,6 +4310,7 @@ impl Agent {
         }
         let had = self.preselected_pair.is_some();
         self.preselected_pair = wanted;
+        self.bump_selected_pair_version();
         if self.selected_pair.is_none() {
             // Another pair in use (or none): its consent is judged afresh.
             self.consent_unanswered_since = None;
@@ -5090,6 +5123,7 @@ impl Agent {
         self.candidate_pairs = Vec::new();
         self.selected_pair = None;
         self.preselected_pair = None;
+        self.bump_selected_pair_version();
         self.preselected_consent_at = None;
         self.nominated_pair = None;
         self.nomination_proposal = None;
@@ -5906,6 +5940,7 @@ impl Agent {
         prflx_candidate.tcp_type = self.local_candidates[local_index].tcp_type().complement();
 
         self.remote_candidates.push(prflx_candidate);
+        self.bump_selected_pair_version();
         Ok(Some(self.remote_candidates.len() - 1))
     }
 

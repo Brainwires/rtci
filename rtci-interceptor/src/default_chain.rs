@@ -262,7 +262,8 @@ struct SessionFactory {
 
 impl SessionFactory {
     fn build(&mut self, session: usize) -> MediaSession {
-        let rtcp_session = (self.rtcp_factory)();
+        let mut rtcp_session = (self.rtcp_factory)();
+        rtcp_session.enable_raw_wire_output();
         let estimator = Gcc::new(self.cc_start, self.cc_min, self.cc_max)
             .with_threshold_time_base(self.gcc_threshold_time_base)
             .with_one_decrease_per_round_trip(self.gcc_one_decrease_per_round_trip)
@@ -448,21 +449,36 @@ impl MediaSession {
     }
 
     fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
-        self.rtcp_session.handle_timeout(now)?;
-        self.cc.handle_timeout(now)?;
-        if let Some(s) = &mut self.twcc_sender {
+        if self.rtcp_session.poll_timeout().is_some_and(|t| t <= now) {
+            self.rtcp_session.handle_timeout(now)?;
+        }
+        if self.cc.needs_timeout(now) {
+            self.cc.handle_timeout(now)?;
+        }
+        if let Some(s) = &mut self.circuit_breaker
+            && s.needs_timeout(now)
+        {
             s.handle_timeout(now)?;
         }
-        self.remote_bitrate_limit.handle_timeout(now)?;
-        if let Some(s) = &mut self.circuit_breaker {
+        if self.pacer.needs_timeout() {
+            self.pacer.handle_timeout(now)?;
+        }
+        if let Some(s) = &mut self.twcc_receiver
+            && s.poll_timeout().is_some_and(|t| t <= now)
+        {
             s.handle_timeout(now)?;
         }
-        self.pacer.handle_timeout(now)?;
-        if let Some(s) = &mut self.twcc_receiver {
-            s.handle_timeout(now)?;
-        }
-        if let Some(s) = &mut self.rfc8888 {
-            s.handle_timeout(now)?;
+        if let Some(s) = &mut self.rfc8888
+            && s.poll_timeout().is_some_and(|t| t <= now)
+        {
+            if self.rtcp_session.can_send_raw_congestion_feedback() {
+                let rtcp_session = &mut self.rtcp_session;
+                s.on_timeout_raw(now, |wire| {
+                    rtcp_session.send_raw_congestion_feedback(now, wire);
+                });
+            } else {
+                s.handle_timeout(now)?;
+            }
         }
         Ok(())
     }
@@ -511,6 +527,29 @@ impl MediaSession {
             s.close()?;
         }
         Ok(())
+    }
+
+    fn read_quiescent(&self) -> bool {
+        self.rtcp_session.read_quiescent()
+            && self.cc.read_quiescent()
+            && self
+                .twcc_sender
+                .as_ref()
+                .is_none_or(Interceptor::read_quiescent)
+            && self.remote_bitrate_limit.read_quiescent()
+            && self
+                .circuit_breaker
+                .as_ref()
+                .is_none_or(Interceptor::read_quiescent)
+            && self.pacer.read_quiescent()
+            && self
+                .twcc_receiver
+                .as_ref()
+                .is_none_or(Interceptor::read_quiescent)
+            && self
+                .rfc8888
+                .as_ref()
+                .is_none_or(Interceptor::read_quiescent)
     }
 
     fn write_quiescent(&self) -> bool {
@@ -1275,6 +1314,31 @@ impl DefaultMediaChain {
         moved
     }
 
+    fn all_stages_read_quiescent(&self) -> bool {
+        let sessions_ok = self
+            .session0
+            .as_deref()
+            .is_none_or(MediaSession::read_quiescent)
+            && self.extra_sessions.values().all(|s| s.read_quiescent());
+        sessions_ok
+            && self
+                .ntp_timestamp
+                .as_ref()
+                .is_none_or(Interceptor::read_quiescent)
+            && self.abs_send_time.read_quiescent()
+            && self.nack_responder.read_quiescent()
+            && self.remb_generator.read_quiescent()
+            && self.xr_report.read_quiescent()
+            && self
+                .red_audio
+                .as_ref()
+                .is_none_or(Interceptor::read_quiescent)
+            && self.nack_generator.read_quiescent()
+            && self.key_frame_requests.read_quiescent()
+            && self.tstn_responder.read_quiescent()
+            && self.noop.read_quiescent()
+    }
+
     fn all_stages_write_quiescent(&self) -> bool {
         let sessions_ok = self
             .session0
@@ -1317,8 +1381,12 @@ impl DefaultMediaChain {
     }
 
     fn drain_read(&mut self) {
+        if self.belt.is_empty() && self.all_stages_read_quiescent() {
+            self.read_dirty = false;
+            return;
+        }
         if self.walk_read_from(0) {
-            self.read_dirty = true;
+            self.read_dirty = !self.all_stages_read_quiescent();
             self.write_dirty = true;
             self.collect_read_writes();
         } else {
@@ -1334,17 +1402,12 @@ impl DefaultMediaChain {
             && self.stages_above_rtcp_write_quiescent()
         {
             if let Some(s0) = self.session0.as_deref_mut() {
-                let mut any = false;
                 while let Some(pkt) = s0.rtcp_session.poll_write() {
-                    any = true;
                     if self.write_out.is_none() && self.write_spill.is_empty() {
                         self.write_out = Some(pkt);
                     } else {
                         self.write_spill.push_back(pkt);
                     }
-                }
-                if any {
-                    self.read_dirty = true;
                 }
             }
             self.write_dirty = false;
@@ -1570,9 +1633,17 @@ impl DefaultMediaChain {
         // Stage 10 (9_000): Rfc8888
         if let Some(rfc8888) = &mut s0.rfc8888
             && let Packet::Rtp(rtp) = &msg.message.packet
-            && rfc8888.on_read_rtp_direct(now, rtp, wire_len, ecn)
         {
-            need_collect_writes = true;
+            if s0.rtcp_session.can_send_raw_congestion_feedback() {
+                let rtcp_session = &mut s0.rtcp_session;
+                if rfc8888.on_read_rtp_direct_raw(now, rtp, wire_len, ecn, |wire| {
+                    rtcp_session.send_raw_congestion_feedback(now, wire);
+                }) {
+                    need_collect_writes = true;
+                }
+            } else if rfc8888.on_read_rtp_direct(now, rtp, wire_len, ecn) {
+                need_collect_writes = true;
+            }
         }
 
         // Stage 11 (9_500): RembGenerator
@@ -1730,21 +1801,21 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for DefaultMediaChain {
         for sess in self.extra_sessions.values_mut() {
             sess.handle_timeout(now)?;
         }
-        if let Some(s) = &mut self.ntp_timestamp {
-            s.handle_timeout(now)?;
+        if self.nack_responder.needs_timeout(now) {
+            self.nack_responder.handle_timeout(now)?;
         }
-        self.abs_send_time.handle_timeout(now)?;
-        self.nack_responder.handle_timeout(now)?;
-        self.remb_generator.handle_timeout(now)?;
-        self.xr_report.handle_timeout(now)?;
-        if let Some(s) = &mut self.red_audio {
-            s.handle_timeout(now)?;
+        if self.remb_generator.poll_timeout().is_some_and(|t| t <= now) {
+            self.remb_generator.handle_timeout(now)?;
         }
-        self.nack_generator.handle_timeout(now)?;
-        self.key_frame_requests.handle_timeout(now)?;
-        self.tstn_responder.handle_timeout(now)?;
-        self.noop.handle_timeout(now)?;
-        self.read_dirty = true;
+        if self.xr_report.poll_timeout().is_some_and(|t| t <= now) {
+            self.xr_report.handle_timeout(now)?;
+        }
+        if self.nack_generator.poll_timeout().is_some_and(|t| t <= now) {
+            self.nack_generator.handle_timeout(now)?;
+        }
+        if !self.all_stages_read_quiescent() {
+            self.read_dirty = true;
+        }
         if !self.all_stages_write_quiescent() {
             self.write_dirty = true;
         }
@@ -1965,6 +2036,146 @@ impl Interceptor for DefaultMediaChain {
         }
         self.handle_read(msg)
     }
+
+    fn supports_raw_rtcp_read(&self) -> bool {
+        self.extra_sessions.is_empty()
+    }
+
+    fn handle_read_raw_rtcp(
+        &mut self,
+        now: Instant,
+        transport: TransportContext,
+        raw: &[u8],
+    ) -> Result<(), Error> {
+        if self.session0.is_none() {
+            self.ensure_session(0);
+        }
+        let mut need_collect_writes = false;
+
+        let s0 = self.session0.as_deref_mut().expect("session0 exists");
+
+        // Stage 0 (500): RtcpSession
+        let summary = s0.rtcp_session.on_read_raw_rtcp_direct(now, raw);
+        if summary.has_read_events {
+            self.read_dirty = true;
+        }
+        if s0.rtcp_session.has_pending_write() {
+            need_collect_writes = true;
+        }
+
+        // Stage 1 (1_000): CongestionControl
+        let cc_carrier = s0.cc.on_read_raw_rtcp_direct(now, &transport, raw);
+        if s0.cc.has_pending_write() {
+            need_collect_writes = true;
+        }
+
+        // Stage 6 (2_500): CircuitBreaker
+        if let Some(cb) = &mut s0.circuit_breaker {
+            cb.on_read_raw_rtcp_direct(now, summary.reporting_interval, raw);
+        }
+
+        // Stage 9 (8_000): TwccReceiver
+        if let (Some(twcc_rx), Some(share)) = (&mut s0.twcc_receiver, summary.bandwidth_share) {
+            twcc_rx.on_rtcp_share_direct(now, share);
+        }
+
+        // Stage 10 (9_000): Rfc8888
+        if let (Some(rfc8888), Some(share)) = (&mut s0.rfc8888, summary.bandwidth_share) {
+            rfc8888.on_rtcp_share_direct(now, share);
+        }
+
+        // Stages 8, 12, 14: direct RTT delivery (replaces `Arc<RtcpSessionEvent::RoundTripTime>`)
+        if let Some(rtt) = summary.latest_rtt {
+            self.nack_responder.on_rtt_direct(rtt);
+            self.xr_report.on_rtt_direct(rtt);
+            self.nack_generator.on_rtt_direct(rtt);
+        }
+
+        // Stage 8 (4_000): NackResponder CCFB repair tracking (only when pending RTX repairs exist)
+        if self.nack_responder.on_read_raw_ccfb_direct(now, raw) {
+            need_collect_writes = true;
+        }
+
+        // Stage 13 (10_450): RedAudio (only when on_loss senders exist)
+        if let Some(red) = &mut self.red_audio {
+            red.on_read_raw_rtcp_direct(raw);
+        }
+
+        // If CongestionControl published a bitrate change, tag it with session 0 (just as
+        // `step_per_session` at stage 1 would) and walk that carrier through stages 2..17.
+        if let Some(mut carrier) = cc_carrier {
+            carrier.message.attributes.push(
+                self.tags
+                    .entry(0)
+                    .or_insert_with(|| RtpSession(0).attribute())
+                    .clone(),
+            );
+            self.belt.push_back(carrier);
+            self.walk_read_from(2);
+            if !self.all_stages_read_quiescent() {
+                self.read_dirty = true;
+            }
+            need_collect_writes = true;
+        }
+
+        if need_collect_writes {
+            self.collect_read_writes();
+        }
+        Ok(())
+    }
+
+    fn poll_write_raw(&mut self) -> Option<crate::WritePoll> {
+        if let Some(pkt) = self.write_out.take() {
+            if let Some(next) = self.write_spill.pop_front() {
+                self.write_out = Some(next);
+            }
+            if self.write_out.is_none() && self.write_spill.is_empty() {
+                self.read_made_due = None;
+            }
+            return Some(crate::WritePoll::Packet(pkt));
+        }
+        if let Some(pkt) = self.write_spill.pop_front() {
+            if self.write_spill.is_empty() {
+                self.read_made_due = None;
+            }
+            return Some(crate::WritePoll::Packet(pkt));
+        }
+        if self.write_dirty {
+            // Zero-alloc direct pop when only session 0's `RtcpSession` has queued output.
+            if self.extra_sessions.is_empty()
+                && self.belt.is_empty()
+                && self.stages_above_rtcp_write_quiescent()
+            {
+                if let Some(s0) = self.session0.as_deref_mut()
+                    && let Some(item) = s0.rtcp_session.poll_write_queued()
+                {
+                    if s0.rtcp_session.write_quiescent() {
+                        self.write_dirty = false;
+                        self.read_made_due = None;
+                    }
+                    return Some(match item {
+                        crate::rtcp_session::QueuedWrite::Packet(pkt) => {
+                            crate::WritePoll::Packet(pkt)
+                        }
+                        crate::rtcp_session::QueuedWrite::RawRtcp {
+                            now,
+                            transport,
+                            bytes,
+                        } => crate::WritePoll::RawRtcp {
+                            now,
+                            transport,
+                            bytes,
+                        },
+                    });
+                }
+                self.write_dirty = false;
+                self.read_made_due = None;
+                return None;
+            }
+            return self.poll_write().map(crate::WritePoll::Packet);
+        }
+        None
+    }
 }
 
 /// Pending state of [`LazyDefaultChain`] before any media stream or packet arrives.
@@ -2106,6 +2317,29 @@ impl Interceptor for LazyDefaultChain {
         msg: TaggedPacket,
     ) -> Result<(), Error> {
         self.ensure().handle_read_session(session, msg)
+    }
+
+    fn supports_raw_rtcp_read(&self) -> bool {
+        match self {
+            Self::Built(chain) => chain.supports_raw_rtcp_read(),
+            Self::Pending(_) => true,
+        }
+    }
+
+    fn handle_read_raw_rtcp(
+        &mut self,
+        now: Instant,
+        transport: TransportContext,
+        raw: &[u8],
+    ) -> Result<(), Error> {
+        self.ensure().handle_read_raw_rtcp(now, transport, raw)
+    }
+
+    fn poll_write_raw(&mut self) -> Option<crate::WritePoll> {
+        match self {
+            Self::Built(chain) => chain.poll_write_raw(),
+            Self::Pending(_) => None,
+        }
     }
 
     fn bind_local_stream(&mut self, info: &StreamInfo) {

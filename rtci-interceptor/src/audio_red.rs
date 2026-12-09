@@ -577,6 +577,23 @@ impl RedAudioInterceptor {
     pub(crate) fn receivers_is_empty(&self) -> bool {
         self.receivers.is_empty()
     }
+    /// Direct fast path for inbound compound RTCP packets containing only `SR | RR | SDES | XR`.
+    pub(crate) fn on_read_raw_rtcp_direct(&mut self, wire: &[u8]) {
+        if !self.senders.values().any(|stream| stream.on_loss) {
+            return;
+        }
+        crate::rtcp_wire::for_each_subpacket(wire, |sub| {
+            if matches!(sub.pt, 200 | 201) {
+                crate::rtcp_wire::for_each_report_block(sub, |report| {
+                    if let Some(stream) = self.senders.get_mut(&report.ssrc)
+                        && stream.on_loss
+                    {
+                        stream.on_fraction_lost(report.fraction_lost);
+                    }
+                });
+            }
+        });
+    }
 }
 
 impl Protocol<TaggedPacket, TaggedPacket, ()> for RedAudioInterceptor {
@@ -728,6 +745,10 @@ impl Interceptor for RedAudioInterceptor {
     /// Its output is queued by the calls into it.
     fn idle_until_called(&self) -> bool {
         true
+    }
+
+    fn read_quiescent(&self) -> bool {
+        self.read_queue.is_empty()
     }
 
     fn write_quiescent(&self) -> bool {

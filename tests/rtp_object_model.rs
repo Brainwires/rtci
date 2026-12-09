@@ -47,7 +47,7 @@ fn ended_tracks(pc: &mut RTCPeerConnection) -> Vec<String> {
     let mut ended = vec![];
     while let Some(event) = pc.poll_event() {
         if let RTCPeerConnectionEvent::OnTrack(RTCTrackEvent::OnClose(track_id)) = event {
-            ended.push(track_id);
+            ended.push(track_id.to_string());
         }
     }
     ended
@@ -105,7 +105,7 @@ fn sender_track_id(pc: &mut RTCPeerConnection, id: RTCRtpTransceiverId) -> Optio
     pc.rtp_sender(id.into())
         .expect("every transceiver has a sender")
         .track()
-        .map(|track| track.track_id().clone())
+        .map(|track| track.track_id().to_string())
 }
 
 fn direction(pc: &mut RTCPeerConnection, id: RTCRtpTransceiverId) -> RTCRtpTransceiverDirection {
@@ -537,8 +537,8 @@ fn a_closed_connection_refuses_the_object_model_methods() -> TestResult {
         Err(Error::InvalidStateError)
     );
     assert_eq!(
-        handle.track().map(|track| track.track_id().to_owned()),
-        Some("video".to_owned())
+        handle.track().map(|track| track.track_id().as_str()),
+        Some("video")
     );
     Ok(())
 }

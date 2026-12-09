@@ -462,7 +462,8 @@ impl World {
                         peer.channel_events.push(event);
                     }
                     RTCPeerConnectionEvent::OnTrack(RTCTrackEvent::OnOpen(init)) => {
-                        peer.tracks.push((init.receiver_id, init.track_id));
+                        peer.tracks
+                            .push((init.receiver_id, init.track_id.to_string()));
                     }
                     _ => {}
                 }

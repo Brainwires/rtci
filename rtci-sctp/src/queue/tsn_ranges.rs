@@ -47,6 +47,12 @@ impl TsnRanges {
         self.runs.is_empty()
     }
 
+    pub(crate) fn shrink_idle(&mut self) {
+        if self.runs.is_empty() {
+            self.runs = BTreeMap::new();
+        }
+    }
+
     /// The run holding `key`, if any.
     fn run_at(&self, key: u64) -> Option<(u64, u64)> {
         self.runs
