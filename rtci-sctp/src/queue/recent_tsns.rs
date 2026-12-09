@@ -72,6 +72,10 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
         self.len
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     pub(crate) fn shrink_idle(&mut self) {
         if self.len == 0 {
             self.order = VecDeque::new();
@@ -177,7 +181,11 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
     }
 
     /// Takes out the oldest entry of `tsn`, if one is held, and gives its value.
+    #[inline]
     pub(crate) fn take(&mut self, tsn: u32) -> Option<V> {
+        if self.len == 0 {
+            return None;
+        }
         if !self.ring.is_empty() {
             let slot = (tsn as usize) & (self.ring.len() - 1);
             if let Some((r_tsn, r_seq, r_val)) = self.ring[slot]
@@ -192,6 +200,9 @@ impl<V: Copy, const CAP: usize> RecentTsns<V, CAP> {
                 self.len -= 1;
                 return Some(r_val);
             }
+        }
+        if self.live.is_empty() {
+            return None;
         }
         let ((seq, value), empty) = self.live.get_mut(&tsn)?.pop_front();
         if empty {

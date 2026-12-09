@@ -133,28 +133,44 @@ pub struct Extension {
     pub payload: Bytes,
 }
 
-/// Inline capacity of [`Extensions`] before spilling to the heap.
+/// Borrowed view of one RTP header extension.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct ExtensionRef<'a> {
+    /// The extension id, as negotiated by `a=extmap`.
+    pub id: u8,
+    /// The extension's value bytes.
+    pub payload: &'a [u8],
+}
+
+/// Maximum inline TLV byte capacity of [`Extensions`].
 ///
-/// One slot holds the steady-state WebRTC extension (e.g. `abs-send-time`) without any
-/// heap allocation per RTP packet while keeping `size_of::<Extensions>()` at just 40 bytes
-/// (niche-optimized over `Bytes`'s non-null vtable pointer) and avoiding empty-slot drops.
-const INLINE_EXTENSIONS_CAP: usize = 1;
+/// Each inline entry is stored as `[id: u8, len: u8, payload: [u8; len]]`.
+/// 21 bytes holds up to five 2-byte extensions, four 3-byte extensions, or
+/// a typical WebRTC bundle (`mid` + `abs-send-time` + `twcc`) inside
+/// `size_of::<Extensions>() == 24` (identical to `Vec<Extension>`), with zero
+/// heap allocations, zero atomic refcounts, and a 24-byte `Copy`-speed clone/drop.
+const INLINE_TLV_CAP: usize = 21;
 
 /// Inline-first collection of RTP header extensions ([RFC 8285]).
 ///
-/// Holds a single [`Extension`] entry inline without heap allocation and
-/// spills seamlessly to a `Vec<Extension>` when more are present.
+/// Stores small extension sets directly inside a 24-byte TLV buffer (same size as
+/// `Vec<Extension>`) with zero heap allocation and spills transparently to a boxed
+/// `Vec<Extension>` when larger extension blocks are present.
 ///
 /// [RFC 8285]: https://datatracker.ietf.org/doc/html/rfc8285
-#[derive(Debug, Clone)]
 pub struct Extensions(ExtensionsInner);
 
-#[derive(Debug, Clone)]
+#[allow(clippy::box_collection)]
 enum ExtensionsInner {
-    Empty,
-    One([Extension; 1]),
-    Heap(Vec<Extension>),
+    Inline {
+        used: u8,
+        count: u8,
+        buf: [u8; INLINE_TLV_CAP],
+    },
+    Heap(Box<Vec<Extension>>),
 }
+
+const _: () = assert!(std::mem::size_of::<Extensions>() == std::mem::size_of::<Vec<Extension>>());
 
 impl Default for Extensions {
     #[inline]
@@ -163,124 +179,466 @@ impl Default for Extensions {
     }
 }
 
+impl Clone for Extensions {
+    #[inline]
+    fn clone(&self) -> Self {
+        match &self.0 {
+            ExtensionsInner::Inline { used, count, buf } => Self(ExtensionsInner::Inline {
+                used: *used,
+                count: *count,
+                buf: *buf,
+            }),
+            ExtensionsInner::Heap(vec) => Self::clone_heap(vec),
+        }
+    }
+
+    #[inline]
+    fn clone_from(&mut self, source: &Self) {
+        match &source.0 {
+            ExtensionsInner::Inline { used, count, buf } => {
+                self.0 = ExtensionsInner::Inline {
+                    used: *used,
+                    count: *count,
+                    buf: *buf,
+                };
+            }
+            ExtensionsInner::Heap(src) => self.clone_from_heap(src),
+        }
+    }
+}
+
+impl std::fmt::Debug for Extensions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// Iterator over [`Extensions`] yielding [`ExtensionRef`] views without allocating.
+pub struct ExtensionsIter<'a> {
+    inner: ExtensionsIterInner<'a>,
+}
+
+enum ExtensionsIterInner<'a> {
+    Inline { buf: &'a [u8], pos: usize },
+    Heap(std::slice::Iter<'a, Extension>),
+}
+
+impl<'a> Iterator for ExtensionsIter<'a> {
+    type Item = ExtensionRef<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.inner {
+            ExtensionsIterInner::Inline { buf, pos } => {
+                if *pos >= buf.len() {
+                    return None;
+                }
+                let id = buf[*pos];
+                let len = buf[*pos + 1] as usize;
+                let start = *pos + 2;
+                let end = start + len;
+                *pos = end;
+                Some(ExtensionRef {
+                    id,
+                    payload: &buf[start..end],
+                })
+            }
+            ExtensionsIterInner::Heap(iter) => iter.next().map(|e| ExtensionRef {
+                id: e.id,
+                payload: e.payload.as_ref(),
+            }),
+        }
+    }
+}
+
 impl Extensions {
     /// Creates an empty extension list with no heap allocation.
     #[inline]
-    pub fn new() -> Self {
-        Self(ExtensionsInner::Empty)
+    pub const fn new() -> Self {
+        Self(ExtensionsInner::Inline {
+            used: 0,
+            count: 0,
+            buf: [0; INLINE_TLV_CAP],
+        })
     }
 
-    /// Returns the extensions as a slice.
-    #[inline]
-    pub fn as_slice(&self) -> &[Extension] {
-        match &self.0 {
-            ExtensionsInner::Empty => &[],
-            ExtensionsInner::One(items) => items,
-            ExtensionsInner::Heap(vec) => vec.as_slice(),
+    #[cold]
+    #[inline(never)]
+    fn clone_heap(vec: &[Extension]) -> Self {
+        Self(ExtensionsInner::Heap(Box::new(vec.to_vec())))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clone_from_heap(&mut self, src: &[Extension]) {
+        if let ExtensionsInner::Heap(dst) = &mut self.0 {
+            dst.clear();
+            dst.extend_from_slice(src);
+        } else {
+            self.0 = ExtensionsInner::Heap(Box::new(src.to_vec()));
         }
     }
 
-    /// Returns the extensions as a mutable slice.
-    #[inline]
-    pub fn as_mut_slice(&mut self) -> &mut [Extension] {
+    #[cold]
+    #[inline(never)]
+    fn spill_to_heap(&mut self) -> &mut Vec<Extension> {
+        if let ExtensionsInner::Inline { used, count, buf } = &self.0 {
+            let mut vec = Vec::with_capacity((*count as usize).saturating_add(2).max(4));
+            let slice = &buf[..*used as usize];
+            let mut pos = 0;
+            while pos < slice.len() {
+                let id = slice[pos];
+                let len = slice[pos + 1] as usize;
+                let start = pos + 2;
+                let end = start + len;
+                vec.push(Extension {
+                    id,
+                    payload: Bytes::copy_from_slice(&slice[start..end]),
+                });
+                pos = end;
+            }
+            self.0 = ExtensionsInner::Heap(Box::new(vec));
+        }
         match &mut self.0 {
-            ExtensionsInner::Empty => &mut [],
-            ExtensionsInner::One(items) => items,
-            ExtensionsInner::Heap(vec) => vec.as_mut_slice(),
+            ExtensionsInner::Heap(vec) => vec,
+            ExtensionsInner::Inline { .. } => unreachable!("just spilled"),
         }
     }
 
-    /// Appends an extension, spilling to the heap only if more than one is stored.
+    /// Number of stored extensions.
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            ExtensionsInner::Inline { count, .. } => *count as usize,
+            ExtensionsInner::Heap(vec) => vec.len(),
+        }
+    }
+
+    /// Returns `true` if no extensions are stored.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Iterates over borrowed `(id, payload)` views without heap allocations or refcount updates.
+    #[inline]
+    pub fn iter(&self) -> ExtensionsIter<'_> {
+        match &self.0 {
+            ExtensionsInner::Inline { used, buf, .. } => ExtensionsIter {
+                inner: ExtensionsIterInner::Inline {
+                    buf: &buf[..*used as usize],
+                    pos: 0,
+                },
+            },
+            ExtensionsInner::Heap(vec) => ExtensionsIter {
+                inner: ExtensionsIterInner::Heap(vec.iter()),
+            },
+        }
+    }
+
+    /// Returns the first extension, if any.
+    #[inline]
+    pub fn first(&self) -> Option<ExtensionRef<'_>> {
+        self.iter().next()
+    }
+
+    /// Returns the extension at `index`, if present.
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<ExtensionRef<'_>> {
+        match &self.0 {
+            ExtensionsInner::Inline { count, .. } => {
+                if index >= *count as usize {
+                    return None;
+                }
+                self.iter().nth(index)
+            }
+            ExtensionsInner::Heap(vec) => vec.get(index).map(|e| ExtensionRef {
+                id: e.id,
+                payload: e.payload.as_ref(),
+            }),
+        }
+    }
+
+    /// Returns the payload bytes of the first extension matching `id`, if present.
+    #[inline]
+    pub fn get_payload(&self, id: u8) -> Option<&[u8]> {
+        match &self.0 {
+            ExtensionsInner::Inline { used, buf, .. } => {
+                let slice = &buf[..*used as usize];
+                let mut pos = 0;
+                while pos < slice.len() {
+                    let cur_id = slice[pos];
+                    let len = slice[pos + 1] as usize;
+                    let start = pos + 2;
+                    let end = start + len;
+                    if cur_id == id {
+                        return Some(&slice[start..end]);
+                    }
+                    pos = end;
+                }
+                None
+            }
+            ExtensionsInner::Heap(vec) => {
+                vec.iter().find(|e| e.id == id).map(|e| e.payload.as_ref())
+            }
+        }
+    }
+
+    /// Appends an extension from a byte slice, staying inline whenever it fits.
+    #[inline]
+    pub fn push_slice(&mut self, id: u8, payload: &[u8]) {
+        if let ExtensionsInner::Inline { used, count, buf } = &mut self.0 {
+            let u = *used as usize;
+            let len = payload.len();
+            if len <= INLINE_TLV_CAP - 2 && u + 2 + len <= INLINE_TLV_CAP {
+                buf[u] = id;
+                buf[u + 1] = len as u8;
+                buf[u + 2..u + 2 + len].copy_from_slice(payload);
+                *used = (u + 2 + len) as u8;
+                *count += 1;
+                return;
+            }
+        }
+        self.push_slice_slow(id, payload);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_slice_slow(&mut self, id: u8, payload: &[u8]) {
+        self.spill_to_heap().push(Extension {
+            id,
+            payload: Bytes::copy_from_slice(payload),
+        });
+    }
+
+    /// Appends an extension, staying inline whenever it fits.
     #[inline]
     pub fn push(&mut self, ext: Extension) {
-        match std::mem::replace(&mut self.0, ExtensionsInner::Empty) {
-            ExtensionsInner::Empty => {
-                self.0 = ExtensionsInner::One([ext]);
+        if let ExtensionsInner::Inline { used, count, buf } = &mut self.0 {
+            let u = *used as usize;
+            let len = ext.payload.len();
+            if len <= INLINE_TLV_CAP - 2 && u + 2 + len <= INLINE_TLV_CAP {
+                buf[u] = ext.id;
+                buf[u + 1] = len as u8;
+                buf[u + 2..u + 2 + len].copy_from_slice(&ext.payload);
+                *used = (u + 2 + len) as u8;
+                *count += 1;
+                return;
             }
-            ExtensionsInner::One([a]) => {
-                let mut vec = Vec::with_capacity(4);
-                vec.push(a);
-                vec.push(ext);
-                self.0 = ExtensionsInner::Heap(vec);
+        }
+        self.push_slow(ext);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_slow(&mut self, ext: Extension) {
+        self.spill_to_heap().push(ext);
+    }
+
+    /// Updates the payload of `id` if present, or appends a new entry.
+    #[inline]
+    pub fn set_or_push_slice(&mut self, id: u8, payload: &[u8]) {
+        if let ExtensionsInner::Inline { used, count, buf } = &mut self.0 {
+            let u = *used as usize;
+            let new_len = payload.len();
+            let mut pos = 0;
+            while pos < u {
+                let cur_id = buf[pos];
+                let cur_len = buf[pos + 1] as usize;
+                let start = pos + 2;
+                let end = start + cur_len;
+                if cur_id == id {
+                    if cur_len == new_len {
+                        buf[start..end].copy_from_slice(payload);
+                        return;
+                    }
+                    let new_used = u - cur_len + new_len;
+                    if new_used <= INLINE_TLV_CAP {
+                        let new_end = start + new_len;
+                        buf.copy_within(end..u, new_end);
+                        buf[pos + 1] = new_len as u8;
+                        buf[start..new_end].copy_from_slice(payload);
+                        *used = new_used as u8;
+                        return;
+                    }
+                    break;
+                }
+                pos = end;
             }
-            ExtensionsInner::Heap(mut vec) => {
-                vec.push(ext);
-                self.0 = ExtensionsInner::Heap(vec);
+            if pos == u && new_len <= INLINE_TLV_CAP - 2 && u + 2 + new_len <= INLINE_TLV_CAP {
+                buf[u] = id;
+                buf[u + 1] = new_len as u8;
+                buf[u + 2..u + 2 + new_len].copy_from_slice(payload);
+                *used = (u + 2 + new_len) as u8;
+                *count += 1;
+                return;
             }
+        }
+        self.set_or_push_slow(id, Bytes::copy_from_slice(payload));
+    }
+
+    /// Updates the payload of `id` if present, or appends a new entry.
+    #[inline]
+    pub fn set_or_push(&mut self, id: u8, payload: Bytes) {
+        if let ExtensionsInner::Inline { used, count, buf } = &mut self.0 {
+            let u = *used as usize;
+            let new_len = payload.len();
+            let mut pos = 0;
+            while pos < u {
+                let cur_id = buf[pos];
+                let cur_len = buf[pos + 1] as usize;
+                let start = pos + 2;
+                let end = start + cur_len;
+                if cur_id == id {
+                    if cur_len == new_len {
+                        buf[start..end].copy_from_slice(&payload);
+                        return;
+                    }
+                    let new_used = u - cur_len + new_len;
+                    if new_used <= INLINE_TLV_CAP {
+                        let new_end = start + new_len;
+                        buf.copy_within(end..u, new_end);
+                        buf[pos + 1] = new_len as u8;
+                        buf[start..new_end].copy_from_slice(&payload);
+                        *used = new_used as u8;
+                        return;
+                    }
+                    break;
+                }
+                pos = end;
+            }
+            if pos == u && new_len <= INLINE_TLV_CAP - 2 && u + 2 + new_len <= INLINE_TLV_CAP {
+                buf[u] = id;
+                buf[u + 1] = new_len as u8;
+                buf[u + 2..u + 2 + new_len].copy_from_slice(&payload);
+                *used = (u + 2 + new_len) as u8;
+                *count += 1;
+                return;
+            }
+        }
+        self.set_or_push_slow(id, payload);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_or_push_slow(&mut self, id: u8, payload: Bytes) {
+        let vec = self.spill_to_heap();
+        if let Some(ext) = vec.iter_mut().find(|e| e.id == id) {
+            ext.payload = payload;
+        } else {
+            vec.push(Extension { id, payload });
         }
     }
 
-    /// Removes all extensions while keeping inline storage.
+    /// Removes all extensions while keeping storage.
     #[inline]
     pub fn clear(&mut self) {
         match &mut self.0 {
+            ExtensionsInner::Inline { used, count, .. } => {
+                *used = 0;
+                *count = 0;
+            }
             ExtensionsInner::Heap(vec) => vec.clear(),
-            _ => self.0 = ExtensionsInner::Empty,
         }
     }
 
     /// Removes and returns the extension at `index`, preserving order.
     pub fn remove(&mut self, index: usize) -> Extension {
-        match std::mem::replace(&mut self.0, ExtensionsInner::Empty) {
-            ExtensionsInner::Empty => {
-                panic!("removal index {index} out of bounds (0)");
+        match &mut self.0 {
+            ExtensionsInner::Inline { used, count, buf } => {
+                assert!(
+                    index < *count as usize,
+                    "removal index {index} out of bounds ({})",
+                    *count
+                );
+                let u = *used as usize;
+                let mut pos = 0;
+                let mut idx = 0;
+                while pos < u {
+                    let id = buf[pos];
+                    let len = buf[pos + 1] as usize;
+                    let start = pos + 2;
+                    let end = start + len;
+                    if idx == index {
+                        let payload = Bytes::copy_from_slice(&buf[start..end]);
+                        buf.copy_within(end..u, pos);
+                        *used = (u - (end - pos)) as u8;
+                        *count -= 1;
+                        return Extension { id, payload };
+                    }
+                    pos = end;
+                    idx += 1;
+                }
+                unreachable!("index checked against count")
             }
-            ExtensionsInner::One([a]) => {
-                assert!(index == 0, "removal index {index} out of bounds (1)");
-                a
-            }
-            ExtensionsInner::Heap(mut vec) => {
-                let removed = vec.remove(index);
-                self.0 = ExtensionsInner::Heap(vec);
-                removed
-            }
+            ExtensionsInner::Heap(vec) => vec.remove(index),
         }
     }
 
-    /// Retains only the extensions specified by the predicate.
-    pub fn retain<F: FnMut(&Extension) -> bool>(&mut self, mut f: F) {
-        match std::mem::replace(&mut self.0, ExtensionsInner::Empty) {
-            ExtensionsInner::Empty => {}
-            ExtensionsInner::One([a]) => {
-                if f(&a) {
-                    self.0 = ExtensionsInner::One([a]);
+    /// Zeroes the payload bytes of every extension whose id is in `ids`, keeping lengths intact.
+    pub fn zero_matching(&mut self, ids: &[u8]) {
+        match &mut self.0 {
+            ExtensionsInner::Inline { used, buf, .. } => {
+                let u = *used as usize;
+                let mut pos = 0;
+                while pos < u {
+                    let id = buf[pos];
+                    let len = buf[pos + 1] as usize;
+                    let start = pos + 2;
+                    let end = start + len;
+                    if ids.contains(&id) {
+                        buf[start..end].fill(0);
+                    }
+                    pos = end;
                 }
             }
-            ExtensionsInner::Heap(mut vec) => {
-                vec.retain(f);
-                self.0 = ExtensionsInner::Heap(vec);
+            ExtensionsInner::Heap(vec) => {
+                for ext in vec.iter_mut() {
+                    if ids.contains(&ext.id) {
+                        ext.payload = Bytes::from(vec![0u8; ext.payload.len()]);
+                    }
+                }
             }
         }
     }
 
-    /// Appends clones of all extensions in `other`.
-    pub fn extend_from_slice(&mut self, other: &[Extension]) {
-        for ext in other {
-            self.push(ext.clone());
+    /// Converts all stored extensions into an owned `Vec<Extension>`.
+    pub fn to_vec(&self) -> Vec<Extension> {
+        match &self.0 {
+            ExtensionsInner::Inline { count, .. } => {
+                let mut out = Vec::with_capacity(*count as usize);
+                for ext in self.iter() {
+                    out.push(Extension {
+                        id: ext.id,
+                        payload: Bytes::copy_from_slice(ext.payload),
+                    });
+                }
+                out
+            }
+            ExtensionsInner::Heap(vec) => (**vec).clone(),
         }
-    }
-}
-
-impl std::ops::Deref for Extensions {
-    type Target = [Extension];
-
-    #[inline]
-    fn deref(&self) -> &[Extension] {
-        self.as_slice()
-    }
-}
-
-impl std::ops::DerefMut for Extensions {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [Extension] {
-        self.as_mut_slice()
     }
 }
 
 impl PartialEq for Extensions {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
+        match (&self.0, &other.0) {
+            (
+                ExtensionsInner::Inline {
+                    used: u1,
+                    count: c1,
+                    buf: b1,
+                },
+                ExtensionsInner::Inline {
+                    used: u2,
+                    count: c2,
+                    buf: b2,
+                },
+            ) => c1 == c2 && u1 == u2 && b1[..*u1 as usize] == b2[..*u2 as usize],
+            (ExtensionsInner::Heap(a), ExtensionsInner::Heap(b)) => a == b,
+            _ => self.len() == other.len() && self.iter().eq(other.iter()),
+        }
     }
 }
 
@@ -289,27 +647,36 @@ impl Eq for Extensions {}
 impl PartialEq<Vec<Extension>> for Extensions {
     #[inline]
     fn eq(&self, other: &Vec<Extension>) -> bool {
-        self.as_slice() == other.as_slice()
+        self.len() == other.len()
+            && self
+                .iter()
+                .zip(other.iter())
+                .all(|(a, b)| a.id == b.id && a.payload == b.payload.as_ref())
     }
 }
 
 impl PartialEq<&[Extension]> for Extensions {
     #[inline]
     fn eq(&self, other: &&[Extension]) -> bool {
-        self.as_slice() == *other
+        self.len() == other.len()
+            && self
+                .iter()
+                .zip(other.iter())
+                .all(|(a, b)| a.id == b.id && a.payload == b.payload.as_ref())
     }
 }
 
 impl From<Vec<Extension>> for Extensions {
     fn from(vec: Vec<Extension>) -> Self {
-        if vec.len() <= INLINE_EXTENSIONS_CAP {
+        let needed: usize = vec.iter().map(|e| 2 + e.payload.len()).sum();
+        if needed <= INLINE_TLV_CAP && vec.iter().all(|e| e.payload.len() <= INLINE_TLV_CAP - 2) {
             let mut exts = Self::new();
             for ext in vec {
-                exts.push(ext);
+                exts.push_slice(ext.id, &ext.payload);
             }
             exts
         } else {
-            Self(ExtensionsInner::Heap(vec))
+            Self(ExtensionsInner::Heap(Box::new(vec)))
         }
     }
 }
@@ -325,22 +692,12 @@ impl FromIterator<Extension> for Extensions {
 }
 
 impl<'a> IntoIterator for &'a Extensions {
-    type Item = &'a Extension;
-    type IntoIter = std::slice::Iter<'a, Extension>;
+    type Item = ExtensionRef<'a>;
+    type IntoIter = ExtensionsIter<'a>;
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        self.as_slice().iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a mut Extensions {
-    type Item = &'a mut Extension;
-    type IntoIter = std::slice::IterMut<'a, Extension>;
-
-    #[inline]
-    fn into_iter(self) -> Self::IntoIter {
-        self.as_mut_slice().iter_mut()
+        self.iter()
     }
 }
 
@@ -350,9 +707,8 @@ impl IntoIterator for Extensions {
 
     fn into_iter(self) -> Self::IntoIter {
         match self.0 {
-            ExtensionsInner::Empty => Vec::new().into_iter(),
-            ExtensionsInner::One([a]) => vec![a].into_iter(),
-            ExtensionsInner::Heap(vec) => vec.into_iter(),
+            ExtensionsInner::Inline { .. } => self.to_vec().into_iter(),
+            ExtensionsInner::Heap(vec) => (*vec).into_iter(),
         }
     }
 }
@@ -485,83 +841,119 @@ impl Unmarshal for Header {
 
             // The whole extension block is consumed here, whatever its items say, so the
             // payload starts where the header says it does and `marshal_size()` matches the
-            // wire: each item is bounded by `rem` (the bytes left in the extension block),
-            // reading directly from `raw_packet` so `B::copy_to_bytes` keeps its zero-copy
-            // specialization without an intermediate `Bytes` slice.
-            let mut rem = extension_length;
+            // wire. When the block lies in a single contiguous `Buf::chunk()` (true for all
+            // `&[u8]`, `Bytes`, and `BytesMut`), parse directly from the slice into inline
+            // TLV storage with zero `Bytes` slicing or atomic refcount updates.
             let mut extensions = Extensions::new();
             match ExtensionForm::of_profile(extension_profile) {
                 // RFC 8285 RTP One Byte Header Extension
                 ExtensionForm::OneByte => {
-                    while rem > 0 {
-                        let b = raw_packet.get_u8();
-                        rem -= 1;
-                        if b == 0x00 {
-                            // padding
-                            extensions_padding += 1;
-                            continue;
+                    if raw_packet.chunk().len() >= extension_length {
+                        let slice = &raw_packet.chunk()[..extension_length];
+                        let mut pos = 0;
+                        while pos < extension_length {
+                            let b = slice[pos];
+                            pos += 1;
+                            if b == 0x00 {
+                                extensions_padding += 1;
+                                continue;
+                            }
+                            let extid = b >> 4;
+                            let len = ((b & 0x0F) + 1) as usize;
+                            if extid == EXTENSION_ID_RESERVED || extid == 0 {
+                                extensions_padding += 1 + (extension_length - pos);
+                                break;
+                            }
+                            if len > extension_length - pos {
+                                return Err(Error::ErrHeaderSizeInsufficientForExtension);
+                            }
+                            extensions.push_slice(extid, &slice[pos..pos + len]);
+                            pos += len;
                         }
-
-                        let extid = b >> 4;
-                        let len = ((b & 0x0F) + 1) as usize;
-
-                        if extid == EXTENSION_ID_RESERVED || extid == 0 {
-                            // RFC 8285 section 4.2: processing stops at ID 15 and the rest of
-                            // the block is ignored. Section 4.1.2: the same for ID 0 with a
-                            // non-zero length, whose length is ignored. The elements before it
-                            // are kept, and the rest is still part of the header.
-                            extensions_padding += 1 + rem;
-                            raw_packet.advance(rem);
-                            break;
+                        raw_packet.advance(extension_length);
+                    } else {
+                        let mut rem = extension_length;
+                        while rem > 0 {
+                            let b = raw_packet.get_u8();
+                            rem -= 1;
+                            if b == 0x00 {
+                                extensions_padding += 1;
+                                continue;
+                            }
+                            let extid = b >> 4;
+                            let len = ((b & 0x0F) + 1) as usize;
+                            if extid == EXTENSION_ID_RESERVED || extid == 0 {
+                                extensions_padding += 1 + rem;
+                                raw_packet.advance(rem);
+                                break;
+                            }
+                            if len > rem {
+                                return Err(Error::ErrHeaderSizeInsufficientForExtension);
+                            }
+                            rem -= len;
+                            extensions.push(Extension {
+                                id: extid,
+                                payload: raw_packet.copy_to_bytes(len),
+                            });
                         }
-
-                        if len > rem {
-                            return Err(Error::ErrHeaderSizeInsufficientForExtension);
-                        }
-
-                        rem -= len;
-                        extensions.push(Extension {
-                            id: extid,
-                            payload: raw_packet.copy_to_bytes(len),
-                        });
                     }
                 }
                 // RFC 8285 RTP Two Byte Header Extension, whatever its appbits (section 4.3)
                 ExtensionForm::TwoByte => {
-                    while rem > 0 {
-                        let b = raw_packet.get_u8();
-                        rem -= 1;
-                        if b == 0x00 {
-                            // padding
-                            extensions_padding += 1;
-                            continue;
+                    if raw_packet.chunk().len() >= extension_length {
+                        let slice = &raw_packet.chunk()[..extension_length];
+                        let mut pos = 0;
+                        while pos < extension_length {
+                            let b = slice[pos];
+                            pos += 1;
+                            if b == 0x00 {
+                                extensions_padding += 1;
+                                continue;
+                            }
+                            let extid = b;
+                            if pos == extension_length {
+                                return Err(Error::ErrHeaderSizeInsufficientForExtension);
+                            }
+                            let len = slice[pos] as usize;
+                            pos += 1;
+                            if len > extension_length - pos {
+                                return Err(Error::ErrHeaderSizeInsufficientForExtension);
+                            }
+                            extensions.push_slice(extid, &slice[pos..pos + len]);
+                            pos += len;
                         }
-
-                        let extid = b;
-
-                        if rem == 0 {
-                            return Err(Error::ErrHeaderSizeInsufficientForExtension);
+                        raw_packet.advance(extension_length);
+                    } else {
+                        let mut rem = extension_length;
+                        while rem > 0 {
+                            let b = raw_packet.get_u8();
+                            rem -= 1;
+                            if b == 0x00 {
+                                extensions_padding += 1;
+                                continue;
+                            }
+                            let extid = b;
+                            if rem == 0 {
+                                return Err(Error::ErrHeaderSizeInsufficientForExtension);
+                            }
+                            let len = raw_packet.get_u8() as usize;
+                            rem -= 1;
+                            if len > rem {
+                                return Err(Error::ErrHeaderSizeInsufficientForExtension);
+                            }
+                            rem -= len;
+                            extensions.push(Extension {
+                                id: extid,
+                                payload: raw_packet.copy_to_bytes(len),
+                            });
                         }
-
-                        let len = raw_packet.get_u8() as usize;
-                        rem -= 1;
-
-                        if len > rem {
-                            return Err(Error::ErrHeaderSizeInsufficientForExtension);
-                        }
-
-                        rem -= len;
-                        extensions.push(Extension {
-                            id: extid,
-                            payload: raw_packet.copy_to_bytes(len),
-                        });
                     }
                 }
                 // RFC3550 Extension
                 ExtensionForm::Rfc3550 => {
                     extensions.push(Extension {
                         id: 0,
-                        payload: raw_packet.copy_to_bytes(rem),
+                        payload: raw_packet.copy_to_bytes(extension_length),
                     });
                 }
             };
@@ -724,7 +1116,7 @@ impl Marshal for Header {
                         }
                         // Upper nibble = extension ID, lower nibble = (length - 1)
                         buf.put_u8((extension.id << 4) | (ext_payload_len as u8 - 1));
-                        buf.put(&*extension.payload); // write validated extension payload
+                        buf.put(extension.payload); // write validated extension payload
                     }
                 }
                 // RFC 8285 RTP Two Byte Header Extension
@@ -745,7 +1137,7 @@ impl Marshal for Header {
                         }
                         buf.put_u8(extension.id); // two-byte format: ID occupies a full byte
                         buf.put_u8(ext_payload_len as u8);
-                        buf.put(&*extension.payload);
+                        buf.put(extension.payload);
                     }
                 }
                 // RFC3550 Extension
@@ -759,7 +1151,7 @@ impl Marshal for Header {
                         if ext_len % 4 != 0 {
                             return Err(Error::HeaderExtensionPayloadNot32BitWords);
                         }
-                        buf.put(&*extension.payload);
+                        buf.put(extension.payload);
                     }
                 }
             };
@@ -912,15 +1304,7 @@ impl Header {
         };
 
         // Update the element if it exists, else add it.
-        if let Some(extension) = self
-            .extensions
-            .iter_mut()
-            .find(|extension| extension.id == id)
-        {
-            extension.payload = payload;
-        } else {
-            self.extensions.push(Extension { id, payload });
-        }
+        self.extensions.set_or_push(id, payload);
         debug_assert_eq!(form, ExtensionForm::of_profile(self.extension_profile));
         self.extensions_padding = self.canonical_extensions_padding();
         Ok(())
@@ -935,13 +1319,21 @@ impl Header {
         }
     }
 
+    /// Returns a borrowed view of an RTP header extension payload without allocating or
+    /// cloning a `Bytes` handle.
+    #[inline]
+    pub fn get_extension_ref(&self, id: u8) -> Option<&[u8]> {
+        if self.extension {
+            self.extensions.get_payload(id)
+        } else {
+            None
+        }
+    }
+
     /// returns an RTP header extension
     pub fn get_extension(&self, id: u8) -> Option<Bytes> {
         if self.extension {
-            self.extensions
-                .iter()
-                .find(|extension| extension.id == id)
-                .map(|extension| extension.payload.clone())
+            self.extensions.get_payload(id).map(Bytes::copy_from_slice)
         } else {
             None
         }

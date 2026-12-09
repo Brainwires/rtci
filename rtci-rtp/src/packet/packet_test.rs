@@ -1346,11 +1346,9 @@ fn test_unmarshal_extension_item_past_its_block_is_an_error() {
     let packet = Packet::unmarshal(&mut &one_byte[..]).expect("a block that fits");
     assert_eq!(packet.header.extension_profile, 0xbede);
     assert_eq!(packet.header.extensions.len(), 1);
-    assert_eq!(packet.header.extensions[0].id, 1);
-    assert_eq!(
-        &packet.header.extensions[0].payload[..],
-        &[0xaa, 0xbb, 0xcc]
-    );
+    let ext0 = packet.header.extensions.get(0).unwrap();
+    assert_eq!(ext0.id, 1);
+    assert_eq!(ext0.payload, &[0xaa, 0xbb, 0xcc]);
     assert_eq!(
         &packet.payload[..],
         &[0xbe, 0xde, 0x00, 0x01, 0x20, 0x11, 0x00, 0x00]
@@ -1365,7 +1363,10 @@ fn test_unmarshal_extension_item_past_its_block_is_an_error() {
     ];
     let packet = Packet::unmarshal(&mut &two_byte[..]).expect("a block that fits");
     assert_eq!(packet.header.extensions.len(), 1);
-    assert_eq!(&packet.header.extensions[0].payload[..], &[0xaa, 0xbb]);
+    assert_eq!(
+        packet.header.extensions.get(0).unwrap().payload,
+        &[0xaa, 0xbb]
+    );
     assert_eq!(&packet.payload[..], &[0xdd, 0xee, 0xff]);
     assert_eq!(packet.header.marshal_size(), 20);
 }

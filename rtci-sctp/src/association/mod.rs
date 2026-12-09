@@ -4639,9 +4639,11 @@ impl Association {
         // information to determine if SACK chunk loss is occurring." A TSN this side sent
         // again on a retransmission timeout and that the peer reports as a duplicate had
         // reached the peer before: the SACK that said so was lost (or came after the RTO).
-        for tsn in &d.duplicate_tsn {
-            if self.t3_retransmitted.take(*tsn).is_some() {
-                self.stats.inc_sack_losses();
+        if !self.t3_retransmitted.is_empty() {
+            for tsn in &d.duplicate_tsn {
+                if self.t3_retransmitted.take(*tsn).is_some() {
+                    self.stats.inc_sack_losses();
+                }
             }
         }
 
@@ -5387,6 +5389,9 @@ impl Association {
     /// The wire bytes of the chunks a SACK reports as duplicates (RFC 9260 7.2.2), each chunk
     /// this side saw acknowledged counted once.
     fn duplicate_bytes(&mut self, duplicates: &[u32]) -> u32 {
+        if self.recently_acknowledged.is_empty() {
+            return 0;
+        }
         let mut bytes = 0u32;
         for tsn in duplicates {
             if let Some(wire) = self.recently_acknowledged.take(*tsn) {
