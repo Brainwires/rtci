@@ -457,13 +457,19 @@ impl<P: LegacyInterceptor> Interceptor for Legacy<P> {
 }
 
 /// Lets [`Registry::with`](crate::Registry::with) take built-in interceptors that are still
-/// 0.6 interceptors: each is driven through `Legacy`.
+/// 0.6 interceptors: each is driven through `Legacy` (and, as one session's instance of a
+/// per-session stage, through its 0.6 interface).
 macro_rules! legacy_stage {
     ($($ty:ty),* $(,)?) => {
         $(
             impl $crate::IntoInterceptor for $ty {
                 fn into_interceptor(self) -> Box<dyn $crate::Interceptor> {
                     Box::new($crate::legacy::Legacy::new(self))
+                }
+                fn into_session_instance(
+                    self,
+                ) -> $crate::chain::per_session::SessionInstance {
+                    $crate::chain::per_session::SessionInstance::legacy(Box::new(self))
                 }
             }
         )*

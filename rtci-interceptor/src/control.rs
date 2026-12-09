@@ -102,8 +102,9 @@ macro_rules! controls {
 
 controls! {
     /// The SSRCs of an RTP session ([`RtpSessionAssignment`](crate::RtpSessionAssignment)),
-    /// written by the peer connection; every [`PerRtpSession`](crate::PerRtpSession) takes
-    /// note and hands it on.
+    /// written by the peer connection; every per-session stage
+    /// ([`Registry::with_per_session`](crate::Registry::with_per_session)) takes note and hands
+    /// it on.
     SessionAssignment(crate::RtpSessionAssignment),
     /// The transport moved to another selected candidate pair
     /// ([`PathChanged`](crate::PathChanged)), read leg.
@@ -188,9 +189,9 @@ controls! {
 pub struct ControlMsg {
     /// When it was made: what an interceptor acting on it takes as the time.
     pub now: Instant,
-    /// The RTP session it is for, or `None` for every session (a
-    /// [`PerRtpSession`](crate::PerRtpSession) gives such a message to each of its instances
-    /// and hands it on once).
+    /// The RTP session it is for, or `None` for every session (a per-session stage,
+    /// [`Registry::with_per_session`](crate::Registry::with_per_session), gives such a message
+    /// to each of its instances and hands it on once).
     pub session: Option<SessionId>,
     /// What it says.
     pub body: Control,

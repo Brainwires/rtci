@@ -434,7 +434,7 @@ pub use rtcp_session::{
     RepeatInRegularReports, RtcpBandwidth, RtcpBandwidthShare, RtcpProfile, RtcpReportingInterval,
     RtcpSessionBuilder, RtcpSessionControl, RtcpSessionEvent, RtcpSessionInterceptor,
 };
-pub use rtp_session::{PathChanged, PerRtpSession, RtpSession, RtpSessionAssignment};
+pub use rtp_session::{PathChanged, RtpSession, RtpSessionAssignment};
 pub use rtpfb::acknowledgement::{Acknowledgement, PacketReport, Report};
 pub use rtpfb::convert::{FeedbackTimeline, convert_ccfb, convert_twcc};
 pub use rtpfb::history::History;
@@ -504,6 +504,9 @@ impl<P: legacy::LegacyInterceptor + 'static> IntoInterceptor for GccInterceptor<
     fn into_interceptor(self) -> Box<dyn Interceptor> {
         Box::new(legacy::Legacy::new(self))
     }
+    fn into_session_instance(self) -> chain::per_session::SessionInstance {
+        chain::per_session::SessionInstance::legacy(Box::new(self))
+    }
 }
 
 impl<P: legacy::LegacyInterceptor + 'static> IntoInterceptor
@@ -512,11 +515,8 @@ impl<P: legacy::LegacyInterceptor + 'static> IntoInterceptor
     fn into_interceptor(self) -> Box<dyn Interceptor> {
         Box::new(legacy::Legacy::new(self))
     }
-}
-
-impl<T: legacy::LegacyInterceptor + 'static> IntoInterceptor for PerRtpSession<T> {
-    fn into_interceptor(self) -> Box<dyn Interceptor> {
-        Box::new(legacy::Legacy::new(self))
+    fn into_session_instance(self) -> chain::per_session::SessionInstance {
+        chain::per_session::SessionInstance::legacy(Box::new(self))
     }
 }
 

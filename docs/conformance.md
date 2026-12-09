@@ -551,7 +551,8 @@ engine keeps for the next offer). With the security stack's renewal (`conf/sec-1
 every transport flows under the new keys (`renewing_the_dtls_association_renews_every_transport`,
 mt-10); without it, media after a renewal was lost when this side offered as DTLS server. The RTCP session, transport-wide numbering, congestion
 controller and pacer are per transport since the media stack's `PerRtpSession`
-(`conf/media-11-train-fixes`, merged at mt-8).
+(`conf/media-11-train-fixes`, merged at mt-8); since 0.7 a per-session stage of the chain
+(`Registry::with_per_session`).
 
 1. The transport as a value. `Transport { id, ice: IceTransport, dtls: DtlsTransport, srtp
    contexts, selected pair, stats }` replaces the single fields of the handler contexts

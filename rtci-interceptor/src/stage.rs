@@ -641,12 +641,14 @@ impl<'a> Context<'a> {
         Work { leg, bound, item }
     }
 
-    fn emit(&mut self, leg: Leg, item: Item) {
+    /// Emits `item` along `leg`, behind the item visited.
+    pub(crate) fn emit(&mut self, leg: Leg, item: Item) {
         let work = self.work(leg, item);
         self.out.emitted.push(work);
     }
 
-    fn emit_ahead(&mut self, leg: Leg, item: Item) {
+    /// Emits `item` along `leg`, ahead of the item visited.
+    pub(crate) fn emit_ahead(&mut self, leg: Leg, item: Item) {
         let work = self.work(leg, item);
         self.out.ahead.push(work);
     }
@@ -934,6 +936,16 @@ impl<I: Interceptor + ?Sized> Interceptor for &mut I {
 pub trait IntoInterceptor {
     /// The interceptor, boxed for the chain.
     fn into_interceptor(self) -> Box<dyn Interceptor>;
+
+    /// The interceptor as one session's instance of a per-session stage
+    /// ([`Registry::with_per_session`](crate::Registry::with_per_session)).
+    #[doc(hidden)]
+    fn into_session_instance(self) -> crate::chain::per_session::SessionInstance
+    where
+        Self: Sized,
+    {
+        crate::chain::per_session::SessionInstance::native(self.into_interceptor())
+    }
 }
 
 impl<I: Interceptor + 'static> IntoInterceptor for I {

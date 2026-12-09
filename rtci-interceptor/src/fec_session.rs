@@ -8,7 +8,8 @@
 //!
 //! A chain serves every RTP session of a connection and keys what it keeps on the SSRC: the
 //! buffers a NACK is answered from, the members of an RTCP session, the send history of a
-//! congestion controller, the session a stream is in ([`PerRtpSession`](crate::PerRtpSession)).
+//! congestion controller, the session a stream is in (a per-session stage,
+//! [`Registry::with_per_session`](crate::Registry::with_per_session)).
 //! One SSRC that is two streams cannot pass through it. [`FecSessionSsrcMap`] is the
 //! boundary: inside the chain every SSRC of a FEC session is the wire SSRC XOR a key, and
 //! whoever drives the chain applies the map to each RTP and RTCP packet of a FEC session's

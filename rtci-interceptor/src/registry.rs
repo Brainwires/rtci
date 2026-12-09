@@ -1,7 +1,8 @@
 //! Building a chain.
 
-use crate::chain::Chain;
-use crate::legacy::{Legacy, LegacyInterceptor};
+use crate::chain::per_session::PerSession;
+use crate::chain::{Chain, Stage};
+use crate::control::SessionId;
 use crate::noop::NoopInterceptor;
 use crate::{BoxedInterceptor, IntoInterceptor};
 use log::warn;
@@ -387,7 +388,7 @@ impl std::hash::Hash for Slot {
 /// ```
 #[derive(Default)]
 pub struct Registry {
-    interceptors: BTreeMap<Slot, BoxedInterceptor>,
+    interceptors: BTreeMap<Slot, Stage<BoxedInterceptor>>,
     /// What each interceptor is called, keyed the same way as `interceptors`.
     ///
     /// Kept beside the chain rather than asked of it: `Interceptor` is a trait object by the time
@@ -469,25 +470,53 @@ impl Registry {
             warn!("{slot:?} already held {displaced}; {name} replaced it");
         }
         self.interceptors
-            .insert(slot, interceptor.into_interceptor());
+            .insert(slot, Stage::Single(interceptor.into_interceptor()));
         self
     }
 
-    /// Add an interceptor that keeps one instance per RTP session ([`PerRtpSession`]) at
-    /// `slot`. [`slots`](Self::slots) names it by the interceptor it holds.
+    /// Add an interceptor kept once per RTP session at `slot`: the chain makes an instance with
+    /// `factory` for each session it meets (for session 0 now, for another when a packet,
+    /// control message or stream of that session first reaches the slot) and routes each packet
+    /// and control message to the instance of its session. [`slots`](Self::slots) names it by
+    /// the interceptor `factory` makes.
     ///
-    /// [`PerRtpSession`]: crate::PerRtpSession
-    pub fn with_per_rtp_session<T: LegacyInterceptor + 'static>(
-        mut self,
-        slot: Slot,
-        interceptor: crate::PerRtpSession<T>,
-    ) -> Self {
+    /// A peer connection whose m= sections are not all bundled runs an RTP session per
+    /// transport (RFC 8834 section 4.4), and what is kept per transport (the RTCP session, the
+    /// transport-wide sequence numbers, a congestion controller's estimate, a pacer's budget)
+    /// is then kept per session. With every section bundled there is one session and one
+    /// instance.
+    ///
+    /// - A packet goes to the session its metadata names
+    ///   ([`PacketMeta::session`](crate::PacketMeta::session)); one that names none to the
+    ///   session of its SSRC (from [`RtpSessionAssignment`](crate::RtpSessionAssignment) and the
+    ///   streams bound), or of the first SSRC an RTCP packet names; else to the first session.
+    /// - A stream goes to the session of its SSRCs.
+    /// - A control message for a session ([`ControlMsg::session`](crate::ControlMsg::session))
+    ///   goes to that session's instance; one for every session (`None`) to every instance, and
+    ///   on once; a session made later is given those of the write leg it missed.
+    /// - What an instance hands on is tagged with its session, unless it names one already.
+    ///
+    /// ```
+    /// use rtci_interceptor::{PacerBuilder, Registry, Slot};
+    ///
+    /// // One pacer per transport, each with its own budget.
+    /// let chain = Registry::new()
+    ///     .with_per_session(Slot::Pacer, |_session| PacerBuilder::new().build())
+    ///     .build();
+    /// # let _ = chain;
+    /// ```
+    pub fn with_per_session<T, F>(mut self, slot: Slot, mut factory: F) -> Self
+    where
+        T: IntoInterceptor + 'static,
+        F: FnMut(SessionId) -> T + Send + Sync + 'static,
+    {
         let name = stage_name::<T>();
         if let Some(displaced) = self.names.insert(slot, name.clone()) {
             warn!("{slot:?} already held {displaced}; {name} replaced it");
         }
+        let stage = PerSession::new(move |session| factory(session).into_session_instance());
         self.interceptors
-            .insert(slot, Box::new(Legacy::new(interceptor)));
+            .insert(slot, Stage::PerSession(Box::new(stage)));
         self
     }
 
@@ -525,11 +554,12 @@ impl Registry {
     pub fn build(self) -> Chain {
         // No sort: a `BTreeMap` is already in key order, and `Slot` orders by distance from the
         // wire, which is the order the chain runs in.
-        let mut interceptors: Vec<BoxedInterceptor> = self.interceptors.into_values().collect();
+        let mut interceptors: Vec<Stage<BoxedInterceptor>> =
+            self.interceptors.into_values().collect();
 
-        interceptors.push(Box::new(NoopInterceptor::new()));
+        interceptors.push(Stage::Single(Box::new(NoopInterceptor::new())));
 
-        Chain::new(interceptors)
+        Chain::from_stages(interceptors)
     }
 }
 

@@ -2499,7 +2499,7 @@ impl<'a> InterceptorHandler<'a> {
         match &msg.body {
             interceptor::Control::TargetBitrate(TargetBitrateChanged { bits_per_second }) => {
                 let bits_per_second = *bits_per_second;
-                // One controller per transport (`PerRtpSession`): the estimate is that
+                // One controller per transport (a per-session stage): the estimate is that
                 // transport's, named by the message's session. Its selected pair's
                 // `availableOutgoingBitrate`, and the `targetBitrate` of each outbound stream
                 // on it: its share by priority and maxBitrate (`allocate_target_bitrate_on`).

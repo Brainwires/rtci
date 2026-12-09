@@ -143,12 +143,11 @@ use crate::rtp_transceiver::rtp_sender::{
     RTCRtpHeaderExtensionEncryption, RTCRtpHeaderExtensionParameters, RtpCodecKind,
 };
 use crate::rtp_transceiver::{PayloadType, RTCRtpTransceiverDirection, SSRC};
-use interceptor::compat::Solo;
 use interceptor::{
     BandwidthEstimator, CircuitBreakerBuilder, CircuitBreakerHandle, CongestionControlBuilder,
     CongestionControlHandle, Gcc, KeyFrameRequestInterceptor, NackGeneratorBuilder,
-    NackResponderBuilder, PacerBuilder, PerRtpSession, Rfc8888Builder, RtcpSessionBuilder,
-    TstnResponderBuilder, TwccReceiverBuilder, TwccSenderBuilder, XrReportBuilder,
+    NackResponderBuilder, PacerBuilder, Rfc8888Builder, RtcpSessionBuilder, TstnResponderBuilder,
+    TwccReceiverBuilder, TwccSenderBuilder, XrReportBuilder,
 };
 use std::time::Duration;
 
@@ -1052,13 +1051,9 @@ pub fn register_default_interceptors_with_options(
                 .with_packet_size(packet_size)
                 .with_automatic_restart(automatic_restart)
         };
-        registry.with_per_rtp_session(
-            Slot::CircuitBreaker,
-            PerRtpSession::with_first_for_sessions(
-                breaker().build_with_handle(&circuit_breaker),
-                move |session| breaker().build_with_handle(&transports.breaker_for(session)),
-            ),
-        )
+        registry.with_per_session(Slot::CircuitBreaker, move |session| {
+            breaker().build_with_handle(&transports.breaker_for(session))
+        })
     } else {
         registry
     };
@@ -1106,48 +1101,39 @@ pub fn register_default_interceptors_with_options(
             }
         }
     };
-    let (congestion_control, handle) = congestion_control_builder(0).build_with_handle();
-    transports.insert_congestion_control(0, handle.clone());
     let pacer_immediate_release = options.pacer_immediate_release;
     let pacer_queue_overflow = options.pacer_queue_overflow;
     let pacer_backlog = options.pacer_backlog;
     let pacer_audio_in_share = options.pacer_audio_in_share;
     let registry = registry
-        .with_per_rtp_session(
-            Slot::CongestionControl,
-            PerRtpSession::with_first_for_sessions(Solo::new(congestion_control), {
-                let transports = transports.clone();
-                move |session| {
-                    let (controller, handle) =
-                        congestion_control_builder(session).build_with_handle();
-                    transports.insert_congestion_control(session, handle);
-                    Solo::new(controller)
-                }
-            }),
-        )
+        // Session 0's controller is made here, the others' when their transport first carries
+        // something: each is in `transports`.
+        .with_per_session(Slot::CongestionControl, {
+            let transports = transports.clone();
+            move |session| {
+                let (controller, handle) = congestion_control_builder(session).build_with_handle();
+                transports.insert_congestion_control(session, handle);
+                controller
+            }
+        })
         // The remote description's `b=TIAS` / `b=AS` bounds the estimate on its way to the
         // pacer (RFC 9429 section 5.10); the peer connection feeds it when an answer is
         // applied.
-        .with_per_rtp_session(
-            Slot::Custom(REMOTE_BITRATE_LIMIT_SLOT),
-            PerRtpSession::new(move || {
-                Solo::new(RemoteBitrateLimitInterceptor::new(initial_target))
-            }),
-        )
-        .with_per_rtp_session(
-            Slot::Pacer,
-            PerRtpSession::new(move || {
-                Solo::new(
-                    PacerBuilder::new()
-                        .with_target_bitrate(initial_target)
-                        .with_immediate_release(pacer_immediate_release)
-                        .with_queue_overflow(pacer_queue_overflow)
-                        .with_backlog(pacer_backlog)
-                        .with_audio_in_share(pacer_audio_in_share)
-                        .build(),
-                )
-            }),
-        );
+        .with_per_session(Slot::Custom(REMOTE_BITRATE_LIMIT_SLOT), move |_| {
+            RemoteBitrateLimitInterceptor::new(initial_target)
+        })
+        .with_per_session(Slot::Pacer, move |_| {
+            PacerBuilder::new()
+                .with_target_bitrate(initial_target)
+                .with_immediate_release(pacer_immediate_release)
+                .with_queue_overflow(pacer_queue_overflow)
+                .with_backlog(pacer_backlog)
+                .with_audio_in_share(pacer_audio_in_share)
+                .build()
+        });
+    let handle = transports
+        .congestion_control(0)
+        .expect("the first session's controller is made with its stage");
 
     let registry = configure_rtcp_reports_with(registry, options.rtcp_session());
     let registry = configure_extended_reports(registry);
@@ -1468,10 +1454,9 @@ fn with_congestion_feedback_senders(
     match (feedback.offers_twcc(), per_transport) {
         (false, _) => registry,
         (true, false) => registry.with(Slot::TwccSender, TwccSenderBuilder::new().build()),
-        (true, true) => registry.with_per_rtp_session(
-            Slot::TwccSender,
-            PerRtpSession::new(|| Solo::new(TwccSenderBuilder::new().build())),
-        ),
+        (true, true) => {
+            registry.with_per_session(Slot::TwccSender, |_| TwccSenderBuilder::new().build())
+        }
     }
 }
 
@@ -1496,38 +1481,32 @@ fn with_congestion_feedback_recorders(
     // Each transport's arrivals are reported on that transport (the remote numbers each
     // transport on its own).
     let registry = if feedback.offers_twcc() {
-        registry.with_per_rtp_session(
-            Slot::TwccReceiver,
-            PerRtpSession::new(move || {
-                TwccReceiverBuilder::new()
-                    .with_rereport_received(rereport_received)
-                    .with_cadence(cadence)
-                    .with_feedback_share(share)
-                    .with_max_adaptive_interval(max_interval)
-                    .with_stability_stretch(stretch)
-                    .build()
-            }),
-        )
+        registry.with_per_session(Slot::TwccReceiver, move |_| {
+            TwccReceiverBuilder::new()
+                .with_rereport_received(rereport_received)
+                .with_cadence(cadence)
+                .with_feedback_share(share)
+                .with_max_adaptive_interval(max_interval)
+                .with_stability_stretch(stretch)
+                .build()
+        })
     } else {
         registry
     };
     if feedback.offers_rfc8888() {
-        registry.with_per_rtp_session(
-            Slot::Rfc8888,
-            PerRtpSession::new(move || {
-                let builder = Rfc8888Builder::new()
-                    .with_cadence(cadence)
-                    .with_feedback_share(share)
-                    .with_max_adaptive_interval(max_interval)
-                    .with_leap_second_window(leap_second_window)
-                    .with_stability_stretch(stretch);
-                match wall_clock {
-                    Some(anchor) => builder.with_wall_clock(anchor),
-                    None => builder,
-                }
-                .build()
-            }),
-        )
+        registry.with_per_session(Slot::Rfc8888, move |_| {
+            let builder = Rfc8888Builder::new()
+                .with_cadence(cadence)
+                .with_feedback_share(share)
+                .with_max_adaptive_interval(max_interval)
+                .with_leap_second_window(leap_second_window)
+                .with_stability_stretch(stretch);
+            match wall_clock {
+                Some(anchor) => builder.with_wall_clock(anchor),
+                None => builder,
+            }
+            .build()
+        })
     } else {
         registry
     }
@@ -1796,12 +1775,12 @@ pub fn configure_rtcp_reports_with(registry: Registry, session: RtcpSessionBuild
     // (RFC 3550 section 6, RFC 8834 section 4.4). Each joins when the peer connection says
     // its transport carries a negotiated RTP m= section and has SRTP keys, and leaves when the
     // last such section goes: a data-channel-only connection sends no RTCP.
-    registry.with_per_rtp_session(
+    registry.with_per_session(
         Slot::RtcpSession,
         session
             .with_joins_on_start(true)
             .with_first_report_at_join(true)
-            .build_per_rtp_session(),
+            .build_per_session(),
     )
 }
 

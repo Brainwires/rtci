@@ -81,9 +81,115 @@ use crate::stage::{
     RtcpCompound, RtpPacket, Slot, Work,
 };
 use crate::stream_info::StreamInfo;
+use per_session::PerSession;
 use shared::error::Error;
 use std::collections::VecDeque;
 use std::time::Instant;
+
+pub(crate) mod per_session;
+
+/// One place in a chain: an interceptor, or an interceptor kept once per RTP session
+/// ([`Registry::with_per_session`](crate::Registry::with_per_session)), which the chain routes
+/// each packet and control message to the instance of its session.
+pub(crate) enum Stage<I> {
+    /// One interceptor for every session.
+    Single(I),
+    /// One instance per RTP session.
+    PerSession(Box<PerSession>),
+}
+
+impl<I: Interceptor> Interceptor for Stage<I> {
+    fn interest(&self) -> Interest {
+        match self {
+            Self::Single(stage) => stage.interest(),
+            Self::PerSession(stage) => stage.interest(),
+        }
+    }
+    fn read_rtp(&mut self, packet: Pass<'_, RtpPacket>, cx: &mut Context<'_>) {
+        match self {
+            Self::Single(stage) => stage.read_rtp(packet, cx),
+            Self::PerSession(stage) => stage.read_rtp(packet, cx),
+        }
+    }
+    fn write_rtp(&mut self, packet: Pass<'_, RtpPacket>, cx: &mut Context<'_>) {
+        match self {
+            Self::Single(stage) => stage.write_rtp(packet, cx),
+            Self::PerSession(stage) => stage.write_rtp(packet, cx),
+        }
+    }
+    fn read_rtcp(&mut self, packet: Pass<'_, RtcpCompound>, cx: &mut Context<'_>) {
+        match self {
+            Self::Single(stage) => stage.read_rtcp(packet, cx),
+            Self::PerSession(stage) => stage.read_rtcp(packet, cx),
+        }
+    }
+    fn write_rtcp(&mut self, packet: Pass<'_, RtcpCompound>, cx: &mut Context<'_>) {
+        match self {
+            Self::Single(stage) => stage.write_rtcp(packet, cx),
+            Self::PerSession(stage) => stage.write_rtcp(packet, cx),
+        }
+    }
+    fn control(&mut self, leg: Leg, msg: ControlPass<'_>, cx: &mut Context<'_>) {
+        match self {
+            Self::Single(stage) => stage.control(leg, msg, cx),
+            Self::PerSession(stage) => stage.control(leg, msg, cx),
+        }
+    }
+    fn handle_timeout(&mut self, now: Instant, cx: &mut Context<'_>) {
+        match self {
+            Self::Single(stage) => stage.handle_timeout(now, cx),
+            Self::PerSession(stage) => stage.handle_timeout(now, cx),
+        }
+    }
+    fn poll_timeout(&mut self) -> Option<Instant> {
+        match self {
+            Self::Single(stage) => stage.poll_timeout(),
+            Self::PerSession(stage) => stage.poll_timeout(),
+        }
+    }
+    fn external_input(&mut self, cx: &mut Context<'_>) {
+        match self {
+            Self::Single(stage) => stage.external_input(cx),
+            Self::PerSession(stage) => stage.external_input(cx),
+        }
+    }
+    fn bind_local_stream(&mut self, info: &StreamInfo) {
+        match self {
+            Self::Single(stage) => stage.bind_local_stream(info),
+            Self::PerSession(stage) => stage.bind_local_stream(info),
+        }
+    }
+    fn unbind_local_stream(&mut self, info: &StreamInfo) {
+        match self {
+            Self::Single(stage) => stage.unbind_local_stream(info),
+            Self::PerSession(stage) => stage.unbind_local_stream(info),
+        }
+    }
+    fn move_local_stream_out(&mut self, info: &StreamInfo) {
+        match self {
+            Self::Single(stage) => stage.move_local_stream_out(info),
+            Self::PerSession(stage) => stage.move_local_stream_out(info),
+        }
+    }
+    fn bind_remote_stream(&mut self, info: &StreamInfo) {
+        match self {
+            Self::Single(stage) => stage.bind_remote_stream(info),
+            Self::PerSession(stage) => stage.bind_remote_stream(info),
+        }
+    }
+    fn unbind_remote_stream(&mut self, info: &StreamInfo) {
+        match self {
+            Self::Single(stage) => stage.unbind_remote_stream(info),
+            Self::PerSession(stage) => stage.unbind_remote_stream(info),
+        }
+    }
+    fn close(&mut self, cx: &mut Context<'_>) {
+        match self {
+            Self::Single(stage) => stage.close(cx),
+            Self::PerSession(stage) => stage.close(cx),
+        }
+    }
+}
 
 /// A packet that left a chain ([`Chain::poll_read_packet`], [`Chain::poll_write_packet`]).
 /// Give its box back with [`Chain::recycle`] once done with it.
@@ -260,7 +366,7 @@ impl State {
 }
 
 fn walk<T: Boxed, I: Interceptor>(
-    stages: &mut [I],
+    stages: &mut [Stage<I>],
     routes: &Routes,
     st: &mut State,
     leg: Leg,
@@ -296,7 +402,7 @@ fn walk<T: Boxed, I: Interceptor>(
 }
 
 fn walk_control<I: Interceptor>(
-    stages: &mut [I],
+    stages: &mut [Stage<I>],
     routes: &Routes,
     st: &mut State,
     leg: Leg,
@@ -330,7 +436,7 @@ fn walk_control<I: Interceptor>(
     }
 }
 
-fn run<I: Interceptor>(stages: &mut [I], routes: &Routes, st: &mut State) {
+fn run<I: Interceptor>(stages: &mut [Stage<I>], routes: &Routes, st: &mut State) {
     while let Some(work) = st.queue.pop_front() {
         match work.item {
             Item::Rtp(packet) => walk(stages, routes, st, work.leg, work.bound, packet),
@@ -361,7 +467,7 @@ fn run<I: Interceptor>(stages: &mut [I], routes: &Routes, st: &mut State) {
 /// driver drops it).
 pub struct Chain<I: Interceptor = Box<dyn Interceptor>> {
     /// Ordered by distance from the wire: index 0 is closest to the network.
-    stages: Vec<I>,
+    stages: Vec<Stage<I>>,
     routes: Routes,
     state: State,
 }
@@ -372,6 +478,11 @@ impl<I: Interceptor> Chain<I> {
     /// Crate-private: a chain is built by [`Registry`](crate::Registry), which also appends the
     /// terminus that ends the inbound RTCP path.
     pub(crate) fn new(stages: Vec<I>) -> Self {
+        Self::from_stages(stages.into_iter().map(Stage::Single).collect())
+    }
+
+    /// A chain of `stages`, some of them per-session, already in wire-to-application order.
+    pub(crate) fn from_stages(stages: Vec<Stage<I>>) -> Self {
         let routes = Routes::new(&stages);
         Self {
             stages,
@@ -442,7 +553,7 @@ impl<I: Interceptor> Chain<I> {
         now: Instant,
         from_read: bool,
         which: impl Iterator<Item = usize>,
-        call: impl FnMut(&mut I, &mut Context<'_>),
+        call: impl FnMut(&mut Stage<I>, &mut Context<'_>),
     ) {
         self.batch_calls(now, which, call);
         self.state.from_read = from_read;
@@ -454,7 +565,7 @@ impl<I: Interceptor> Chain<I> {
         &mut self,
         now: Instant,
         which: impl Iterator<Item = usize>,
-        mut call: impl FnMut(&mut I, &mut Context<'_>),
+        mut call: impl FnMut(&mut Stage<I>, &mut Context<'_>),
     ) {
         let st = &mut self.state;
         for stage in which {
@@ -729,14 +840,29 @@ impl<I: Interceptor> Chain<I> {
             && !self.state.flush_pending
     }
 
-    /// The interceptor at `index` (wire-most is 0).
+    /// The interceptor at `index` (wire-most is 0), which is not per-session.
     pub(crate) fn stage(&self, index: usize) -> &I {
-        &self.stages[index]
+        match &self.stages[index] {
+            Stage::Single(stage) => stage,
+            Stage::PerSession(_) => panic!("stage {index} is per-session"),
+        }
     }
 
-    /// The interceptor at `index` (wire-most is 0).
+    /// The interceptor at `index` (wire-most is 0), which is not per-session.
     pub(crate) fn stage_mut(&mut self, index: usize) -> &mut I {
-        &mut self.stages[index]
+        match &mut self.stages[index] {
+            Stage::Single(stage) => stage,
+            Stage::PerSession(_) => panic!("stage {index} is per-session"),
+        }
+    }
+
+    /// The per-session stage at `index` (wire-most is 0).
+    #[cfg(test)]
+    pub(crate) fn per_session(&self, index: usize) -> &PerSession {
+        match &self.stages[index] {
+            Stage::PerSession(stage) => stage,
+            Stage::Single(_) => panic!("stage {index} is not per-session"),
+        }
     }
 }
 
@@ -826,8 +952,7 @@ impl<I: Interceptor> LegacyInterceptor for Chain<I> {
 /// One interceptor driven alone, through the 0.6 interface: a chain of one, which hands what
 /// the interceptor lets through or emits out of its ends. For tests written against 0.6 that
 /// drive one interceptor by hand (`handle_write`, then `poll_write`), and for a 0.7 interceptor
-/// that has to sit where a 0.6 one is expected (inside a `PerRtpSession`, or as the `#[next]`
-/// of a derived interceptor). It dereferences to the interceptor.
+/// that has to sit where a 0.6 one is expected (as the `#[next]` of a derived interceptor). It dereferences to the interceptor.
 ///
 /// A control message handed in comes out of the end of its leg like a packet: read it with
 /// [`poll_control`](Self::poll_control) (or [`poll_chain_event`](Self::poll_chain_event) on the
@@ -846,11 +971,10 @@ impl<I: Interceptor> Solo<I> {
 
     /// The interceptor, taking ownership.
     pub fn into_inner(self) -> I {
-        self.chain
-            .stages
-            .into_iter()
-            .next()
-            .expect("a Solo holds one interceptor")
+        match self.chain.stages.into_iter().next() {
+            Some(Stage::Single(stage)) => stage,
+            _ => unreachable!("a Solo holds one interceptor"),
+        }
     }
 
     /// The chain of one it is driven in.

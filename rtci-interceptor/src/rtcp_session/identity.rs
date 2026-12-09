@@ -18,7 +18,7 @@ pub trait RtcpRandom: Send + Sync {
 }
 
 /// One [`RtcpRandom`] shared by the RTCP sessions of a peer connection
-/// ([`RtcpSessionBuilder::build_per_rtp_session`](super::RtcpSessionBuilder::build_per_rtp_session)).
+/// ([`RtcpSessionBuilder::build_per_session`](super::RtcpSessionBuilder::build_per_session)).
 #[derive(Clone)]
 pub(crate) struct SharedRandom(pub(crate) std::sync::Arc<std::sync::Mutex<Box<dyn RtcpRandom>>>);
 

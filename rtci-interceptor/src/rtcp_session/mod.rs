@@ -670,11 +670,23 @@ impl RtcpSessionBuilder {
         self
     }
 
-    /// Builds an RTCP session per RTP session ([`crate::PerRtpSession`]): a peer connection
+    /// What makes an RTCP session per RTP session, for
+    /// [`Registry::with_per_session`](crate::Registry::with_per_session): a peer connection
     /// with sections on several transports runs an RTCP session on each (RFC 3550 section 6,
     /// RFC 8834 section 4.4), every one with these settings, the same CNAME (RFC 7022
     /// section 4.2: one per endpoint) and its own members, bandwidth and timers.
-    pub fn build_per_rtp_session(mut self) -> crate::PerRtpSession<RtcpSessionInterceptor> {
+    ///
+    /// ```
+    /// use rtci_interceptor::{Registry, RtcpSessionBuilder, Slot};
+    ///
+    /// let chain = Registry::new()
+    ///     .with_per_session(Slot::RtcpSession, RtcpSessionBuilder::new().build_per_session())
+    ///     .build();
+    /// # let _ = chain;
+    /// ```
+    pub fn build_per_session(
+        mut self,
+    ) -> impl FnMut(crate::SessionId) -> RtcpSessionInterceptor + Send + Sync + 'static {
         let cname = self
             .cname
             .take()
@@ -710,8 +722,7 @@ impl RtcpSessionBuilder {
             random: Box::new(random.clone()),
             wall_clock: template.wall_clock,
         };
-        let first = make(&template).build();
-        crate::PerRtpSession::with_first(first, move || make(&template).build())
+        move |_session| make(&template).build()
     }
 
     /// Builds the interceptor.
