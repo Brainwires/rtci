@@ -11,7 +11,7 @@ API-freeze candidate (issue #110).
 | 1 | `PacketMeta` replaces `Vec<Attribute>` in `AttributedPacket` | in this guide |
 | 2 | control messages leave the empty-RTCP carriers for a control lane | in this guide |
 | 3 | a new `Interceptor` trait (visitor), `compat::Legacy` for 0.6 interceptors | in this guide |
-| 4 | `Registry::with_per_session` replaces `PerRtpSession` | to come |
+| 4 | `Registry::with_per_session` replaces `PerRtpSession` | in this guide |
 | 5 | `rtp::Header` extensions inline or borrowed | to come |
 | 6 | `RtcpPacket` enum, `rtcp::Reader` / `Writer` | to come |
 
@@ -160,9 +160,9 @@ control messages working:
 | `poll_control(&mut self, leg) -> Option<ControlMsg>` | `None` | handing on a message the interceptor made (on a timeout, in answer to a packet) |
 | `poll_chain_event(&mut self) -> Option<ChainEvent>` | `poll_control(Leg::Read)` as an event | what a chain hands the application |
 
-`Box`, `&mut`, the chain, `PerRtpSession` and the `Interceptor` derive forward all three. Code
-using the derive needs `Leg`, `ControlMsg` and `ChainEvent` in scope, as it already needs
-`TaggedPacket` and `StreamInfo`.
+`Box`, `&mut`, the chain and the `Interceptor` derive forward all three (and, until phase 4,
+`PerRtpSession`). Code using the derive needs `Leg`, `ControlMsg` and `ChainEvent` in scope,
+as it already needs `TaggedPacket` and `StreamInfo`.
 
 ### Driving a chain
 
@@ -332,7 +332,7 @@ With the `compat-0_6` feature (deprecated, removed at 1.0):
 | `impl Interceptor for Mine` (the 0.6 trait) | `impl compat::LegacyInterceptor for Mine` (same methods) |
 | `registry.with(slot, mine)` | `registry.with(slot, compat::Legacy::new(mine))` |
 | driving a built-in interceptor by hand (`pacer.handle_write(..)`) | `let mut pacer = compat::Solo::new(pacer)`, the same calls |
-| `PerRtpSession::new(\|\| built_in())` | `PerRtpSession::new(\|\| compat::Solo::new(built_in()))` for a 0.7 one |
+| `PerRtpSession::new(\|\| built_in())` | `registry.with_per_session(slot, \|_\| built_in())`: see phase 4 |
 | `Box<dyn Interceptor>` driven with `TaggedPacket`s | `Box<dyn compat::LegacyInterceptor>` (a `Chain` is one) |
 | the `Interceptor` derive (`#[next]` nesting) | the same, for `LegacyInterceptor`s: name the trait `Interceptor` in scope (`use rtci_interceptor::compat::LegacyInterceptor as Interceptor;`) |
 
@@ -366,3 +366,74 @@ runs through the adapter, until they are moved; `Registry::with` takes either
   chain is asked for output and has none (they read what they protect from the tap below
   them), so the repair packets for what just left come out in the same round of polls as before.
 
+## Phase 4: interceptors per RTP session
+
+`PerRtpSession` is gone. An interceptor kept once per RTP session (one per transport when the
+m= sections are not all bundled: the RTCP session, the transport-wide sequence numbers, a
+congestion controller, a pacer) is added to the registry with `Registry::with_per_session`, and
+the chain keeps the instances and routes to them itself.
+
+```rust,ignore
+pub fn with_per_session<T, F>(self, slot: Slot, factory: F) -> Registry
+where
+    T: IntoInterceptor + 'static,                     // what `Registry::with` takes
+    F: FnMut(SessionId) -> T + Send + Sync + 'static; // the instance for a session number
+```
+
+`factory` is called for session 0 when the interceptor is added, and for another session when
+a packet, a control message or a stream of that session first reaches the interceptor's place.
+It is given the session's number, so an instance can be handed something of its own (a handle
+for that transport, say).
+
+| 0.6 / phases 1 to 3 | Phase 4 |
+|---|---|
+| `registry.with(slot, PerRtpSession::new(\|\| make()))` | `registry.with_per_session(slot, \|_\| make())` |
+| `PerRtpSession::new(\|\| compat::Solo::new(make()))` (a 0.7 interceptor) | `registry.with_per_session(slot, \|_\| make())`: no `Solo` |
+| `PerRtpSession::with_first(first, \|\| make())` | `registry.with_per_session(slot, \|_\| make())`: session 0's instance is made at once |
+| `PerRtpSession::with_first_for_sessions(first, \|session\| make(session))` | `registry.with_per_session(slot, \|session\| make(session))` |
+| `registry.with_per_rtp_session(slot, wrapper)` | `registry.with_per_session(slot, factory)` |
+| `RtcpSessionBuilder::build_per_rtp_session()` | `RtcpSessionBuilder::build_per_session()`, the factory: `registry.with_per_session(Slot::RtcpSession, builder.build_per_session())` |
+| `wrapper.sessions()`, `wrapper.instance(n)`, `wrapper.first()` | no equivalent: keep what an instance should share (a handle) where the factory puts it |
+
+A 0.6 interceptor of your own goes in as `compat::Legacy::new(it)` from the factory, as with
+`Registry::with`, and is then driven as a 0.7 one.
+
+Session 0's instance used to be made by your code before the wrapper (`with_first`); it is now
+made by the registry, from the factory, before `with_per_session` returns. Code that kept a
+handle of the first instance takes it from wherever the factory put it:
+
+```rust,ignore
+let handles = Handles::default();                 // shared: an Arc<Mutex<..>> inside
+let registry = registry.with_per_session(Slot::CongestionControl, {
+    let handles = handles.clone();
+    move |session| {
+        let (controller, handle) = make_controller(session).build_with_handle();
+        handles.insert(session, handle);
+        controller
+    }
+});
+let first = handles.get(0);                       // made already
+```
+
+### Behaviour
+
+Unchanged from `PerRtpSession`, for the interceptors in it and for the rest of the chain:
+
+- A packet goes to the session its metadata names (`PacketMeta::session`, as the peer
+  connection tags what it reads); one that names none to the session of its SSRC (from an
+  `RtpSessionAssignment` or the streams bound), or of the first SSRC an RTCP packet names, or of
+  the sender of a report; otherwise to the first session. A packet read with a session moves its
+  SSRC to that session.
+- A stream goes to the session of its SSRCs; a stream whose SSRCs move to another session is
+  bound there and moves out of the old one (no RTCP BYE); a session left with no stream goes,
+  unless it is the only one.
+- A control message for one session (`ControlMsg::session`) goes to that session's instance. One
+  for every session (`None`) goes to every instance and leaves once, as the first session's
+  instance hands it on; one of the write leg is replayed to a session made later. An
+  `RtpSessionAssignment` is read by every per-session place on the way and goes on as it came.
+- What an instance hands on is tagged with its session unless it names one already.
+- The order: after each call into an instance, what every instance has ready is taken session by
+  session, control messages first on each leg; of what is taken on the leg of a packet visiting
+  the place, the first packet of the same kind goes on in its place, what came before it ahead of
+  it and the rest behind it; a control message handed to an instance comes out with the next
+  packet visiting the place, or once the chain's work is done.

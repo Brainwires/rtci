@@ -50,11 +50,11 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Breaking changes
 
-`rtci-interceptor` 0.7, phases 1 to 3 of the packet-path redesign (#123): typed packet metadata
+`rtci-interceptor` 0.7, phases 1 to 4 of the packet-path redesign (#123): typed packet metadata
 (`PacketMeta`) replaces the attribute list carried with every packet, control messages travel a
-control lane of their own instead of empty RTCP "carrier" packets, and an interceptor is a
-visitor over packets boxed once, which the chain walks from a work queue. Migration:
-[`docs/migrating-0.7.md`](docs/migrating-0.7.md).
+control lane of their own instead of empty RTCP "carrier" packets, an interceptor is a visitor
+over packets boxed once, which the chain walks from a work queue, and the chain itself keeps an
+interceptor once per RTP session. Migration: [`docs/migrating-0.7.md`](docs/migrating-0.7.md).
 
 - **interceptor**: `AttributedPacket::attributes` (`Vec<Attribute>`) is replaced by
   `AttributedPacket::meta` (`PacketMeta`): the RTP session (`session()` / `set_session()`),
@@ -93,8 +93,8 @@ visitor over packets boxed once, which the chain walks from a work queue. Migrat
   leg leaves the chain as a `ChainEvent` (`Interceptor::poll_chain_event`); one that passes the
   write leg leaves from `poll_control(Leg::Write)` and is dropped by the peer connection.
   `SessionId` names an RTP session (`usize`). The new provided methods are forwarded by `Box`,
-  `&mut`, the chain, `PerRtpSession` and the `Interceptor` derive (whose generated code now
-  names `Leg`, `ControlMsg` and `ChainEvent`, which must be in scope).
+  `&mut`, the chain and the `Interceptor` derive (whose generated code now names `Leg`,
+  `ControlMsg` and `ChainEvent`, which must be in scope).
 - **interceptor**: `into_packet` is removed from `RtcpSessionControl`, `NackControl`,
   `TmmbrControl`, `FlowCodepoints`, `ProbeRequest`, `PacerPriorities`, `StreamsNotSending`,
   `PauseResumeControl`, `JitterBufferControl` and `RtpSessionAssignment`; `into_control(now)`
@@ -133,8 +133,8 @@ visitor over packets boxed once, which the chain walks from a work queue. Migrat
 - **interceptor**: the 0.6 trait is `compat::LegacyInterceptor`, behind the new feature
   `compat-0_6` (deprecated, removed at 1.0). `compat::Legacy::new(it)` (deprecated) puts a 0.6
   interceptor in a 0.7 chain; `compat::Solo::new(it)` drives one 0.7 interceptor through the 0.6
-  interface (a test that drives one by hand, a 0.7 interceptor inside a `PerRtpSession`).
-  `PerRtpSession<T>` and the `Interceptor` derive are for `LegacyInterceptor`s.
+  interface (a test that drives one by hand). The `Interceptor` derive is for
+  `LegacyInterceptor`s.
 - **interceptor**: `Registry::build` returns `Chain` (it returned `impl Interceptor`). A chain is
   walked depth-first from a FIFO work queue: a packet finishes its walk before what was emitted
   while visiting it starts, and emitted items run in emission order (each interceptor still sees
@@ -158,6 +158,18 @@ visitor over packets boxed once, which the chain walks from a work queue. Migrat
 - **rtci**: `RemoteBitrateLimitInterceptor` is a 0.7 interceptor (control messages only). The
   peer connection holds its chain as a `Box<dyn compat::LegacyInterceptor>`; `rtci` enables
   `compat-0_6`.
+- **interceptor**: `PerRtpSession` is removed, and so is `Registry::with_per_rtp_session`
+  (phase 4). `Registry::with_per_session(slot, factory)` keeps an interceptor once per RTP
+  session: `factory` makes the instance for a session, given its number (session 0's when the
+  interceptor is added, another's when a packet, control message or stream of that session first
+  reaches it), and the chain hands each packet and control message to the instance of its
+  session. It takes a 0.7 interceptor as it is (no `compat::Solo` around it) and the built-in
+  interceptors not moved to 0.7 yet. Which session a packet, stream or control message goes to,
+  how a message for every session reaches each instance and leaves once, the replay of those
+  messages to a session started later, the session tag on what an instance hands on, and the
+  order in which the chain hands it all on are as they were with `PerRtpSession`.
+- **interceptor**: `RtcpSessionBuilder::build_per_rtp_session` is `build_per_session`, which
+  returns the factory to give `Registry::with_per_session`.
 
 ### Added
 
@@ -175,6 +187,13 @@ visitor over packets boxed once, which the chain walks from a work queue. Migrat
 
 ### Performance
 
+- **Sessions routed by the chain** (#123, 0.7 phase 4). An interceptor kept once per RTP
+  session is a place of the chain of its own, and a 0.7 instance (the congestion controller,
+  the TWCC sender, the pacer and the remote bitrate limit of the peer connection's default
+  chain) is visited with the packet itself: each packet no longer leaves its box and comes back
+  twice at each of those places, through the 0.6 adapter and through a chain of one around the
+  instance. Counted, not measured; no allocation per packet before or after. What the chain
+  hands on and in which order is unchanged. Performance: per-session-stages
 - **One box per packet, visited in place** (#123, 0.7 phase 3). The chain boxes a packet once
   (in a box it keeps for the next) and visits the interceptors interested in it with a borrow,
   where every interceptor took the packet into a queue and the chain moved it along a belt; the

@@ -70,6 +70,12 @@ use std::time::{Duration, Instant};
 // against 1000 media packets that is about 0.1 allocations per media packet at the sender,
 // under the 5 % margin; the receiver's RTCP (a sender report a second) changes nothing
 // measurable, and the data channel path had no carrier. CI prints the figures.
+//
+// Phase 4 (per-session stages) leaves the budgets as they are, by reasoning: the per-transport
+// wrapper it replaces made no allocation per packet in steady state (its `TaggedPacket`
+// conversions moved into boxes the chains kept, its queues kept their room), and the stage makes
+// none either; what it removes is moves and a chain of one per packet, not allocations. Lower
+// them from CI's printed figures if those come in lower.
 // ---------------------------------------------------------------------------------------------
 
 /// Allocations per media packet at the sender (`write_rtp`, its interceptors, SRTP, the
