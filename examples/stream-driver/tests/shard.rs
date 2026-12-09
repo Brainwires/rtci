@@ -223,7 +223,10 @@ fn shard_pool_rtp_media_delivery() {
             Some(RTCRtpTransceiverInit {
                 direction: RTCRtpTransceiverDirection::Sendonly,
                 streams: vec![],
-                send_encodings: vec![RTCRtpEncodingParameters::default()],
+                send_encodings: vec![RTCRtpEncodingParameters {
+                    active: true,
+                    ..Default::default()
+                }],
             }),
         )
         .unwrap();
@@ -321,18 +324,23 @@ fn shard_pool_rtp_media_delivery() {
                 && let Some(sender_id) = pc.rtp_transceiver(tx_id).and_then(|tx| tx.sender())
                 && let Some(mut sender) = pc.rtp_sender(sender_id)
             {
+                let params = sender.get_parameters();
+                let ssrc = params.encodings[0].rtp_coding_parameters.ssrc.unwrap();
+                let payload_type = params.rtp_parameters.codecs[0].payload_type;
                 for seq in 0u16..10 {
                     let pkt = rtci::rtp::Packet {
                         header: rtci::rtp::header::Header {
                             version: 2,
-                            payload_type: 96,
+                            payload_type,
                             sequence_number: seq,
                             timestamp: u32::from(seq) * 3000,
+                            ssrc,
+                            marker: true,
                             ..Default::default()
                         },
                         payload: Bytes::from_static(&[0x55; 1200]),
                     };
-                    let _ = sender.write_rtp(now, pkt);
+                    sender.write_rtp(now, pkt).unwrap();
                 }
             }
         })
