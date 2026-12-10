@@ -77,7 +77,7 @@ scale, encode, allocate bitrate across layers, or adapt quality.
    pipeline no longer needs unless it is told (section 2.6).
 7. **Decoder abstraction**, a decode queue, frame dropping under decode overload.
 8. **Render statistics**: freezes, pauses, inter-frame delay, frames rendered.
-9. **A/V synchronisation** with `rtc-audio`'s jitter buffer.
+9. **A/V synchronisation** with `rtci-audio`'s jitter buffer.
 
 ### 1.3 What a complete sender needs beyond the engine
 
@@ -787,7 +787,7 @@ the engine depacketizes, and hands frames to whichever decoder the application r
   timing, key-frame policy, render statistics), the decoder and encoder traits, the send
   pipeline (cadence, scaling, allocation, adaptation), the codec backends behind features,
   and `engine` (feature, default) for the glue to `RTCRtpReceiver` / `RTCRtpSender`, as
-  `rtc-audio` does. Default features: `engine` only; `vp8` (4.7), `av1` (4.8) and `isolation`
+  `rtci-audio` does. Default features: `engine` only; `vp8` (4.7), `av1` (4.8) and `isolation`
   are opt-in. The engine does not depend on `rtci-video` in any way (not even as a
   dev-dependency): the interop peer's video scenario is built by the `rtci-video-interop`
   package (`rtci-video/interop`, not published) from `examples/interop-peer`, and the
@@ -821,19 +821,19 @@ module computes, as libwebrtc's `video/stream_synchronization.cc @ a222406d`, th
 delay (`:35-63`), filters it (`kFilterLength = 4`, `:24`), ignores differences under 30 ms
 (`kMinDeltaMs`, `:26`), moves at most 80 ms per step (`kMaxChangeMs`, `:22`) once a second
 (`rtp_streams_synchronizer2.cc:35`), adding delay to the earlier stream: to video through
-the timing's minimum delay, to audio through `rtc_audio::jitter::JitterBuffer::
-set_target_delay` (an existing API; no change to `rtc-audio`). One clock: both pipelines are
+the timing's minimum delay, to audio through `rtci_audio::jitter::JitterBuffer::
+set_target_delay` (an existing API; no change to `rtci-audio`). One clock: both pipelines are
 given the same `now`.
 
 **On master without the audio crates.** Engine `master` (4431dda0) does not contain
-`rtc-audio`, `rtc-devices` or `rtc-ffi`: they were reverted and return on
+`rtci-audio`, `rtc-devices` or `rtc-ffi`: they were reverted and return on
 `conf/ffi-mp-5`. `rtci-video` does not depend on them, and phase 4 keeps it that way: the sync
 module takes each stream's measurements as plain values (capture time on the sender's clock,
 render or playout time on the receiver's, the current extra delay) and returns the extra delay
 for each side. The video side applies its own through `ReceivePipeline::set_sync_delay` (it
 exists since phase 1); the audio side's is handed to the application, which sets it on
-`rtc_audio::jitter::JitterBuffer::set_target_delay`. A convenience glue that does that last
-step (an `audio-sync` feature depending on `rtc-audio`) is added only once `rtc-audio` is on
+`rtci_audio::jitter::JitterBuffer::set_target_delay`. A convenience glue that does that last
+step (an `audio-sync` feature depending on `rtci-audio`) is added only once `rtci-audio` is on
 master again; nothing in phases 1 to 3 needs it.
 
 ### 5.4 Threading, back-pressure, allocation
@@ -878,7 +878,7 @@ Tests (no camera, no browser):
   releases must be byte-identical to the IVF frame and released in order with its references
   released before it. Test-environment GStreamer fixtures (`vp8.ivf`, `h264` 640x480) where
   the env stage runs.
-- Virtual-time networks: two `rtci` peer connections (a world like `rtc-audio/tests/common`'s:
+- Virtual-time networks: two `rtci` peer connections (a world like `rtci-audio/tests/common`'s:
   seeded loss, uniform jitter that reorders) with default interceptors (NACK, RTX, PLI),
   a synthetic VP8 sender (frames sized by a bitrate, PictureID / TL0PICIDX, key frame on PLI)
   and the pipeline on the receiver; and the capacity scenario of
@@ -1158,7 +1158,7 @@ step ignored (run 45343509144, `mut/vp-7-send-1`); the 5 s upgrade hold removed 
 ### Phase 4: adaptation and A/V sync (`conf/vp-6-adapt`)
 
 Quality scaler, degradation preference, CPU overuse, FEC budget, `qualityLimitation*`;
-the sync module with `rtc-audio`. Acceptance: under a 300 kbit/s cap, resolution steps down
+the sync module with `rtci-audio`. Acceptance: under a 300 kbit/s cap, resolution steps down
 within 2 s (`quality_scaler.cc:34`) under MAINTAIN_FRAMERATE and frame rate under
 MAINTAIN_RESOLUTION; audio-video skew within 30 ms (`stream_synchronization.cc:26`) after
 5 s with 80 ms of extra video delay injected. Browser cells: lip-sync measured on a

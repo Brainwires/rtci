@@ -43,6 +43,10 @@ manifest, so they must resolve on crates.io too).
     feature, and the default build is pure Rust)
 23. `rtci-whip` (sans-I/O HTTP WHIP/WHEP crate; zero engine coupling — its examples and
     integration tests stay in the repository via `include`)
+22. `rtci-audio` (sans-I/O audio pipeline: PCM frames, resampling, full-duplex AEC3/NS/AGC,
+    jitter buffer, G.711, DTMF, VAD, pure-Rust Opus, opt-in `audio-io` and `engine`)
+23. `rtci-capture` (device-independent video/camera/screen capture: synthetic test patterns,
+    pixel conversion, SIMD crop/zoom scaling, opt-in `camera` and `screen`)
 
 The rename commit gives every crate its `rtci` name (`docs/rename.md`) and keeps this order.
 `scripts/rename-to-rtci.py` prints it and writes it into release.yml.

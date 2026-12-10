@@ -1,0 +1,39 @@
+[package]
+name = "rtci-audio"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Sans-I/O WebRTC audio pipeline on rtci: PCM frames, resampling, full-duplex AEC3/NS/AGC, jitter buffer, G.711, RFC 4733 DTMF, RFC 6464 VAD, pure-Rust Opus, and opt-in OS audio I/O"
+license.workspace = true
+repository.workspace = true
+keywords = ["webrtc", "audio", "opus", "aec3", "jitter-buffer"]
+categories = ["multimedia::audio", "network-programming"]
+readme = "README.md"
+include = ["/src/**", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+
+[package.metadata.docs.rs]
+features = ["engine", "opus", "aec3"]
+
+[features]
+# Default build is pure Rust with zero system libraries and zero C dependencies.
+default = []
+# Glue connecting `AudioFrame` / `AudioJitterBuffer` directly to `rtci` senders/receivers.
+engine = ["dep:rtci", "dep:bytes"]
+# Pure-Rust Opus encode and decode (`opus-rs`).
+opus = ["dep:opus-rs"]
+# Pure-Rust WebRTC Audio Processing Module (AEC3, NS, AGC2 via `sonora`).
+aec3 = ["dep:sonora", "dep:log"]
+# Microphone capture and speaker playback via `cpal` + lock-free `rtrb` ring buffer.
+audio-io = ["dep:cpal", "dep:rtrb"]
+
+[dependencies]
+rtci-rtp = { version = "0.7.0", path = "../rtci-rtp" }
+rtci = { version = "0.7.0", path = "..", default-features = false, optional = true }
+bytes = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+thiserror.workspace = true
+opus-rs = { version = "0.1", optional = true }
+sonora = { version = "0.3", optional = true }
+cpal = { version = "0.18", optional = true }
+rtrb = { version = "0.4", optional = true }
