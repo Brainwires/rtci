@@ -246,6 +246,7 @@ pub(crate) mod candidate_pool;
 pub mod certificate;
 pub mod configuration;
 pub mod cryptex;
+pub mod direct;
 /// S-NAPTR and SRV discovery of STUN and TURN servers (RFC 5928, RFC 8489 section 8).
 pub(crate) mod dns_discovery;
 mod dtls_sdp;
@@ -970,6 +971,13 @@ pub(crate) struct PeerConnectionCold {
     /// The value of the `a=identity` attribute offers and answers carry (RFC 8827 section 5);
     /// see `dtls_sdp`.
     pub(crate) identity_assertion: Option<String>,
+    /// Whether this connection has been configured through [`direct::DirectApi`]. Mutually
+    /// exclusive with JSEP SDP offer/answer.
+    pub(crate) direct_api_active: bool,
+    /// RFC 9335 Cryptex explicitly enabled via [`direct::DirectApi::set_cryptex`].
+    pub(crate) direct_cryptex: bool,
+    /// ECN explicitly enabled via [`direct::DirectApi::set_ecn`].
+    pub(crate) direct_ecn: bool,
 }
 
 /// [`close`]: sansio::Protocol::close
@@ -1069,6 +1077,55 @@ pub struct RTCPeerConnection {
 }
 
 impl RTCPeerConnection {
+    /// Returns the SDP-less [`direct::DirectApi`] facade for wiring ICE, DTLS, SCTP, and
+    /// RTP streams directly in Rust without exchanging SDP offers/answers.
+    ///
+    /// Mutually exclusive with JSEP offer/answer (`create_offer`, `create_answer`,
+    /// `set_local_description`, `set_remote_description`).
+    pub fn direct_api(&mut self) -> direct::DirectApi<'_> {
+        direct::DirectApi { pc: self }
+    }
+
+    pub(crate) fn is_direct_api_active(&self) -> bool {
+        self.cold.as_deref().is_some_and(|c| c.direct_api_active)
+    }
+
+    pub(crate) fn has_sdp_description(&self) -> bool {
+        self.local_description_was_set
+            || self.current_local_description.is_some()
+            || self.pending_local_description.is_some()
+            || self.current_remote_description.is_some()
+            || self.pending_remote_description.is_some()
+    }
+
+    pub(crate) fn ensure_direct_api(&mut self) -> Result<()> {
+        if self.is_closed() {
+            return Err(Error::ErrConnectionClosed);
+        }
+        if self.has_sdp_description() {
+            return Err(Error::InvalidStateError);
+        }
+        self.cold
+            .get_or_insert_with(Default::default)
+            .direct_api_active = true;
+        Ok(())
+    }
+
+    pub(crate) fn next_direct_mid(&mut self) -> String {
+        let mut candidate: usize = 0;
+        loop {
+            let mid = candidate.to_string();
+            if !self
+                .rtp_transceivers
+                .iter()
+                .any(|t| t.mid().as_deref() == Some(mid.as_str()))
+            {
+                return mid;
+            }
+            candidate += 1;
+        }
+    }
+
     /// Creates an SDP offer to start a new WebRTC connection to a remote peer.
     ///
     /// The offer includes information about the attached media tracks, codecs and options supported
@@ -1098,6 +1155,9 @@ impl RTCPeerConnection {
     ) -> Result<RTCSessionDescription> {
         if self.peer_connection_state == RTCPeerConnectionState::Closed {
             return Err(Error::ErrConnectionClosed);
+        }
+        if self.is_direct_api_active() {
+            return Err(Error::InvalidStateError);
         }
 
         // W3C webrtc-pc createOffer: "If connection.[[SignalingState]] is neither 'stable' nor
@@ -1373,6 +1433,11 @@ impl RTCPeerConnection {
         &mut self,
         options: Option<RTCAnswerOptions>,
     ) -> Result<RTCSessionDescription> {
+        if self.is_direct_api_active()
+            && self.peer_connection_state != RTCPeerConnectionState::Closed
+        {
+            return Err(Error::InvalidStateError);
+        }
         if self.remote_description().is_none() {
             return Err(Error::ErrNoRemoteDescription);
         }
@@ -1603,6 +1668,9 @@ impl RTCPeerConnection {
     ) -> Result<()> {
         if self.peer_connection_state == RTCPeerConnectionState::Closed {
             return Err(Error::ErrConnectionClosed);
+        }
+        if self.is_direct_api_active() {
+            return Err(Error::InvalidStateError);
         }
 
         // W3C 4.4.2 setLocalDescription: without a type, "offer" in stable, have-local-offer
@@ -2144,6 +2212,9 @@ impl RTCPeerConnection {
         now: Instant,
         remote_description: RTCSessionDescription,
     ) -> Result<()> {
+        if self.is_direct_api_active() {
+            return Err(Error::InvalidStateError);
+        }
         // W3C webrtc-pc section 4.4.2 (`setRemoteDescription`), the implicit rollback: a remote
         // offer that arrives while a local offer is pending rolls the local offer back and is then applied, as
         // one operation. RFC 9429's state machine is kept (the rollback of section 5.7, then
