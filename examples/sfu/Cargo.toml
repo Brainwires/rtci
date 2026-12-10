@@ -6,19 +6,17 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "A layer-switching SFU on rtci: WHIP ingest, WHEP egress, every peer connection on one UDP port"
+description = "A layer-switching SFU binary on rtci-sfu: WHIP ingest, WHEP egress, every peer connection on one UDP port"
 publish = false
 
 [dependencies]
 rtci = { path = "../.." }
-# The Runtime trait (sockets and timers on tokio, or on the virtual clock of the tests) and
-# the one-port demultiplexer (`sockets::UfragMux`).
+rtci-sfu = { path = "../../rtci-sfu", features = ["whip", "driver"] }
 rtci-stream-driver = { path = "../stream-driver" }
 rtci-whip = { path = "../../rtci-whip" }
 http = "1"
 bytes.workspace = true
 log.workspace = true
-rand.workspace = true
 # The binary: HTTP on axum, the UDP port on tokio.
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
 tokio.workspace = true
@@ -30,7 +28,7 @@ serde = { workspace = true }
 # The virtual-time tests (tests/virtual_time.rs): `MockRuntime`. A feature of its own rather than
 # a dev-dependency feature, because `runtime-mock` turns on rtci's `deterministic` and a
 # workspace-wide test build would unify it into every crate's tests.
-virtual-time = ["rtci-stream-driver/runtime-mock"]
+virtual-time = ["rtci-sfu/virtual-time", "rtci-stream-driver/runtime-mock"]
 
 [[test]]
 name = "virtual_time"
