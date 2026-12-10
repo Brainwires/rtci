@@ -7,7 +7,7 @@
 //! Provides pure-Rust impairment models (uniform & Gilbert-Elliott burst loss, L4S ECN-CE
 //! Active Queue Management, RFC 4787 NAT tables, firewall policies, time-varying bandwidth
 //! schedules, and RFC 7983 wire inspection) plus, under the opt-in `mock-runtime` feature,
-//! a full [`SimNet`] / [`SimHost`] virtual internet implementing
+//! a full `SimNet` / `SimHost` virtual internet implementing
 //! `rtci_stream_driver::runtime::Runtime`.
 
 pub mod aqm;
