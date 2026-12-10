@@ -558,6 +558,21 @@ name = "perfect-negotiation"
 path = "examples/perfect-negotiation/perfect-negotiation.rs"
 bench = false
 
+[[example]]
+name = "sframe-e2ee"
+path = "examples/sframe-e2ee/sframe-e2ee.rs"
+bench = false
+
+[[example]]
+name = "file-transfer"
+path = "examples/file-transfer/file-transfer.rs"
+bench = false
+
+[[example]]
+name = "direct-cascade"
+path = "examples/direct-cascade/direct-cascade.rs"
+bench = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(fuzzing)',

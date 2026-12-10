@@ -93,6 +93,12 @@ package is named).
   (`cargo run --example event-log-dump -- call.rtcievlog`); the format is in `docs/observability.md`.
 - ✅ [Perfect Negotiation](perfect-negotiation): Glare-free renegotiation with rollback (W3C "perfect negotiation"),
   two engines against each other; its README analyses the pattern.
+- ✅ [SFrame E2EE](sframe-e2ee): Real RFC 9605 end-to-end encrypted media (`rtci::sframe`) with key ratcheting
+  and tamper rejection over a live WebRTC connection (`cargo run --example sframe-e2ee`).
+- ✅ [File Transfer](file-transfer): Chunked, back-pressured binary file transfer over an SCTP DataChannel with
+  SHA-256 verification (`cargo run --example file-transfer`).
+- ✅ [Direct Cascade](direct-cascade): Zero-SDP server-to-server SRTP media + DataChannel link using
+  `RTCPeerConnection::direct_api()` (`cargo run --example direct-cascade`).
 
 ### The driver and the engine's own
 
