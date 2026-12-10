@@ -157,10 +157,10 @@ To use the same code in a crate of your own:
 
 ```toml
 [dependencies]
-rtci = "0.6"
+rtci = "0.7"
 # The socket driver the quick start uses (optional: the engine runs without it). Its default
 # features, `peer` and `runtime-tokio`, are the ones the quick start needs.
-rtci-stream-driver = "0.6"
+rtci-stream-driver = "0.7"
 # What the quick start itself uses: the tokio main function, and base64 for copy and paste.
 tokio = { version = "1", features = ["macros", "rt"] }
 base64 = "0.22"
@@ -445,7 +445,7 @@ What can be checked in this repository:
   | [GHSA-xrh4-9crw-x4p9](https://github.com/Brainwires/rtci/security/advisories/GHSA-xrh4-9crw-x4p9): DTLS 1.2, a forged ChangeCipherSpec ends an established association without keys | `rtci-dtls`, `rtci` 0.1.0 to 0.4.0 | 0.4.1 |
   | [GHSA-qj4c-qcw2-j445](https://github.com/Brainwires/rtci/security/advisories/GHSA-qj4c-qcw2-j445): DTLS 1.3, forged unprotected handshake, alert and ACK records end or stall the handshake without keys | `rtci-dtls`, `rtci` 0.1.0 to 0.6.8 | 0.6.9 |
 
-- **Supported versions.** 0.6.x from 0.6.9 receives fixes; older releases do not
+- **Supported versions.** 0.7.x and 0.6.x from 0.6.9 receive fixes; older releases do not
   ([SECURITY.md](SECURITY.md#supported-versions)).
 - **Not done.** There has been no external security audit; the checks above are the project's own.
   [docs/security-review-brief.md](docs/security-review-brief.md) sets out the scope, threat model
@@ -473,11 +473,11 @@ Cargo features are **additive**: enabling both builds, and `ring` is preferred w
 ```toml
 # Default: the ring provider. Like ring, it compiles C and assembly with the `cc` crate, so the
 # build needs a C compiler (cc, clang or MSVC); no CMake and no system library.
-rtci = "0.6"
+rtci = "0.7"
 
 # aws-lc-rs instead: aws-lc-sys builds AWS-LC (C), with a C compiler and, on some targets,
 # CMake (and NASM on Windows); see aws-lc-rs's platform requirements.
-rtci = { version = "0.6", default-features = false, features = ["crypto-aws-lc-rs"] }
+rtci = { version = "0.7", default-features = false, features = ["crypto-aws-lc-rs"] }
 ```
 
 The default graph carries two copies of ring's code. rtci's own cryptography uses
