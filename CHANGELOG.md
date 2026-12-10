@@ -11,7 +11,8 @@ the released sections below stay byte for byte what their tags have
 definitions at the end of the file belong to the upstream entries under "Upstream changes
 merged"; the first definition of a label is the one that counts. -->
 
-[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.13...HEAD
+[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/Brainwires/rtci/compare/v0.6.13...v0.7.0
 [0.6.13]: https://github.com/Brainwires/rtci/compare/v0.6.12...v0.6.13
 [0.6.12]: https://github.com/Brainwires/rtci/compare/v0.6.11...v0.6.12
 [0.6.11]: https://github.com/Brainwires/rtci/compare/v0.6.10...v0.6.11
@@ -47,6 +48,8 @@ merged"; the first definition of a label is the one that counts. -->
 [0.21.1+brainwires.1]: https://github.com/Brainwires/rtci/releases/tag/v0.21.1+brainwires.1
 
 ## [Unreleased]
+
+## [0.7.0] - 2026-12-09
 
 ### Breaking changes
 
@@ -84,7 +87,7 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Changed
 
-- Idle peer-connection footprint (~76% reduction: `~299 KiB` → `~70.4 KiB/peer` at 100 pairs) and setup latency (~75% faster: `~6–7 ms` → `~1.5 ms` p50 with DTLS 1.3 + hybrid post-quantum `X25519MLKEM768`):
+- Idle peer-connection footprint (~76% reduction: `~299 KiB` → `~71.5 KiB/peer` at 100 pairs) and setup latency (~73% faster: `4.16 ms` → `1.13 ms` p50, `2.09 ms` p99 with DTLS 1.3 + hybrid post-quantum `X25519MLKEM768`, 5-run A/B run `48407346509`):
   - `rtci-dtls`: boxed `DTLSConn` state behind `Box<DTLSConnInner>`, moved `application_protocol` out of `Conn13Cold` into 16-byte inline `Alpn`, released the DTLS 1.3 handshake transcript/config/buffers upon establishment and server `Conn13::hs` when `handshake_keys_deadline` expires, added `verified_hybrid_key_exchange` fast path, geometric idle-shrunk `send_slab`, cached `Endpoint::next_timeout()`, and `idle_shrunk_level` guarding.
   - `rtci-sctp`: lazily boxed `ReassemblyQueueCore`, `HeldResetData`, `StreamTableInner`, `ReconfigState`, `AssociationCold`, `RecoveryIndices`, and `PendingQueueCold` (skipping allocation on default weight `256`); inline-1 `SmallStreamSet` / `SmallHashStreamSet` / `HeadSet` / `Runs`; compact sequential `RecentTsns`; and geometric idle-shrunk `send_slab`.
   - `rtci-interceptor` & `rtci`: deferred constructing the 18 default media interceptors until first media activity, cached default `MediaEngine` codecs/extensions via CoW `Arc<Vec<_>>`, evicted cached parsed SDP ASTs on stable idle connections, boxed `EngineStreamsInner` / `DtlsTransportCold` / `pending_{local,remote}_description`, stored `DtlsAlpn` inline, avoided allocating `Box<SrtpActiveState>` on DataChannel-only peers, boxed `Agent::mdns` lazily, and shrank empty pipeline queues when idle.

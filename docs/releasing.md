@@ -293,6 +293,16 @@ and, before the first round-trip measurement, fewer repeats; `nack_interval` and
 `nack_initial_rtt` set the two values. Reports, compound packets and per-stream interceptor work
 now go in SSRC order (ordered maps) instead of hash order. The capacity baseline is 0.6.7's
 (capacity-compare on the cut). The cut commit changes the same files as 0.6.7's.
+0.7.0: `rtci-ice 0.7.0` (14 bytes, 16 padded) has the same padded STUN SOFTWARE wire length as
+`rtci-ice 0.6.13` (15 bytes, 16 padded), shrinking 4 bytes from `0.7.0-dev` (18 bytes, 20 padded).
+A minor release with breaking API changes (`MediaStreamTrackId` `Arc<str>` newtype,
+`remote_bitrate_limit` moved to `rtci-interceptor` with re-export, inline `Header::extensions`,
+inline `Packet::chunks`), engine/protocol/driver performance architecture across M0–M5 (5-run
+interleaved A/B run `48407346509`, 20/20 metrics improved vs `v0.6.13`, 0 regressions,
+`benches/accepted-regressions.toml` empty; full `capacity-compare.yml` run `48407354538` holds
+across 1,000 gate + 100 star seeds). Publication order is unchanged (20 crates). The cut commit
+changes the workspace version (`0.7.0-dev` → `0.7.0`), the CHANGELOG `[0.7.0]` section, README
+install snippets (`0.6` → `0.7`), `FORK.md`, nested lock files, and this note.
 
 ## Publish
 
