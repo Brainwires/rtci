@@ -20,7 +20,19 @@ readme = "README.md"
 # `openh264` without its `source` feature compiles no C), so documenting them needs none. CI's
 # `cargo check --workspace --all-features` on a runner without those libraries is the evidence.
 [package.metadata.docs.rs]
-features = ["engine", "vp8", "av1", "isolation", "libvpx", "dav1d", "openh264"]
+features = [
+    "engine",
+    "vp8",
+    "av1",
+    "isolation",
+    "libvpx",
+    "dav1d",
+    "openh264",
+    "videotoolbox",
+    "vaapi",
+    "nvcodec",
+    "mediafoundation",
+]
 
 # The default features are pure Rust and need no system library: the workspace's CI installs
 # none. The default build has no codec at all (it assembles, times and requests key frames for
@@ -59,6 +71,12 @@ dav1d = ["dep:libloading", "dep:libc"]
 # patent licence comes with Cisco's binary under Cisco's conditions, which the application must
 # meet (codec::openh264 and docs/video-pipeline.md 4.1).
 openh264 = ["dep:openh264"]
+# Opt-in hardware acceleration backends loaded dynamically at runtime via `libloading`
+# (zero proprietary SDK headers or C toolchain required at build time).
+videotoolbox = ["dep:libloading"]
+vaapi = ["dep:libloading"]
+nvcodec = ["dep:libloading"]
+mediafoundation = ["dep:libloading"]
 
 [dependencies]
 rtp.workspace = true

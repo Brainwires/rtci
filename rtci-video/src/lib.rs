@@ -39,10 +39,12 @@
 
 #![warn(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
-// The only `unsafe` code is the calls into C APIs: rav1d's (`codec::av1`), and libdav1d's and
-// libvpx's loaded at run time (`codec::dav1d`, `codec::libvpx`).
+// The only `unsafe` code is the calls into C APIs: rav1d's (`codec::av1`), and libdav1d's,
+// libvpx's and hardware codec libraries loaded at run time (`codec::dav1d`, `codec::libvpx`,
+// `codec::hw`).
 #![deny(unsafe_code)]
 
+pub mod adaptation;
 pub mod assembly;
 pub mod buffer;
 pub mod codec;
@@ -65,7 +67,9 @@ pub mod reference;
 pub mod render;
 pub mod send;
 pub mod seq;
+pub mod simulcast;
 pub mod stats;
+pub mod sync;
 pub mod timing;
 
 #[cfg(test)]
