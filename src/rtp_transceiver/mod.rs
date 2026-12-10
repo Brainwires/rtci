@@ -422,7 +422,12 @@ impl RTCRtpTransceiver<'_> {
         // so, [self.id] here is safe.
         let mid = self.peer_connection.rtp_transceivers[self.id].mid();
         match mid {
-            Some(value) if self.peer_connection.applied_description_has_mid(value) => mid,
+            Some(value)
+                if self.peer_connection.is_direct_api_active()
+                    || self.peer_connection.applied_description_has_mid(value) =>
+            {
+                mid
+            }
             _ => &NO_MID,
         }
     }

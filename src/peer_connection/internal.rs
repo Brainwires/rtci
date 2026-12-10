@@ -3282,6 +3282,16 @@ impl RTCPeerConnection {
     /// marks. With `with_ecn_without_signalling` the configured initiation, whatever the
     /// descriptions say. `None` without ECN; the statistics also need `ack ccfb` to mark.
     pub(super) fn negotiated_ecn(&self, mid: Option<&str>) -> Option<ecn::NegotiatedEcn> {
+        if self.is_direct_api_active() {
+            return self
+                .cold
+                .as_deref()
+                .is_some_and(|c| c.direct_ecn)
+                .then_some(ecn::NegotiatedEcn {
+                    initiation: self.setting_engine.ecn_initiation,
+                    preference: Some(interceptor::EctPreference::Ect1),
+                });
+        }
         if !self.setting_engine.ecn {
             return None;
         }
