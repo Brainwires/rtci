@@ -116,6 +116,14 @@ package is named).
 - ✅ [Custom Runtime](custom-runtime): Bring your own async runtime: the driver built without tokio or smol, on a
   `Runtime` this program implements over `async-executor` and `async-io` (`cargo run -p rtci-custom-runtime-example`).
   CI checks that its dependency tree holds no built-in runtime.
+- ✅ [ShardPool Server](shard-pool-server): Multi-core `ShardPool` (`mio` + shared-port `UfragMux`) WebRTC DataChannel
+  echo server with zero async runtime (`cargo run -p rtci-shard-pool-server-example`).
+- ✅ [SVC AV1 SFU](svc-av1-sfu): AV1 L2T2 SVC publisher (`SvcRateAllocator` + `DependencyDescriptorWriter`) feeding
+  `rtci-sfu` (`SvcLayerRouter` + `DdRewriter`) across bandwidth drops and upgrades
+  (`cargo run -p rtci-svc-av1-sfu-example`).
+- ✅ [Video & Audio Frame Pipeline](video-frame-browser): Pure-Rust `rtci-capture` (`PatternSource`), `rtci-audio`
+  (`ToneSource`, `AudioJitterBuffer`, G.711 PCMU, RFC 6464 VAD/level), and `rtci-video` (`StreamSynchronization` A/V
+  lip-sync) (`cargo run -p rtci-video-frame-browser-example`).
 - ✅ [Interop Peer](interop-peer): The Rust side of the browser and peer interop tests (`scripts/test-env/interop`): a
   WebSocket-signalled peer the Chromium, Firefox, WebKit, Pion, str0m and aiortc scenarios drive.
 - [Signal](signal): The signaling helpers (an HTTP exchange of session descriptions) the browser-facing examples share;

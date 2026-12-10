@@ -17,7 +17,7 @@
 //! docs/video-pipeline.md section 4 lists the opt-in backends that link system libraries
 //! (libvpx, dav1d, OpenH264) and the licensing of H.264.
 
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", feature = "av1-encode"))]
 #[allow(unsafe_code)]
 pub mod av1;
 #[cfg(feature = "dav1d")]

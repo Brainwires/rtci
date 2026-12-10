@@ -1,0 +1,21 @@
+[package]
+name = "rtci-video-frame-browser-example"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "End-to-end synthetic audio + video capture, jitter buffer, and A/V lip-sync pipeline example"
+publish = false
+
+[dependencies]
+rtci = { path = "../.." }
+rtci-audio = { path = "../../rtci-audio" }
+rtci-capture = { path = "../../rtci-capture" }
+rtci-video = { path = "../../rtci-video" }
+bytes.workspace = true
+
+[[bin]]
+name = "video-frame-browser"
+path = "src/main.rs"

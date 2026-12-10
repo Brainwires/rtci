@@ -1,0 +1,19 @@
+[package]
+name = "rtci-shard-pool-server-example"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Multi-core ShardPool (mio + shared-port UfragMux) WebRTC DataChannel echo server example"
+publish = false
+
+[dependencies]
+rtci = { path = "../.." }
+rtci-stream-driver = { path = "../stream-driver", default-features = false, features = ["peer", "shard"] }
+bytes.workspace = true
+
+[[bin]]
+name = "shard-pool-server"
+path = "src/main.rs"
