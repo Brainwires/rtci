@@ -138,8 +138,11 @@ pub mod negotiation;
 pub mod pcapng;
 #[cfg(feature = "peer")]
 pub mod peer;
+
 pub mod runtime;
 mod selection;
+#[cfg(feature = "peer")]
+pub mod session;
 #[cfg(feature = "shard")]
 pub mod shard;
 pub mod sockets;
