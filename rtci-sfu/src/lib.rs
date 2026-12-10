@@ -22,8 +22,8 @@
 //!
 //! * `whip` (default): single-room WHIP/WHEP [`sfu::Sfu`] engine and framework-free
 //!   [`http::SfuHttp`] adapter over `rtci-whip`.
-//! * `driver`: [`driver::SfuDriver`] over any `rtci-stream-driver::runtime::Runtime`.
-//! * `shard`: multi-core [`shard::ShardSfuHost`] over `rtci-stream-driver::shard::ShardPool`
+//! * `driver`: `driver::SfuDriver` over any `rtci-stream-driver::runtime::Runtime`.
+//! * `shard`: multi-core `shard::ShardSfuHost` over `rtci-stream-driver::shard::ShardPool`
 //!   with shared-port `UfragMux`.
 
 pub mod bwe;
