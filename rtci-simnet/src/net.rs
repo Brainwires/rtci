@@ -520,42 +520,29 @@ mod tests {
     fn simnet_delivers_and_enforces_firewall_and_roaming() {
         run_seeded(7, async {
             let net = SimNet::new(7);
-            let a = net.host(&["10.0.0.1"]);
-            let b = net.host(&["10.0.0.2"]);
+            let a = net.host(&["192.0.2.1"]);
+            let b = net.host(&["192.0.2.2"]);
 
-            let sock_a = a
-                .runtime()
-                .bind_udp("10.0.0.1:5000".parse().unwrap())
-                .unwrap();
-            let sock_b = b
-                .runtime()
-                .bind_udp("10.0.0.2:6000".parse().unwrap())
-                .unwrap();
+            let addr_a: SocketAddr = "192.0.2.1:5000".parse().unwrap();
+            let addr_b: SocketAddr = "192.0.2.2:6000".parse().unwrap();
+            let sock_a = a.runtime().bind_udp(addr_a).unwrap();
+            let sock_b = b.runtime().bind_udp(addr_b).unwrap();
 
-            sock_a
-                .send_to(b"ping", "10.0.0.2:6000".parse().unwrap())
-                .await
-                .unwrap();
+            sock_a.send_to(b"ping", addr_b).await.unwrap();
             let mut buf = [0u8; 64];
             let (n, from) = sock_b.recv_from(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"ping");
-            assert_eq!(from, "10.0.0.1:5000".parse().unwrap());
+            assert_eq!(from, addr_a);
 
             // Firewall blocks UDP on host A -> dropped and counted.
             a.set_profile(LinkProfile::default().with_firewall(FirewallRule::BlockUdp));
-            sock_a
-                .send_to(b"blocked", "10.0.0.2:6000".parse().unwrap())
-                .await
-                .unwrap();
+            sock_a.send_to(b"blocked", addr_b).await.unwrap();
             assert_eq!(a.stats().firewall_drops, 1);
 
-            // Roaming: A moves to 10.0.0.99; old address becomes unroutable.
+            // Roaming: A moves to 192.0.2.99; old address becomes unroutable.
             a.set_profile(LinkProfile::default());
-            a.set_addresses(&["10.0.0.99"]);
-            sock_a
-                .send_to(b"stale-ip", "10.0.0.2:6000".parse().unwrap())
-                .await
-                .unwrap();
+            a.set_addresses(&["192.0.2.99"]);
+            sock_a.send_to(b"stale-ip", addr_b).await.unwrap();
             assert_eq!(a.stats().unroutable, 1);
         });
     }
