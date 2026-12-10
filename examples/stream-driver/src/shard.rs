@@ -4,8 +4,8 @@
 //! Each shard owns one `mio::Poll`, one reusable [`RecvSlab`], one [`BatchIoState`], one reusable
 //! outbound send queue, and a `BinaryHeap` timer queue driven directly by
 //! [`RTCPeerConnection::poll_timeout`]. Inbound UDP datagrams are read in batches via
-//! [`udp_batch::recv_batch`] (`recvmmsg` + ECN + optional UDP GRO on Linux), fed synchronously
-//! into `pc.handle_read`, and flushed via [`udp_batch::send_batch`] (`sendmmsg` + optional UDP
+//! `udp_batch::recv_batch` (`recvmmsg` + ECN + optional UDP GRO on Linux), fed synchronously
+//! into `pc.handle_read`, and flushed via `udp_batch::send_batch` (`sendmmsg` + optional UDP
 //! GSO on Linux) on the same turn.
 //!
 //! Applications attach a [`ShardHandler`] to react to connection events, RTP/RTCP packets, data
@@ -44,15 +44,15 @@ const WAKER_TOKEN: Token = Token(usize::MAX);
 const MAX_WAITING_SENDS: usize = 64;
 const RETIRED_SOCKET_LINGER: Duration = Duration::from_secs(2);
 
-/// Identifier of a peer registered on a [`Shard`].
+/// Identifier of a peer registered on a shard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ShardPeerId(pub usize);
 
-/// Identifier of a shared UDP socket registered on a [`Shard`] with [`UfragMux`] demultiplexing.
+/// Identifier of a shared UDP socket registered on a shard with [`UfragMux`] demultiplexing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SharedSocketId(pub usize);
 
-/// Configuration for a peer connection driven by a [`Shard`].
+/// Configuration for a peer connection driven by a shard.
 #[derive(Debug, Clone)]
 pub struct ShardPeerConfig {
     /// Local IP addresses on which the shard binds host UDP sockets.
@@ -99,7 +99,7 @@ impl ShardPeerConfig {
     }
 }
 
-/// Callbacks invoked inline on the [`Shard`] thread for a peer connection.
+/// Callbacks invoked inline on the shard thread for a peer connection.
 ///
 /// Every method receives a [`ShardContext`] giving direct, lock-free access to all peers on the
 /// same shard (enabling zero-channel echo, bulk data-channel refill, inline pacing, and
@@ -136,7 +136,7 @@ pub struct NoopShardHandler;
 
 impl ShardHandler for NoopShardHandler {}
 
-/// A pre-bound UDP socket ready to be adopted by a peer added to a [`Shard`].
+/// A pre-bound UDP socket ready to be adopted by a peer added to a shard.
 pub struct PreboundSocket {
     /// Non-blocking standard UDP socket.
     pub socket: std::net::UdpSocket,
@@ -174,7 +174,7 @@ impl PreboundSocket {
     }
 }
 
-/// Pool of single-threaded [`Shard`] worker threads.
+/// Pool of single-threaded shard worker threads.
 ///
 /// Dropping a `ShardPool` sends a stop command to every shard, wakes its reactor, and joins all
 /// worker threads cleanly.
@@ -184,7 +184,7 @@ pub struct ShardPool {
 }
 
 impl ShardPool {
-    /// Starts `num_shards` worker threads (clamped to at least 1), each running a [`Shard`]
+    /// Starts `num_shards` worker threads (clamped to at least 1), each running a shard
     /// reactor loop.
     ///
     /// # Errors
@@ -262,7 +262,7 @@ impl Drop for ShardPool {
     }
 }
 
-/// Cloneable handle for sending commands to a single [`Shard`] thread.
+/// Cloneable handle for sending commands to a single shard thread.
 #[derive(Clone)]
 pub struct ShardHandle {
     tx: Sender<ShardCmd>,
@@ -617,7 +617,7 @@ struct ShardInner {
     stop: bool,
 }
 
-/// Borrowed view of the [`Shard`] passed to [`ShardHandler`] callbacks and [`ShardHandle::call`].
+/// Borrowed view of the shard passed to [`ShardHandler`] callbacks and [`ShardHandle::call`].
 pub struct ShardContext<'a> {
     inner: &'a mut ShardInner,
     now: Instant,
