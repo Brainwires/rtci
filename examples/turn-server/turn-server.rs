@@ -18,21 +18,25 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use log::{debug, info, warn};
+use rtci::turn::crypto::RTCCryptoProvider;
 use rtci::turn::server::{
     AddressFamily, FiveTuple, IpRange, MAX_STREAM_FRAME, Output, RelayId, Server, ServerConfig,
     ServerEvent, TransportProtocol, stream_frame_len,
 };
 use rtci::turn::{self as turn};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 /// The environment variable the REST secret may come from.
@@ -45,8 +49,13 @@ const MAX_DATAGRAM: usize = 65_536;
 struct Settings {
     listening_ips: Vec<IpAddr>,
     listening_port: u16,
+    tls_listening_port: u16,
     udp: bool,
     tcp: bool,
+    tls: bool,
+    tcp_relay: bool,
+    cert: Option<String>,
+    pkey: Option<String>,
     relay_ips: Vec<IpAddr>,
     /// Public address for a relay (or listening) address behind a NAT: (public, private).
     external_ips: Vec<(IpAddr, Option<IpAddr>)>,
@@ -80,6 +89,13 @@ fn apply(
         "listening-port" | "p" => {
             settings.listening_port = need()?.parse().context("listening-port")?
         }
+        "tls-listening-port" => {
+            settings.tls_listening_port = need()?.parse().context("tls-listening-port")?
+        }
+        "cert" => settings.cert = Some(need()?.to_owned()),
+        "pkey" => settings.pkey = Some(need()?.to_owned()),
+        "no-tls" => settings.tls = !flag()?,
+        "no-tcp-relay" => settings.tcp_relay = !flag()?,
         "relay-ip" | "E" => settings
             .relay_ips
             .push(need()?.parse().context("relay-ip")?),
@@ -175,9 +191,7 @@ fn apply(
         | "fingerprint"
         | "no-multicast-peers"
         | "no-loopback-peers"
-        | "no-tcp-relay"
         | "no-cli"
-        | "no-tls"
         | "no-dtls"
         | "no-rfc5780"
         | "no-stun-backward-compatibility"
@@ -283,8 +297,13 @@ fn settings() -> Result<Settings> {
     let mut settings = Settings {
         listening_ips: vec![],
         listening_port: turn::proto::DEFAULT_PORT,
+        tls_listening_port: 5349,
         udp: true,
         tcp: true,
+        tls: true,
+        tcp_relay: true,
+        cert: None,
+        pkey: None,
         relay_ips: vec![],
         external_ips: vec![],
         min_port: 49152,
@@ -413,8 +432,15 @@ fn is_flag(name: &str) -> bool {
 enum Input {
     Client(FiveTuple, Vec<u8>),
     Peer(RelayId, SocketAddr, Vec<u8>),
-    TcpOpened(FiveTuple, mpsc::Sender<Vec<u8>>),
+    TcpOpened(
+        FiveTuple,
+        mpsc::Sender<Vec<u8>>,
+        oneshot::Sender<(RelayId, u32, TcpStream)>,
+    ),
     TcpClosed(FiveTuple),
+    PeerTcpAccepted(RelayId, SocketAddr, TcpStream),
+    PeerTcpConnectDone(FiveTuple, RelayId, u32, Option<TcpStream>),
+    PeerTcpClosed(RelayId, u32),
 }
 
 /// The relay addresses per family: the address to bind and the one to hand out.
@@ -429,26 +455,37 @@ struct Relays {
     v6: Option<RelayAddress>,
     min_port: u16,
     max_port: u16,
-    next_port: u16,
+    provider: Arc<dyn RTCCryptoProvider>,
     sockets: HashMap<RelayId, (Arc<UdpSocket>, JoinHandle<()>)>,
+    tcp_listeners: HashMap<RelayId, JoinHandle<()>>,
+    pending_peer_streams: HashMap<(RelayId, u32), TcpStream>,
 }
 
 impl Relays {
-    /// Binds a relay socket of `family` on a free port of the range.
-    fn open(&mut self, family: AddressFamily) -> Result<(Arc<UdpSocket>, SocketAddr)> {
-        let address = match family {
+    fn random_start_port(&self) -> u16 {
+        let span = u32::from(self.max_port - self.min_port) + 1;
+        let mut bytes = [0u8; 4];
+        let _ = self.provider.random().fill(&mut bytes);
+        let offset = u32::from_be_bytes(bytes) % span;
+        self.min_port + offset as u16
+    }
+
+    fn relay_addr(&self, family: AddressFamily) -> Result<RelayAddress> {
+        match family {
             AddressFamily::Ipv4 => self.v4,
             AddressFamily::Ipv6 => self.v6,
         }
-        .ok_or_else(|| anyhow!("no relay address of this family"))?;
+        .ok_or_else(|| anyhow!("no relay address of this family"))
+    }
+
+    /// Binds a UDP relay socket of `family` on a randomized free port of the range (RFC 8656 §7.2).
+    fn open(&mut self, family: AddressFamily) -> Result<(Arc<UdpSocket>, SocketAddr)> {
+        let address = self.relay_addr(family)?;
         let span = u32::from(self.max_port - self.min_port) + 1;
-        for _ in 0..span.min(256) {
-            let port = self.next_port;
-            self.next_port = if self.next_port >= self.max_port {
-                self.min_port
-            } else {
-                self.next_port + 1
-            };
+        let start = self.random_start_port();
+        for step in 0..span.min(256) {
+            let offset = (u32::from(start - self.min_port) + step) % span;
+            let port = self.min_port + offset as u16;
             let addr = SocketAddr::new(address.bind, port);
             let Ok(socket) = bind(addr, Type::DGRAM, Protocol::UDP) else {
                 continue;
@@ -457,6 +494,27 @@ impl Relays {
             return Ok((Arc::new(socket), SocketAddr::new(address.advertised, port)));
         }
         bail!("no free relay port")
+    }
+
+    /// Binds an RFC 6062 TCP relay listener of `family` on a randomized free port of the range.
+    fn open_tcp(&mut self, family: AddressFamily) -> Result<(TcpListener, SocketAddr)> {
+        let address = self.relay_addr(family)?;
+        let span = u32::from(self.max_port - self.min_port) + 1;
+        let start = self.random_start_port();
+        for step in 0..span.min(256) {
+            let offset = (u32::from(start - self.min_port) + step) % span;
+            let port = self.min_port + offset as u16;
+            let addr = SocketAddr::new(address.bind, port);
+            let Ok(socket) = bind(addr, Type::STREAM, Protocol::TCP) else {
+                continue;
+            };
+            if socket.listen(128).is_err() {
+                continue;
+            }
+            let listener = TcpListener::from_std(socket.into())?;
+            return Ok((listener, SocketAddr::new(address.advertised, port)));
+        }
+        bail!("no free TCP relay port")
     }
 }
 
@@ -512,27 +570,25 @@ async fn serve_relay(socket: Arc<UdpSocket>, relay: RelayId, inputs: mpsc::Sende
 }
 
 /// TURN over TCP: STUN and (padded) ChannelData messages back to back (RFC 8656 section
-/// 12.5). Closed on anything else, and after `idle` without a whole message.
+/// 12.5), or transitions into raw bidirectional TCP relay after RFC 6062 `ConnectionBind`.
 async fn serve_connection(
-    stream: TcpStream,
+    mut stream: TcpStream,
     tuple: FiveTuple,
     inputs: mpsc::Sender<Input>,
     idle: Duration,
 ) {
-    let (mut reader, mut writer) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
-    if inputs.send(Input::TcpOpened(tuple, tx)).await.is_err() {
+    let (bind_tx, mut bind_rx) = oneshot::channel::<(RelayId, u32, TcpStream)>();
+    if inputs
+        .send(Input::TcpOpened(tuple, tx, bind_tx))
+        .await
+        .is_err()
+    {
         return;
     }
-    let write = tokio::spawn(async move {
-        while let Some(message) = rx.recv().await {
-            if writer.write_all(&message).await.is_err() {
-                break;
-            }
-        }
-    });
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = vec![0u8; 16 * 1024];
+    let mut bound_peer: Option<(RelayId, u32, TcpStream)> = None;
     'read: loop {
         loop {
             match stream_frame_len(&buf, MAX_STREAM_FRAME) {
@@ -549,17 +605,219 @@ async fn serve_connection(
                 }
             }
         }
-        match tokio::time::timeout(idle, reader.read(&mut chunk)).await {
-            Ok(Ok(0)) | Ok(Err(_)) => break,
-            Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
-            Err(_) => {
-                debug!("tcp {}: idle; closing", tuple.client);
-                break;
+        tokio::select! {
+            biased;
+            Some(message) = rx.recv() => {
+                if stream.write_all(&message).await.is_err() {
+                    break 'read;
+                }
+            }
+            Ok(bound) = &mut bind_rx => {
+                // Drain the ConnectionBind success response before switching to raw byte relay.
+                while let Ok(message) = rx.try_recv() {
+                    if stream.write_all(&message).await.is_err() {
+                        break 'read;
+                    }
+                }
+                bound_peer = Some(bound);
+                break 'read;
+            }
+            read_res = tokio::time::timeout(idle, stream.read(&mut chunk)) => {
+                match read_res {
+                    Ok(Ok(0)) | Ok(Err(_)) => break 'read,
+                    Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+                    Err(_) => {
+                        debug!("tcp {}: idle; closing", tuple.client);
+                        break 'read;
+                    }
+                }
+            }
+        }
+    }
+    if let Some((relay, cid, mut peer_stream)) = bound_peer {
+        if !buf.is_empty() && peer_stream.write_all(&buf).await.is_err() {
+            let _ = inputs.send(Input::PeerTcpClosed(relay, cid)).await;
+            return;
+        }
+        let _ = tokio::io::copy_bidirectional(&mut stream, &mut peer_stream).await;
+        let _ = inputs.send(Input::PeerTcpClosed(relay, cid)).await;
+        return;
+    }
+    let _ = inputs.send(Input::TcpClosed(tuple)).await;
+}
+
+/// Builds a rustls `ServerConfig` with BCP 195 + PQ hybrid key exchange and ALPN `stun.turn`.
+fn build_tls_server_config(cert_path: &str, key_path: &str) -> Result<Arc<rustls::ServerConfig>> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+        .with_context(|| format!("reading cert {cert_path}"))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("parsing PEM certs in {cert_path}"))?;
+    if certs.is_empty() {
+        bail!("cert file {cert_path} contained no certificates");
+    }
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .with_context(|| format!("reading private key {key_path}"))?;
+    #[cfg(feature = "crypto-aws-lc-rs")]
+    let crypto_provider = rtci::dtls::rustls_provider::aws_lc_rs_crypto_provider();
+    #[cfg(all(not(feature = "crypto-aws-lc-rs"), feature = "crypto-ring"))]
+    let crypto_provider = rtci::dtls::rustls_provider::ring_crypto_provider();
+    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider))
+        .with_safe_default_protocol_versions()
+        .context("TLS protocol versions")?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("TLS certificate/key")?;
+    cfg.alpn_protocols = vec![b"stun.turn".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+/// TURN over TLS (RFC 8656 / RFC 7350): drives `rustls::ServerConnection` over `TcpStream`.
+async fn serve_tls_connection(
+    mut stream: TcpStream,
+    tls_cfg: Arc<rustls::ServerConfig>,
+    tuple: FiveTuple,
+    inputs: mpsc::Sender<Input>,
+    idle: Duration,
+) {
+    let Ok(mut conn) = rustls::ServerConnection::new(tls_cfg) else {
+        return;
+    };
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
+    let (bind_tx, _bind_rx) = oneshot::channel::<(RelayId, u32, TcpStream)>();
+    if inputs
+        .send(Input::TcpOpened(tuple, tx, bind_tx))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let mut cipher_in = vec![0u8; 16 * 1024];
+    let mut cipher_out = Vec::with_capacity(16 * 1024);
+    let mut plain_buf = Vec::with_capacity(4096);
+    let mut plain_chunk = vec![0u8; 16 * 1024];
+    let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+
+    'outer: loop {
+        // Flush any pending TLS records out to the socket.
+        while conn.wants_write() {
+            cipher_out.clear();
+            if conn.write_tls(&mut cipher_out).is_err() {
+                break 'outer;
+            }
+            if !cipher_out.is_empty() && stream.write_all(&cipher_out).await.is_err() {
+                break 'outer;
+            }
+        }
+        // Drain complete STUN/ChannelData frames from decrypted plaintext.
+        loop {
+            match stream_frame_len(&plain_buf, MAX_STREAM_FRAME) {
+                Ok(Some(len)) if plain_buf.len() >= len => {
+                    let message: Vec<u8> = plain_buf.drain(..len).collect();
+                    if inputs.send(Input::Client(tuple, message)).await.is_err() {
+                        break 'outer;
+                    }
+                }
+                Ok(_) => break,
+                Err(e) => {
+                    debug!("tls {}: {e}; closing", tuple.client);
+                    break 'outer;
+                }
+            }
+        }
+        let timeout_dur = if conn.is_handshaking() {
+            handshake_deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .max(Duration::from_millis(1))
+        } else {
+            idle
+        };
+        tokio::select! {
+            biased;
+            Some(message) = rx.recv(), if !conn.is_handshaking() => {
+                if conn.writer().write_all(&message).is_err() {
+                    break 'outer;
+                }
+            }
+            res = tokio::time::timeout(timeout_dur, stream.read(&mut cipher_in)) => {
+                match res {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break 'outer,
+                    Ok(Ok(n)) => {
+                        let mut slice = &cipher_in[..n];
+                        if conn.read_tls(&mut slice).is_err() {
+                            break 'outer;
+                        }
+                        if conn.process_new_packets().is_err() {
+                            break 'outer;
+                        }
+                        loop {
+                            match conn.reader().read(&mut plain_chunk) {
+                                Ok(0) => break,
+                                Ok(m) => plain_buf.extend_from_slice(&plain_chunk[..m]),
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(_) => break 'outer,
+                            }
+                        }
+                    }
+                }
             }
         }
     }
     let _ = inputs.send(Input::TcpClosed(tuple)).await;
-    write.abort();
+}
+
+async fn serve_tls(
+    listener: TcpListener,
+    tls_cfg: Arc<rustls::ServerConfig>,
+    inputs: mpsc::Sender<Input>,
+    connections: Arc<Semaphore>,
+    idle: Duration,
+) {
+    let local = match listener.local_addr() {
+        Ok(local) => local,
+        Err(e) => return warn!("tls listener: {e}"),
+    };
+    loop {
+        let (stream, from) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                warn!("tls accept: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let tuple = FiveTuple {
+            client: from,
+            server: local,
+            protocol: TransportProtocol::TCP,
+        };
+        let tls_cfg = tls_cfg.clone();
+        let inputs = inputs.clone();
+        tokio::spawn(async move {
+            serve_tls_connection(stream, tls_cfg, tuple, inputs, idle).await;
+            drop(permit);
+        });
+    }
+}
+
+async fn serve_tcp_relay(listener: TcpListener, relay: RelayId, inputs: mpsc::Sender<Input>) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer)) => {
+                let _ = stream.set_nodelay(true);
+                let _ = inputs
+                    .send(Input::PeerTcpAccepted(relay, peer, stream))
+                    .await;
+            }
+            Err(e) => {
+                debug!("tcp relay {relay:?} accept: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
 }
 
 async fn serve_tcp(
@@ -599,11 +857,18 @@ async fn serve_tcp(
     }
 }
 
+type BindSender = oneshot::Sender<(RelayId, u32, TcpStream)>;
+
+struct TcpConnEntry {
+    tx: mpsc::Sender<Vec<u8>>,
+    bind_tx: Option<BindSender>,
+}
+
 /// The core task: the only owner of the server.
 struct Core {
     server: Server,
     listeners: HashMap<SocketAddr, Arc<UdpSocket>>,
-    connections: HashMap<FiveTuple, mpsc::Sender<Vec<u8>>>,
+    connections: HashMap<FiveTuple, TcpConnEntry>,
     relays: Relays,
     inputs: mpsc::Sender<Input>,
 }
@@ -614,8 +879,8 @@ impl Core {
             match output {
                 Output::ToClient { tuple, data } => match tuple.protocol {
                     TransportProtocol::TCP => {
-                        if let Some(conn) = self.connections.get(&tuple) {
-                            let _ = conn.try_send(data);
+                        if let Some(entry) = self.connections.get(&tuple) {
+                            let _ = entry.tx.try_send(data);
                         }
                     }
                     _ => {
@@ -624,7 +889,8 @@ impl Core {
                         }
                     }
                 },
-                Output::ToPeer { relay, peer, data } => {
+                Output::ToPeer { relay, peer, data }
+                | Output::ToPeerDontFragment { relay, peer, data } => {
                     if let Some((socket, _)) = self.relays.sockets.get(&relay) {
                         let _ = socket.try_send_to(&data, peer);
                     }
@@ -646,10 +912,85 @@ impl Core {
                         self.server.relay_opened(now, relay, None);
                     }
                 },
+                Output::OpenTcpRelay {
+                    relay,
+                    family,
+                    tuple,
+                } => match self.relays.open_tcp(family) {
+                    Ok((listener, advertised)) => {
+                        let task =
+                            tokio::spawn(serve_tcp_relay(listener, relay, self.inputs.clone()));
+                        self.relays.tcp_listeners.insert(relay, task);
+                        self.server.relay_opened(now, relay, Some(advertised));
+                        debug!("tcp relay {relay:?} for {tuple} at {advertised}");
+                    }
+                    Err(e) => {
+                        warn!("tcp relay for {tuple}: {e}");
+                        self.server.relay_opened(now, relay, None);
+                    }
+                },
+                Output::ConnectPeer {
+                    relay,
+                    connection_id,
+                    peer,
+                    tuple,
+                } => {
+                    let inputs = self.inputs.clone();
+                    tokio::spawn(async move {
+                        let res =
+                            tokio::time::timeout(Duration::from_secs(25), TcpStream::connect(peer))
+                                .await;
+                        let stream = match res {
+                            Ok(Ok(s)) => {
+                                let _ = s.set_nodelay(true);
+                                Some(s)
+                            }
+                            _ => None,
+                        };
+                        let _ = inputs
+                            .send(Input::PeerTcpConnectDone(
+                                tuple,
+                                relay,
+                                connection_id,
+                                stream,
+                            ))
+                            .await;
+                    });
+                }
+                Output::BindDataConnection {
+                    data_tuple,
+                    relay,
+                    connection_id,
+                    ..
+                } => {
+                    if let Some(peer_stream) = self
+                        .relays
+                        .pending_peer_streams
+                        .remove(&(relay, connection_id))
+                        && let Some(entry) = self.connections.get_mut(&data_tuple)
+                        && let Some(tx) = entry.bind_tx.take()
+                    {
+                        let _ = tx.send((relay, connection_id, peer_stream));
+                    }
+                }
+                Output::ClosePeerConnection {
+                    relay,
+                    connection_id,
+                } => {
+                    self.relays
+                        .pending_peer_streams
+                        .remove(&(relay, connection_id));
+                }
                 Output::CloseRelay { relay } => {
                     if let Some((_, task)) = self.relays.sockets.remove(&relay) {
                         task.abort();
                     }
+                    if let Some(task) = self.relays.tcp_listeners.remove(&relay) {
+                        task.abort();
+                    }
+                    self.relays
+                        .pending_peer_streams
+                        .retain(|(r, _), _| *r != relay);
                 }
                 Output::Event(event) => match event {
                     ServerEvent::AllocationCreated {
@@ -678,8 +1019,9 @@ impl Core {
         let m = self.server.metrics();
         info!(
             "allocations {} (created {}, ended {}); relayed to peers {} packets / {} bytes, \
-             to clients {} / {}; 401 {} challenges, {} failures; 438 {}; 403 {}; 486 {}; \
-             dropped: bandwidth {}, permission {}, loop {}, malformed {}; bindings {}",
+             to clients {} / {}; tcp_conns {}/{} fail; icmp {}; 401 {} challenges, {} failures; \
+             438 {}; 403 {}; 486 {}; dropped: bandwidth {}, permission {}, loop {}, malformed {}; \
+             bindings {}",
             self.server.allocation_count(),
             m.allocations_created,
             m.allocations_deleted,
@@ -687,6 +1029,9 @@ impl Core {
             m.bytes_to_peers,
             m.packets_to_clients,
             m.bytes_to_clients,
+            m.tcp_connections_created,
+            m.tcp_connections_failed,
+            m.icmp_indications,
             m.challenges,
             m.auth_failures,
             m.stale_nonces,
@@ -747,6 +1092,18 @@ async fn main() -> Result<()> {
         );
     }
 
+    let tls_cfg = if settings.tls {
+        match (&settings.cert, &settings.pkey) {
+            (Some(cert), Some(pkey)) => Some(build_tls_server_config(cert, pkey)?),
+            (Some(_), None) | (None, Some(_)) => {
+                bail!("TLS requires both --cert and --pkey");
+            }
+            (None, None) => None,
+        }
+    } else {
+        None
+    };
+
     let (inputs, mut rx) = mpsc::channel::<Input>(8192);
     let mut tasks = tokio::task::JoinSet::new();
     let mut listeners = HashMap::new();
@@ -776,6 +1133,22 @@ async fn main() -> Result<()> {
                 settings.idle_timeout,
             ));
         }
+        if let Some(tls_cfg) = &tls_cfg {
+            let tls_addr = SocketAddr::new(*ip, settings.tls_listening_port);
+            own.push(tls_addr);
+            let socket = bind(tls_addr, Type::STREAM, Protocol::TCP)
+                .with_context(|| format!("tls {tls_addr}"))?;
+            socket.listen(1024)?;
+            let listener = TcpListener::from_std(socket.into())?;
+            info!("TURN over TLS on {}", listener.local_addr()?);
+            tasks.spawn(serve_tls(
+                listener,
+                tls_cfg.clone(),
+                inputs.clone(),
+                connections.clone(),
+                settings.idle_timeout,
+            ));
+        }
     }
     // Loop prevention: the listening port on every address the server is known by.
     for ip in settings
@@ -784,19 +1157,23 @@ async fn main() -> Result<()> {
         .chain(settings.external_ips.iter().map(|(public, _)| public))
     {
         own.push(SocketAddr::new(*ip, settings.listening_port));
+        if tls_cfg.is_some() {
+            own.push(SocketAddr::new(*ip, settings.tls_listening_port));
+        }
     }
     settings.config.own_addresses = own;
 
     let provider = turn::crypto::default_provider().map_err(|e| anyhow!("crypto provider: {e}"))?;
     let server = Server::new(
         settings.config.clone(),
-        provider,
+        provider.clone(),
         Instant::now(),
         SystemTime::now(),
     )
-    .map_err(|e| anyhow!("{e}"))?;
+    .map_err(|e| anyhow!("{e}"))?
+    .with_tcp_relay(settings.tcp_relay);
     info!(
-        "realm {:?}; {} users{}; quotas: user {}, total {}; max-bps {}",
+        "realm {:?}; {} users{}; quotas: user {}, total {}; max-bps {}; tcp-relay {}",
         settings.config.realm,
         settings.config.credentials.user_count(),
         if settings.config.credentials.has_rest_secret() {
@@ -807,6 +1184,7 @@ async fn main() -> Result<()> {
         settings.config.user_quota,
         settings.config.total_quota,
         settings.config.max_bps,
+        settings.tcp_relay,
     );
     let mut core = Core {
         server,
@@ -817,8 +1195,10 @@ async fn main() -> Result<()> {
             v6,
             min_port: settings.min_port,
             max_port: settings.max_port,
-            next_port: settings.min_port,
+            provider,
             sockets: HashMap::new(),
+            tcp_listeners: HashMap::new(),
+            pending_peer_streams: HashMap::new(),
         },
         inputs,
     };
@@ -833,12 +1213,36 @@ async fn main() -> Result<()> {
                 match input {
                     Input::Client(tuple, data) => core.server.handle_client(now, tuple, &data),
                     Input::Peer(relay, peer, data) => core.server.handle_peer(now, relay, peer, &data),
-                    Input::TcpOpened(tuple, sender) => {
-                        core.connections.insert(tuple, sender);
+                    Input::TcpOpened(tuple, sender, bind_tx) => {
+                        core.connections.insert(
+                            tuple,
+                            TcpConnEntry {
+                                tx: sender,
+                                bind_tx: Some(bind_tx),
+                            },
+                        );
                     }
                     Input::TcpClosed(tuple) => {
                         core.connections.remove(&tuple);
                         core.server.client_closed(tuple);
+                    }
+                    Input::PeerTcpAccepted(relay, peer, stream) => {
+                        if let Some(cid) = core.server.peer_connected(now, relay, peer) {
+                            core.relays.pending_peer_streams.insert((relay, cid), stream);
+                        }
+                    }
+                    Input::PeerTcpConnectDone(tuple, relay, cid, stream) => {
+                        let ok = if let Some(s) = stream {
+                            core.relays.pending_peer_streams.insert((relay, cid), s);
+                            true
+                        } else {
+                            false
+                        };
+                        core.server.peer_connect_result(now, tuple, cid, ok);
+                    }
+                    Input::PeerTcpClosed(relay, cid) => {
+                        core.relays.pending_peer_streams.remove(&(relay, cid));
+                        core.server.peer_connection_closed(relay, cid);
                     }
                 }
                 core.dispatch(now);

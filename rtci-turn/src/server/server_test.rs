@@ -96,7 +96,7 @@ fn build_request(
     method: Method,
     tid: TransactionId,
     attrs: Vec<Box<dyn Setter>>,
-    auth: Option<(&str, &str, &[u8], bool)>,
+    auth: Option<(&str, &str, &str, &[u8], bool)>,
 ) -> Vec<u8> {
     let p = provider();
     let mut setters: Vec<Box<dyn Setter + '_>> = vec![
@@ -104,9 +104,9 @@ fn build_request(
         Box::new(tid),
     ];
     setters.extend(attrs);
-    if let Some((username, nonce, key, sha256)) = auth {
+    if let Some((username, realm, nonce, key, sha256)) = auth {
         setters.push(Box::new(TextAttribute::new(ATTR_USERNAME, username.into())));
-        setters.push(Box::new(TextAttribute::new(ATTR_REALM, REALM.into())));
+        setters.push(Box::new(TextAttribute::new(ATTR_REALM, realm.into())));
         setters.push(Box::new(TextAttribute::new(ATTR_NONCE, nonce.into())));
         if sha256 {
             setters.push(Box::new(MessageIntegritySha256::new_raw(
@@ -224,7 +224,13 @@ impl Harness {
             method,
             tid,
             attrs,
-            Some((&self.username, &self.nonce, &self.key, self.sha256)),
+            Some((
+                &self.username,
+                &self.server.config().realm,
+                &self.nonce,
+                &self.key,
+                self.sha256,
+            )),
         )
     }
 
@@ -1583,4 +1589,410 @@ fn stream_frames_are_stun_or_padded_channel_data() {
         stream_frame_len(&not_stun, MAX_STREAM_FRAME),
         Err(StreamError::NotStun)
     );
+}
+
+#[test]
+fn dual_stack_allocation_opens_v4_and_v6_relays_and_refreshes_independently() {
+    let mut h = Harness::new(ServerConfig {
+        peer_policy: PeerPolicy::new()
+            .allow("198.51.100.0/24".parse().unwrap())
+            .allow("2001:db8:1::/48".parse().unwrap()),
+        ..config()
+    });
+    h.fetch_nonce();
+    // REQUESTED-ADDRESS-FAMILY + ADDITIONAL-ADDRESS-FAMILY together is 400 (RFC 8656 §7.2).
+    let (r, _) = h.exchange(
+        METHOD_ALLOCATE,
+        vec![
+            requested_transport(PROTO_UDP),
+            Box::new(REQUESTED_FAMILY_IPV4),
+            Box::new(AdditionalAddressFamily(REQUESTED_FAMILY_IPV6)),
+        ],
+    );
+    assert_eq!(code_of(&r), Some(400));
+
+    // Dual-stack Allocate opens both IPv4 and IPv6 relays.
+    let tid = TransactionId::new();
+    let req = h.signed(
+        METHOD_ALLOCATE,
+        tid,
+        vec![
+            requested_transport(PROTO_UDP),
+            Box::new(AdditionalAddressFamily(REQUESTED_FAMILY_IPV6)),
+        ],
+    );
+    let outs = h.input(&req);
+    let opens: Vec<(RelayId, AddressFamily)> = outs
+        .iter()
+        .filter_map(|o| match *o {
+            Output::OpenRelay { relay, family, .. } => Some((relay, family)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opens.len(), 2);
+    let r_v4 = opens
+        .iter()
+        .find(|(_, f)| *f == AddressFamily::Ipv4)
+        .unwrap()
+        .0;
+    let r_v6 = opens
+        .iter()
+        .find(|(_, f)| *f == AddressFamily::Ipv6)
+        .unwrap()
+        .0;
+
+    // Opening only v4 does not emit the success response yet.
+    h.server.relay_opened(h.now, r_v4, Some(relayed_v4()));
+    assert!(Harness::to_client(&h.drain(), h.tuple).is_empty());
+
+    // Opening v6 emits the dual-stack success response with both XOR-RELAYED-ADDRESSes.
+    h.server.relay_opened(h.now, r_v6, Some(relayed_v6()));
+    let sent = Harness::to_client(&h.drain(), h.tuple);
+    assert_eq!(sent.len(), 1);
+    let resp = decode(&sent[0]);
+    assert!(is_success(&resp, METHOD_ALLOCATE));
+    let relayed_attrs: Vec<_> = resp
+        .attributes
+        .0
+        .iter()
+        .filter(|a| a.typ == ATTR_XOR_RELAYED_ADDRESS)
+        .collect();
+    assert_eq!(relayed_attrs.len(), 2);
+    assert_eq!(
+        h.server.relayed_addresses(&h.tuple),
+        vec![relayed_v4(), relayed_v6()]
+    );
+
+    // Permissions work for both IPv4 and IPv6 peers.
+    let v6_peer = addr("[2001:db8:1::7]:6000");
+    assert!(is_success(
+        &h.permit(&[peer(), v6_peer]),
+        METHOD_CREATE_PERMISSION
+    ));
+
+    // Refresh with LIFETIME 0 for IPv6 closes only the IPv6 relay; IPv4 stays active.
+    let (r, outs) = h.exchange(
+        METHOD_REFRESH,
+        vec![
+            Box::new(REQUESTED_FAMILY_IPV6),
+            Box::new(Lifetime(Duration::ZERO)),
+        ],
+    );
+    assert!(is_success(&r, METHOD_REFRESH));
+    assert!(
+        outs.iter()
+            .any(|o| matches!(o, Output::CloseRelay { relay } if *relay == r_v6))
+    );
+    assert_eq!(h.server.relayed_addresses(&h.tuple), vec![relayed_v4()]);
+    assert_eq!(code_of(&h.permit(&[v6_peer])), Some(443));
+}
+
+#[test]
+fn dual_stack_partial_failure_emits_address_error_code() {
+    let mut h = Harness::new(ServerConfig {
+        relay_ipv6: false,
+        ..config()
+    });
+    h.fetch_nonce();
+    let tid = TransactionId::new();
+    let req = h.signed(
+        METHOD_ALLOCATE,
+        tid,
+        vec![
+            requested_transport(PROTO_UDP),
+            Box::new(AdditionalAddressFamily(REQUESTED_FAMILY_IPV6)),
+        ],
+    );
+    let outs = h.input(&req);
+    let (r_v4, family) = outs
+        .iter()
+        .find_map(|o| match *o {
+            Output::OpenRelay { relay, family, .. } => Some((relay, family)),
+            _ => None,
+        })
+        .expect("v4 relay opened");
+    assert_eq!(family, AddressFamily::Ipv4);
+
+    h.server.relay_opened(h.now, r_v4, Some(relayed_v4()));
+    let sent = Harness::to_client(&h.drain(), h.tuple);
+    let resp = decode(&sent[0]);
+    assert!(is_success(&resp, METHOD_ALLOCATE));
+    let mut err_code = AddressErrorCode::default();
+    err_code
+        .get_from(&resp)
+        .expect("ADDRESS-ERROR-CODE present");
+    assert_eq!(err_code.family, REQUESTED_FAMILY_IPV6);
+    assert_eq!(err_code.code, CODE_ADDR_FAMILY_NOT_SUPPORTED);
+}
+
+#[test]
+fn rfc6062_tcp_allocation_connect_and_connection_bind_roundtrip() {
+    let mut h = Harness::standard();
+    h.server = h.server.with_tcp_relay(true);
+
+    // TCP allocation over UDP is rejected with 400 (RFC 6062 §5.1).
+    h.fetch_nonce();
+    let (r, _) = h.exchange(METHOD_ALLOCATE, vec![requested_transport(PROTO_TCP)]);
+    assert_eq!(code_of(&r), Some(400));
+
+    // Switch to TCP control connection.
+    h.tuple = tcp(client_addr());
+    h.nonce.clear();
+    h.fetch_nonce();
+    let tid = TransactionId::new();
+    let req = h.signed(METHOD_ALLOCATE, tid, vec![requested_transport(PROTO_TCP)]);
+    let outs = h.input(&req);
+    let relay = outs
+        .iter()
+        .find_map(|o| match *o {
+            Output::OpenTcpRelay { relay, family, .. } => {
+                assert_eq!(family, AddressFamily::Ipv4);
+                Some(relay)
+            }
+            _ => None,
+        })
+        .expect("OpenTcpRelay emitted");
+    h.server.relay_opened(h.now, relay, Some(relayed_v4()));
+    let sent = Harness::to_client(&h.drain(), h.tuple);
+    assert!(is_success(&decode(&sent[0]), METHOD_ALLOCATE));
+
+    // Connect to permitted peer.
+    let tid = TransactionId::new();
+    let req = h.signed(METHOD_CONNECT, tid, vec![peer_attr(peer())]);
+    let outs = h.input(&req);
+    let cid = outs
+        .iter()
+        .find_map(|o| match *o {
+            Output::ConnectPeer {
+                relay: r,
+                connection_id,
+                peer: p,
+                ..
+            } => {
+                assert_eq!(r, relay);
+                assert_eq!(p, peer());
+                Some(connection_id)
+            }
+            _ => None,
+        })
+        .expect("ConnectPeer emitted");
+
+    // Duplicate Connect to the same peer gets 446 Connection Already Exists.
+    let (dup, _) = h.exchange(METHOD_CONNECT, vec![peer_attr(peer())]);
+    assert_eq!(code_of(&dup), Some(446));
+
+    // Complete outbound peer TCP connect.
+    h.server.peer_connect_result(h.now, h.tuple, cid, true);
+    let sent = Harness::to_client(&h.drain(), h.tuple);
+    let resp = decode(&sent[0]);
+    assert!(is_success(&resp, METHOD_CONNECT));
+    let mut got_cid = ConnectionId::default();
+    got_cid.get_from(&resp).unwrap();
+    assert_eq!(got_cid.0, cid);
+
+    // Client opens a second TCP connection and sends ConnectionBind.
+    let data_tuple = tcp(addr("192.0.2.1:40001"));
+    let control_tuple = h.tuple;
+    h.tuple = data_tuple;
+    h.nonce.clear();
+    h.fetch_nonce();
+    let (bind_resp, bind_outs) =
+        h.exchange(METHOD_CONNECTION_BIND, vec![Box::new(ConnectionId(cid))]);
+    assert!(is_success(&bind_resp, METHOD_CONNECTION_BIND));
+    assert!(bind_outs.iter().any(|o| matches!(
+        *o,
+        Output::BindDataConnection {
+            data_tuple: dt,
+            control_tuple: ct,
+            relay: r,
+            connection_id,
+            peer: p,
+        } if dt == data_tuple && ct == control_tuple && r == relay && connection_id == cid && p == peer()
+    )));
+    assert_eq!(h.server.metrics().tcp_connections_created, 1);
+}
+
+#[test]
+fn rfc6062_inbound_peer_connection_emits_connection_attempt_and_expires_if_unbound() {
+    let mut h = Harness::standard();
+    h.server = h.server.with_tcp_relay(true);
+    h.tuple = tcp(client_addr());
+    h.fetch_nonce();
+    let req = h.signed(
+        METHOD_ALLOCATE,
+        TransactionId::new(),
+        vec![requested_transport(PROTO_TCP)],
+    );
+    let outs = h.input(&req);
+    let relay = outs
+        .iter()
+        .find_map(|o| match *o {
+            Output::OpenTcpRelay { relay, .. } => Some(relay),
+            _ => None,
+        })
+        .unwrap();
+    h.server.relay_opened(h.now, relay, Some(relayed_v4()));
+    let _ = h.drain();
+
+    // Unpermitted peer is rejected.
+    assert!(h.server.peer_connected(h.now, relay, peer()).is_none());
+
+    // Create permission and accept inbound peer TCP connection.
+    assert!(is_success(&h.permit(&[peer()]), METHOD_CREATE_PERMISSION));
+    let cid = h
+        .server
+        .peer_connected(h.now, relay, peer())
+        .expect("accepted");
+    let sent = Harness::to_client(&h.drain(), h.tuple);
+    assert_eq!(sent.len(), 1);
+    let ind = decode(&sent[0]);
+    assert_eq!(
+        ind.typ,
+        MessageType::new(METHOD_CONNECTION_ATTEMPT, CLASS_INDICATION)
+    );
+    let mut got_cid = ConnectionId::default();
+    got_cid.get_from(&ind).unwrap();
+    assert_eq!(got_cid.0, cid);
+
+    // Advance past 30 s bind timer -> emits ClosePeerConnection.
+    h.now += Duration::from_secs(31);
+    h.server.handle_timeout(h.now);
+    let outs = h.drain();
+    assert!(outs.iter().any(|o| matches!(
+        *o,
+        Output::ClosePeerConnection { relay: r, connection_id } if r == relay && connection_id == cid
+    )));
+    assert_eq!(h.server.metrics().tcp_connections_failed, 1);
+}
+
+#[test]
+fn wrong_realm_is_rejected_with_401_and_pending_allocation_expires() {
+    let mut h = Harness::new(ServerConfig {
+        total_quota: 1,
+        ..config()
+    });
+    h.server = h
+        .server
+        .with_pending_allocation_timeout(Duration::from_secs(5));
+    h.fetch_nonce();
+
+    // Wrong REALM is rejected with 401.
+    let bad_realm_req = build_request(
+        METHOD_ALLOCATE,
+        TransactionId::new(),
+        vec![requested_transport(PROTO_UDP)],
+        Some((&h.username, "wrong.example", &h.nonce, &h.key, false)),
+    );
+    let (r, _) = h.exchange_raw(&bad_realm_req);
+    assert_eq!(code_of(&r), Some(401));
+    assert_eq!(h.server.metrics().auth_failures, 1);
+
+    // Start an allocation and never call relay_opened -> expires after 5 s and frees quota.
+    let _ = h.begin_allocate(vec![]);
+    assert_eq!(h.server.allocation_count(), 1);
+    h.now += Duration::from_secs(6);
+    h.server.handle_timeout(h.now);
+    let outs = h.drain();
+    assert_eq!(h.server.allocation_count(), 0);
+    assert!(outs.iter().any(|o| matches!(
+        o,
+        Output::Event(ServerEvent::AllocationDeleted {
+            reason: DeleteReason::Expired,
+            ..
+        })
+    )));
+}
+
+#[test]
+fn password_algorithm_sha256_and_userhash_authentication() {
+    let mut h = Harness::standard();
+    h.server = h.server.with_username_anonymity(true);
+    let challenge = h.fetch_nonce();
+    let features = SecurityFeatures::from_nonce(&h.nonce).expect("RFC 8489 nonce cookie");
+    assert!(features.password_algorithms());
+    assert!(features.username_anonymity());
+    let mut algs = PasswordAlgorithms::default();
+    algs.get_from(&challenge)
+        .expect("PASSWORD-ALGORITHMS in 401");
+    assert_eq!(algs.0[0].algorithm, PASSWORD_ALGORITHM_SHA256);
+
+    // Authenticate with USERHASH + PASSWORD-ALGORITHM(SHA-256) + MESSAGE-INTEGRITY-SHA256.
+    let p = provider();
+    let sha_key =
+        long_term_key(PASSWORD_ALGORITHM_SHA256, USER, REALM, PASSWORD, p.crypto()).unwrap();
+    let uh = Userhash::new(USER, REALM, p.crypto()).unwrap();
+    let tid = TransactionId::new();
+    let mut m = Message::new();
+    m.build(&[
+        Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST)),
+        Box::new(tid),
+        Box::new(RequestedTransport {
+            protocol: PROTO_UDP,
+        }),
+        Box::new(uh),
+        Box::new(TextAttribute::new(ATTR_REALM, REALM.to_owned())),
+        Box::new(TextAttribute::new(ATTR_NONCE, h.nonce.clone())),
+        Box::new(PasswordAlgorithm::new(PASSWORD_ALGORITHM_SHA256)),
+        Box::new(MessageIntegritySha256::new_raw(sha_key, p.crypto())),
+        Box::new(FINGERPRINT),
+    ])
+    .unwrap();
+    let outs = h.input(&m.raw);
+    let relay = outs
+        .iter()
+        .find_map(|o| match *o {
+            Output::OpenRelay { relay, .. } => Some(relay),
+            _ => None,
+        })
+        .expect("USERHASH + SHA-256 auth opens relay");
+    h.server.relay_opened(h.now, relay, Some(relayed_v4()));
+    let sent = Harness::to_client(&h.drain(), h.tuple);
+    assert!(is_success(&decode(&sent[0]), METHOD_ALLOCATE));
+}
+
+#[test]
+fn dont_fragment_and_icmp_relaying() {
+    let mut h = Harness::standard();
+    let relay = h.allocate();
+    assert!(is_success(&h.permit(&[peer()]), METHOD_CREATE_PERMISSION));
+
+    // Send indication with DONT-FRAGMENT emits ToPeerDontFragment.
+    let mut ind = Message::new();
+    ind.build(&[
+        Box::new(MessageType::new(METHOD_SEND, CLASS_INDICATION)),
+        Box::new(TransactionId::new()),
+        Box::new(PeerAddress {
+            ip: peer().ip(),
+            port: peer().port(),
+        }),
+        Box::new(Data(b"pmtu-probe".to_vec())),
+        Box::new(crate::proto::dontfrag::DontFragmentAttr),
+        Box::new(FINGERPRINT),
+    ])
+    .unwrap();
+    let outs = h.input(&ind.raw);
+    assert!(outs.iter().any(|o| matches!(
+        o,
+        Output::ToPeerDontFragment { relay: r, peer: p, data }
+            if *r == relay && *p == peer() && data == b"pmtu-probe"
+    )));
+
+    // handle_icmp emits Data indication carrying ICMP attribute for permitted peer.
+    let icmp = Icmp {
+        icmp_type: 3,
+        code: 4,
+        error_data: 1280,
+    };
+    h.server.handle_icmp(h.now, relay, peer(), icmp);
+    let sent = Harness::to_client(&h.drain(), h.tuple);
+    assert_eq!(sent.len(), 1);
+    let data_ind = decode(&sent[0]);
+    assert_eq!(
+        data_ind.typ,
+        MessageType::new(METHOD_DATA, CLASS_INDICATION)
+    );
+    let mut got_icmp = Icmp::default();
+    got_icmp.get_from(&data_ind).unwrap();
+    assert_eq!(got_icmp, icmp);
+    assert_eq!(h.server.metrics().icmp_indications, 1);
 }

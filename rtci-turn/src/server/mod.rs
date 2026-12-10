@@ -111,21 +111,31 @@ use stun::integrity::{
     IntegrityAlgorithm, MessageIntegrity, MessageIntegritySha256, long_term_key,
 };
 use stun::message::*;
-use stun::password_algorithm::PASSWORD_ALGORITHM_MD5;
+use stun::nonce_cookie::SecurityFeatures;
+use stun::password_algorithm::{
+    PASSWORD_ALGORITHM_MD5, PASSWORD_ALGORITHM_SHA256, PasswordAlgorithm, PasswordAlgorithms,
+};
 use stun::server::{BindingServer, PerSourceRateLimiter};
 use stun::textattrs::TextAttribute;
+use stun::userhash::Userhash;
 use stun::validated::{Rejection, ValidatedMessage, Validator, unknown_attributes_response};
 use stun::xoraddr::XorMappedAddress;
 
-use crate::proto::PROTO_UDP;
+use crate::proto::addfamily::{ATTR_ADDITIONAL_ADDRESS_FAMILY, AdditionalAddressFamily};
+use crate::proto::addrerror::AddressErrorCode;
 use crate::proto::chandata::ChannelData;
 use crate::proto::channum::ChannelNumber;
+use crate::proto::connid::ConnectionId;
 use crate::proto::data::Data;
+use crate::proto::icmp::Icmp;
 use crate::proto::lifetime::Lifetime;
 use crate::proto::peeraddr::PeerAddress;
 use crate::proto::relayaddr::RelayedAddress;
-use crate::proto::reqfamily::{REQUESTED_FAMILY_IPV4, REQUESTED_FAMILY_IPV6};
+use crate::proto::reqfamily::{
+    REQUESTED_FAMILY_IPV4, REQUESTED_FAMILY_IPV6, RequestedAddressFamily,
+};
 use crate::proto::reqtrans::RequestedTransport;
+use crate::proto::{PROTO_TCP, PROTO_UDP};
 use crate::rest::{rest_password, rest_username_expiry};
 
 /// The realm a [`ServerConfig`] has by default.
@@ -151,6 +161,14 @@ pub const MAX_STREAM_FRAME: usize = MESSAGE_HEADER_SIZE + 65_532;
 
 /// How often the timer sweeps expired allocations, permissions and channels.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+/// Default expiry for an allocation waiting for the driver to bind its relay socket(s).
+const DEFAULT_PENDING_ALLOCATION_TIMEOUT: Duration = Duration::from_secs(10);
+/// RFC 6062 §§5.2–5.4: Connect and ConnectionBind timeout (30 s).
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default cap on concurrent RFC 6062 TCP peer connections per allocation.
+const DEFAULT_MAX_TCP_PER_ALLOCATION: usize = 64;
+/// Default global cap on concurrent RFC 6062 TCP peer connections.
+const DEFAULT_MAX_TCP_TOTAL: usize = 4096;
 /// Hex digits of a nonce's expiry, and of its MAC.
 const NONCE_EXPIRY_HEX: usize = 16;
 const NONCE_MAC_BYTES: usize = 12;
@@ -360,6 +378,22 @@ impl AddressFamily {
     fn of(ip: IpAddr) -> Self {
         if ip.is_ipv4() { Self::Ipv4 } else { Self::Ipv6 }
     }
+
+    fn wire(self) -> RequestedAddressFamily {
+        match self {
+            Self::Ipv4 => REQUESTED_FAMILY_IPV4,
+            Self::Ipv6 => REQUESTED_FAMILY_IPV6,
+        }
+    }
+}
+
+/// Transport protocol relayed by an allocation (RFC 8656 UDP or RFC 6062 TCP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RelayTransport {
+    /// UDP datagram relaying (RFC 8656).
+    Udp,
+    /// TCP connection relaying (RFC 6062).
+    Tcp,
 }
 
 /// Why an allocation ended.
@@ -438,6 +472,16 @@ pub enum Output {
         /// The payload.
         data: Vec<u8>,
     },
+    /// Send `data` from relay socket `relay` to `peer` with the IP Don't-Fragment bit set
+    /// (RFC 8656 section 18.9 `DONT-FRAGMENT`).
+    ToPeerDontFragment {
+        /// The relay socket.
+        relay: RelayId,
+        /// Where to.
+        peer: SocketAddr,
+        /// The payload.
+        data: Vec<u8>,
+    },
     /// Open a UDP relay socket of `family` for the allocation of `tuple`, and answer with
     /// [`Server::relay_opened`].
     OpenRelay {
@@ -447,6 +491,49 @@ pub enum Output {
         family: AddressFamily,
         /// The allocation it is for.
         tuple: FiveTuple,
+    },
+    /// Open a TCP relay listener of `family` for an RFC 6062 allocation of `tuple`, and answer
+    /// with [`Server::relay_opened`].
+    OpenTcpRelay {
+        /// The name the core gives it.
+        relay: RelayId,
+        /// Its address family.
+        family: AddressFamily,
+        /// The allocation it is for.
+        tuple: FiveTuple,
+    },
+    /// Initiate an outbound RFC 6062 TCP connection from `relay` to `peer`, then report the
+    /// result via [`Server::peer_connect_result`].
+    ConnectPeer {
+        /// The allocation's TCP relay id.
+        relay: RelayId,
+        /// Connection identifier assigned by the server.
+        connection_id: u32,
+        /// Peer TCP endpoint to connect to.
+        peer: SocketAddr,
+        /// Control allocation 5-tuple.
+        tuple: FiveTuple,
+    },
+    /// Splice client TCP connection `data_tuple` directly to the peer TCP connection identified
+    /// by `(relay, connection_id)` after `ConnectionBind` succeeded (RFC 6062 section 5.4).
+    BindDataConnection {
+        /// The client's data TCP connection 5-tuple.
+        data_tuple: FiveTuple,
+        /// The allocation's control TCP connection 5-tuple.
+        control_tuple: FiveTuple,
+        /// The allocation's TCP relay id.
+        relay: RelayId,
+        /// Connection identifier.
+        connection_id: u32,
+        /// Peer TCP endpoint.
+        peer: SocketAddr,
+    },
+    /// Close an RFC 6062 peer TCP connection (expired before `ConnectionBind`, or allocation ended).
+    ClosePeerConnection {
+        /// The allocation's TCP relay id.
+        relay: RelayId,
+        /// Connection identifier.
+        connection_id: u32,
     },
     /// Close relay socket `relay`; its allocation is gone.
     CloseRelay {
@@ -495,6 +582,12 @@ pub struct Metrics {
     pub loop_drops: u64,
     /// Input dropped as malformed or unexpected.
     pub malformed: u64,
+    /// RFC 6062 TCP peer connections successfully bound to client data connections.
+    pub tcp_connections_created: u64,
+    /// RFC 6062 TCP peer connection attempts that failed or expired before binding.
+    pub tcp_connections_failed: u64,
+    /// RFC 8656 ICMP Data indications forwarded to clients.
+    pub icmp_indications: u64,
 }
 
 /// A token bucket of bytes.
@@ -539,11 +632,67 @@ struct Channel {
     expires: Instant,
 }
 
-struct Allocation {
+#[derive(Clone)]
+struct UserKeys {
+    md5: SecretVec,
+    sha256: Option<SecretVec>,
+}
+
+struct RelaySlot {
     relay: RelayId,
-    /// `None` until the driver has opened the relay socket.
+    /// `None` while the driver is opening the socket, or if opening failed.
     relayed: Option<SocketAddr>,
-    family: AddressFamily,
+    /// Set if this family could not be allocated (for `ADDRESS-ERROR-CODE` in dual-stack).
+    failed: Option<ErrorCode>,
+}
+
+impl RelaySlot {
+    fn pending(relay: RelayId) -> Self {
+        Self {
+            relay,
+            relayed: None,
+            failed: None,
+        }
+    }
+
+    fn resolved(&self) -> bool {
+        self.relayed.is_some() || self.failed.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TcpConnState {
+    /// Waiting for driver's outbound `peer_connect_result`.
+    Connecting {
+        tid: TransactionId,
+        integrity: IntegrityAlgorithm,
+        expires: Instant,
+    },
+    /// Peer TCP connection established; waiting for client's `ConnectionBind` (30 s timer).
+    AwaitingBind { expires: Instant },
+    /// Spliced to a client data connection.
+    Bound,
+}
+
+struct ExpiredTcpConn {
+    cid: u32,
+    relay: RelayId,
+    connect_req: Option<(TransactionId, IntegrityAlgorithm, SecretVec)>,
+}
+
+struct TcpPeerConnection {
+    peer: SocketAddr,
+    relay: RelayId,
+    state: TcpConnState,
+    key: Option<SecretVec>,
+}
+
+struct Allocation {
+    transport: RelayTransport,
+    v4: Option<RelaySlot>,
+    v6: Option<RelaySlot>,
+    dual_stack: bool,
+    allocate_responded: bool,
     username: String,
     quota_key: String,
     /// The Allocate's transaction, its integrity and key: a retransmission is answered again,
@@ -556,13 +705,54 @@ struct Allocation {
     permissions: HashMap<IpAddr, Instant>,
     channels: HashMap<u16, Channel>,
     channel_of_peer: HashMap<SocketAddr, u16>,
+    tcp_connections: HashMap<u32, TcpPeerConnection>,
     to_peer: Option<ByteBucket>,
     to_client: Option<ByteBucket>,
 }
 
 impl Allocation {
+    fn slot(&self, family: AddressFamily) -> Option<&RelaySlot> {
+        match family {
+            AddressFamily::Ipv4 => self.v4.as_ref(),
+            AddressFamily::Ipv6 => self.v6.as_ref(),
+        }
+    }
+
+    fn slot_mut(&mut self, family: AddressFamily) -> Option<&mut RelaySlot> {
+        match family {
+            AddressFamily::Ipv4 => self.v4.as_mut(),
+            AddressFamily::Ipv6 => self.v6.as_mut(),
+        }
+    }
+
+    fn any_relayed(&self) -> Option<(RelayId, SocketAddr)> {
+        self.v4
+            .as_ref()
+            .and_then(|s| s.relayed.map(|a| (s.relay, a)))
+            .or_else(|| {
+                self.v6
+                    .as_ref()
+                    .and_then(|s| s.relayed.map(|a| (s.relay, a)))
+            })
+    }
+
+    fn all_slots_resolved(&self) -> bool {
+        self.v4.as_ref().is_none_or(RelaySlot::resolved)
+            && self.v6.as_ref().is_none_or(RelaySlot::resolved)
+    }
+
+    fn has_active_family(&self, family: AddressFamily) -> bool {
+        self.slot(family).is_some_and(|s| s.relayed.is_some())
+    }
+
+    fn active_relay_for(&self, family: AddressFamily) -> Option<RelayId> {
+        self.slot(family)
+            .filter(|s| s.relayed.is_some())
+            .map(|s| s.relay)
+    }
+
     fn active(&self, now: Instant) -> bool {
-        self.relayed.is_some() && self.expires > now
+        self.allocate_responded && self.any_relayed().is_some() && self.expires > now
     }
 
     fn permitted(&self, now: Instant, ip: IpAddr) -> bool {
@@ -581,12 +771,37 @@ impl Allocation {
         self.channel(now, number).map(|_| number)
     }
 
-    fn prune(&mut self, now: Instant) {
+    fn prune(&mut self, now: Instant) -> Vec<ExpiredTcpConn> {
         self.permissions.retain(|_, e| *e > now);
         self.channels.retain(|_, c| c.expires > now);
         let channels = &self.channels;
         self.channel_of_peer
             .retain(|peer, n| channels.get(n).is_some_and(|c| c.peer == *peer));
+        let mut expired_tcp = Vec::new();
+        self.tcp_connections.retain(|&cid, conn| match conn.state {
+            TcpConnState::Connecting {
+                tid,
+                integrity,
+                expires,
+            } if expires <= now => {
+                expired_tcp.push(ExpiredTcpConn {
+                    cid,
+                    relay: conn.relay,
+                    connect_req: conn.key.clone().map(|k| (tid, integrity, k)),
+                });
+                false
+            }
+            TcpConnState::AwaitingBind { expires } if expires <= now => {
+                expired_tcp.push(ExpiredTcpConn {
+                    cid,
+                    relay: conn.relay,
+                    connect_req: None,
+                });
+                false
+            }
+            _ => true,
+        });
+        expired_tcp
     }
 }
 
@@ -604,19 +819,29 @@ pub struct Server {
     config: ServerConfig,
     provider: Arc<dyn RTCCryptoProvider>,
     known: Vec<AttrType>,
-    user_keys: HashMap<String, SecretVec>,
+    user_keys: HashMap<String, UserKeys>,
+    userhash_to_user: HashMap<[u8; 32], String>,
     binding: BindingServer,
     binding_limiter: PerSourceRateLimiter,
     nonce_key: SecretVec,
     start: Instant,
     unix_anchor: (Instant, SystemTime),
     allocations: HashMap<FiveTuple, Allocation>,
-    relays: HashMap<RelayId, FiveTuple>,
+    relays: HashMap<RelayId, (FiveTuple, AddressFamily)>,
+    tcp_conn_index: HashMap<u32, FiveTuple>,
     quota_use: HashMap<String, u32>,
     next_relay: u64,
+    next_tcp_conn_id: u32,
     next_sweep: Option<Instant>,
     outputs: VecDeque<Output>,
     metrics: Metrics,
+    tcp_relay_enabled: bool,
+    pending_allocation_timeout: Duration,
+    password_algorithms: bool,
+    username_anonymity: bool,
+    dont_fragment: bool,
+    max_tcp_per_allocation: usize,
+    max_tcp_total: usize,
 }
 
 impl fmt::Debug for Server {
@@ -653,22 +878,40 @@ impl Server {
         let binding = BindingServer::new().with_software(config.software.clone())?;
 
         let mut user_keys = HashMap::new();
+        let mut userhash_to_user = HashMap::new();
         for (name, secret) in &config.credentials.users {
-            let key = match secret {
-                UserSecret::Key(key) => key.clone(),
+            let keys = match secret {
+                UserSecret::Key(key) => UserKeys {
+                    md5: key.clone(),
+                    sha256: None,
+                },
                 UserSecret::Password(password) => {
                     let password = std::str::from_utf8(password.as_ref())
                         .map_err(|_| Error::Other("a password is not UTF-8".into()))?;
-                    SecretVec::new(long_term_key(
+                    let md5 = SecretVec::new(long_term_key(
                         PASSWORD_ALGORITHM_MD5,
                         name,
                         &config.realm,
                         password,
                         provider.crypto(),
-                    )?)
+                    )?);
+                    let sha256 = SecretVec::new(long_term_key(
+                        PASSWORD_ALGORITHM_SHA256,
+                        name,
+                        &config.realm,
+                        password,
+                        provider.crypto(),
+                    )?);
+                    UserKeys {
+                        md5,
+                        sha256: Some(sha256),
+                    }
                 }
             };
-            user_keys.insert(name.clone(), key);
+            user_keys.insert(name.clone(), keys);
+            if let Ok(uh) = Userhash::new(name, &config.realm, provider.crypto()) {
+                userhash_to_user.insert(uh.0, name.clone());
+            }
         }
 
         let mut nonce_key = SecretVec::new(vec![0u8; 32]);
@@ -686,6 +929,12 @@ impl Server {
                 ATTR_DATA,
                 ATTR_REQUESTED_ADDRESS_FAMILY,
                 ATTR_REQUESTED_TRANSPORT,
+                ATTR_ADDITIONAL_ADDRESS_FAMILY,
+                ATTR_DONT_FRAGMENT,
+                ATTR_CONNECTION_ID,
+                ATTR_PASSWORD_ALGORITHM,
+                ATTR_PASSWORD_ALGORITHMS,
+                ATTR_USER_HASH,
             ],
         ]
         .concat();
@@ -699,6 +948,7 @@ impl Server {
             provider,
             known,
             user_keys,
+            userhash_to_user,
             binding,
             binding_limiter,
             nonce_key,
@@ -706,12 +956,68 @@ impl Server {
             unix_anchor: (now, unix_time),
             allocations: HashMap::new(),
             relays: HashMap::new(),
+            tcp_conn_index: HashMap::new(),
             quota_use: HashMap::new(),
             next_relay: 1,
+            next_tcp_conn_id: 1,
             next_sweep: None,
             outputs: VecDeque::new(),
             metrics: Metrics::default(),
+            tcp_relay_enabled: false,
+            pending_allocation_timeout: DEFAULT_PENDING_ALLOCATION_TIMEOUT,
+            password_algorithms: true,
+            username_anonymity: false,
+            dont_fragment: true,
+            max_tcp_per_allocation: DEFAULT_MAX_TCP_PER_ALLOCATION,
+            max_tcp_total: DEFAULT_MAX_TCP_TOTAL,
         })
+    }
+
+    /// Enables or disables RFC 6062 TCP relay allocations (`REQUESTED-TRANSPORT = TCP`).
+    /// Disabled by default so UDP-only drivers do not receive TCP relay outputs.
+    #[must_use]
+    pub fn with_tcp_relay(mut self, enabled: bool) -> Self {
+        self.tcp_relay_enabled = enabled;
+        self
+    }
+
+    /// Sets how long an allocation waiting for [`Server::relay_opened`] stays pending before
+    /// being expired and releasing its quota (default: 10 s).
+    #[must_use]
+    pub fn with_pending_allocation_timeout(mut self, timeout: Duration) -> Self {
+        self.pending_allocation_timeout = timeout.max(Duration::from_secs(1));
+        self
+    }
+
+    /// Enables or disables advertising RFC 8489 `PASSWORD-ALGORITHMS` (SHA-256 + MD5) in
+    /// challenges and nonce cookies (default: `true`).
+    #[must_use]
+    pub fn with_password_algorithms(mut self, enabled: bool) -> Self {
+        self.password_algorithms = enabled;
+        self
+    }
+
+    /// Enables or disables advertising RFC 8489 `USERNAME_ANONYMITY` (`USERHASH`) in nonce
+    /// cookies (default: `false`; static users can still authenticate with `USERHASH`).
+    #[must_use]
+    pub fn with_username_anonymity(mut self, enabled: bool) -> Self {
+        self.username_anonymity = enabled;
+        self
+    }
+
+    /// Enables or disables handling RFC 8656 `DONT-FRAGMENT` on Send indications (default: `true`).
+    #[must_use]
+    pub fn with_dont_fragment(mut self, enabled: bool) -> Self {
+        self.dont_fragment = enabled;
+        self
+    }
+
+    /// Sets RFC 6062 TCP peer connection caps (`per_allocation`, `total`).
+    #[must_use]
+    pub fn with_max_tcp_connections(mut self, per_allocation: usize, total: usize) -> Self {
+        self.max_tcp_per_allocation = per_allocation.max(1);
+        self.max_tcp_total = total.max(1);
+        self
     }
 
     /// The configuration.
@@ -732,10 +1038,27 @@ impl Server {
         self.allocations.len()
     }
 
-    /// The relayed address of the allocation of `tuple`, once it has one.
+    /// The relayed address of the allocation of `tuple`, once it has one (IPv4 first if
+    /// dual-stack).
     #[must_use]
     pub fn relayed_address(&self, tuple: &FiveTuple) -> Option<SocketAddr> {
-        self.allocations.get(tuple)?.relayed
+        self.allocations.get(tuple)?.any_relayed().map(|(_, a)| a)
+    }
+
+    /// All active relayed addresses of `tuple` (one for single-stack, up to two for dual-stack).
+    #[must_use]
+    pub fn relayed_addresses(&self, tuple: &FiveTuple) -> Vec<SocketAddr> {
+        let Some(a) = self.allocations.get(tuple) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(2);
+        if let Some(addr) = a.v4.as_ref().and_then(|s| s.relayed) {
+            out.push(addr);
+        }
+        if let Some(addr) = a.v6.as_ref().and_then(|s| s.relayed) {
+            out.push(addr);
+        }
+        out
     }
 
     /// Tells the server that the wall clock reads `unix_time` at `now`. REST usernames expire
@@ -769,7 +1092,8 @@ impl Server {
         }
     }
 
-    /// Expires allocations, permissions and channels whose time has passed by `now`.
+    /// Expires allocations, permissions, channels and pending RFC 6062 TCP connections whose
+    /// time has passed by `now`.
     pub fn handle_timeout(&mut self, now: Instant) {
         if self.next_sweep.is_some_and(|at| now < at) {
             return;
@@ -783,8 +1107,30 @@ impl Server {
         for tuple in expired {
             self.delete_allocation(tuple, DeleteReason::Expired);
         }
-        for allocation in self.allocations.values_mut() {
-            allocation.prune(now);
+        let mut expired_conns = Vec::new();
+        for (&tuple, allocation) in &mut self.allocations {
+            for item in allocation.prune(now) {
+                expired_conns.push((tuple, item));
+            }
+        }
+        for (tuple, item) in expired_conns {
+            self.tcp_conn_index.remove(&item.cid);
+            self.metrics.tcp_connections_failed += 1;
+            self.outputs.push_back(Output::ClosePeerConnection {
+                relay: item.relay,
+                connection_id: item.cid,
+            });
+            if let Some((tid, integrity, key)) = item.connect_req {
+                let response = self.build(
+                    METHOD_CONNECT,
+                    CLASS_ERROR_RESPONSE,
+                    tid,
+                    vec![Box::new(CODE_CONN_TIMEOUT_OR_FAILURE)],
+                    Some((key.as_ref(), integrity)),
+                );
+                self.metrics.error_responses += 1;
+                self.send(tuple, response);
+            }
         }
         self.next_sweep = Some(now + SWEEP_INTERVAL);
     }
@@ -797,11 +1143,12 @@ impl Server {
         }
     }
 
-    /// The driver opened relay socket `relay` (an [`Output::OpenRelay`]) and peers reach it
-    /// at `relayed` (the address handed to the client, the public one behind a NAT), or could
-    /// not open it (`None`, answered 508).
+    /// The driver opened relay socket `relay` (an [`Output::OpenRelay`] or
+    /// [`Output::OpenTcpRelay`]) and peers reach it at `relayed` (the address handed to the
+    /// client, the public one behind a NAT), or could not open it (`None`, answered 508 or
+    /// `ADDRESS-ERROR-CODE` if the other family of a dual-stack allocation succeeded).
     pub fn relay_opened(&mut self, now: Instant, relay: RelayId, relayed: Option<SocketAddr>) {
-        let Some(tuple) = self.relays.get(&relay).copied() else {
+        let Some((tuple, family)) = self.relays.get(&relay).copied() else {
             // The allocation went while the socket was being opened.
             if relayed.is_some() {
                 self.outputs.push_back(Output::CloseRelay { relay });
@@ -811,39 +1158,220 @@ impl Server {
         let Some(allocation) = self.allocations.get_mut(&tuple) else {
             return;
         };
-        if allocation.relayed.is_some() {
+        let Some(slot) = allocation.slot_mut(family) else {
+            return;
+        };
+        if slot.relay != relay || slot.resolved() {
+            return;
+        }
+        match relayed {
+            Some(addr) => {
+                slot.relayed = Some(addr);
+            }
+            None => {
+                slot.failed = Some(CODE_INSUFFICIENT_CAPACITY);
+                self.relays.remove(&relay);
+            }
+        }
+        if !allocation.all_slots_resolved() {
             return;
         }
         let tid = allocation.allocate_tid;
         let integrity = allocation.integrity;
         let key = allocation.key.clone();
-        match relayed {
-            Some(relayed) => {
-                allocation.relayed = Some(relayed);
-                allocation.expires = now + allocation.lifetime;
-                let username = allocation.username.clone();
-                let response = self.allocate_success(tuple, tid, integrity, &key);
-                self.metrics.allocations_created += 1;
-                self.send(tuple, response);
-                self.outputs
-                    .push_back(Output::Event(ServerEvent::AllocationCreated {
-                        tuple,
-                        relay,
-                        relayed,
-                        username,
-                    }));
-            }
-            None => {
-                self.delete_allocation(tuple, DeleteReason::RelayFailed);
-                let response = self.build(
-                    METHOD_ALLOCATE,
-                    CLASS_ERROR_RESPONSE,
-                    tid,
-                    vec![Box::new(CODE_INSUFFICIENT_CAPACITY)],
-                    Some((key.as_ref(), integrity)),
-                );
-                self.metrics.error_responses += 1;
-                self.send(tuple, response);
+        if let Some((primary_relay, primary_addr)) = allocation.any_relayed() {
+            allocation.allocate_responded = true;
+            allocation.expires = now + allocation.lifetime;
+            let username = allocation.username.clone();
+            let response = self.allocate_success(tuple, tid, integrity, &key);
+            self.metrics.allocations_created += 1;
+            self.send(tuple, response);
+            self.outputs
+                .push_back(Output::Event(ServerEvent::AllocationCreated {
+                    tuple,
+                    relay: primary_relay,
+                    relayed: primary_addr,
+                    username,
+                }));
+        } else {
+            self.delete_allocation(tuple, DeleteReason::RelayFailed);
+            let response = self.build(
+                METHOD_ALLOCATE,
+                CLASS_ERROR_RESPONSE,
+                tid,
+                vec![Box::new(CODE_INSUFFICIENT_CAPACITY)],
+                Some((key.as_ref(), integrity)),
+            );
+            self.metrics.error_responses += 1;
+            self.send(tuple, response);
+        }
+    }
+
+    /// Reports an ICMP error received on relay socket `relay` from `peer` (RFC 8656 section
+    /// 11.5): if the allocation is active and permits `peer.ip()`, sends a `Data` indication
+    /// carrying `XOR-PEER-ADDRESS` and `ICMP` (in place of `DATA`) to the client.
+    pub fn handle_icmp(&mut self, now: Instant, relay: RelayId, peer: SocketAddr, icmp: Icmp) {
+        let Some((tuple, _)) = self.relays.get(&relay).copied() else {
+            return;
+        };
+        let Some(allocation) = self.allocations.get(&tuple) else {
+            return;
+        };
+        if !allocation.active(now) || !allocation.permitted(now, peer.ip()) {
+            self.metrics.permission_drops += 1;
+            return;
+        }
+        let mut indication = Message::new();
+        let Ok(()) = indication.build(&[
+            Box::new(MessageType::new(METHOD_DATA, CLASS_INDICATION)),
+            Box::new(TransactionId::new()),
+            Box::new(PeerAddress {
+                ip: peer.ip(),
+                port: peer.port(),
+            }),
+            Box::new(icmp),
+            Box::new(FINGERPRINT),
+        ]) else {
+            self.metrics.malformed += 1;
+            return;
+        };
+        self.metrics.icmp_indications += 1;
+        self.outputs.push_back(Output::ToClient {
+            tuple,
+            data: indication.raw,
+        });
+    }
+
+    /// Reports the result of an outbound RFC 6062 [`Output::ConnectPeer`] attempt.
+    pub fn peer_connect_result(
+        &mut self,
+        now: Instant,
+        tuple: FiveTuple,
+        connection_id: u32,
+        ok: bool,
+    ) {
+        let Some(allocation) = self.allocations.get_mut(&tuple) else {
+            return;
+        };
+        let Some(conn) = allocation.tcp_connections.get_mut(&connection_id) else {
+            return;
+        };
+        let TcpConnState::Connecting { tid, integrity, .. } = conn.state else {
+            return;
+        };
+        let Some(key) = conn.key.take() else {
+            return;
+        };
+        if ok {
+            conn.state = TcpConnState::AwaitingBind {
+                expires: now + TCP_CONNECT_TIMEOUT,
+            };
+            let response = self.build(
+                METHOD_CONNECT,
+                CLASS_SUCCESS_RESPONSE,
+                tid,
+                vec![Box::new(ConnectionId(connection_id))],
+                Some((key.as_ref(), integrity)),
+            );
+            self.send(tuple, response);
+        } else {
+            allocation.tcp_connections.remove(&connection_id);
+            self.tcp_conn_index.remove(&connection_id);
+            self.metrics.tcp_connections_failed += 1;
+            let response = self.build(
+                METHOD_CONNECT,
+                CLASS_ERROR_RESPONSE,
+                tid,
+                vec![Box::new(CODE_CONN_TIMEOUT_OR_FAILURE)],
+                Some((key.as_ref(), integrity)),
+            );
+            self.metrics.error_responses += 1;
+            self.send(tuple, response);
+        }
+    }
+
+    /// Reports an inbound TCP connection from `peer` accepted on RFC 6062 TCP relay socket
+    /// `relay`. If permitted and within caps, emits a `ConnectionAttempt` indication to the
+    /// client and returns `Some(connection_id)`; otherwise returns `None` and the driver should
+    /// close the peer socket.
+    pub fn peer_connected(
+        &mut self,
+        now: Instant,
+        relay: RelayId,
+        peer: SocketAddr,
+    ) -> Option<u32> {
+        let (tuple, _) = self.relays.get(&relay).copied()?;
+        let total_tcp = self.tcp_conn_index.len();
+        let max_per_alloc = self.max_tcp_per_allocation;
+        let max_total = self.max_tcp_total;
+        let allocation = self.allocations.get_mut(&tuple)?;
+        if allocation.transport != RelayTransport::Tcp
+            || !allocation.active(now)
+            || !allocation.permitted(now, peer.ip())
+        {
+            self.metrics.permission_drops += 1;
+            return None;
+        }
+        if allocation.tcp_connections.len() >= max_per_alloc || total_tcp >= max_total {
+            self.metrics.tcp_connections_failed += 1;
+            return None;
+        }
+        let cid = self.alloc_tcp_conn_id();
+        let allocation = self.allocations.get_mut(&tuple)?;
+        allocation.tcp_connections.insert(
+            cid,
+            TcpPeerConnection {
+                peer,
+                relay,
+                state: TcpConnState::AwaitingBind {
+                    expires: now + TCP_CONNECT_TIMEOUT,
+                },
+                key: None,
+            },
+        );
+        self.tcp_conn_index.insert(cid, tuple);
+        let mut indication = Message::new();
+        if indication
+            .build(&[
+                Box::new(MessageType::new(
+                    METHOD_CONNECTION_ATTEMPT,
+                    CLASS_INDICATION,
+                )),
+                Box::new(TransactionId::new()),
+                Box::new(ConnectionId(cid)),
+                Box::new(PeerAddress {
+                    ip: peer.ip(),
+                    port: peer.port(),
+                }),
+                Box::new(FINGERPRINT),
+            ])
+            .is_err()
+        {
+            return None;
+        }
+        self.outputs.push_back(Output::ToClient {
+            tuple,
+            data: indication.raw,
+        });
+        Some(cid)
+    }
+
+    /// Notifies the server that an RFC 6062 peer TCP connection closed so its slot can be freed.
+    pub fn peer_connection_closed(&mut self, relay: RelayId, connection_id: u32) {
+        self.tcp_conn_index.remove(&connection_id);
+        if let Some((tuple, _)) = self.relays.get(&relay).copied()
+            && let Some(allocation) = self.allocations.get_mut(&tuple)
+        {
+            allocation.tcp_connections.remove(&connection_id);
+        }
+    }
+
+    fn alloc_tcp_conn_id(&mut self) -> u32 {
+        loop {
+            let cid = self.next_tcp_conn_id;
+            self.next_tcp_conn_id = self.next_tcp_conn_id.wrapping_add(1);
+            if cid != 0 && !self.tcp_conn_index.contains_key(&cid) {
+                return cid;
             }
         }
     }
@@ -860,7 +1388,7 @@ impl Server {
 
     /// A datagram relay socket `relay` received from `peer`.
     pub fn handle_peer(&mut self, now: Instant, relay: RelayId, peer: SocketAddr, data: &[u8]) {
-        let Some(tuple) = self.relays.get(&relay).copied() else {
+        let Some((tuple, _)) = self.relays.get(&relay).copied() else {
             self.metrics.malformed += 1;
             return;
         };
@@ -932,20 +1460,35 @@ impl Server {
         let peer = self
             .allocations
             .get(&tuple)
-            .filter(|a| a.active(now))
+            .filter(|a| a.active(now) && a.transport == RelayTransport::Udp)
             .and_then(|a| a.channel(now, channel_data.number.0));
         match peer {
-            Some(peer) => self.relay_to_peer(now, tuple, peer, channel_data.data),
+            Some(peer) => self.relay_to_peer(now, tuple, peer, channel_data.data, false),
             None => self.metrics.permission_drops += 1,
         }
     }
 
-    fn relay_to_peer(&mut self, now: Instant, tuple: FiveTuple, peer: SocketAddr, data: Vec<u8>) {
+    fn relay_to_peer(
+        &mut self,
+        now: Instant,
+        tuple: FiveTuple,
+        peer: SocketAddr,
+        data: Vec<u8>,
+        dont_fragment: bool,
+    ) {
         if self.config.own_addresses.contains(&peer) {
             self.metrics.loop_drops += 1;
             return;
         }
         let Some(allocation) = self.allocations.get_mut(&tuple) else {
+            return;
+        };
+        if allocation.transport != RelayTransport::Udp {
+            self.metrics.permission_drops += 1;
+            return;
+        }
+        let Some(relay) = allocation.active_relay_for(AddressFamily::of(peer.ip())) else {
+            self.metrics.permission_drops += 1;
             return;
         };
         if !allocation.permitted(now, peer.ip()) {
@@ -960,11 +1503,12 @@ impl Server {
         }
         self.metrics.packets_to_peers += 1;
         self.metrics.bytes_to_peers += data.len() as u64;
-        self.outputs.push_back(Output::ToPeer {
-            relay: allocation.relay,
-            peer,
-            data,
-        });
+        if dont_fragment && self.dont_fragment {
+            self.outputs
+                .push_back(Output::ToPeerDontFragment { relay, peer, data });
+        } else {
+            self.outputs.push_back(Output::ToPeer { relay, peer, data });
+        }
     }
 
     fn client_stun(&mut self, now: Instant, tuple: FiveTuple, data: &[u8]) {
@@ -989,6 +1533,9 @@ impl Server {
                 METHOD_ALLOCATE | METHOD_REFRESH | METHOD_CREATE_PERMISSION | METHOD_CHANNEL_BIND,
                 CLASS_REQUEST,
             ) => self.request(now, tuple, &message),
+            (METHOD_CONNECT | METHOD_CONNECTION_BIND, CLASS_REQUEST) if self.tcp_relay_enabled => {
+                self.request(now, tuple, &message);
+            }
             _ => self.metrics.malformed += 1,
         }
     }
@@ -1011,8 +1558,9 @@ impl Server {
             self.metrics.malformed += 1;
             return;
         }
+        let dont_fragment = covered.contains(ATTR_DONT_FRAGMENT);
         let peer = SocketAddr::new(peer.ip, peer.port);
-        self.relay_to_peer(now, tuple, peer, data.0);
+        self.relay_to_peer(now, tuple, peer, data.0, dont_fragment);
     }
 
     fn request(&mut self, now: Instant, tuple: FiveTuple, message: &Message) {
@@ -1025,6 +1573,7 @@ impl Server {
         };
         let method = message.typ.method;
         if method != METHOD_ALLOCATE
+            && method != METHOD_CONNECTION_BIND
             && let Some(allocation) = self.allocations.get(&tuple)
             && allocation.username != auth.username
         {
@@ -1038,11 +1587,30 @@ impl Server {
             METHOD_ALLOCATE => self.allocate(now, tuple, auth),
             METHOD_REFRESH => self.refresh(now, tuple, auth),
             METHOD_CREATE_PERMISSION => self.create_permission(now, tuple, auth),
-            _ => self.channel_bind(now, tuple, auth),
+            METHOD_CHANNEL_BIND => self.channel_bind(now, tuple, auth),
+            METHOD_CONNECT => self.connect(now, tuple, auth),
+            METHOD_CONNECTION_BIND => self.connection_bind(now, tuple, auth),
+            _ => {}
         }
     }
 
     // --- Authentication ---------------------------------------------------------------
+
+    fn security_features(&self) -> SecurityFeatures {
+        let mut features = SecurityFeatures::NONE;
+        if self.password_algorithms && self.has_sha256_capable_credentials() {
+            features = features.with(SecurityFeatures::PASSWORD_ALGORITHMS);
+        }
+        if self.username_anonymity {
+            features = features.with(SecurityFeatures::USERNAME_ANONYMITY);
+        }
+        features
+    }
+
+    fn has_sha256_capable_credentials(&self) -> bool {
+        self.config.credentials.has_rest_secret()
+            || self.user_keys.values().any(|k| k.sha256.is_some())
+    }
 
     /// RFC 8489 section 9.2.4, in its order. `Err` holds the answer (or `None` to drop).
     fn authenticate(
@@ -1062,8 +1630,13 @@ impl Server {
             self.metrics.challenges += 1;
             return Err(self.challenge(now, tuple, message, CODE_UNAUTHORIZED));
         }
-        let (Ok(username), Ok(_realm), Ok(nonce)) = (
-            TextAttribute::get_from_as(&covered, ATTR_USERNAME),
+        let has_username = covered.contains(ATTR_USERNAME);
+        let has_userhash = covered.contains(ATTR_USER_HASH);
+        if has_username == has_userhash {
+            // RFC 8489 §9.2.4: exactly one of USERNAME or USERHASH must be present.
+            return Err(self.error(message, CODE_BAD_REQUEST, None));
+        }
+        let (Ok(realm), Ok(nonce)) = (
             TextAttribute::get_from_as(&covered, ATTR_REALM),
             TextAttribute::get_from_as(&covered, ATTR_NONCE),
         ) else {
@@ -1073,7 +1646,42 @@ impl Server {
             self.metrics.stale_nonces += 1;
             return Err(self.challenge(now, tuple, message, CODE_STALE_NONCE));
         }
-        let Some((key, quota_key)) = self.key_for(now, &username.text) else {
+        // RFC 8489 §9.2.4: verify REALM matches the server's configured realm.
+        if realm.text != self.config.realm {
+            self.metrics.auth_failures += 1;
+            return Err(self.challenge(now, tuple, message, CODE_UNAUTHORIZED));
+        }
+        let username = if has_username {
+            match TextAttribute::get_from_as(&covered, ATTR_USERNAME) {
+                Ok(u) => u.text,
+                Err(_) => return Err(self.error(message, CODE_BAD_REQUEST, None)),
+            }
+        } else {
+            let mut uh = Userhash::default();
+            if uh.get_from(&covered).is_err() {
+                return Err(self.error(message, CODE_BAD_REQUEST, None));
+            }
+            match self.userhash_to_user.get(&uh.0).cloned() {
+                Some(name) => name,
+                None => {
+                    self.metrics.auth_failures += 1;
+                    return Err(self.challenge(now, tuple, message, CODE_UNAUTHORIZED));
+                }
+            }
+        };
+        let password_alg = if covered.contains(ATTR_PASSWORD_ALGORITHM) {
+            let mut pa = PasswordAlgorithm::default();
+            if pa.get_from(&covered).is_err() || !pa.parameters.is_empty() {
+                return Err(self.error(message, CODE_BAD_REQUEST, None));
+            }
+            if pa.algorithm != PASSWORD_ALGORITHM_MD5 && pa.algorithm != PASSWORD_ALGORITHM_SHA256 {
+                return Err(self.error(message, CODE_BAD_REQUEST, None));
+            }
+            pa.algorithm
+        } else {
+            PASSWORD_ALGORITHM_MD5
+        };
+        let Some((key, quota_key)) = self.key_for(now, &username, password_alg) else {
             self.metrics.auth_failures += 1;
             return Err(self.challenge(now, tuple, message, CODE_UNAUTHORIZED));
         };
@@ -1087,7 +1695,7 @@ impl Server {
                 let integrity = request.integrity().unwrap_or(IntegrityAlgorithm::Sha1);
                 Ok(Authenticated {
                     request,
-                    username: username.text,
+                    username,
                     quota_key,
                     key,
                     integrity,
@@ -1120,11 +1728,22 @@ impl Server {
         }
     }
 
-    /// The long-term key of `username` and the name its quota is counted under, or `None`
-    /// for an unknown user or an expired REST username.
-    fn key_for(&self, now: Instant, username: &str) -> Option<(SecretVec, String)> {
-        if let Some(key) = self.user_keys.get(username) {
-            return Some((key.clone(), username.to_owned()));
+    /// The long-term key of `username` for `password_alg` and the name its quota is counted under,
+    /// or `None` for an unknown user, unsupported algorithm for a precomputed MD5-only key, or
+    /// expired REST username.
+    fn key_for(
+        &self,
+        now: Instant,
+        username: &str,
+        password_alg: u16,
+    ) -> Option<(SecretVec, String)> {
+        if let Some(keys) = self.user_keys.get(username) {
+            let key = match password_alg {
+                PASSWORD_ALGORITHM_MD5 => keys.md5.clone(),
+                PASSWORD_ALGORITHM_SHA256 => keys.sha256.clone()?,
+                _ => return None,
+            };
+            return Some((key, username.to_owned()));
         }
         let secret = self.config.credentials.rest_secret.as_ref()?;
         let separator = self.config.credentials.separator();
@@ -1135,14 +1754,8 @@ impl Server {
         let crypto = self.provider.crypto();
         let password = rest_password(secret.as_ref(), username, crypto).ok()?;
         let password = std::str::from_utf8(password.as_ref()).ok()?;
-        let key = long_term_key(
-            PASSWORD_ALGORITHM_MD5,
-            username,
-            &self.config.realm,
-            password,
-            crypto,
-        )
-        .ok()?;
+        let key =
+            long_term_key(password_alg, username, &self.config.realm, password, crypto).ok()?;
         let quota_key = username
             .split_once(separator)
             .map_or(username, |(_, id)| id)
@@ -1150,7 +1763,8 @@ impl Server {
         Some((SecretVec::new(key), quota_key))
     }
 
-    /// A 401 or 438 with REALM and a fresh NONCE, unsigned (RFC 8489 section 9.2.4).
+    /// A 401 or 438 with REALM, a fresh NONCE (carrying RFC 8489 security feature cookie when
+    /// enabled), and `PASSWORD-ALGORITHMS`, unsigned (RFC 8489 section 9.2.4).
     fn challenge(
         &self,
         now: Instant,
@@ -1159,15 +1773,23 @@ impl Server {
         code: ErrorCode,
     ) -> Option<Vec<u8>> {
         let nonce = self.new_nonce(now, tuple)?;
+        let features = self.security_features();
+        let mut attrs: Vec<Box<dyn Setter + '_>> = vec![
+            Box::new(code),
+            Box::new(TextAttribute::new(ATTR_REALM, self.config.realm.clone())),
+            Box::new(TextAttribute::new(ATTR_NONCE, nonce)),
+        ];
+        if features.password_algorithms() {
+            attrs.push(Box::new(PasswordAlgorithms(vec![
+                PasswordAlgorithm::new(PASSWORD_ALGORITHM_SHA256),
+                PasswordAlgorithm::new(PASSWORD_ALGORITHM_MD5),
+            ])));
+        }
         self.build(
             request.typ.method,
             CLASS_ERROR_RESPONSE,
             request.transaction_id,
-            vec![
-                Box::new(code),
-                Box::new(TextAttribute::new(ATTR_REALM, self.config.realm.clone())),
-                Box::new(TextAttribute::new(ATTR_NONCE, nonce)),
-            ],
+            attrs,
             None,
         )
     }
@@ -1199,7 +1821,13 @@ impl Server {
         let expiry =
             (now.saturating_duration_since(self.start) + self.config.nonce_lifetime).as_secs();
         let mac = self.nonce_mac(expiry, tuple)?;
-        let mut nonce = format!("{expiry:0width$x}", width = NONCE_EXPIRY_HEX);
+        let features = self.security_features();
+        let mut nonce = if features.bits() != 0 {
+            features.cookie()
+        } else {
+            String::new()
+        };
+        nonce.push_str(&format!("{expiry:0width$x}", width = NONCE_EXPIRY_HEX));
         for b in mac {
             nonce.push_str(&format!("{b:02x}"));
         }
@@ -1207,10 +1835,23 @@ impl Server {
     }
 
     fn nonce_valid(&self, now: Instant, tuple: FiveTuple, nonce: &str) -> bool {
-        if nonce.len() != NONCE_EXPIRY_HEX + 2 * NONCE_MAC_BYTES || !nonce.is_ascii() {
+        if !nonce.is_ascii() {
             return false;
         }
-        let (expiry, mac) = nonce.split_at(NONCE_EXPIRY_HEX);
+        let features = self.security_features();
+        let rest = if features.bits() != 0 {
+            let cookie = features.cookie();
+            let Some(rest) = nonce.strip_prefix(&cookie) else {
+                return false;
+            };
+            rest
+        } else {
+            nonce
+        };
+        if rest.len() != NONCE_EXPIRY_HEX + 2 * NONCE_MAC_BYTES {
+            return false;
+        }
+        let (expiry, mac) = rest.split_at(NONCE_EXPIRY_HEX);
         let Ok(expiry) = u64::from_str_radix(expiry, 16) else {
             return false;
         };
@@ -1297,22 +1938,42 @@ impl Server {
         key: &SecretVec,
     ) -> Option<Vec<u8>> {
         let allocation = self.allocations.get(&tuple)?;
-        let relayed = allocation.relayed?;
+        let mut attrs: Vec<Box<dyn Setter + '_>> = Vec::with_capacity(5);
+        for (family, slot) in [
+            (AddressFamily::Ipv4, allocation.v4.as_ref()),
+            (AddressFamily::Ipv6, allocation.v6.as_ref()),
+        ] {
+            if let Some(slot) = slot {
+                if let Some(relayed) = slot.relayed {
+                    attrs.push(Box::new(RelayedAddress {
+                        ip: relayed.ip(),
+                        port: relayed.port(),
+                    }));
+                } else if allocation.dual_stack
+                    && let Some(code) = slot.failed
+                {
+                    let reason = ERROR_REASONS
+                        .get(&code)
+                        .cloned()
+                        .unwrap_or_else(|| b"Error".to_vec());
+                    attrs.push(Box::new(AddressErrorCode {
+                        family: family.wire(),
+                        code,
+                        reason,
+                    }));
+                }
+            }
+        }
+        attrs.push(Box::new(Lifetime(allocation.lifetime)));
+        attrs.push(Box::new(XorMappedAddress {
+            ip: tuple.client.ip(),
+            port: tuple.client.port(),
+        }));
         self.build(
             METHOD_ALLOCATE,
             CLASS_SUCCESS_RESPONSE,
             tid,
-            vec![
-                Box::new(RelayedAddress {
-                    ip: relayed.ip(),
-                    port: relayed.port(),
-                }),
-                Box::new(Lifetime(allocation.lifetime)),
-                Box::new(XorMappedAddress {
-                    ip: tuple.client.ip(),
-                    port: tuple.client.port(),
-                }),
-            ],
+            attrs,
             Some((key.as_ref(), integrity)),
         )
     }
@@ -1344,8 +2005,8 @@ impl Server {
         if let Some(existing) = self.allocations.get(&tuple) {
             if existing.allocate_tid == auth.request.transaction_id {
                 // A retransmission (RFC 8656 section 7.2): the same answer, or nothing yet
-                // while the relay socket is being opened.
-                if existing.relayed.is_some() {
+                // while the relay socket(s) are being opened.
+                if existing.allocate_responded {
                     let response = self.allocate_success(
                         tuple,
                         existing.allocate_tid,
@@ -1359,31 +2020,61 @@ impl Server {
             }
             return;
         }
-        let mut transport = RequestedTransport::default();
-        if transport.get_from(&auth.request).is_err() {
+        let mut req_transport = RequestedTransport::default();
+        if req_transport.get_from(&auth.request).is_err() {
             return self.signed_error(tuple, &auth, CODE_BAD_REQUEST);
         }
-        if transport.protocol != PROTO_UDP {
-            // TCP relaying (RFC 6062) is not implemented.
-            return self.signed_error(tuple, &auth, CODE_UNSUPPORTED_TRANS_PROTO);
-        }
-        let family = match requested_family(&auth.request) {
-            RequestedFamily::Absent => AddressFamily::Ipv4,
-            RequestedFamily::Family(family) => family,
-            RequestedFamily::Unknown => {
-                return self.signed_error(tuple, &auth, CODE_ADDR_FAMILY_NOT_SUPPORTED);
+        let relay_transport = if req_transport.protocol == PROTO_UDP {
+            RelayTransport::Udp
+        } else if req_transport.protocol == PROTO_TCP {
+            if !self.tcp_relay_enabled {
+                return self.signed_error(tuple, &auth, CODE_UNSUPPORTED_TRANS_PROTO);
             }
-            RequestedFamily::Malformed => {
+            // RFC 6062 §5.1: TCP allocations require a TCP (or TLS) control connection.
+            if !tuple.is_stream() {
                 return self.signed_error(tuple, &auth, CODE_BAD_REQUEST);
             }
+            RelayTransport::Tcp
+        } else {
+            return self.signed_error(tuple, &auth, CODE_UNSUPPORTED_TRANS_PROTO);
         };
-        let supported = match family {
-            AddressFamily::Ipv4 => self.config.relay_ipv4,
-            AddressFamily::Ipv6 => self.config.relay_ipv6,
+
+        let has_req_family = auth.request.contains(ATTR_REQUESTED_ADDRESS_FAMILY);
+        let has_add_family = auth.request.contains(ATTR_ADDITIONAL_ADDRESS_FAMILY);
+        if has_req_family && has_add_family {
+            // RFC 8656 §7.2: REQUESTED-ADDRESS-FAMILY and ADDITIONAL-ADDRESS-FAMILY are mutually exclusive.
+            return self.signed_error(tuple, &auth, CODE_BAD_REQUEST);
+        }
+
+        let (want_v4, want_v6, dual_stack) = if has_add_family {
+            if relay_transport == RelayTransport::Tcp {
+                return self.signed_error(tuple, &auth, CODE_BAD_REQUEST);
+            }
+            let mut add = AdditionalAddressFamily::default();
+            if add.get_from(&auth.request).is_err() || add.0 != REQUESTED_FAMILY_IPV6 {
+                return self.signed_error(tuple, &auth, CODE_BAD_REQUEST);
+            }
+            (true, true, true)
+        } else {
+            match requested_family(&auth.request) {
+                RequestedFamily::Absent => (true, false, false),
+                RequestedFamily::Family(AddressFamily::Ipv4) => (true, false, false),
+                RequestedFamily::Family(AddressFamily::Ipv6) => (false, true, false),
+                RequestedFamily::Unknown => {
+                    return self.signed_error(tuple, &auth, CODE_ADDR_FAMILY_NOT_SUPPORTED);
+                }
+                RequestedFamily::Malformed => {
+                    return self.signed_error(tuple, &auth, CODE_BAD_REQUEST);
+                }
+            }
         };
-        if !supported {
+
+        let can_v4 = want_v4 && self.config.relay_ipv4;
+        let can_v6 = want_v6 && self.config.relay_ipv6;
+        if !can_v4 && !can_v6 {
             return self.signed_error(tuple, &auth, CODE_ADDR_FAMILY_NOT_SUPPORTED);
         }
+
         let total_full = self.config.total_quota > 0
             && self.allocations.len() >= self.config.total_quota as usize;
         let user_full = self.config.user_quota > 0
@@ -1406,58 +2097,128 @@ impl Server {
         } else {
             lifetime
         };
-        let relay = RelayId(self.next_relay);
-        self.next_relay += 1;
+
+        let mut open_outputs = Vec::with_capacity(2);
+        let v4 = if want_v4 {
+            let relay = RelayId(self.next_relay);
+            self.next_relay += 1;
+            if can_v4 {
+                self.relays.insert(relay, (tuple, AddressFamily::Ipv4));
+                open_outputs.push((relay, AddressFamily::Ipv4));
+                Some(RelaySlot::pending(relay))
+            } else {
+                Some(RelaySlot {
+                    relay,
+                    relayed: None,
+                    failed: Some(CODE_ADDR_FAMILY_NOT_SUPPORTED),
+                })
+            }
+        } else {
+            None
+        };
+        let v6 = if want_v6 {
+            let relay = RelayId(self.next_relay);
+            self.next_relay += 1;
+            if can_v6 {
+                self.relays.insert(relay, (tuple, AddressFamily::Ipv6));
+                open_outputs.push((relay, AddressFamily::Ipv6));
+                Some(RelaySlot::pending(relay))
+            } else {
+                Some(RelaySlot {
+                    relay,
+                    relayed: None,
+                    failed: Some(CODE_ADDR_FAMILY_NOT_SUPPORTED),
+                })
+            }
+        } else {
+            None
+        };
+
         let bucket = (self.config.max_bps > 0).then(|| ByteBucket::new(self.config.max_bps, now));
         *self.quota_use.entry(auth.quota_key.clone()).or_insert(0) += 1;
         self.allocations.insert(
             tuple,
             Allocation {
-                relay,
-                relayed: None,
-                family,
+                transport: relay_transport,
+                v4,
+                v6,
+                dual_stack,
+                allocate_responded: false,
                 username: auth.username,
                 quota_key: auth.quota_key,
                 allocate_tid: auth.request.transaction_id,
                 integrity: auth.integrity,
                 key: auth.key,
                 lifetime,
-                // Until the socket is open; reset then.
-                expires: now + lifetime,
+                // Pending allocation timeout until driver calls relay_opened; reset then.
+                expires: now + self.pending_allocation_timeout,
                 permissions: HashMap::new(),
                 channels: HashMap::new(),
                 channel_of_peer: HashMap::new(),
+                tcp_connections: HashMap::new(),
                 to_peer: bucket,
                 to_client: bucket,
             },
         );
-        self.relays.insert(relay, tuple);
         if self.next_sweep.is_none() {
             self.next_sweep = Some(now + SWEEP_INTERVAL);
         }
-        self.outputs.push_back(Output::OpenRelay {
-            relay,
-            family,
-            tuple,
-        });
+        for (relay, family) in open_outputs {
+            let output = match relay_transport {
+                RelayTransport::Udp => Output::OpenRelay {
+                    relay,
+                    family,
+                    tuple,
+                },
+                RelayTransport::Tcp => Output::OpenTcpRelay {
+                    relay,
+                    family,
+                    tuple,
+                },
+            };
+            self.outputs.push_back(output);
+        }
     }
 
     fn refresh(&mut self, now: Instant, tuple: FiveTuple, auth: Authenticated) {
         let Some(allocation) = self.allocations.get(&tuple).filter(|a| a.active(now)) else {
             return self.signed_error(tuple, &auth, CODE_ALLOC_MISMATCH);
         };
-        // RFC 8656 section 7.3: a family other than the allocation's is 443.
-        match requested_family(&auth.request) {
-            RequestedFamily::Absent => {}
-            RequestedFamily::Family(family) if family == allocation.family => {}
+        // RFC 8656 section 8.2: a family not held by the allocation is 443.
+        let target_family = match requested_family(&auth.request) {
+            RequestedFamily::Absent => None,
+            RequestedFamily::Family(family) if allocation.has_active_family(family) => Some(family),
             RequestedFamily::Malformed => {
                 return self.signed_error(tuple, &auth, CODE_BAD_REQUEST);
             }
             _ => return self.signed_error(tuple, &auth, CODE_PEER_ADDR_FAMILY_MISMATCH),
-        }
+        };
         let lifetime = self.requested_lifetime(&auth.request);
         if lifetime.is_zero() {
-            self.delete_allocation(tuple, DeleteReason::Released);
+            if let Some(family) = target_family {
+                let delete_whole = self.allocations.get(&tuple).is_some_and(|a| {
+                    let other = match family {
+                        AddressFamily::Ipv4 => AddressFamily::Ipv6,
+                        AddressFamily::Ipv6 => AddressFamily::Ipv4,
+                    };
+                    !a.has_active_family(other)
+                });
+                if delete_whole {
+                    self.delete_allocation(tuple, DeleteReason::Released);
+                } else if let Some(allocation) = self.allocations.get_mut(&tuple) {
+                    let removed = match family {
+                        AddressFamily::Ipv4 => allocation.v4.take(),
+                        AddressFamily::Ipv6 => allocation.v6.take(),
+                    };
+                    if let Some(slot) = removed {
+                        self.relays.remove(&slot.relay);
+                        self.outputs
+                            .push_back(Output::CloseRelay { relay: slot.relay });
+                    }
+                }
+            } else {
+                self.delete_allocation(tuple, DeleteReason::Released);
+            }
         } else if let Some(allocation) = self.allocations.get_mut(&tuple) {
             allocation.lifetime = lifetime;
             allocation.expires = now + lifetime;
@@ -1484,15 +2245,20 @@ impl Server {
             .collect()
     }
 
-    /// The answer to a peer an allocation of `family` may not use: 443 for the wrong family,
-    /// 403 for a denied address.
+    /// The answer to a peer an allocation may not use: 443 for a family not held by the
+    /// allocation, 403 for a denied address.
     fn check_peer(
         &mut self,
         tuple: FiveTuple,
-        family: AddressFamily,
+        has_v4: bool,
+        has_v6: bool,
         peer: SocketAddr,
     ) -> Option<ErrorCode> {
-        if AddressFamily::of(peer.ip()) != family {
+        let family_ok = match AddressFamily::of(peer.ip()) {
+            AddressFamily::Ipv4 => has_v4,
+            AddressFamily::Ipv6 => has_v6,
+        };
+        if !family_ok {
             return Some(CODE_PEER_ADDR_FAMILY_MISMATCH);
         }
         if !self.config.peer_policy.is_allowed(peer.ip()) {
@@ -1505,11 +2271,16 @@ impl Server {
     }
 
     fn create_permission(&mut self, now: Instant, tuple: FiveTuple, auth: Authenticated) {
-        let Some(family) = self
-            .allocations
-            .get(&tuple)
-            .filter(|a| a.active(now))
-            .map(|a| a.family)
+        let Some((has_v4, has_v6)) =
+            self.allocations
+                .get(&tuple)
+                .filter(|a| a.active(now))
+                .map(|a| {
+                    (
+                        a.has_active_family(AddressFamily::Ipv4),
+                        a.has_active_family(AddressFamily::Ipv6),
+                    )
+                })
         else {
             return self.signed_error(tuple, &auth, CODE_ALLOC_MISMATCH);
         };
@@ -1518,7 +2289,7 @@ impl Server {
             _ => return self.signed_error(tuple, &auth, CODE_BAD_REQUEST),
         };
         for peer in &peers {
-            if let Some(code) = self.check_peer(tuple, family, *peer) {
+            if let Some(code) = self.check_peer(tuple, has_v4, has_v6, *peer) {
                 return self.signed_error(tuple, &auth, code);
             }
         }
@@ -1544,14 +2315,23 @@ impl Server {
     }
 
     fn channel_bind(&mut self, now: Instant, tuple: FiveTuple, auth: Authenticated) {
-        let Some(family) = self
+        let Some((has_v4, has_v6, transport)) = self
             .allocations
             .get(&tuple)
             .filter(|a| a.active(now))
-            .map(|a| a.family)
+            .map(|a| {
+                (
+                    a.has_active_family(AddressFamily::Ipv4),
+                    a.has_active_family(AddressFamily::Ipv6),
+                    a.transport,
+                )
+            })
         else {
             return self.signed_error(tuple, &auth, CODE_ALLOC_MISMATCH);
         };
+        if transport != RelayTransport::Udp {
+            return self.signed_error(tuple, &auth, CODE_BAD_REQUEST);
+        }
         let mut number = ChannelNumber::default();
         let mut peer = PeerAddress::default();
         if number.get_from(&auth.request).is_err()
@@ -1561,7 +2341,7 @@ impl Server {
             return self.signed_error(tuple, &auth, CODE_BAD_REQUEST);
         }
         let peer = SocketAddr::new(peer.ip, peer.port);
-        if let Some(code) = self.check_peer(tuple, family, peer) {
+        if let Some(code) = self.check_peer(tuple, has_v4, has_v6, peer) {
             return self.signed_error(tuple, &auth, code);
         }
         if self.config.own_addresses.contains(&peer) {
@@ -1605,30 +2385,175 @@ impl Server {
         self.success(tuple, &auth, vec![]);
     }
 
+    /// RFC 6062 §5.2: `Connect` request on an active TCP allocation.
+    fn connect(&mut self, now: Instant, tuple: FiveTuple, auth: Authenticated) {
+        let Some((has_v4, has_v6, transport, relay_v4, relay_v6, existing_count)) = self
+            .allocations
+            .get(&tuple)
+            .filter(|a| a.active(now))
+            .map(|a| {
+                (
+                    a.has_active_family(AddressFamily::Ipv4),
+                    a.has_active_family(AddressFamily::Ipv6),
+                    a.transport,
+                    a.active_relay_for(AddressFamily::Ipv4),
+                    a.active_relay_for(AddressFamily::Ipv6),
+                    a.tcp_connections.len(),
+                )
+            })
+        else {
+            return self.signed_error(tuple, &auth, CODE_ALLOC_MISMATCH);
+        };
+        if transport != RelayTransport::Tcp {
+            return self.signed_error(tuple, &auth, CODE_BAD_REQUEST);
+        }
+        let mut peer = PeerAddress::default();
+        if peer.get_from(&auth.request).is_err() {
+            return self.signed_error(tuple, &auth, CODE_BAD_REQUEST);
+        }
+        let peer = SocketAddr::new(peer.ip, peer.port);
+        if let Some(code) = self.check_peer(tuple, has_v4, has_v6, peer) {
+            return self.signed_error(tuple, &auth, code);
+        }
+        if self.config.own_addresses.contains(&peer) {
+            self.metrics.peers_denied += 1;
+            self.outputs
+                .push_back(Output::Event(ServerEvent::PeerDenied { tuple, peer }));
+            return self.signed_error(tuple, &auth, CODE_FORBIDDEN);
+        }
+        let already_exists = self
+            .allocations
+            .get(&tuple)
+            .is_some_and(|a| a.tcp_connections.values().any(|c| c.peer == peer));
+        if already_exists {
+            return self.signed_error(tuple, &auth, CODE_CONN_ALREADY_EXISTS);
+        }
+        if existing_count >= self.max_tcp_per_allocation
+            || self.tcp_conn_index.len() >= self.max_tcp_total
+        {
+            return self.signed_error(tuple, &auth, CODE_INSUFFICIENT_CAPACITY);
+        }
+        let Some(relay) = (match AddressFamily::of(peer.ip()) {
+            AddressFamily::Ipv4 => relay_v4,
+            AddressFamily::Ipv6 => relay_v6,
+        }) else {
+            return self.signed_error(tuple, &auth, CODE_PEER_ADDR_FAMILY_MISMATCH);
+        };
+        let cid = self.alloc_tcp_conn_id();
+        let Some(allocation) = self.allocations.get_mut(&tuple) else {
+            return;
+        };
+        allocation.tcp_connections.insert(
+            cid,
+            TcpPeerConnection {
+                peer,
+                relay,
+                state: TcpConnState::Connecting {
+                    tid: auth.request.transaction_id,
+                    integrity: auth.integrity,
+                    expires: now + TCP_CONNECT_TIMEOUT,
+                },
+                key: Some(auth.key),
+            },
+        );
+        self.tcp_conn_index.insert(cid, tuple);
+        self.outputs.push_back(Output::ConnectPeer {
+            relay,
+            connection_id: cid,
+            peer,
+            tuple,
+        });
+    }
+
+    /// RFC 6062 §5.4: `ConnectionBind` on a new TCP client data connection.
+    fn connection_bind(&mut self, now: Instant, data_tuple: FiveTuple, auth: Authenticated) {
+        if !data_tuple.is_stream() {
+            return self.signed_error(data_tuple, &auth, CODE_BAD_REQUEST);
+        }
+        let mut cid = ConnectionId::default();
+        if cid.get_from(&auth.request).is_err() {
+            return self.signed_error(data_tuple, &auth, CODE_BAD_REQUEST);
+        }
+        let Some(&control_tuple) = self.tcp_conn_index.get(&cid.0) else {
+            return self.signed_error(data_tuple, &auth, CODE_BAD_REQUEST);
+        };
+        let Some(allocation) = self.allocations.get_mut(&control_tuple) else {
+            return self.signed_error(data_tuple, &auth, CODE_BAD_REQUEST);
+        };
+        if !allocation.active(now) || allocation.username != auth.username {
+            return self.signed_error(data_tuple, &auth, CODE_BAD_REQUEST);
+        }
+        let Some(conn) = allocation.tcp_connections.get_mut(&cid.0) else {
+            return self.signed_error(data_tuple, &auth, CODE_BAD_REQUEST);
+        };
+        match conn.state {
+            TcpConnState::AwaitingBind { expires } if expires > now => {
+                conn.state = TcpConnState::Bound;
+            }
+            _ => return self.signed_error(data_tuple, &auth, CODE_BAD_REQUEST),
+        }
+        let relay = conn.relay;
+        let peer = conn.peer;
+        self.metrics.tcp_connections_created += 1;
+        self.success(data_tuple, &auth, vec![]);
+        self.outputs.push_back(Output::BindDataConnection {
+            data_tuple,
+            control_tuple,
+            relay,
+            connection_id: cid.0,
+            peer,
+        });
+    }
+
     fn delete_allocation(&mut self, tuple: FiveTuple, reason: DeleteReason) {
         let Some(allocation) = self.allocations.remove(&tuple) else {
             return;
         };
-        self.relays.remove(&allocation.relay);
+        let mut relays_to_close = Vec::with_capacity(2);
+        if let Some(slot) = &allocation.v4 {
+            self.relays.remove(&slot.relay);
+            if slot.failed.is_none() {
+                relays_to_close.push(slot.relay);
+            }
+        }
+        if let Some(slot) = &allocation.v6 {
+            self.relays.remove(&slot.relay);
+            if slot.failed.is_none() {
+                relays_to_close.push(slot.relay);
+            }
+        }
+        for (cid, conn) in allocation.tcp_connections {
+            self.tcp_conn_index.remove(&cid);
+            self.outputs.push_back(Output::ClosePeerConnection {
+                relay: conn.relay,
+                connection_id: cid,
+            });
+        }
         if let Some(count) = self.quota_use.get_mut(&allocation.quota_key) {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 self.quota_use.remove(&allocation.quota_key);
             }
         }
-        if allocation.relayed.is_some() {
+        if allocation.allocate_responded {
             self.metrics.allocations_deleted += 1;
         }
         if self.allocations.is_empty() {
             self.next_sweep = None;
         }
-        self.outputs.push_back(Output::CloseRelay {
-            relay: allocation.relay,
-        });
+        let primary_relay = relays_to_close
+            .first()
+            .copied()
+            .or_else(|| allocation.v4.as_ref().map(|s| s.relay))
+            .or_else(|| allocation.v6.as_ref().map(|s| s.relay))
+            .unwrap_or(RelayId(0));
+        for relay in relays_to_close {
+            self.outputs.push_back(Output::CloseRelay { relay });
+        }
         self.outputs
             .push_back(Output::Event(ServerEvent::AllocationDeleted {
                 tuple,
-                relay: allocation.relay,
+                relay: primary_relay,
                 reason,
             }));
     }
