@@ -16,8 +16,10 @@ use crate::runtime::{TrafficClassMarker, enable_ecn_receive, set_dont_fragment};
 use crate::sockets::{PortRange, UfragMux, bind_udp_in_range};
 use crate::udp_batch::{
     BatchIoState, MAX_BATCH, QueuedDatagram, RecvSlab, SendBatchStop, SocketRecvHint,
-    enable_udp_gro, recv_batch_with_drained, send_batch_with_sticky_tc,
+    enable_udp_gro,
 };
+#[cfg(unix)]
+use crate::udp_batch::{recv_batch_with_drained, send_batch_with_sticky_tc};
 use mio::net::UdpSocket as MioUdpSocket;
 use mio::{Events, Interest, Poll, Token, Waker};
 use rtci::peer_connection::RTCPeerConnection;
@@ -1264,8 +1266,8 @@ impl ShardInner {
             };
             let local = sock.local;
             let pc = slot.pc.as_mut();
-            let result = recv_batch_with_drained(
-                SockRef::from(&sock.socket),
+            let result = recv_batch_mio(
+                &sock.socket,
                 &mut self.slab,
                 &mut self.io_state,
                 &mut sock.recv_hint,
@@ -1362,8 +1364,8 @@ impl ShardInner {
             let local = shared.sock.local;
             let peers = &mut self.peers;
             let dirty = &mut self.dirty;
-            let result = recv_batch_with_drained(
-                SockRef::from(&shared.sock.socket),
+            let result = recv_batch_mio(
+                &shared.sock.socket,
                 &mut self.slab,
                 &mut self.io_state,
                 &mut shared.sock.recv_hint,
@@ -1972,6 +1974,125 @@ fn flush_multi_sock_buf(
     send_buf.clear();
 }
 
+fn recv_batch_mio<F>(
+    socket: &MioUdpSocket,
+    slab: &mut RecvSlab,
+    state: &mut BatchIoState,
+    hint: &mut SocketRecvHint,
+    max_batch: usize,
+    drain_single_shot: bool,
+    on_datagram: &mut F,
+) -> io::Result<(usize, bool)>
+where
+    F: FnMut(bytes::BytesMut, SocketAddr, Option<u8>),
+{
+    #[cfg(unix)]
+    {
+        recv_batch_with_drained(
+            SockRef::from(socket),
+            slab,
+            state,
+            hint,
+            max_batch,
+            drain_single_shot,
+            on_datagram,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        // On Windows, `mio::net::UdpSocket` uses AFD polling which is only re-armed when
+        // `MioUdpSocket::recv_from` itself observes `WouldBlock`. Bypassing `MioUdpSocket` via
+        // `SockRef` leaves the socket permanently disarmed after its first readiness event.
+        let _ = (state, hint, drain_single_shot);
+        let limit = max_batch.clamp(1, MAX_BATCH.min(slab.batch_size()));
+        let slot_size = slab.slot_size();
+        let mut delivered = 0usize;
+        let mut drained = false;
+        while delivered < limit {
+            slab.ensure_slots(1);
+            let slot_buf = slab.slots_mut(1);
+            match socket.recv_from(&mut slot_buf[..slot_size]) {
+                Ok((len, from)) => {
+                    let slot = slab.take_slot(len);
+                    on_datagram(slot, from, None);
+                    delivered += 1;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    drained = true;
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                    // Windows reports ICMP Port Unreachable as WSAECONNRESET on UDP sockets;
+                    // keep draining until `WouldBlock` so AFD readiness is re-armed.
+                    continue;
+                }
+                Err(e) => {
+                    if delivered > 0 {
+                        break;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok((delivered, drained))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_batch_mio<A, S, E>(
+    socket: &MioUdpSocket,
+    datagrams: &[QueuedDatagram],
+    state: &mut BatchIoState,
+    gso_enabled: &mut bool,
+    sticky_tc: Option<u8>,
+    ipv6: bool,
+    #[cfg_attr(unix, allow(unused_mut))] mut apply_options: A,
+    #[cfg_attr(unix, allow(unused_mut))] mut on_sent: S,
+    #[cfg_attr(unix, allow(unused_mut))] mut on_error: E,
+) -> SendBatchStop
+where
+    A: FnMut(Option<u8>, bool),
+    S: FnMut(usize),
+    E: FnMut(usize, io::Error),
+{
+    #[cfg(unix)]
+    {
+        send_batch_with_sticky_tc(
+            SockRef::from(socket),
+            datagrams,
+            state,
+            gso_enabled,
+            sticky_tc,
+            ipv6,
+            apply_options,
+            on_sent,
+            on_error,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        // Route sends through `MioUdpSocket::send_to` so Windows AFD re-arms WRITABLE on
+        // `WouldBlock`.
+        let _ = (state, gso_enabled, sticky_tc, ipv6);
+        let mut last_opts: Option<(Option<u8>, bool)> = None;
+        for (idx, d) in datagrams.iter().enumerate() {
+            let opts = (d.traffic_class, d.dont_fragment);
+            if last_opts != Some(opts) {
+                apply_options(d.traffic_class, d.dont_fragment);
+                last_opts = Some(opts);
+            }
+            match socket.send_to(&d.data, d.destination) {
+                Ok(_) => on_sent(idx),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return SendBatchStop::WouldBlock(idx);
+                }
+                Err(e) => on_error(idx, e),
+            }
+        }
+        SendBatchStop::Drained
+    }
+}
+
 fn send_queued_on_socket(
     sock: &mut ShardSocket,
     pc: &mut RTCPeerConnection,
@@ -1989,8 +2110,8 @@ fn send_queued_on_socket(
     let sticky_tc = sock.marker.current();
     let marker = &mut sock.marker;
 
-    let stop = send_batch_with_sticky_tc(
-        SockRef::from(raw_socket),
+    let stop = send_batch_mio(
+        raw_socket,
         datagrams,
         io_state,
         &mut gso,
@@ -2049,8 +2170,8 @@ fn send_queued_on_shared_socket(
     let sticky_tc = sock.marker.current();
     let marker = &mut sock.marker;
 
-    let stop = send_batch_with_sticky_tc(
-        SockRef::from(raw_socket),
+    let stop = send_batch_mio(
+        raw_socket,
         datagrams,
         io_state,
         &mut gso,
