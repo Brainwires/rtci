@@ -1,0 +1,45 @@
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+//! Sans-I/O Selective Forwarding Unit (SFU) on [`rtci`].
+//!
+//! ## Core modules (always available, zero async/HTTP dependencies)
+//!
+//! * [`room`]: multi-room, multi-publisher routing (`RoomManager`, `Room`, selective
+//!   subscriptions, mute/pause, active-speaker integration, per-subscriber BWE allocation).
+//! * [`layers`]: unified simulcast RID (`SubscriberLayers`) and single-SSRC SVC
+//!   (`SvcLayerRouter`) layer selection with immediate downgrade and hysteresis-gated upgrade.
+//! * [`rewrite`]: continuous RTP sequence number, timestamp, VP8 PictureID/TL0PICIDX, VP9
+//!   PictureID/TL0PICIDX, and AV1 Dependency Descriptor `frame_number` rewriting across
+//!   layer switches and skipped SVC frames.
+//! * [`vp8`], [`vp9`], [`dd`]: codec payload/extension descriptor helpers.
+//! * [`speaker`]: RFC 6464 `AudioLevelExtension` active-speaker detector.
+//! * [`bwe`]: priority-weighted multi-track GCC bandwidth allocator.
+//! * [`cascade`]: zero-SDP encrypted SFU-to-SFU cross-node cascading built on
+//!   `RTCPeerConnection::direct_api()`.
+//!
+//! ## Optional feature-gated adapters
+//!
+//! * `whip` (default): single-room WHIP/WHEP [`sfu::Sfu`] engine and framework-free
+//!   [`http::SfuHttp`] adapter over `rtci-whip`.
+//! * `driver`: [`driver::SfuDriver`] over any `rtci-stream-driver::runtime::Runtime`.
+//! * `shard`: multi-core [`shard::ShardSfuHost`] over `rtci-stream-driver::shard::ShardPool`
+//!   with shared-port `UfragMux`.
+
+pub mod bwe;
+pub mod cascade;
+pub mod dd;
+#[cfg(all(feature = "whip", feature = "driver"))]
+pub mod driver;
+#[cfg(feature = "whip")]
+pub mod http;
+pub mod layers;
+pub mod rewrite;
+pub mod room;
+#[cfg(feature = "whip")]
+pub mod sfu;
+#[cfg(feature = "shard")]
+pub mod shard;
+pub mod speaker;
+pub mod vp8;
+pub mod vp9;

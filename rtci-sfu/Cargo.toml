@@ -1,0 +1,39 @@
+[package]
+name = "rtci-sfu"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Sans-I/O Selective Forwarding Unit (SFU) on rtci: multi-room/multi-publisher routing, simulcast/SVC layer switching, VP8/VP9/AV1-DD rewriting, active speaker, BWE allocation, and DirectApi cross-node cascading"
+license.workspace = true
+repository.workspace = true
+keywords = ["webrtc", "sfu", "simulcast", "svc", "sans-io"]
+categories = ["network-programming", "multimedia::video"]
+readme = "README.md"
+include = ["/src/**", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["whip"]
+# Framework-free WHIP/WHEP HTTP adapter (`http::SfuHttp`) and SDP-fragment trickle helpers.
+whip = ["dep:rtci-whip", "dep:http", "dep:rtci-stream-driver"]
+# Runtime-agnostic UDP driver (`driver::SfuDriver`) over `rtci-stream-driver::runtime::Runtime`.
+driver = ["dep:rtci-stream-driver", "rtci-stream-driver/peer"]
+# Multi-core `ShardPool` shared-socket (`UfragMux`) SFU host (`shard::ShardSfuHost`).
+shard = ["dep:rtci-stream-driver", "rtci-stream-driver/shard"]
+# Virtual-time test support (`MockRuntime`): off by default so `rtci/deterministic` does not unify.
+virtual-time = ["whip", "driver", "rtci-stream-driver/runtime-mock"]
+
+[dependencies]
+rtci = { version = "0.7.0", path = "..", default-features = false }
+rtci-stream-driver = { version = "0.7.0", path = "../examples/stream-driver", default-features = false, optional = true }
+rtci-whip = { version = "0.7.0", path = "../rtci-whip", optional = true }
+http = { version = "1", optional = true }
+bytes.workspace = true
+log.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+rtci = { path = ".." }

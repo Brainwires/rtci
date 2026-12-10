@@ -359,3 +359,138 @@ fn shard_pool_rtp_media_delivery() {
     pool.shard(0).remove_peer(id_a).unwrap();
     pool.shard(1).remove_peer(id_b).unwrap();
 }
+
+fn sdp_ufrag(sdp: &str) -> String {
+    sdp.lines()
+        .find_map(|l| l.trim().strip_prefix("a=ice-ufrag:"))
+        .expect("a=ice-ufrag in SDP")
+        .to_owned()
+}
+
+#[test]
+fn shard_shared_socket_ufrag_mux_multiplexes_multiple_peers() {
+    use rtci::peer_connection::transport::{CandidateConfig, CandidateHostConfig, RTCIceCandidate};
+
+    let pool = ShardPool::new(2).unwrap();
+    let (shared_id, shared_addr) = pool
+        .shard(0)
+        .bind_shared_socket(std::net::SocketAddr::new(LOOPBACK, 0), false, false, true)
+        .unwrap();
+
+    let mut srv_ids = Vec::new();
+    let mut cli_ids = Vec::new();
+    let mut done_rxs = Vec::new();
+
+    for idx in 0..2 {
+        let mut client = build_pc();
+        let mut server = build_pc();
+        client.create_data_channel("mux", None).unwrap();
+
+        let now = Instant::now();
+        let offer = client.create_offer(None).unwrap();
+        client.set_local_description(now, offer.clone()).unwrap();
+        let (cli_sock, cli_cand) = PreboundSocket::bind(LOOPBACK, None, "0", Some(0)).unwrap();
+        client.add_local_candidate(cli_cand.clone()).unwrap();
+
+        server.set_remote_description(now, offer).unwrap();
+        let answer = server.create_answer(None).unwrap();
+        let srv_ufrag = sdp_ufrag(&answer.sdp);
+        server.set_local_description(now, answer.clone()).unwrap();
+
+        let srv_cand = RTCIceCandidate::from(
+            &CandidateHostConfig {
+                base_config: CandidateConfig {
+                    network: "udp".to_owned(),
+                    address: shared_addr.ip().to_string(),
+                    port: shared_addr.port(),
+                    component: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .new_candidate_host()
+            .unwrap(),
+        )
+        .to_json()
+        .unwrap();
+        let mut srv_cand = srv_cand;
+        srv_cand.sdp_mid = Some("0".to_owned());
+        srv_cand.sdp_mline_index = Some(0);
+        server.add_local_candidate(srv_cand.clone()).unwrap();
+        client.set_remote_description(now, answer).unwrap();
+        client.add_remote_candidate(srv_cand).unwrap();
+        server.add_remote_candidate(cli_cand).unwrap();
+
+        let (open_tx, open_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let srv_id = pool
+            .shard(0)
+            .add_peer_on_shared_socket(
+                shared_id,
+                Some(srv_ufrag),
+                server,
+                ShardPeerConfig::on(vec![LOOPBACK]),
+                false,
+                Box::new(TrickleState {
+                    connected: Arc::new(AtomicBool::new(false)),
+                    open_tx: None,
+                    other_shard: pool.shard(1).clone(),
+                    other_id: Arc::new(std::sync::Mutex::new(None)),
+                    echo: true,
+                    received: Arc::new(AtomicUsize::new(0)),
+                    done_tx: None,
+                }),
+            )
+            .unwrap();
+        let cli_id = pool
+            .shard(1)
+            .add_peer(
+                client,
+                ShardPeerConfig::on(vec![LOOPBACK]),
+                vec![cli_sock],
+                false,
+                Box::new(TrickleState {
+                    connected: Arc::new(AtomicBool::new(false)),
+                    open_tx: Some(open_tx),
+                    other_shard: pool.shard(0).clone(),
+                    other_id: Arc::new(std::sync::Mutex::new(None)),
+                    echo: false,
+                    received: Arc::new(AtomicUsize::new(0)),
+                    done_tx: Some(done_tx),
+                }),
+            )
+            .unwrap();
+
+        let dc_id = open_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("client data channel opened on shared port");
+        let payload = format!("shared-port-msg-{idx}").into_bytes();
+        let send_bytes = payload.clone();
+        pool.shard(1)
+            .post(move |ctx| {
+                let now = ctx.now();
+                if let Some(pc) = ctx.pc_mut(cli_id)
+                    && let Some(mut dc) = pc.data_channel(dc_id)
+                {
+                    dc.send(now, BytesMut::from(&send_bytes[..])).unwrap();
+                }
+            })
+            .unwrap();
+        done_rxs.push((done_rx, payload));
+        srv_ids.push(srv_id);
+        cli_ids.push(cli_id);
+    }
+
+    for (rx, expected) in done_rxs {
+        let echoed = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("echoed message over shared port");
+        assert_eq!(echoed, expected);
+    }
+    for id in srv_ids {
+        pool.shard(0).remove_peer(id).unwrap();
+    }
+    for id in cli_ids {
+        pool.shard(1).remove_peer(id).unwrap();
+    }
+}

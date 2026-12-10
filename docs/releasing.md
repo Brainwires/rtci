@@ -34,7 +34,10 @@ manifest, so they must resolve on crates.io too).
 18. `rtci`
 19. `rtci-stream-driver` (its default feature `peer` depends on `rtci`; the root crate's
     dev-dependency on it has no version, so `cargo publish` drops it)
-20. `rtci-video` (its default feature `engine` depends on `rtci`; every codec is an opt-in
+20. `rtci-sfu` (sans-I/O Selective Forwarding Unit: multi-room/multi-publisher routing,
+    simulcast/SVC layer switching, VP8/VP9/AV1-DD rewriting, active speaker, BWE allocator,
+    and `DirectApi` cross-node cascading)
+21. `rtci-video` (its default feature `engine` depends on `rtci`; every codec is an opt-in
     feature, and the default build is pure Rust)
 21. `rtci-whip` (sans-I/O HTTP WHIP/WHEP crate; zero engine coupling — its examples and
     integration tests stay in the repository via `include`)

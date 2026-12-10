@@ -28,7 +28,7 @@ cd "$(dirname "$0")/.."
 LIBS=(
     -p rtci -p rtci-crypto -p rtci-datachannel -p rtci-dtls -p rtci-ice -p rtci-interceptor
     -p rtci-interceptor-derive -p rtci-mdns -p rtci-media -p rtci-rtcp -p rtci-rtp -p rtci-sctp
-    -p rtci-sdp -p rtci-sframe -p rtci-shared -p rtci-srtp -p rtci-stun -p rtci-turn -p rtci-whip
+    -p rtci-sdp -p rtci-sframe -p rtci-sfu -p rtci-shared -p rtci-srtp -p rtci-stun -p rtci-turn -p rtci-whip
 )
 
 # The crates that build for wasm32-unknown-unknown (docs/platforms.md lists the others and why).

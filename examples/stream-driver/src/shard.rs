@@ -13,7 +13,7 @@
 //! zero-channel echo, bulk refill, pacing, and same-shard SFU fan-out.
 
 use crate::runtime::{TrafficClassMarker, enable_ecn_receive, set_dont_fragment};
-use crate::sockets::{PortRange, bind_udp_in_range};
+use crate::sockets::{PortRange, UfragMux, bind_udp_in_range};
 use crate::udp_batch::{
     BatchIoState, MAX_BATCH, QueuedDatagram, RecvSlab, SendBatchStop, SocketRecvHint,
     enable_udp_gro, recv_batch_with_drained, send_batch_with_sticky_tc,
@@ -47,6 +47,10 @@ const RETIRED_SOCKET_LINGER: Duration = Duration::from_secs(2);
 /// Identifier of a peer registered on a [`Shard`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ShardPeerId(pub usize);
+
+/// Identifier of a shared UDP socket registered on a [`Shard`] with [`UfragMux`] demultiplexing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SharedSocketId(pub usize);
 
 /// Configuration for a peer connection driven by a [`Shard`].
 #[derive(Debug, Clone)]
@@ -266,6 +270,133 @@ pub struct ShardHandle {
 }
 
 impl ShardHandle {
+    /// Registers a pre-bound non-blocking UDP socket as a shared port on this shard,
+    /// demultiplexing inbound datagrams across peers via ICE `ufrag` and learned peer addresses.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the shard thread has exited or socket registration fails.
+    pub fn add_shared_socket(
+        &self,
+        socket: std::net::UdpSocket,
+        enable_gro: bool,
+        enable_gso: bool,
+    ) -> Result<(SharedSocketId, SocketAddr)> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(ShardCmd::AddSharedSocket {
+                socket,
+                enable_gro,
+                enable_gso,
+                reply: reply_tx,
+            })
+            .map_err(|_| Error::Other("shard stopped".into()))?;
+        let _ = self.waker.wake();
+        reply_rx
+            .recv()
+            .map_err(|_| Error::Other("shard stopped".into()))?
+    }
+
+    /// Binds a shared UDP socket on `local` (with `SO_REUSEADDR` and optional `SO_REUSEPORT` on
+    /// Unix) and registers it on this shard for ICE-`ufrag` demultiplexing.
+    ///
+    /// # Errors
+    ///
+    /// Fails if binding or registering the socket fails, or if the shard thread has exited.
+    pub fn bind_shared_socket(
+        &self,
+        local: SocketAddr,
+        reuse_port: bool,
+        enable_gro: bool,
+        enable_gso: bool,
+    ) -> Result<(SharedSocketId, SocketAddr)> {
+        let socket = bind_shared_nonblocking_udp(local, reuse_port).map_err(io_error)?;
+        self.add_shared_socket(socket, enable_gro, enable_gso)
+    }
+
+    /// Registers a peer connection attached to a previously added [`SharedSocketId`] without
+    /// blocking the caller. If `ufrag` is `Some`, it is immediately registered in the shared
+    /// socket's [`UfragMux`] before initial flushing.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the shard thread has exited.
+    pub fn start_add_peer_on_shared_socket(
+        &self,
+        shared: SharedSocketId,
+        ufrag: Option<String>,
+        pc: RTCPeerConnection,
+        config: ShardPeerConfig,
+        gather: bool,
+        handler: Box<dyn ShardHandler>,
+    ) -> Result<mpsc::Receiver<Result<ShardPeerId>>> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(ShardCmd::AddPeer {
+                pc: Box::new(pc),
+                config,
+                prebound: Vec::new(),
+                shared: Some((shared, ufrag)),
+                gather,
+                handler,
+                reply: reply_tx,
+            })
+            .map_err(|_| Error::Other("shard stopped".into()))?;
+        let _ = self.waker.wake();
+        Ok(reply_rx)
+    }
+
+    /// Registers a peer connection attached to a previously added [`SharedSocketId`] and returns
+    /// its [`ShardPeerId`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the shard thread has exited, `shared` does not exist, or initial gathering fails.
+    pub fn add_peer_on_shared_socket(
+        &self,
+        shared: SharedSocketId,
+        ufrag: Option<String>,
+        pc: RTCPeerConnection,
+        config: ShardPeerConfig,
+        gather: bool,
+        handler: Box<dyn ShardHandler>,
+    ) -> Result<ShardPeerId> {
+        let reply_rx =
+            self.start_add_peer_on_shared_socket(shared, ufrag, pc, config, gather, handler)?;
+        reply_rx
+            .recv()
+            .map_err(|_| Error::Other("shard stopped".into()))?
+    }
+
+    /// Registers an ICE local `ufrag` on `shared` to route incoming STUN Binding Requests (and
+    /// subsequently learned remote addresses) to `peer`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the shard thread has exited.
+    pub fn register_ufrag(
+        &self,
+        shared: SharedSocketId,
+        ufrag: impl Into<String>,
+        peer: ShardPeerId,
+    ) -> io::Result<()> {
+        let ufrag = ufrag.into();
+        self.post(move |ctx| {
+            ctx.register_ufrag(shared, &ufrag, peer);
+        })
+    }
+
+    /// Removes all `ufrag` and learned-address routes for `peer` on `shared`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the shard thread has exited.
+    pub fn unregister_ufrag(&self, shared: SharedSocketId, peer: ShardPeerId) -> io::Result<()> {
+        self.post(move |ctx| {
+            ctx.unregister_ufrag(shared, peer);
+        })
+    }
+
     /// Registers a new [`RTCPeerConnection`] on this shard and returns a receiver for its
     /// [`ShardPeerId`] without blocking the caller, so multiple shards can register peers in
     /// parallel.
@@ -287,6 +418,7 @@ impl ShardHandle {
                 pc: Box::new(pc),
                 config,
                 prebound,
+                shared: None,
                 gather,
                 handler,
                 reply: reply_tx,
@@ -374,10 +506,17 @@ impl ShardHandle {
 }
 
 enum ShardCmd {
+    AddSharedSocket {
+        socket: std::net::UdpSocket,
+        enable_gro: bool,
+        enable_gso: bool,
+        reply: mpsc::SyncSender<Result<(SharedSocketId, SocketAddr)>>,
+    },
     AddPeer {
         pc: Box<RTCPeerConnection>,
         config: ShardPeerConfig,
         prebound: Vec<PreboundSocket>,
+        shared: Option<(SharedSocketId, Option<String>)>,
         gather: bool,
         handler: Box<dyn ShardHandler>,
         reply: mpsc::SyncSender<Result<ShardPeerId>>,
@@ -385,6 +524,17 @@ enum ShardCmd {
     Run(Box<dyn FnOnce(&mut ShardContext<'_>) + Send + 'static>),
     RemovePeer(ShardPeerId),
     Stop,
+}
+
+#[derive(Clone, Copy)]
+enum TokenOwner {
+    PeerSocket(ShardPeerId, usize),
+    SharedSocket(SharedSocketId),
+}
+
+struct SharedSocket {
+    sock: ShardSocket,
+    mux: UfragMux<ShardPeerId>,
 }
 
 struct ShardSocket {
@@ -408,6 +558,7 @@ struct PeerSlot {
     pc: Box<RTCPeerConnection>,
     config: ShardPeerConfig,
     sockets: Vec<ShardSocket>,
+    shared_socket: Option<SharedSocketId>,
     handler: Option<Box<dyn ShardHandler>>,
     dirty: bool,
     timer_dirty: bool,
@@ -454,7 +605,8 @@ struct ShardInner {
     rx: Receiver<ShardCmd>,
     peers: Vec<Option<PeerSlot>>,
     free_peers: Vec<usize>,
-    tokens: Vec<Option<(ShardPeerId, usize)>>,
+    shared_sockets: Vec<SharedSocket>,
+    tokens: Vec<Option<TokenOwner>>,
     free_tokens: Vec<usize>,
     dirty: Vec<ShardPeerId>,
     timer_dirty: Vec<ShardPeerId>,
@@ -545,6 +697,29 @@ impl<'a> ShardContext<'a> {
     pub fn remove_peer(&mut self, id: ShardPeerId) {
         self.inner.remove_peer(id);
     }
+
+    /// Registers an ICE local `ufrag` on `shared` to route incoming packets to `peer`.
+    pub fn register_ufrag(&mut self, shared: SharedSocketId, ufrag: &str, peer: ShardPeerId) {
+        if let Some(entry) = self.inner.shared_sockets.get_mut(shared.0) {
+            entry.mux.register(ufrag, peer);
+        }
+    }
+
+    /// Removes all `ufrag` and learned-address routes for `peer` on `shared`.
+    pub fn unregister_ufrag(&mut self, shared: SharedSocketId, peer: ShardPeerId) {
+        if let Some(entry) = self.inner.shared_sockets.get_mut(shared.0) {
+            entry.mux.unregister(&peer);
+        }
+    }
+
+    /// Returns the bound local address of `shared`, if present.
+    #[must_use]
+    pub fn shared_socket_addr(&self, shared: SharedSocketId) -> Option<SocketAddr> {
+        self.inner
+            .shared_sockets
+            .get(shared.0)
+            .map(|s| s.sock.local)
+    }
 }
 
 impl ShardInner {
@@ -555,6 +730,7 @@ impl ShardInner {
             rx,
             peers: Vec::new(),
             free_peers: Vec::new(),
+            shared_sockets: Vec::new(),
             tokens: Vec::new(),
             free_tokens: Vec::new(),
             dirty: Vec::new(),
@@ -593,15 +769,26 @@ impl ShardInner {
                     wake_commands = true;
                     continue;
                 }
-                let Some((peer_id, sock_idx)) = self.tokens.get(event.token().0).and_then(|e| *e)
-                else {
+                let Some(owner) = self.tokens.get(event.token().0).and_then(|e| *e) else {
                     continue;
                 };
-                if event.is_readable() {
-                    self.on_socket_readable(peer_id, sock_idx, now);
-                }
-                if event.is_writable() {
-                    self.on_socket_writable(peer_id, sock_idx, now);
+                match owner {
+                    TokenOwner::PeerSocket(peer_id, sock_idx) => {
+                        if event.is_readable() {
+                            self.on_socket_readable(peer_id, sock_idx, now);
+                        }
+                        if event.is_writable() {
+                            self.on_socket_writable(peer_id, sock_idx, now);
+                        }
+                    }
+                    TokenOwner::SharedSocket(shared_id) => {
+                        if event.is_readable() {
+                            self.on_shared_socket_readable(shared_id, now);
+                        }
+                        if event.is_writable() {
+                            self.on_shared_socket_writable(shared_id, now);
+                        }
+                    }
                 }
             }
 
@@ -705,15 +892,25 @@ impl ShardInner {
     fn drain_commands(&mut self, now: Instant) {
         while let Ok(cmd) = self.rx.try_recv() {
             match cmd {
+                ShardCmd::AddSharedSocket {
+                    socket,
+                    enable_gro,
+                    enable_gso,
+                    reply,
+                } => {
+                    let res = self.add_shared_socket(socket, enable_gro, enable_gso);
+                    let _ = reply.send(res);
+                }
                 ShardCmd::AddPeer {
                     pc,
                     config,
                     prebound,
+                    shared,
                     gather,
                     handler,
                     reply,
                 } => {
-                    let res = self.add_peer(pc, config, prebound, gather, handler, now);
+                    let res = self.add_peer(pc, config, prebound, shared, gather, handler, now);
                     let _ = reply.send(res);
                 }
                 ShardCmd::Run(f) => {
@@ -729,15 +926,89 @@ impl ShardInner {
         }
     }
 
+    fn add_shared_socket(
+        &mut self,
+        std_sock: std::net::UdpSocket,
+        enable_gro: bool,
+        enable_gso: bool,
+    ) -> Result<(SharedSocketId, SocketAddr)> {
+        std_sock.set_nonblocking(true).map_err(io_error)?;
+        let local = std_sock.local_addr().map_err(io_error)?;
+        let sock_ref = SockRef::from(&std_sock);
+        const UDP_BUF_BYTES: usize = 2 * 1024 * 1024;
+        let _ = sock_ref.set_recv_buffer_size(UDP_BUF_BYTES);
+        let _ = sock_ref.set_send_buffer_size(UDP_BUF_BYTES);
+        let ecn_rx = enable_ecn_receive(sock_ref, local.is_ipv6()).is_ok();
+        let gro_rx = if enable_gro {
+            enable_udp_gro(SockRef::from(&std_sock)).is_ok()
+        } else {
+            false
+        };
+
+        let mut mio_sock = MioUdpSocket::from_std(std_sock);
+        let tok_idx = if let Some(free) = self.free_tokens.pop() {
+            free
+        } else {
+            let idx = self.tokens.len();
+            self.tokens.push(None);
+            idx
+        };
+        let token = Token(tok_idx);
+        self.poll
+            .registry()
+            .register(&mut mio_sock, token, Interest::READABLE)
+            .map_err(io_error)?;
+
+        let shared_id = SharedSocketId(self.shared_sockets.len());
+        self.tokens[tok_idx] = Some(TokenOwner::SharedSocket(shared_id));
+        self.shared_sockets.push(SharedSocket {
+            sock: ShardSocket {
+                socket: mio_sock,
+                token,
+                local,
+                mid: String::new(),
+                ipv6: local.is_ipv6(),
+                marker: TrafficClassMarker::default(),
+                dont_fragment: None,
+                dont_fragment_refused: false,
+                gso_enabled: enable_gso,
+                retired: false,
+                close_at: None,
+                waiting: VecDeque::new(),
+                writable_interest: false,
+                recv_hint: SocketRecvHint {
+                    last_recv_count: 0,
+                    consecutive_single_hits: 0,
+                    burst_mode: false,
+                    ecn_rx,
+                    gro_rx,
+                },
+            },
+            mux: UfragMux::new(),
+        });
+        Ok((shared_id, local))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn add_peer(
         &mut self,
         pc: Box<RTCPeerConnection>,
         config: ShardPeerConfig,
         prebound: Vec<PreboundSocket>,
+        shared: Option<(SharedSocketId, Option<String>)>,
         gather: bool,
         handler: Box<dyn ShardHandler>,
         now: Instant,
     ) -> Result<ShardPeerId> {
+        let shared_id = match &shared {
+            Some((sid, _)) => {
+                if sid.0 >= self.shared_sockets.len() {
+                    return Err(Error::Other("unknown shared socket id".into()));
+                }
+                Some(*sid)
+            }
+            None => None,
+        };
         let was_inline = self.use_inline_timers();
         let idx = if let Some(free) = self.free_peers.pop() {
             free
@@ -754,6 +1025,7 @@ impl ShardInner {
             pc,
             config,
             sockets: Vec::new(),
+            shared_socket: shared_id,
             handler: Some(handler),
             dirty: false,
             timer_dirty: false,
@@ -762,6 +1034,10 @@ impl ShardInner {
             next_tick: None,
             tick_gen: 0,
         });
+
+        if let Some((sid, Some(ufrag))) = shared {
+            self.shared_sockets[sid.0].mux.register(&ufrag, id);
+        }
 
         for pre in prebound {
             if let Err(e) = self.register_std_socket(id, pre.socket, pre.local, pre.mid) {
@@ -789,6 +1065,11 @@ impl ShardInner {
         let Some(Some(mut slot)) = self.peers.get_mut(id.0).map(Option::take) else {
             return;
         };
+        if let Some(sid) = slot.shared_socket
+            && let Some(shared) = self.shared_sockets.get_mut(sid.0)
+        {
+            shared.mux.unregister(&id);
+        }
         for mut sock in slot.sockets.drain(..) {
             let _ = self.poll.registry().deregister(&mut sock.socket);
             let tok_idx = sock.token.0;
@@ -849,7 +1130,7 @@ impl ShardInner {
             .map_err(io_error)?;
 
         let sock_idx = slot.sockets.len();
-        self.tokens[tok_idx] = Some((peer_id, sock_idx));
+        self.tokens[tok_idx] = Some(TokenOwner::PeerSocket(peer_id, sock_idx));
         if slot.sockets.capacity() == 0 {
             slot.sockets.reserve_exact(1);
         }
@@ -900,6 +1181,28 @@ impl ShardInner {
     }
 
     fn gather_section(&mut self, id: ShardPeerId, mid: &str, index: Option<u16>) -> Result<()> {
+        if let Some(sid) = self
+            .peers
+            .get(id.0)
+            .and_then(|s| s.as_ref())
+            .and_then(|slot| slot.shared_socket)
+        {
+            let Some(local) = self.shared_sockets.get(sid.0).map(|s| s.sock.local) else {
+                return Err(Error::Other("unknown shared socket id".into()));
+            };
+            let cand = host_candidate(local, mid, index)?;
+            if let Some(slot) = self.peers.get_mut(id.0).and_then(|s| s.as_mut()) {
+                slot.pc.add_local_candidate(cand)?;
+                slot.pc.add_local_candidate(RTCIceCandidateInit {
+                    candidate: String::new(),
+                    sdp_mid: Some(mid.to_owned()),
+                    sdp_mline_index: index,
+                    ..Default::default()
+                })?;
+            }
+            self.mark_dirty(id);
+            return Ok(());
+        }
         let (addresses, port_range) = {
             let Some(slot) = self.peers.get(id.0).and_then(|s| s.as_ref()) else {
                 return Ok(());
@@ -1050,6 +1353,100 @@ impl ShardInner {
         self.mark_dirty(peer_id);
     }
 
+    fn on_shared_socket_readable(&mut self, shared_id: SharedSocketId, now: Instant) {
+        let mut drain_single_shot = false;
+        loop {
+            let Some(shared) = self.shared_sockets.get_mut(shared_id.0) else {
+                return;
+            };
+            let local = shared.sock.local;
+            let peers = &mut self.peers;
+            let dirty = &mut self.dirty;
+            let result = recv_batch_with_drained(
+                SockRef::from(&shared.sock.socket),
+                &mut self.slab,
+                &mut self.io_state,
+                &mut shared.sock.recv_hint,
+                MAX_BATCH,
+                drain_single_shot,
+                &mut |data, peer_addr, ecn| {
+                    let Some(peer_id) = shared.mux.route(peer_addr, &data) else {
+                        return;
+                    };
+                    if let Some(slot) = peers.get_mut(peer_id.0).and_then(|s| s.as_mut()) {
+                        let _ = slot.pc.handle_read(TaggedBytesMut {
+                            now,
+                            transport: TransportContext {
+                                local_addr: local,
+                                peer_addr,
+                                ecn: ecn.and_then(EcnCodepoint::from_bits),
+                                transport_protocol: TransportProtocol::UDP,
+                            },
+                            message: data,
+                        });
+                        if !slot.dirty {
+                            slot.dirty = true;
+                            dirty.push(peer_id);
+                        }
+                    }
+                },
+            );
+            match result {
+                Ok((0, _)) => break,
+                Ok((_, drained)) => {
+                    self.flush_dirty_io_only(now);
+                    if drained {
+                        break;
+                    }
+                    drain_single_shot = true;
+                }
+                Err(e) => {
+                    log::debug!("shard shared recv error on {local}: {e}");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn on_shared_socket_writable(&mut self, shared_id: SharedSocketId, now: Instant) {
+        let Some(shared) = self.shared_sockets.get_mut(shared_id.0) else {
+            return;
+        };
+        let sock = &mut shared.sock;
+        if sock.waiting.is_empty() {
+            if sock.writable_interest {
+                let _ = self.poll.registry().reregister(
+                    &mut sock.socket,
+                    sock.token,
+                    Interest::READABLE,
+                );
+                sock.writable_interest = false;
+            }
+            return;
+        }
+        self.send_buf.clear();
+        self.send_buf.extend(sock.waiting.drain(..));
+        let stop = send_queued_on_shared_socket(sock, &self.send_buf, &mut self.io_state, now);
+        match stop {
+            SendBatchStop::Drained => {
+                if sock.writable_interest {
+                    let _ = self.poll.registry().reregister(
+                        &mut sock.socket,
+                        sock.token,
+                        Interest::READABLE,
+                    );
+                    sock.writable_interest = false;
+                }
+            }
+            SendBatchStop::WouldBlock(first_unsent) => {
+                for d in self.send_buf.drain(first_unsent..) {
+                    sock.waiting.push_back(d);
+                }
+            }
+        }
+        self.send_buf.clear();
+    }
+
     fn fire_due_timers(&mut self, now: Instant) {
         if self.use_inline_timers() {
             let mut idx = 0;
@@ -1158,7 +1555,7 @@ impl ShardInner {
                 if idx < slot.sockets.len() {
                     let swapped_tok = slot.sockets[idx].token.0;
                     if swapped_tok < self.tokens.len() {
-                        self.tokens[swapped_tok] = Some((id, idx));
+                        self.tokens[swapped_tok] = Some(TokenOwner::PeerSocket(id, idx));
                     }
                 }
             } else {
@@ -1313,7 +1710,69 @@ impl ShardInner {
             return;
         };
         if slot.sockets.is_empty() {
-            while slot.pc.poll_write().is_some() {}
+            let Some(shared_id) = slot.shared_socket else {
+                while slot.pc.poll_write().is_some() {}
+                return;
+            };
+            let Some(shared) = self.shared_sockets.get_mut(shared_id.0) else {
+                while slot.pc.poll_write().is_some() {}
+                return;
+            };
+            let local = shared.sock.local;
+            self.send_buf.clear();
+            while let Some(d) = slot.pc.poll_write() {
+                if d.transport.transport_protocol != TransportProtocol::UDP
+                    || d.transport.local_addr != local
+                {
+                    continue;
+                }
+                let tc = slot.pc.traffic_class(&d);
+                let df = slot.pc.dont_fragment(&d);
+                self.send_buf.push(QueuedDatagram {
+                    data: d.message,
+                    destination: d.transport.peer_addr,
+                    traffic_class: Some(tc),
+                    dont_fragment: df,
+                });
+            }
+            if !self.send_buf.is_empty() {
+                let sock = &mut shared.sock;
+                if !sock.waiting.is_empty() {
+                    for d in self.send_buf.drain(..) {
+                        if sock.waiting.len() < MAX_WAITING_SENDS {
+                            sock.waiting.push_back(d);
+                        } else if !is_stun(&d.data) {
+                            slot.pc.on_send_discarded(d.data.len());
+                        }
+                    }
+                } else {
+                    let stop = send_queued_on_socket(
+                        sock,
+                        slot.pc.as_mut(),
+                        &self.send_buf,
+                        &mut self.io_state,
+                        now,
+                    );
+                    if let SendBatchStop::WouldBlock(first_unsent) = stop {
+                        for d in self.send_buf.drain(first_unsent..) {
+                            if sock.waiting.len() < MAX_WAITING_SENDS {
+                                sock.waiting.push_back(d);
+                            } else if !is_stun(&d.data) {
+                                slot.pc.on_send_discarded(d.data.len());
+                            }
+                        }
+                        if !sock.writable_interest {
+                            let _ = self.poll.registry().reregister(
+                                &mut sock.socket,
+                                sock.token,
+                                Interest::READABLE | Interest::WRITABLE,
+                            );
+                            sock.writable_interest = true;
+                        }
+                    }
+                    self.send_buf.clear();
+                }
+            }
             return;
         }
         // Fast path: single host socket (99% of connections) — batch directly into `self.send_buf`
@@ -1574,6 +2033,70 @@ fn send_queued_on_socket(
     sock.dont_fragment = df_state;
     sock.dont_fragment_refused = df_refused;
     stop
+}
+
+fn send_queued_on_shared_socket(
+    sock: &mut ShardSocket,
+    datagrams: &[QueuedDatagram],
+    io_state: &mut BatchIoState,
+    _now: Instant,
+) -> SendBatchStop {
+    let mut gso = sock.gso_enabled;
+    let raw_socket = &sock.socket;
+    let ipv6 = sock.ipv6;
+    let mut df_state = sock.dont_fragment;
+    let mut df_refused = sock.dont_fragment_refused;
+    let sticky_tc = sock.marker.current();
+    let marker = &mut sock.marker;
+
+    let stop = send_batch_with_sticky_tc(
+        SockRef::from(raw_socket),
+        datagrams,
+        io_state,
+        &mut gso,
+        sticky_tc,
+        ipv6,
+        |tc, df| {
+            if let Some(tc) = tc {
+                marker.apply(SockRef::from(raw_socket), ipv6, tc);
+            }
+            if !df_refused && df_state != Some(df) {
+                match set_dont_fragment(SockRef::from(raw_socket), ipv6, df) {
+                    Ok(()) => df_state = Some(df),
+                    Err(_) => df_refused = true,
+                }
+            }
+        },
+        |_idx| {},
+        |_idx, _err| {},
+    );
+
+    sock.gso_enabled = gso;
+    sock.dont_fragment = df_state;
+    sock.dont_fragment_refused = df_refused;
+    stop
+}
+
+fn bind_shared_nonblocking_udp(
+    local: SocketAddr,
+    reuse_port: bool,
+) -> io::Result<std::net::UdpSocket> {
+    let domain = if local.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+    if reuse_port {
+        sock.set_reuse_port(true)?;
+    }
+    #[cfg(not(all(unix, not(any(target_os = "solaris", target_os = "illumos")))))]
+    let _ = reuse_port;
+    sock.bind(&local.into())?;
+    sock.set_nonblocking(true)?;
+    Ok(sock.into())
 }
 
 fn bind_nonblocking_udp(
