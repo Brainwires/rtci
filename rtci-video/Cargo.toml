@@ -47,13 +47,15 @@ engine = ["dep:rtci"]
 # Opt-in until the owner decides on the supply chain of these crates (weeks old, one publisher):
 # docs/video-pipeline.md 4.7 has the facts and the recommendation.
 vp8 = ["dep:vp8-decoder", "dep:vp8-encoder"]
+# Pure-Rust AV1 encode only (`rav1e`, no `rav1d` decoder).
+av1-encode = ["dep:rav1e"]
 # AV1 decode (`rav1d`) and encode (`rav1e`) in pure Rust, without their assembly (which needs
 # NASM). WARNING: with rav1d 1.1.0 a malformed AV1 frame from the peer aborts the whole process
 # (a panic inside rav1d's C API, which no caller can catch; memorysafety/rav1d issue 1497, fixed
 # on its main branch, not released). Enable it only for senders you trust, or decode in a
 # separate process. rav1d 1.1.0 also leaks about 50 to 100 bytes a frame (rav1d issue 1522).
 # rav1e is not real time without assembly. docs/video-pipeline.md 4.6, 4.8.
-av1 = ["dep:rav1d", "dep:rav1e", "dep:libc"]
+av1 = ["av1-encode", "dep:rav1d", "dep:libc"]
 # `codec::isolated`: runs a decoder in a child process, so that a decoder that crashes, aborts
 # or hangs on a hostile frame costs that frame, not the application. No dependency; it is the
 # one part of the crate that starts a process and a thread, and only when the application asks.
@@ -86,7 +88,7 @@ log.workspace = true
 thiserror.workspace = true
 
 # The engine with its default crypto backend (ring); `rtci` has no build without one.
-rtci = { version = "0.7.0", path = "..", optional = true }
+rtci = { version = "0.8.0", path = "..", optional = true }
 
 vp8-decoder = { version = "=0.1.3", optional = true }
 vp8-encoder = { version = "=0.1.3", optional = true }
@@ -99,7 +101,7 @@ libloading = { version = "0.9.1", optional = true }
 openh264 = { version = "0.9.10", default-features = false, features = ["libloading"], optional = true }
 
 [dev-dependencies]
-rtci = { version = "0.7.0", path = ".." }
+rtci = { version = "0.8.0", path = ".." }
 media.workspace = true
 anyhow.workspace = true
 

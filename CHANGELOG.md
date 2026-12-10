@@ -11,7 +11,8 @@ the released sections below stay byte for byte what their tags have
 definitions at the end of the file belong to the upstream entries under "Upstream changes
 merged"; the first definition of a label is the one that counts. -->
 
-[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/Brainwires/rtci/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/Brainwires/rtci/compare/v0.6.13...v0.7.0
 [0.6.13]: https://github.com/Brainwires/rtci/compare/v0.6.12...v0.6.13
 [0.6.12]: https://github.com/Brainwires/rtci/compare/v0.6.11...v0.6.12
@@ -48,6 +49,70 @@ merged"; the first definition of a label is the one that counts. -->
 [0.21.1+brainwires.1]: https://github.com/Brainwires/rtci/releases/tag/v0.21.1+brainwires.1
 
 ## [Unreleased]
+
+## [0.8.0] - 2026-12-10
+
+Zero breaking changes relative to `0.7.0` (100% additive public API, verified by `cargo-semver-checks`).
+
+### Added
+
+- **SDP-less `DirectApi` (`rtci`):** `RTCPeerConnection::direct_api()` enables direct server-to-server
+  and SFU-to-SFU encrypted SRTP media and SCTP DataChannel links without SDP offer/answer
+  exchange (`declare_send_stream`, `declare_receive_stream`, `create_data_channel`,
+  `set_remote_ice_credentials`, `set_remote_dtls_fingerprint`, `start_direct`), while preserving
+  full ICE/DTLS/SRTP/SCTP security and zero overhead on the standard JSEP path.
+- **GCC Trendline Filter, L4S Prague ECN-CE & Chrome RTP Header Extensions (`rtci-interceptor`,
+  `rtci-rtp`, `rtci-sdp`, `rtci`):**
+  - Added libwebrtc-compatible OLS `TrendlineEstimator` (`DelayEstimator::Trendline`) and
+    `PragueEcnController` (`EcnReaction::L4sPrague`, RFC 9330/9331/9332) wired into `Gcc` and
+    enabled automatically in the `Chrome` behaviour profile without double-counting `Ecn::Ce` as
+    packet loss.
+  - Added RFC/Chrome RTP header extensions: `VideoContentTypeExtension`, `VideoTimingExtension`,
+    and `ColorSpaceExtension` (SDR + HDR two-byte RFC 8285), plus `rtci-sdp` `extmap` URI
+    constants.
+- **Publishable `rtci-whip` crate with RFC 9725 ICE restart & DataChannel support:** Promoted
+  `rtci-whip` to a published crates.io crate with RFC 9725 §4.3.3 ICE restart (`PatchKind::Restart`,
+  `ETag` rotation, `412` stale-trickle rejection) and DataChannel WHIP/WHEP examples/tests.
+- **`ShardPool` shared-port `UfragMux` & publishable `rtci-sfu` crate:**
+  - Added `ShardHandle::bind_shared_socket` and `add_peer_on_shared_socket` (optional
+    `SO_REUSEPORT` + `UfragMux`) to `rtci-stream-driver` for single-port multi-core `mio` reactors.
+  - Published `rtci-sfu` (`#![forbid(unsafe_code)]`): sans-I/O multi-room/multi-publisher
+    `RoomManager`, unified simulcast RID + SVC `SvcLayerRouter`, RTP + VP8/VP9 PictureID/TL0PICIDX
+    + AOM Dependency Descriptor `DdRewriter`, RFC 6464 `ActiveSpeakerDetector`, priority-weighted
+    multi-track GCC `BweAllocator`, `DirectApi` cross-node SFU cascading, and optional `whip`,
+    `driver`, and `shard` adapters.
+- **`PeerSession` façade & publishable `rtci-simnet` crate:**
+  - Added `rtci_stream_driver::session::{PeerSession, PeerSessionHandle, SessionEvent}` composing
+    `PeerDriver` + `PerfectNegotiation` with zero new dependencies.
+  - Published `rtci-simnet` (`#![forbid(unsafe_code)]`): deterministic virtual-time network
+    simulator modeling NATs (EIM/ADM/Symmetric), firewalls, Gilbert-Elliott burst loss,
+    time-varying bandwidth schedules, AQM with L4S ECN-CE marking, interface roaming, and optional
+    `mock-runtime` `rtci-stream-driver::runtime::Runtime` integration.
+- **Publishable `rtci-audio` & `rtci-capture` crates:**
+  - Published `rtci-audio` (`#![forbid(unsafe_code)]`): pure-Rust sans-I/O PCM frames, sample-rate
+    resampling, full-duplex `AudioDuplex`/`PlayoutBuffer`, adaptive `AudioJitterBuffer`, G.711
+    PCMU/PCMA, RFC 4733 DTMF, RFC 6464 audio-level/VAD, echo self-test, plus opt-in `opus`
+    (`opus-rs`), `aec3` (`sonora` WebRTC AEC3/NS/AGC2), `audio-io` (`cpal`/`rtrb`), and `engine`
+    features.
+  - Published `rtci-capture`: pure-Rust `VideoFrame`/`I420Frame`/`PatternSource`/`SyntheticScreen`
+    defaults plus opt-in `convert` (`yuv`/`zune-jpeg`), `scale` (`fast_image_resize` SIMD
+    `CropRect`/`Scaler`), `camera` (`nokhwa`), and `screen` (macOS ScreenCaptureKit video +
+    desktop audio, Linux X11 + Wayland PipeWire/GNOME Mutter, Windows WGC/DXGI) features.
+- **`rtci-video` Phases 3–5 completions:** Added `SimulcastRateAllocator`, `SvcRateAllocator`,
+  `DependencyDescriptorWriter`, `VideoLayersAllocation` emission, `EncoderBitrateAdjuster`,
+  `CadenceAdapter`, `QualityScaler`, `OveruseFrameDetector`, `FramePool`, `I420Buffer::resize`,
+  `StreamSynchronization` A/V lip-sync, opt-in `av1-encode` (`rav1e`-only) feature, `H264Encoder`
+  / `H264Decoder::with_api` constructors, and opt-in runtime-probed hardware codec backends
+  (`videotoolbox`, `vaapi`, `nvcodec`, `mediafoundation`).
+- **Production-hardened `rtci-turn` server & `examples/turn-server`:** Added RFC 8656 dual-stack
+  IPv4/IPv6 allocations (`AdditionalAddressFamily`, `AddressErrorCode`, per-family refresh),
+  opt-in RFC 6062 TCP relay (`CONNECT`, `ConnectionAttempt`, `CONNECTION_BIND`), strict `REALM`
+  enforcement, pending allocation expiry, RFC 8489 SHA-256 `PASSWORD-ALGORITHMS` + `USERHASH` +
+  nonce security feature cookies, `DONT-FRAGMENT` + ICMP relaying, and TLS (`:5349`, BCP 195 +
+  post-quantum hybrid) + TCP relay splicing in `examples/turn-server`.
+- **Showcase examples:** Added `examples/sframe-e2ee`, `examples/file-transfer`,
+  `examples/direct-cascade`, `examples/shard-pool-server`, `examples/svc-av1-sfu`, and
+  `examples/video-frame-browser`.
 
 ## [0.7.0] - 2026-12-09
 

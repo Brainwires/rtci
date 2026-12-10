@@ -10,43 +10,43 @@ choosing the version. Read the whole procedure before starting.
 
 ## What is published
 
-Twenty-one crates, all at the workspace version. Dependencies come first: normal and build
+Twenty-five crates, all at the workspace version. Dependencies come first: normal and build
 dependencies, and dev-dependencies that carry a version (cargo keeps those in the published
 manifest, so they must resolve on crates.io too).
 
-1. `rtci-interceptor-derive`
-2. `rtci-shared`
-3. `rtci-crypto`
-4. `rtci-dtls`
-5. `rtci-mdns`
-6. `rtci-rtcp`
-7. `rtci-rtp`
-8. `rtci-interceptor`
-9. `rtci-media`
-10. `rtci-sctp`
-11. `rtci-datachannel`
-12. `rtci-sdp`
-13. `rtci-sframe`
-14. `rtci-srtp`
-15. `rtci-stun`
-16. `rtci-ice`
-17. `rtci-turn`
-18. `rtci`
-19. `rtci-stream-driver` (its default feature `peer` depends on `rtci`; the root crate's
-    dev-dependency on it has no version, so `cargo publish` drops it)
-20. `rtci-sfu` (sans-I/O Selective Forwarding Unit: multi-room/multi-publisher routing,
-    simulcast/SVC layer switching, VP8/VP9/AV1-DD rewriting, active speaker, BWE allocator,
-    and `DirectApi` cross-node cascading)
-21. `rtci-simnet` (deterministic simulated network: NAT, AQM, latency/loss/jitter/duplication,
-    bandwidth pacing; its optional `mock-runtime` feature depends on `rtci-stream-driver`)
-22. `rtci-video` (its default feature `engine` depends on `rtci`; every codec is an opt-in
-    feature, and the default build is pure Rust)
-23. `rtci-whip` (sans-I/O HTTP WHIP/WHEP crate; zero engine coupling — its examples and
-    integration tests stay in the repository via `include`)
-22. `rtci-audio` (sans-I/O audio pipeline: PCM frames, resampling, full-duplex AEC3/NS/AGC,
+1. `rtci-capture` (device-independent video/camera/screen capture: synthetic test patterns,
+   pixel conversion, SIMD crop/zoom scaling, opt-in `camera` and `screen`)
+2. `rtci-interceptor-derive`
+3. `rtci-shared`
+4. `rtci-crypto`
+5. `rtci-dtls`
+6. `rtci-mdns`
+7. `rtci-rtcp`
+8. `rtci-rtp`
+9. `rtci-interceptor`
+10. `rtci-media`
+11. `rtci-sctp`
+12. `rtci-datachannel`
+13. `rtci-sdp`
+14. `rtci-sframe`
+15. `rtci-srtp`
+16. `rtci-stun`
+17. `rtci-ice`
+18. `rtci-turn`
+19. `rtci`
+20. `rtci-audio` (sans-I/O audio pipeline: PCM frames, resampling, full-duplex AEC3/NS/AGC,
     jitter buffer, G.711, DTMF, VAD, pure-Rust Opus, opt-in `audio-io` and `engine`)
-23. `rtci-capture` (device-independent video/camera/screen capture: synthetic test patterns,
-    pixel conversion, SIMD crop/zoom scaling, opt-in `camera` and `screen`)
+21. `rtci-stream-driver` (its default feature `peer` depends on `rtci`; the root crate's
+    dev-dependency on it has no version, so `cargo publish` drops it)
+22. `rtci-simnet` (deterministic simulated network: NAT, AQM, latency/loss/jitter/duplication,
+    bandwidth pacing; its optional `mock-runtime` feature depends on `rtci-stream-driver`)
+23. `rtci-video` (its default feature `engine` depends on `rtci`; every codec is an opt-in
+    feature, and the default build is pure Rust)
+24. `rtci-whip` (sans-I/O HTTP WHIP/WHEP crate; zero engine coupling — its examples and
+    integration tests stay in the repository via `include`)
+25. `rtci-sfu` (sans-I/O Selective Forwarding Unit: multi-room/multi-publisher routing,
+    simulcast/SVC layer switching, VP8/VP9/AV1-DD rewriting, active speaker, BWE allocator,
+    and `DirectApi` cross-node cascading; depends on `rtci-whip` and `rtci-stream-driver`)
 
 The rename commit gives every crate its `rtci` name (`docs/rename.md`) and keeps this order.
 `scripts/rename-to-rtci.py` prints it and writes it into release.yml.

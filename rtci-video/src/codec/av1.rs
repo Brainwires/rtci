@@ -29,23 +29,34 @@
 //! caller of its C API can free them. A decoder in a child process (`codec::isolated`) can be
 //! restarted to give the memory back.
 
+#[cfg(feature = "av1")]
 use std::ptr::NonNull;
 
+#[cfg(feature = "av1")]
 use rav1d::include::dav1d::data::Dav1dData;
+#[cfg(feature = "av1")]
 use rav1d::include::dav1d::dav1d::{Dav1dContext, Dav1dSettings};
+#[cfg(feature = "av1")]
 use rav1d::include::dav1d::headers::DAV1D_PIXEL_LAYOUT_I420;
+#[cfg(feature = "av1")]
 use rav1d::include::dav1d::picture::Dav1dPicture;
+#[cfg(feature = "av1")]
 use rav1d::src::lib::{
     dav1d_close, dav1d_data_create, dav1d_data_unref, dav1d_default_settings, dav1d_get_picture,
     dav1d_open, dav1d_picture_unref, dav1d_send_data,
 };
 
+#[cfg(feature = "av1")]
 use crate::decoder::{DecodeError, DecodedPicture, VideoDecoder};
 use crate::encoder::{EncodeError, EncodedPicture, VideoEncoder};
+#[cfg(feature = "av1")]
 use crate::frame::EncodedFrame;
-use crate::picture::{I420, I420Buffer};
+use crate::picture::I420;
+#[cfg(feature = "av1")]
+use crate::picture::I420Buffer;
 
 /// dav1d's "try again" status: `-EAGAIN` (the platform's errno value, as rav1d uses it).
+#[cfg(feature = "av1")]
 fn eagain() -> i32 {
     -libc::EAGAIN
 }
@@ -55,10 +66,12 @@ fn eagain() -> i32 {
 pub const AV1_ENCODER_DELAY: u64 = 4;
 
 /// The largest picture the decoder accepts by default (`frame_size_limit`): 1920x1088.
+#[cfg(feature = "av1")]
 pub const DEFAULT_MAX_PIXELS: u32 = 1920 * 1088;
 
 /// The AV1 decoder: one thread, no frame delay (each temporal unit's picture comes out of the
 /// call that took it), 8-bit 4:2:0 output.
+#[cfg(feature = "av1")]
 pub struct Av1Decoder {
     ctx: Option<Dav1dContext>,
     last: I420Buffer,
@@ -67,11 +80,13 @@ pub struct Av1Decoder {
     need_key_frame: bool,
 }
 
+#[cfg(feature = "av1")]
 // SAFETY: a dav1d context is used through `&mut self` only, so from one thread at a time;
 // dav1d allows a context to move between threads (its worker threads, none here with one
 // thread, synchronise on their own).
 unsafe impl Send for Av1Decoder {}
 
+#[cfg(feature = "av1")]
 impl Av1Decoder {
     /// A decoder accepting pictures up to [`DEFAULT_MAX_PIXELS`].
     ///
@@ -248,8 +263,10 @@ impl Av1Decoder {
 
 /// One temporal unit's data in a dav1d buffer, released on drop unless the decoder took it
 /// (`dav1d_send_data` empties the buffer when it takes the data).
+#[cfg(feature = "av1")]
 struct OwnedData(Dav1dData);
 
+#[cfg(feature = "av1")]
 impl OwnedData {
     fn new(data: &[u8]) -> Result<Self, DecodeError> {
         let mut buf = Self(Dav1dData::default());
@@ -266,6 +283,7 @@ impl OwnedData {
     }
 }
 
+#[cfg(feature = "av1")]
 impl Drop for OwnedData {
     fn drop(&mut self) {
         if self.0.sz > 0 {
@@ -276,6 +294,7 @@ impl Drop for OwnedData {
     }
 }
 
+#[cfg(feature = "av1")]
 impl Drop for Av1Decoder {
     fn drop(&mut self) {
         if self.ctx.is_some() {
@@ -285,6 +304,7 @@ impl Drop for Av1Decoder {
     }
 }
 
+#[cfg(feature = "av1")]
 impl VideoDecoder for Av1Decoder {
     fn decode(&mut self, frame: &EncodedFrame) -> Result<Option<DecodedPicture>, DecodeError> {
         self.decode_bytes(frame.data(), frame.is_keyframe())
@@ -327,6 +347,23 @@ impl Av1Encoder {
         bitrate_bps: u32,
         speed: u8,
     ) -> Result<Self, EncodeError> {
+        Self::with_threads(width, height, fps, bitrate_bps, speed, 1)
+    }
+
+    /// An encoder for `width` x `height` at `fps`, aiming at `bitrate_bps`, at speed `speed`
+    /// (0..=10), using `threads` worker threads (`threads.max(1)`).
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError::InvalidConfig`] for settings rav1e refuses.
+    pub fn with_threads(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        speed: u8,
+        threads: usize,
+    ) -> Result<Self, EncodeError> {
         let mut enc = rav1e::EncoderConfig::with_speed_preset(speed.min(10));
         enc.width = width as usize;
         enc.height = height as usize;
@@ -342,7 +379,7 @@ impl Av1Encoder {
         enc.reservoir_frame_delay = Some(12);
         let cfg = rav1e::Config::new()
             .with_encoder_config(enc)
-            .with_threads(1);
+            .with_threads(threads.max(1));
         let ctx = cfg
             .new_context()
             .map_err(|e| EncodeError::InvalidConfig(e.to_string()))?;
@@ -441,7 +478,7 @@ impl VideoEncoder for Av1Encoder {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "av1"))]
 mod tests {
     use super::*;
     use crate::picture::{TestSource, psnr};

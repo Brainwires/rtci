@@ -21,8 +21,8 @@ use std::ffi::OsStr;
 use openh264::OpenH264API;
 use openh264::decoder::{Decoder, DecoderConfig};
 use openh264::encoder::{
-    BitRate, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, RateControlMode,
-    UsageType,
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod,
+    RateControlMode, UsageType,
 };
 use openh264::formats::{YUVSlices, YUVSource};
 
@@ -55,6 +55,16 @@ impl H264Decoder {
     /// decoder does not open.
     pub fn with_library(path: impl AsRef<OsStr>) -> Result<Self, DecodeError> {
         let api = load(path.as_ref()).map_err(DecodeError::Corrupt)?;
+        Self::with_api(api)
+    }
+
+    /// A decoder built from a caller-supplied [`OpenH264API`] handle (for example,
+    /// `OpenH264API::from_blob_path` or a caller-enabled source build).
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::Corrupt`] when OpenH264 refuses to open the decoder.
+    pub fn with_api(api: OpenH264API) -> Result<Self, DecodeError> {
         let inner = Decoder::with_api_config(api, DecoderConfig::new())
             .map_err(|e| DecodeError::Corrupt(format!("OpenH264 decoder: {e}")))?;
         Ok(Self {
@@ -138,6 +148,21 @@ impl H264Encoder {
         bitrate_bps: u32,
     ) -> Result<Self, EncodeError> {
         let api = load(path.as_ref()).map_err(EncodeError::InvalidConfig)?;
+        Self::with_api(api, width, height, fps, bitrate_bps)
+    }
+
+    /// An encoder built from a caller-supplied [`OpenH264API`] handle in real-time camera mode.
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError::InvalidConfig`] when OpenH264 refuses the settings.
+    pub fn with_api(
+        api: OpenH264API,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+    ) -> Result<Self, EncodeError> {
         let config = EncoderConfig::new()
             .bitrate(BitRate::from_bps(bitrate_bps))
             .max_frame_rate(FrameRate::from_hz(fps.max(1) as f32))
@@ -145,6 +170,45 @@ impl H264Encoder {
             .rate_control_mode(RateControlMode::Bitrate)
             .skip_frames(false)
             .intra_frame_period(IntraFramePeriod::from_num_frames(0));
+        Self::with_api_and_config(api, width, height, config)
+    }
+
+    /// An encoder built from a caller-supplied [`OpenH264API`] handle tuned for low-latency
+    /// real-time screen sharing (`ScreenContentRealTime`, low complexity, periodic 2 s IDR).
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError::InvalidConfig`] when OpenH264 refuses the settings.
+    pub fn with_api_screen_content(
+        api: OpenH264API,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+    ) -> Result<Self, EncodeError> {
+        let config = EncoderConfig::new()
+            .bitrate(BitRate::from_bps(bitrate_bps))
+            .max_frame_rate(FrameRate::from_hz(fps.max(1) as f32))
+            .usage_type(UsageType::ScreenContentRealTime)
+            .rate_control_mode(RateControlMode::Bitrate)
+            .complexity(Complexity::Low)
+            .debug(false)
+            .intra_frame_period(IntraFramePeriod::from_num_frames(fps.max(1) * 2));
+        Self::with_api_and_config(api, width, height, config)
+    }
+
+    /// An encoder built from a caller-supplied [`OpenH264API`] handle and explicit OpenH264
+    /// [`EncoderConfig`].
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError::InvalidConfig`] when OpenH264 refuses the settings.
+    pub fn with_api_and_config(
+        api: OpenH264API,
+        width: u32,
+        height: u32,
+        config: EncoderConfig,
+    ) -> Result<Self, EncodeError> {
         let inner = Encoder::with_api_config(api, config)
             .map_err(|e| EncodeError::InvalidConfig(format!("OpenH264 encoder: {e}")))?;
         Ok(Self {

@@ -1,0 +1,20 @@
+[package]
+name = "rtci-svc-av1-sfu-example"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "AV1 L2T2 SVC Dependency Descriptor publisher + rtci-sfu layer router & rewriter example"
+publish = false
+
+[dependencies]
+rtci = { path = "../.." }
+rtci-sfu = { path = "../../rtci-sfu", default-features = false }
+rtci-video = { path = "../../rtci-video", default-features = false }
+bytes.workspace = true
+
+[[bin]]
+name = "svc-av1-sfu"
+path = "src/main.rs"
