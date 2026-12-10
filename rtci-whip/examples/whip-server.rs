@@ -7,8 +7,8 @@
 //!
 //! The HTTP half is `rtci_whip::server::Endpoint`, which knows nothing of axum: the handler
 //! turns axum's request into an `http::Request<Bytes>`, lets the endpoint read it and sends back
-//! the `http::Response<Bytes>` it builds. Trickle ICE PATCHes are taken; ICE restarts are
-//! answered 422 (RFC 9725 section 4.3.1 allows a session to support one of the two). Each
+//! the `http::Response<Bytes>` it builds. Both trickle ICE and RFC 9725 section 4.3.3 ICE
+//! restart PATCHes (rotating `ETag`) are handled, along with media tracks and DataChannels. Each
 //! session binds its own UDP port; `examples/sfu` shows one port for every session.
 
 use anyhow::Result;
@@ -22,7 +22,7 @@ use rtci::interceptor::Registry;
 use rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors;
 use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
-use rtci::peer_connection::event::{RTCPeerConnectionEvent, RTCTrackEvent};
+use rtci::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent, RTCTrackEvent};
 use rtci::peer_connection::message::RTCMessage;
 use rtci::peer_connection::sdp::RTCSessionDescription;
 use rtci::peer_connection::state::RTCPeerConnectionState;
@@ -34,14 +34,15 @@ use rtci::sansio::Protocol as _;
 use rtci::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
 use rtci_whip::Protocol;
 use rtci_whip::etag::EntityTag;
+use rtci_whip::sdpfrag::SdpFrag;
 use rtci_whip::server::{Endpoint, PatchKind, ServerRequest};
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Parser)]
 #[command(about = "A WHIP ingest server on rtci and axum")]
@@ -60,12 +61,20 @@ struct Cli {
 /// What the HTTP side tells a session's task.
 enum Command {
     Candidate(RTCIceCandidateInit),
+    Restart {
+        ufrag: String,
+        pwd: String,
+        candidates: Vec<(Option<String>, String)>,
+        end_of_candidates: bool,
+        reply: oneshot::Sender<Result<SdpFrag>>,
+    },
     Close,
 }
 
 struct Session {
     commands: mpsc::UnboundedSender<Command>,
     etag: EntityTag,
+    ice_generation: u64,
     remote_ufrag: String,
     remote_pwd: String,
 }
@@ -119,35 +128,78 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
             if_match,
             fragment,
         }) => {
-            let sessions = app.sessions.lock().expect("sessions");
-            match sessions.get(&session) {
-                None => app.endpoint.not_found(),
-                Some(s) => match app.endpoint.patch_kind(
-                    &fragment,
-                    &if_match,
-                    &s.remote_ufrag,
-                    &s.remote_pwd,
-                    &s.etag,
-                ) {
-                    Err(response) => response,
-                    Ok(PatchKind::Restart) => app
-                        .endpoint
-                        .unprocessable("this session takes trickle ICE, not ICE restarts"),
-                    Ok(PatchKind::Trickle) => {
-                        for (mid, candidate) in fragment.candidates() {
-                            let _ = s.commands.send(Command::Candidate(RTCIceCandidateInit {
-                                candidate: candidate.to_owned(),
-                                sdp_mid: mid.map(str::to_owned),
-                                ..Default::default()
-                            }));
+            let restart_action = {
+                let sessions = app.sessions.lock().expect("sessions");
+                match sessions.get(&session) {
+                    None => Err(app.endpoint.not_found()),
+                    Some(s) => match app.endpoint.patch_kind(
+                        &fragment,
+                        &if_match,
+                        &s.remote_ufrag,
+                        &s.remote_pwd,
+                        &s.etag,
+                    ) {
+                        Err(response) => Err(response),
+                        Ok(PatchKind::Restart) => {
+                            let (ufrag, pwd) = fragment
+                                .credentials()
+                                .map(|(u, p)| (u.to_owned(), p.to_owned()))
+                                .unwrap_or_default();
+                            let candidates = fragment
+                                .candidates()
+                                .map(|(mid, c)| (mid.map(str::to_owned), c.to_owned()))
+                                .collect();
+                            let end_of_candidates = fragment.end_of_candidates
+                                || fragment.media.iter().any(|m| m.end_of_candidates);
+                            let (tx, rx) = oneshot::channel();
+                            let _ = s.commands.send(Command::Restart {
+                                ufrag: ufrag.clone(),
+                                pwd: pwd.clone(),
+                                candidates,
+                                end_of_candidates,
+                                reply: tx,
+                            });
+                            Ok(Some((ufrag, pwd, rx)))
                         }
-                        if fragment.end_of_candidates
-                            || fragment.media.iter().any(|m| m.end_of_candidates)
-                        {
-                            let _ = s.commands.send(Command::Candidate(Default::default()));
+                        Ok(PatchKind::Trickle) => {
+                            for (mid, candidate) in fragment.candidates() {
+                                let _ = s.commands.send(Command::Candidate(RTCIceCandidateInit {
+                                    candidate: candidate.to_owned(),
+                                    sdp_mid: mid.map(str::to_owned),
+                                    ..Default::default()
+                                }));
+                            }
+                            if fragment.end_of_candidates
+                                || fragment.media.iter().any(|m| m.end_of_candidates)
+                            {
+                                let _ = s.commands.send(Command::Candidate(Default::default()));
+                            }
+                            Ok(None)
                         }
-                        app.endpoint.trickled()
+                    },
+                }
+            };
+            match restart_action {
+                Err(response) => response,
+                Ok(None) => app.endpoint.trickled(),
+                Ok(Some((new_ufrag, new_pwd, rx))) => match rx.await {
+                    Ok(Ok(reply_frag)) => {
+                        let mut sessions = app.sessions.lock().expect("sessions");
+                        if let Some(s) = sessions.get_mut(&session) {
+                            s.ice_generation += 1;
+                            let new_etag =
+                                EntityTag::new(format!("{session}-ice-{}", s.ice_generation))
+                                    .expect("an entity-tag");
+                            s.etag = new_etag.clone();
+                            s.remote_ufrag = new_ufrag;
+                            s.remote_pwd = new_pwd;
+                            app.endpoint.restarted(&reply_frag, &new_etag)
+                        } else {
+                            app.endpoint.not_found()
+                        }
                     }
+                    Ok(Err(e)) => app.endpoint.unprocessable(&e.to_string()),
+                    Err(_) => app.endpoint.not_found(),
                 },
             }
         }
@@ -183,6 +235,7 @@ async fn start(app: &Arc<App>, offer: String) -> Result<http::Response<Bytes>> {
         .unwrap_or_default()
         .to_owned();
     let remote_pwd = attribute(&offer, "ice-pwd").unwrap_or_default().to_owned();
+    let offer_sdp = offer.clone();
     let offer = RTCSessionDescription::offer(offer)?;
     let socket = UdpSocket::bind((app.ip, 0)).await?;
     let local = socket.local_addr()?;
@@ -229,6 +282,7 @@ async fn start(app: &Arc<App>, offer: String) -> Result<http::Response<Bytes>> {
         Session {
             commands,
             etag: etag.clone(),
+            ice_generation: 1,
             remote_ufrag,
             remote_pwd,
         },
@@ -236,7 +290,7 @@ async fn start(app: &Arc<App>, offer: String) -> Result<http::Response<Bytes>> {
     let task_app = app.clone();
     let task_id = id.clone();
     tokio::spawn(async move {
-        if let Err(e) = run(&task_id, pc, socket, rx).await {
+        if let Err(e) = run(&task_id, pc, socket, offer_sdp, rx).await {
             eprintln!("[{task_id}] {e}");
         }
         task_app.sessions.lock().expect("sessions").remove(&task_id);
@@ -251,6 +305,7 @@ async fn run(
     id: &str,
     mut pc: RTCPeerConnection,
     socket: UdpSocket,
+    mut last_remote_offer: String,
     mut commands: mpsc::UnboundedReceiver<Command>,
 ) -> Result<()> {
     let local = socket.local_addr()?;
@@ -285,15 +340,28 @@ async fn run(
                     println!("[{id}] track {name}");
                     kinds.insert(init.track_id, name);
                 }
+                RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnOpen(dc_id)) => {
+                    let label = pc
+                        .data_channel(dc_id)
+                        .map(|dc| dc.label().to_owned())
+                        .unwrap_or_default();
+                    println!("[{id}] data channel {label:?} open");
+                }
                 _ => {}
             }
         }
         while let Some(read) = pc.poll_read() {
-            if let RTCMessage::RtpPacket(track, packet) = read.message {
-                let name = kinds.get(&track).cloned().unwrap_or_default();
-                let entry = counts.entry(name).or_default();
-                entry.0 += 1;
-                entry.1 += packet.payload.len() as u64;
+            match read.message {
+                RTCMessage::RtpPacket(track, packet) => {
+                    let name = kinds.get(&track).cloned().unwrap_or_default();
+                    let entry = counts.entry(name).or_default();
+                    entry.0 += 1;
+                    entry.1 += packet.payload.len() as u64;
+                }
+                RTCMessage::DataChannelMessage(dc_id, msg) => {
+                    println!("[{id}] data channel {dc_id:?}: {} bytes", msg.data.len());
+                }
+                _ => {}
             }
         }
         let now = Instant::now();
@@ -320,6 +388,24 @@ async fn run(
                         eprintln!("[{id}] candidate refused: {e}");
                     }
                 }
+                Some(Command::Restart {
+                    ufrag,
+                    pwd,
+                    candidates,
+                    end_of_candidates,
+                    reply,
+                }) => {
+                    let result = handle_ice_restart(
+                        &mut pc,
+                        local,
+                        &mut last_remote_offer,
+                        &ufrag,
+                        &pwd,
+                        candidates,
+                        end_of_candidates,
+                    );
+                    let _ = reply.send(result);
+                }
                 Some(Command::Close) | None => {
                     pc.close()?;
                     while let Some(m) = pc.poll_write() {
@@ -343,4 +429,92 @@ async fn run(
             }
         }
     }
+}
+
+/// Applies an RFC 9725 section 4.3.3 ICE restart PATCH to `pc` by updating the remote
+/// offer's ICE credentials and answering with a fresh ICE generation + host candidate.
+fn handle_ice_restart(
+    pc: &mut RTCPeerConnection,
+    local: SocketAddr,
+    last_remote_offer: &mut String,
+    ufrag: &str,
+    pwd: &str,
+    candidates: Vec<(Option<String>, String)>,
+    end_of_candidates: bool,
+) -> Result<SdpFrag> {
+    let mut updated = String::with_capacity(last_remote_offer.len() + 64);
+    for line in last_remote_offer.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.starts_with("a=ice-ufrag:") {
+            updated.push_str("a=ice-ufrag:");
+            updated.push_str(ufrag);
+            updated.push_str("\r\n");
+        } else if trimmed.starts_with("a=ice-pwd:") {
+            updated.push_str("a=ice-pwd:");
+            updated.push_str(pwd);
+            updated.push_str("\r\n");
+        } else if trimmed.starts_with("a=candidate:") || trimmed == "a=end-of-candidates" {
+            continue;
+        } else {
+            updated.push_str(trimmed);
+            updated.push_str("\r\n");
+        }
+    }
+    let now = Instant::now();
+    pc.set_remote_description(now, RTCSessionDescription::offer(updated.clone())?)?;
+    *last_remote_offer = updated;
+
+    let host = CandidateHostConfig {
+        base_config: CandidateConfig {
+            network: "udp".to_owned(),
+            address: local.ip().to_string(),
+            port: local.port(),
+            component: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .new_candidate_host()?;
+    let host_json = RTCIceCandidate::from(&host).to_json()?;
+    pc.add_local_candidate(host_json.clone())?;
+    pc.add_local_candidate(RTCIceCandidateInit::default())?;
+
+    let answer = pc.create_answer(None)?;
+    pc.set_local_description(now, answer)?;
+    let answer_sdp = pc
+        .local_description()
+        .ok_or_else(|| anyhow::anyhow!("no local description after ICE restart"))?
+        .sdp;
+
+    for (mid, candidate) in candidates {
+        let _ = pc.add_remote_candidate(RTCIceCandidateInit {
+            candidate,
+            sdp_mid: mid,
+            ..Default::default()
+        });
+    }
+    if end_of_candidates {
+        let _ = pc.add_remote_candidate(RTCIceCandidateInit::default());
+    }
+
+    let local_ufrag = attribute(&answer_sdp, "ice-ufrag")
+        .unwrap_or_default()
+        .to_owned();
+    let local_pwd = attribute(&answer_sdp, "ice-pwd")
+        .unwrap_or_default()
+        .to_owned();
+    let mid = attribute(&answer_sdp, "mid").unwrap_or("0");
+    let candidate_line = if host_json.candidate.starts_with("candidate:") {
+        host_json.candidate
+    } else {
+        format!("candidate:{}", host_json.candidate)
+    };
+    Ok(SdpFrag::for_section(
+        mid,
+        "",
+        &local_ufrag,
+        &local_pwd,
+        vec![candidate_line],
+        true,
+    ))
 }

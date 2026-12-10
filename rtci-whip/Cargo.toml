@@ -10,9 +10,12 @@ repository.workspace = true
 keywords = ["webrtc", "whip", "whep", "http", "sans-io"]
 categories = ["network-programming", "multimedia"]
 readme = "README.md"
-# Not on crates.io yet: the release list (docs/releasing.md, .github/workflows/release.yml)
-# does not name it. Taking it there is a release decision of its own.
-publish = false
+# Ship only the zero-engine-coupling HTTP library crate (examples and integration tests
+# stay in the repository because their dev-dependencies use path deps on `rtci`).
+include = ["/src/**", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 # The request and response types every Rust HTTP stack shares (hyper, axum, actix, reqwest

@@ -28,11 +28,11 @@ cd "$(dirname "$0")/.."
 LIBS=(
     -p rtci -p rtci-crypto -p rtci-datachannel -p rtci-dtls -p rtci-ice -p rtci-interceptor
     -p rtci-interceptor-derive -p rtci-mdns -p rtci-media -p rtci-rtcp -p rtci-rtp -p rtci-sctp
-    -p rtci-sdp -p rtci-sframe -p rtci-shared -p rtci-srtp -p rtci-stun -p rtci-turn
+    -p rtci-sdp -p rtci-sframe -p rtci-shared -p rtci-srtp -p rtci-stun -p rtci-turn -p rtci-whip
 )
 
 # The crates that build for wasm32-unknown-unknown (docs/platforms.md lists the others and why).
-WASM_DEFAULT=(-p rtci-sdp -p rtci-rtp -p rtci-rtcp -p rtci-sctp -p rtci-shared -p rtci-media -p rtci-interceptor -p rtci-datachannel)
+WASM_DEFAULT=(-p rtci-sdp -p rtci-rtp -p rtci-rtcp -p rtci-sctp -p rtci-shared -p rtci-media -p rtci-interceptor -p rtci-datachannel -p rtci-whip)
 # These depend on a crypto provider: checked without a built-in one (the application brings its
 # own `CryptoProvider`, rtci-crypto's `custom` path).
 WASM_NO_PROVIDER=(-p rtci-crypto -p rtci-stun -p rtci-srtp -p rtci-sframe -p rtci-turn)

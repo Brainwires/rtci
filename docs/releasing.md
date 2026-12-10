@@ -10,7 +10,7 @@ choosing the version. Read the whole procedure before starting.
 
 ## What is published
 
-Twenty crates, all at the workspace version. Dependencies come first: normal and build
+Twenty-one crates, all at the workspace version. Dependencies come first: normal and build
 dependencies, and dev-dependencies that carry a version (cargo keeps those in the published
 manifest, so they must resolve on crates.io too).
 
@@ -36,6 +36,8 @@ manifest, so they must resolve on crates.io too).
     dev-dependency on it has no version, so `cargo publish` drops it)
 20. `rtci-video` (its default feature `engine` depends on `rtci`; every codec is an opt-in
     feature, and the default build is pure Rust)
+21. `rtci-whip` (sans-I/O HTTP WHIP/WHEP crate; zero engine coupling — its examples and
+    integration tests stay in the repository via `include`)
 
 The rename commit gives every crate its `rtci` name (`docs/rename.md`) and keeps this order.
 `scripts/rename-to-rtci.py` prints it and writes it into release.yml.

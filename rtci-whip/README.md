@@ -24,7 +24,7 @@ framework, no WebRTC engine.
 - `cargo run -p rtci-whip --example whep-client -- --url http://127.0.0.1:8080/whep`: a WHEP
   player on hyper and rtci.
 - `examples/sfu` in the repository: WHIP ingest and WHEP egress on one UDP port, with simulcast
-  layer switching ([docs/sfu.md](../docs/sfu.md)).
+  layer switching ([docs/sfu.md](https://github.com/Brainwires/rtci/blob/master/docs/sfu.md)).
 
 ## Licence
 
