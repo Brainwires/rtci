@@ -86,6 +86,15 @@ impl I420Buffer {
         }
     }
 
+    /// Resizes this buffer to `width` x `height` in place, reusing its existing allocation.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let (cw, ch) = (width.div_ceil(2) as usize, height.div_ceil(2) as usize);
+        self.width = width;
+        self.height = height;
+        let len = width as usize * height as usize + 2 * cw * ch;
+        self.data.resize(len, 128);
+    }
+
     /// Replaces the contents with a packed copy of `picture` (reusing the allocation).
     pub fn copy_from(&mut self, picture: &I420<'_>) {
         self.width = picture.width;
