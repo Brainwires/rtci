@@ -50,6 +50,7 @@ crate without unsafe code does not forbid it, or when the table below is out of 
 | `rtci-sframe` | 0 | 6 | `forbid(unsafe_code)` |
 | `rtci-sfu` | 0 | 0 | `forbid(unsafe_code)` |
 | `rtci-shared` | 22 | 0 | `deny(unsafe_op_in_unsafe_fn)` |
+| `rtci-simnet` | 0 | 0 | `forbid(unsafe_code)` |
 | `rtci-srtp` | 0 | 45 | `forbid(unsafe_code)` |
 | `rtci-stun` | 0 | 0 | `forbid(unsafe_code)` |
 | `rtci-turn` | 0 | 0 | `forbid(unsafe_code)` |

@@ -15,6 +15,7 @@ members = [
     "rtci-sframe",
     "rtci-sfu",
     "rtci-shared",
+    "rtci-simnet",
     "rtci-srtp",
     "rtci-stun",
     "rtci-turn",

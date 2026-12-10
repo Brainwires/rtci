@@ -169,6 +169,10 @@ jobs:
       # the package's `virtual-time` feature, off in the workspace build.
       - name: SFU example on virtual time
         run: cargo test --package rtci-sfu-example --features virtual-time --verbose
+      # Simulated network harness (`rtci-simnet`) with `mock-runtime` (off in the workspace build
+      # so `rtci/deterministic` does not unify across default workspace builds).
+      - name: Simulated network harness on virtual time
+        run: cargo test --package rtci-simnet --features mock-runtime --verbose
       # Bring your own runtime: examples/custom-runtime implements `Runtime` over async-executor
       # and async-io and depends on the driver with `default-features = false`. Its tree must
       # hold no tokio (nor smol), and two peer connections on it must connect and exchange a

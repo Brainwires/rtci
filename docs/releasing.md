@@ -37,9 +37,11 @@ manifest, so they must resolve on crates.io too).
 20. `rtci-sfu` (sans-I/O Selective Forwarding Unit: multi-room/multi-publisher routing,
     simulcast/SVC layer switching, VP8/VP9/AV1-DD rewriting, active speaker, BWE allocator,
     and `DirectApi` cross-node cascading)
-21. `rtci-video` (its default feature `engine` depends on `rtci`; every codec is an opt-in
+21. `rtci-simnet` (deterministic simulated network: NAT, AQM, latency/loss/jitter/duplication,
+    bandwidth pacing; its optional `mock-runtime` feature depends on `rtci-stream-driver`)
+22. `rtci-video` (its default feature `engine` depends on `rtci`; every codec is an opt-in
     feature, and the default build is pure Rust)
-21. `rtci-whip` (sans-I/O HTTP WHIP/WHEP crate; zero engine coupling — its examples and
+23. `rtci-whip` (sans-I/O HTTP WHIP/WHEP crate; zero engine coupling — its examples and
     integration tests stay in the repository via `include`)
 
 The rename commit gives every crate its `rtci` name (`docs/rename.md`) and keeps this order.
