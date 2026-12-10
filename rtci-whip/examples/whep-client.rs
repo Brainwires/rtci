@@ -21,7 +21,7 @@ use rtci::interceptor::Registry;
 use rtci::peer_connection::RTCPeerConnectionBuilder;
 use rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors;
 use rtci::peer_connection::configuration::media_engine::MediaEngine;
-use rtci::peer_connection::event::{RTCPeerConnectionEvent, RTCTrackEvent};
+use rtci::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent, RTCTrackEvent};
 use rtci::peer_connection::message::RTCMessage;
 use rtci::peer_connection::sdp::RTCSessionDescription;
 use rtci::peer_connection::state::RTCPeerConnectionState;
@@ -147,6 +147,14 @@ async fn main() -> Result<()> {
                         .unwrap_or_default();
                     kinds.insert(init.track_id, kind);
                 }
+                RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnOpen(dc_id)) => {
+                    let label = driver
+                        .pc_mut()
+                        .data_channel(dc_id)
+                        .map(|dc| dc.label().to_owned())
+                        .unwrap_or_default();
+                    println!("data channel {label:?} open");
+                }
                 _ => {}
             }
         }
@@ -159,10 +167,16 @@ async fn main() -> Result<()> {
             }
         }
         while let Some(read) = driver.pc_mut().poll_read() {
-            if let RTCMessage::RtpPacket(track, _) = read.message {
-                *counts
-                    .entry(kinds.get(&track).cloned().unwrap_or_default())
-                    .or_default() += 1;
+            match read.message {
+                RTCMessage::RtpPacket(track, _) => {
+                    *counts
+                        .entry(kinds.get(&track).cloned().unwrap_or_default())
+                        .or_default() += 1;
+                }
+                RTCMessage::DataChannelMessage(dc_id, msg) => {
+                    println!("data channel {dc_id:?}: {} bytes", msg.data.len());
+                }
+                _ => {}
             }
         }
         if Instant::now() >= report {
