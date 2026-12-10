@@ -16,6 +16,7 @@
 pub(crate) mod arrival_group;
 pub(crate) mod estimator;
 pub(crate) mod kalman;
+pub(crate) mod l4s;
 pub(crate) mod loss;
 pub(crate) mod loss_based_v2;
 pub(crate) mod overuse;
@@ -26,4 +27,5 @@ pub(crate) mod remb;
 pub(crate) mod slope;
 pub(crate) mod state;
 pub(crate) mod threshold;
+pub(crate) mod trendline;
 pub(crate) mod twcc_gcc;

@@ -79,6 +79,15 @@ impl ArrivalGroupAccumulator {
     /// Reports that did not arrive carry no timing and are skipped — loss is the loss controller's
     /// signal, not the delay controller's.
     pub fn accumulate(&mut self, report: &PacketReport) -> Option<InterGroupDelay> {
+        self.accumulate_deltas(report).map(|(delay, _, _)| delay)
+    }
+
+    /// Like [`Self::accumulate`], also returning `(recv_delta_ms, send_delta_ms)` between the
+    /// consecutive arrival groups.
+    pub(crate) fn accumulate_deltas(
+        &mut self,
+        report: &PacketReport,
+    ) -> Option<(InterGroupDelay, f64, f64)> {
         let arrival = report.arrival?;
         if !report.arrived {
             return None;
@@ -139,7 +148,9 @@ impl ArrivalGroupAccumulator {
             size: report.size,
         });
 
-        let measurement = self.previous.map(|previous| gradient(&previous, &closed));
+        let measurement = self
+            .previous
+            .map(|previous| gradient_with_deltas(&previous, &closed));
         self.previous = Some(closed);
         measurement
     }
@@ -159,18 +170,31 @@ impl ArrivalGroupAccumulator {
 
 /// Arrival spread minus departure spread, between two consecutive groups.
 fn gradient(previous: &ArrivalGroup, current: &ArrivalGroup) -> InterGroupDelay {
-    let arrival_delta = current.arrival.as_secs_f64() - previous.arrival.as_secs_f64();
-    let departure_delta = current
+    gradient_with_deltas(previous, current).0
+}
+
+fn gradient_with_deltas(
+    previous: &ArrivalGroup,
+    current: &ArrivalGroup,
+) -> (InterGroupDelay, f64, f64) {
+    let arrival_delta_ms =
+        (current.arrival.as_secs_f64() - previous.arrival.as_secs_f64()) * 1_000.0;
+    let departure_delta_ms = current
         .departure
         .saturating_duration_since(previous.departure)
-        .as_secs_f64();
+        .as_secs_f64()
+        * 1_000.0;
 
-    InterGroupDelay {
-        delta_ms: (arrival_delta - departure_delta) * 1_000.0,
-        at: current.departure,
-        size: current.size,
-        arrival: current.arrival,
-    }
+    (
+        InterGroupDelay {
+            delta_ms: arrival_delta_ms - departure_delta_ms,
+            at: current.departure,
+            size: current.size,
+            arrival: current.arrival,
+        },
+        arrival_delta_ms,
+        departure_delta_ms,
+    )
 }
 
 #[cfg(test)]

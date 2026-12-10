@@ -388,6 +388,9 @@ pub struct LossBasedBweV2 {
     last_hold_info: HoldInfo,
     last_padding_info: PaddingInfo,
     average_reported_loss_ratio: f64,
+    /// Whether ECN-CE marks are counted as packet loss (true under classic RFC 6679 ECN,
+    /// false under L4S Prague where CE is handled separately by `PragueEcnController`).
+    ce_as_loss: bool,
 }
 
 /// libwebrtc's `GetLossProbability`.
@@ -452,7 +455,16 @@ impl LossBasedBweV2 {
             last_hold_info: HoldInfo::reset(),
             last_padding_info: PaddingInfo::default(),
             average_reported_loss_ratio: 0.0,
+            ce_as_loss: true,
         })
+    }
+
+    /// Configures whether ECN-CE marks are counted as packet loss (default `true`).
+    /// Under L4S Prague (`EcnReaction::L4sPrague`), set this to `false` so CE marks are
+    /// handled exclusively by [`crate::PragueEcnController`] without triggering classic
+    /// loss backoff.
+    pub fn set_ce_as_loss(&mut self, ce_as_loss: bool) {
+        self.ce_as_loss = ce_as_loss;
     }
 
     /// The configuration it runs with.
@@ -1089,7 +1101,7 @@ impl LossBasedBweV2 {
             .unwrap_or(first_send_time);
         self.partial_observation.num_packets += reports.len();
         for report in reports {
-            let received = report.arrived && report.ecn != Ecn::Ce;
+            let received = report.arrived && (!self.ce_as_loss || report.ecn != Ecn::Ce);
             if received {
                 self.partial_observation.lost_packets.remove(&report.id);
             } else {

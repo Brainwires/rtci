@@ -12,6 +12,8 @@ pub mod abs_capture_time_extension;
 pub mod abs_send_time_extension;
 /// Per-packet audio loudness and voice activity ([RFC 6464]).
 pub mod audio_level_extension;
+/// Video color space and HDR metadata (`color-space`).
+pub mod color_space_extension;
 /// Corruption detection samples (a libwebrtc experiment, W3C webrtc-stats
 /// `corruptionMeasurements`).
 pub mod corruption_detection_extension;
@@ -37,11 +39,15 @@ pub mod sdes_extension;
 pub mod transmission_offset_extension;
 /// The transport-wide sequence number that TWCC feedback refers to.
 pub mod transport_cc_extension;
+/// Video content type (`video-content-type`: camera vs screenshare).
+pub mod video_content_type_extension;
 /// The target bitrate, resolution and frame rate of every simulcast stream and SVC layer a
 /// sender sends, for a forwarding middlebox (libwebrtc's video-layers-allocation00).
 pub mod video_layers_allocation_extension;
 /// Camera direction and rotation (CVO), so a receiver can display video upright.
 pub mod video_orientation_extension;
+/// Video frame timing deltas (`video-timing`).
+pub mod video_timing_extension;
 
 /// The URI of the absolute-send-time extension.
 pub const ABS_SEND_TIME_URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time";
@@ -78,6 +84,12 @@ pub const SDES_REPAIRED_RTP_STREAM_ID_URI: &str =
     "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id";
 /// The URI of the transmission time offset extension (RFC 5450).
 pub const TRANSMISSION_OFFSET_URI: &str = "urn:ietf:params:rtp-hdrext:toffset";
+/// The URI of the video content type extension.
+pub const VIDEO_CONTENT_TYPE_URI: &str = video_content_type_extension::VIDEO_CONTENT_TYPE_URI;
+/// The URI of the video timing extension.
+pub const VIDEO_TIMING_URI: &str = video_timing_extension::VIDEO_TIMING_URI;
+/// The URI of the video color space extension.
+pub const COLOR_SPACE_URI: &str = color_space_extension::COLOR_SPACE_URI;
 
 /// A generic RTP header extension.
 #[non_exhaustive]
@@ -104,6 +116,12 @@ pub enum HeaderExtension {
     RepairedRtpStreamId(sdes_extension::RepairedRtpStreamId),
     /// The transmission time offset extension.
     TransmissionOffset(transmission_offset_extension::TransmissionOffsetExtension),
+    /// The video content type extension.
+    VideoContentType(video_content_type_extension::VideoContentTypeExtension),
+    /// The video timing extension.
+    VideoTiming(video_timing_extension::VideoTimingExtension),
+    /// The video color space extension.
+    ColorSpace(color_space_extension::ColorSpaceExtension),
 
     /// A custom extension
     Custom {
@@ -131,6 +149,9 @@ impl HeaderExtension {
             RtpStreamId(_) => SDES_RTP_STREAM_ID_URI.into(),
             RepairedRtpStreamId(_) => SDES_REPAIRED_RTP_STREAM_ID_URI.into(),
             TransmissionOffset(_) => TRANSMISSION_OFFSET_URI.into(),
+            VideoContentType(_) => VIDEO_CONTENT_TYPE_URI.into(),
+            VideoTiming(_) => VIDEO_TIMING_URI.into(),
+            ColorSpace(_) => COLOR_SPACE_URI.into(),
             Custom { uri, .. } => uri.clone(),
         }
     }
@@ -157,6 +178,9 @@ impl MarshalSize for HeaderExtension {
             RtpStreamId(ext) => ext.marshal_size(),
             RepairedRtpStreamId(ext) => ext.marshal_size(),
             TransmissionOffset(ext) => ext.marshal_size(),
+            VideoContentType(ext) => ext.marshal_size(),
+            VideoTiming(ext) => ext.marshal_size(),
+            ColorSpace(ext) => ext.marshal_size(),
             Custom { extension: ext, .. } => ext.marshal_size(),
         }
     }
@@ -177,6 +201,9 @@ impl Marshal for HeaderExtension {
             RtpStreamId(ext) => ext.marshal_to(buf),
             RepairedRtpStreamId(ext) => ext.marshal_to(buf),
             TransmissionOffset(ext) => ext.marshal_to(buf),
+            VideoContentType(ext) => ext.marshal_to(buf),
+            VideoTiming(ext) => ext.marshal_to(buf),
+            ColorSpace(ext) => ext.marshal_to(buf),
             Custom { extension: ext, .. } => ext.marshal_to(buf),
         }
     }
@@ -198,6 +225,9 @@ impl fmt::Debug for HeaderExtension {
             RtpStreamId(ext) => f.debug_tuple("RtpStreamId").field(ext).finish(),
             RepairedRtpStreamId(ext) => f.debug_tuple("RepairedRtpStreamId").field(ext).finish(),
             TransmissionOffset(ext) => f.debug_tuple("TransmissionOffset").field(ext).finish(),
+            VideoContentType(ext) => f.debug_tuple("VideoContentType").field(ext).finish(),
+            VideoTiming(ext) => f.debug_tuple("VideoTiming").field(ext).finish(),
+            ColorSpace(ext) => f.debug_tuple("ColorSpace").field(ext).finish(),
             Custom { uri, extension: _ } => f.debug_struct("Custom").field("uri", uri).finish(),
         }
     }

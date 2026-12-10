@@ -46,6 +46,17 @@ pub const SDES_REPAIR_RTP_STREAM_ID_URI: &str =
 pub const AUDIO_LEVEL_URI: &str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level";
 /// The video-orientation (CVO) extension URI, carrying rotation flags.
 pub const VIDEO_ORIENTATION_URI: &str = "urn:3gpp:video-orientation";
+/// The transmission time offset extension URI (RFC 5450).
+pub const TRANSMISSION_OFFSET_URI: &str = "urn:ietf:params:rtp-hdrext:toffset";
+/// The playout delay extension URI.
+pub const PLAYOUT_DELAY_URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
+/// The video content type extension URI.
+pub const VIDEO_CONTENT_TYPE_URI: &str =
+    "http://www.webrtc.org/experiments/rtp-hdrext/video-content-type";
+/// The video timing extension URI.
+pub const VIDEO_TIMING_URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/video-timing";
+/// The video color space extension URI.
+pub const COLOR_SPACE_URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/color-space";
 
 /// The first of the ids an offerer uses for an extension it leaves the answerer to number
 /// (RFC 8285 section 6).

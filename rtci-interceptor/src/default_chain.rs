@@ -29,10 +29,12 @@ use crate::circuit_breaker::{
     PacketSize as CircuitBreakerPacketSize, WeakCircuitBreakerHandle,
 };
 use crate::gcc::estimator::Gcc;
+use crate::gcc::l4s::EcnReaction;
 use crate::gcc::loss_based_v2::LossBasedEstimator;
 use crate::gcc::rate_control::ReceivedRateBound;
 use crate::gcc::remb::{AbsSendTimeInterceptor, RembGeneratorBuilder, RembGeneratorInterceptor};
 use crate::gcc::threshold::ThresholdTimeBase;
+use crate::gcc::trendline::DelayEstimator;
 use crate::keyframe::KeyFrameRequestInterceptor;
 use crate::nack::generator::{NackGeneratorBuilder, NackGeneratorInterceptor};
 use crate::nack::responder::{
@@ -154,6 +156,10 @@ pub struct DefaultMediaChainOptions {
     pub gcc_received_rate_bound: ReceivedRateBound,
     /// GCC loss-based estimator mode.
     pub gcc_loss_based_estimator: LossBasedEstimator,
+    /// GCC delay-gradient estimator mode (Kalman vs Trendline).
+    pub gcc_delay_estimator: DelayEstimator,
+    /// GCC ECN-CE reaction mode (ClassicLoss vs L4sPrague).
+    pub gcc_ecn_reaction: EcnReaction,
     /// Congestion controller options.
     pub cc_unnegotiated_tmmbr: bool,
     /// Whether bandwidth probing is enabled.
@@ -274,7 +280,9 @@ impl SessionFactory {
             .with_threshold_time_base(opt.gcc_threshold_time_base)
             .with_one_decrease_per_round_trip(opt.gcc_one_decrease_per_round_trip)
             .with_received_rate_bound(opt.gcc_received_rate_bound)
-            .with_loss_based_estimator(opt.gcc_loss_based_estimator);
+            .with_loss_based_estimator(opt.gcc_loss_based_estimator)
+            .with_delay_estimator(opt.gcc_delay_estimator)
+            .with_ecn_reaction(opt.gcc_ecn_reaction);
         let cc_builder = CongestionControlBuilder::new(estimator)
             .with_circuit_breaker(cb_handle.clone())
             .with_unnegotiated_tmmbr(opt.cc_unnegotiated_tmmbr)
