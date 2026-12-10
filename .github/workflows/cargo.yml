@@ -173,6 +173,11 @@ jobs:
       # so `rtci/deterministic` does not unify across default workspace builds).
       - name: Simulated network harness on virtual time
         run: cargo test --package rtci-simnet --features mock-runtime --verbose
+      # Pure-Rust audio & capture optional features (Opus, AEC3, pixel conversion, SIMD scale, engine).
+      - name: Audio and capture pure-Rust feature suites
+        run: |
+          cargo test --package rtci-audio --features engine,opus,aec3 --verbose
+          cargo test --package rtci-capture --features synthetic,convert,scale --verbose
       # Bring your own runtime: examples/custom-runtime implements `Runtime` over async-executor
       # and async-io and depends on the driver with `default-features = false`. Its tree must
       # hold no tokio (nor smol), and two peer connections on it must connect and exchange a
@@ -1015,8 +1020,19 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: System headers for optional audio-io, camera, and Linux screen capture features
+        run: |
+          for i in 1 2 3; do
+            sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libpipewire-0.3-dev libspa-0.2-dev clang libclang-dev && break
+            echo "apt-get attempt $i failed; retrying..."
+            sleep 5
+          done
+      # The optional `rtci-audio/aec3` feature pulls `sonora 0.3` which requires rustc 1.91+;
+      # every other crate and every other feature of `rtci-audio` builds on workspace MSRV 1.89.
       - name: Check the workspace
-        run: cargo check --workspace --all-features --verbose
+        run: |
+          cargo check --workspace --exclude rtci-audio --all-features --verbose
+          cargo check --package rtci-audio --features opus,audio-io,engine --verbose
 
   # What a call's user sees when the path's capacity collapses (tests/capacity_instrument.rs):
   # the pull-request ensemble in a release build, on GitHub's runners only: 630 runs, about
@@ -1065,6 +1081,13 @@ jobs:
           toolchain: stable
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: System headers for optional audio-io, camera, and Linux screen capture features
+        run: |
+          for i in 1 2 3; do
+            sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libpipewire-0.3-dev libspa-0.2-dev clang libclang-dev && break
+            echo "apt-get attempt $i failed; retrying..."
+            sleep 5
+          done
       # Every member's library, binary, test, bench and example targets with every feature on (a
       # bare `cargo clippy` at the root of this workspace, which has no `default-members`, lints
       # the `rtci` package alone). Any warning fails the job.
