@@ -1032,6 +1032,90 @@ impl RTCRtpSender<'_> {
         self.write_rtp(now, packet)
     }
 
+    /// [`Self::write_rtp`] of a video packet with the video content type header extension
+    /// (`http://www.webrtc.org/experiments/rtp-hdrext/video-content-type`), when negotiated.
+    pub fn write_rtp_with_video_content_type(
+        &mut self,
+        now: Instant,
+        mut packet: rtp::Packet,
+        content_type: rtp::extension::video_content_type_extension::VideoContentTypeExtension,
+    ) -> Result<()> {
+        use shared::marshal::Marshal;
+        let id = (self.sender().kind() == RtpCodecKind::Video)
+            .then(|| {
+                self.get_parameters()
+                    .rtp_parameters
+                    .header_extensions
+                    .iter()
+                    .find(|e| e.uri == ::sdp::extmap::VIDEO_CONTENT_TYPE_URI)
+                    .map(|e| e.id)
+            })
+            .flatten();
+        if let Some(id) = id.and_then(|id| u8::try_from(id).ok()) {
+            packet
+                .header
+                .set_extension_upgrading(id, content_type.marshal()?.freeze())?;
+        }
+        self.write_rtp(now, packet)
+    }
+
+    /// [`Self::write_rtp`] of a video packet with the playout-delay header extension
+    /// (`http://www.webrtc.org/experiments/rtp-hdrext/playout-delay`), when negotiated.
+    pub fn write_rtp_with_playout_delay(
+        &mut self,
+        now: Instant,
+        mut packet: rtp::Packet,
+        playout_delay: rtp::extension::playout_delay_extension::PlayoutDelayExtension,
+    ) -> Result<()> {
+        use shared::marshal::Marshal;
+        let id = (self.sender().kind() == RtpCodecKind::Video)
+            .then(|| {
+                self.get_parameters()
+                    .rtp_parameters
+                    .header_extensions
+                    .iter()
+                    .find(|e| e.uri == ::sdp::extmap::PLAYOUT_DELAY_URI)
+                    .map(|e| e.id)
+            })
+            .flatten();
+        if let Some(id) = id.and_then(|id| u8::try_from(id).ok()) {
+            packet
+                .header
+                .set_extension_upgrading(id, playout_delay.marshal()?.freeze())?;
+        }
+        self.write_rtp(now, packet)
+    }
+
+    /// [`Self::write_rtp`] of a video packet with the color-space header extension
+    /// (`http://www.webrtc.org/experiments/rtp-hdrext/color-space`), when negotiated.
+    ///
+    /// Automatically upgrades the packet's header extension block to RFC 8285 two-byte form
+    /// when 28-byte HDR metadata is present.
+    pub fn write_rtp_with_color_space(
+        &mut self,
+        now: Instant,
+        mut packet: rtp::Packet,
+        color_space: rtp::extension::color_space_extension::ColorSpaceExtension,
+    ) -> Result<()> {
+        use shared::marshal::Marshal;
+        let id = (self.sender().kind() == RtpCodecKind::Video)
+            .then(|| {
+                self.get_parameters()
+                    .rtp_parameters
+                    .header_extensions
+                    .iter()
+                    .find(|e| e.uri == ::sdp::extmap::COLOR_SPACE_URI)
+                    .map(|e| e.id)
+            })
+            .flatten();
+        if let Some(id) = id.and_then(|id| u8::try_from(id).ok()) {
+            packet
+                .header
+                .set_extension_upgrading(id, color_space.marshal()?.freeze())?;
+        }
+        self.write_rtp(now, packet)
+    }
+
     /// W3C `RTCRtpSender.dtmf`: the DTMF sender of an audio sender, `None` for a video one.
     pub fn dtmf(&mut self) -> Option<dtmf::RTCDTMFSender<'_>> {
         if self.sender().kind() != RtpCodecKind::Audio {

@@ -361,6 +361,7 @@ pub use gcc::estimator::{
     DEFAULT_MIN_BITRATE as GCC_MIN_BITRATE, Gcc,
 };
 pub use gcc::kalman::Kalman;
+pub use gcc::l4s::{EcnReaction, PragueEcnConfig, PragueEcnController};
 pub use gcc::loss::{
     DEFAULT_HIGH_LOSS as GCC_HIGH_LOSS, DEFAULT_LOSS_INTERVAL as GCC_LOSS_INTERVAL,
     DEFAULT_LOW_LOSS as GCC_LOW_LOSS, LossController,
@@ -388,6 +389,7 @@ pub use gcc::state::RateControlState;
 pub use gcc::threshold::{
     AdaptiveThreshold, DEFAULT_INITIAL_MS as GCC_THRESHOLD_INITIAL_MS, ThresholdTimeBase,
 };
+pub use gcc::trendline::{DelayEstimator, TrendlineConfig, TrendlineEstimator};
 pub use gcc::twcc_gcc::{GccHandle, GccInterceptor, GccInterceptorBuilder, GccShared};
 /// Derive macros for nested (`#[next]`-field) interceptors.
 pub use interceptor_derive::{Interceptor, interceptor};

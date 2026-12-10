@@ -395,8 +395,8 @@ macro_rules! governed_behaviours {
 use crate::rtp_transceiver::rtp_sender::RTCRtpHeaderExtensionEncryption;
 use ice::{ConsentResponseWait, FailedNomination, NominationAcceptance};
 use interceptor::{
-    CongestionFeedbackCadence, EcnInitiation, EcnMarking, LossBasedEstimator, ReceivedRateBound,
-    ThresholdTimeBase,
+    CongestionFeedbackCadence, DelayEstimator, EcnInitiation, EcnMarking, EcnReaction,
+    LossBasedEstimator, ReceivedRateBound, ThresholdTimeBase,
 };
 
 governed_behaviours! {
@@ -1346,6 +1346,30 @@ governed_behaviours! {
         evidence: Source,
         apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.gcc_loss_based_estimator = v,
         read: |o: &DefaultInterceptorOptions| o.gcc_loss_based_estimator,
+    },
+    {
+        id: "gcc.delay-estimator",
+        setting: "DefaultInterceptorOptions::gcc_delay_estimator",
+        clause: "draft-ietf-rmcat-gcc-02 5.3",
+        rfc: DelayEstimator::Kalman => "Kalman",
+        chrome: DelayEstimator::Trendline => "Trendline",
+        strict_rfc: DelayEstimator::Kalman => "Kalman",
+        chrome_source: "libwebrtc modules/congestion_controller/goog_cc/delay_based_bwe.cc::DelayBasedBwe @ a222406d: DelayBasedBwe instantiates TrendlineEstimator (modules/congestion_controller/goog_cc/trendline_estimator.cc, window_size=20, smoothing_coef=0.9, threshold_gain=4.0, k_up=0.0087, k_down=0.039) rather than the older Kalman filter. Performance: same as Rfc",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.gcc_delay_estimator = v,
+        read: |o: &DefaultInterceptorOptions| o.gcc_delay_estimator,
+    },
+    {
+        id: "gcc.ecn-reaction",
+        setting: "DefaultInterceptorOptions::gcc_ecn_reaction",
+        clause: "RFC 9330 4, RFC 6679 7.3.3",
+        rfc: EcnReaction::ClassicLoss => "ClassicLoss",
+        chrome: EcnReaction::L4sPrague => "L4sPrague",
+        strict_rfc: EcnReaction::ClassicLoss => "ClassicLoss",
+        chrome_source: "libwebrtc modules/congestion_controller/goog_cc/goog_cc_network_control.cc & send_side_bandwidth_estimation.cc @ a222406d: when L4S ECT(1) feedback reports ECN-CE marks, libwebrtc applies proportional Prague-style reduction instead of classic packet-loss backoff. Rfc keeps RFC 6679 ClassicLoss. Performance: same as Rfc",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.gcc_ecn_reaction = v,
+        read: |o: &DefaultInterceptorOptions| o.gcc_ecn_reaction,
     },
     {
         id: "pacer.queue-overflow",

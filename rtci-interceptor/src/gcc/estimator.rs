@@ -1,5 +1,7 @@
 //! `Gcc`: the delay half and the loss half, combined.
 
+use super::arrival_group::ArrivalGroupAccumulator;
+use super::l4s::{EcnReaction, PragueEcnConfig, PragueEcnController};
 use super::loss::LossController;
 use super::loss_based_v2::{
     LossBasedBweV2, LossBasedBweV2Config, LossBasedEstimator, LossBasedState,
@@ -10,6 +12,7 @@ use super::rate_calc::RateCalculator;
 use super::rate_control::{RateController, ReceivedRateBound};
 use super::slope::SlopeEstimator;
 use super::threshold::ThresholdTimeBase;
+use super::trendline::{DelayEstimator, TrendlineConfig, TrendlineEstimator};
 use crate::cc::estimator::{BandwidthEstimator, EstimatorStats};
 use crate::rtpfb::acknowledgement::PacketReport;
 use rtcp::transport_feedbacks::cc_feedback_report::Ecn;
@@ -164,9 +167,27 @@ pub struct Gcc {
     loss_at_queue_limit_is_overuse: bool,
     queue_limit: QueueLimitDetector,
     threshold_time_base: ThresholdTimeBase,
+    delay_estimator: DelayEstimator,
+    ecn_reaction: EcnReaction,
+    prague: PragueEcnController,
     /// How the last feedback read the path (the detector's signal, over-use too for a loss
     /// out of a queue at its limit).
     usage: Usage,
+}
+
+/// Delay-gradient filter backing a [`DelayPath`] (which is itself boxed inside `Gcc::paths`).
+#[allow(clippy::large_enum_variant)]
+enum DelayFilter {
+    Kalman {
+        slope: SlopeEstimator,
+        detector: OveruseDetector,
+        /// Delay-gradient readings so far, capped at [`MAX_SCALED_DELTAS`].
+        deltas: u32,
+    },
+    Trendline {
+        groups: ArrivalGroupAccumulator,
+        estimator: TrendlineEstimator,
+    },
 }
 
 /// The delay half's grouping, filter and detector over the packets of one DSCP (RFC 8836
@@ -177,18 +198,62 @@ pub struct Gcc {
 /// bottleneck does not honour the marking, every codepoint sees the one queue and reads the
 /// same.
 struct DelayPath {
-    slope: SlopeEstimator,
-    detector: OveruseDetector,
-    /// Delay-gradient readings so far, capped at [`MAX_SCALED_DELTAS`].
-    deltas: u32,
+    filter: DelayFilter,
 }
 
 impl DelayPath {
-    fn new(time_base: ThresholdTimeBase) -> Self {
-        Self {
-            slope: SlopeEstimator::new(),
-            detector: OveruseDetector::new().with_threshold_time_base(time_base),
-            deltas: 0,
+    fn new(delay_estimator: DelayEstimator, time_base: ThresholdTimeBase) -> Self {
+        let filter = match delay_estimator {
+            DelayEstimator::Kalman => DelayFilter::Kalman {
+                slope: SlopeEstimator::new(),
+                detector: OveruseDetector::new().with_threshold_time_base(time_base),
+                deltas: 0,
+            },
+            DelayEstimator::Trendline => DelayFilter::Trendline {
+                groups: ArrivalGroupAccumulator::default(),
+                estimator: TrendlineEstimator::new(TrendlineConfig::default()),
+            },
+        };
+        Self { filter }
+    }
+
+    fn on_report(&mut self, report: &PacketReport) {
+        match &mut self.filter {
+            DelayFilter::Kalman {
+                slope,
+                detector,
+                deltas,
+            } => {
+                if let Some(trend) = slope.accumulate(report) {
+                    *deltas = (*deltas + 1).min(MAX_SCALED_DELTAS);
+                    detector.update_with_arrival(
+                        trend.at,
+                        trend.arrival,
+                        trend.estimate_ms * f64::from(*deltas),
+                    );
+                }
+            }
+            DelayFilter::Trendline { groups, estimator } => {
+                if let Some((delay, recv_delta_ms, send_delta_ms)) =
+                    groups.accumulate_deltas(report)
+                {
+                    let arrival_time_ms = delay.arrival.as_secs_f64() * 1_000.0;
+                    estimator.update(recv_delta_ms, send_delta_ms, arrival_time_ms);
+                }
+            }
+        }
+    }
+
+    fn usage(&self) -> Usage {
+        match &self.filter {
+            DelayFilter::Kalman { detector, .. } => detector.usage(),
+            DelayFilter::Trendline { estimator, .. } => estimator.usage(),
+        }
+    }
+
+    fn set_threshold_time_base(&mut self, time_base: ThresholdTimeBase) {
+        if let DelayFilter::Kalman { detector, .. } = &mut self.filter {
+            *detector = detector.with_threshold_time_base(time_base);
         }
     }
 }
@@ -241,7 +306,10 @@ impl Gcc {
         Self {
             paths: std::collections::BTreeMap::from([(
                 0,
-                Box::new(DelayPath::new(ThresholdTimeBase::default())),
+                Box::new(DelayPath::new(
+                    DelayEstimator::default(),
+                    ThresholdTimeBase::default(),
+                )),
             )]),
             codepoints: std::collections::BTreeMap::new(),
             rate: RateCalculator::default(),
@@ -268,6 +336,9 @@ impl Gcc {
             loss_at_queue_limit_is_overuse: true,
             queue_limit: QueueLimitDetector::new(),
             threshold_time_base: ThresholdTimeBase::default(),
+            delay_estimator: DelayEstimator::default(),
+            ecn_reaction: EcnReaction::default(),
+            prague: PragueEcnController::new(PragueEcnConfig::default()),
             usage: Usage::Normal,
         }
     }
@@ -332,9 +403,45 @@ impl Gcc {
     pub fn with_threshold_time_base(mut self, time_base: ThresholdTimeBase) -> Self {
         self.threshold_time_base = time_base;
         for path in self.paths.values_mut() {
-            path.detector = path.detector.with_threshold_time_base(time_base);
+            path.set_threshold_time_base(time_base);
         }
         self
+    }
+
+    /// Selects the delay-gradient estimator algorithm: the draft Kalman filter
+    /// ([`DelayEstimator::Kalman`], default) or libwebrtc's linear-regression Trendline
+    /// filter ([`DelayEstimator::Trendline`]).
+    pub fn with_delay_estimator(mut self, estimator: DelayEstimator) -> Self {
+        if self.delay_estimator != estimator {
+            self.delay_estimator = estimator;
+            let time_base = self.threshold_time_base;
+            for path in self.paths.values_mut() {
+                **path = DelayPath::new(estimator, time_base);
+            }
+        }
+        self
+    }
+
+    /// Returns the configured [`DelayEstimator`].
+    pub fn delay_estimator(&self) -> DelayEstimator {
+        self.delay_estimator
+    }
+
+    /// Selects how GCC reacts to ECN-CE marks: classic loss-equivalent backoff
+    /// ([`EcnReaction::ClassicLoss`], default) or L4S Prague proportional reduction
+    /// ([`EcnReaction::L4sPrague`]).
+    pub fn with_ecn_reaction(mut self, reaction: EcnReaction) -> Self {
+        self.ecn_reaction = reaction;
+        let ce_as_loss = reaction == EcnReaction::ClassicLoss;
+        if let Some(v2) = self.loss_v2.as_mut() {
+            v2.set_ce_as_loss(ce_as_loss);
+        }
+        self
+    }
+
+    /// Returns the configured [`EcnReaction`].
+    pub fn ecn_reaction(&self) -> EcnReaction {
+        self.ecn_reaction
     }
 
     /// Which loss-based estimator bounds the delay-based estimate: the draft's
@@ -353,8 +460,10 @@ impl Gcc {
     /// `LossBasedBweV2` as the loss-based half, with a configuration of the caller's
     /// ([`LossBasedBweV2::new`]); `None` is the draft's controller.
     pub fn with_loss_based_bwe_v2(mut self, estimator: Option<LossBasedBweV2>) -> Self {
+        let ce_as_loss = self.ecn_reaction == EcnReaction::ClassicLoss;
         self.loss_v2 = estimator.map(|mut estimator| {
             estimator.set_min_max_bitrate(self.min, self.max);
+            estimator.set_ce_as_loss(ce_as_loss);
             estimator
         });
         self
@@ -468,6 +577,22 @@ impl BandwidthEstimator for Gcc {
         if marked == 0 || packets == 0 {
             return;
         }
+        let packets_u64 = packets;
+        let marked_u64 = marked.min(packets_u64);
+        if self.ecn_reaction == EcnReaction::L4sPrague {
+            let rtt = self.round_trip_time.unwrap_or(Duration::from_millis(50));
+            let non_ce = packets_u64.saturating_sub(marked_u64);
+            if let Some(prague_target) =
+                self.prague
+                    .on_feedback(now, non_ce, marked_u64, rtt, self.target)
+            {
+                let clamped = prague_target.clamp(self.min, self.max);
+                self.target = self.target.min(clamped);
+                self.delay_control.set_target(self.target);
+                self.loss_control.cap(self.target);
+            }
+            return;
+        }
         let packets = packets.min(usize::MAX as u64) as usize;
         let marked = (marked.min(packets as u64)) as usize;
         self.loss_control.update(now, marked, packets);
@@ -489,10 +614,14 @@ impl BandwidthEstimator for Gcc {
         }
 
         // Delay: group, filter, detect (each codepoint on its own), control.
-        // Also count losses in the same pass.
+        // Also count losses (and L4S ECN marks) in the same pass.
+        let ce_as_loss = self.ecn_reaction == EcnReaction::ClassicLoss;
         let mut lost = 0usize;
+        let mut ect_non_ce = 0u64;
+        let mut ce_count = 0u64;
         if self.codepoints.is_empty() {
             // Fast path (default DSCP 0 for all flows): look up path 0 once outside the loop.
+            let delay_estimator = self.delay_estimator;
             let time_base = self.threshold_time_base;
             let arrival_anchor = &mut self.arrival_anchor;
             let newest_arrival = &mut self.newest_arrival;
@@ -500,39 +629,44 @@ impl BandwidthEstimator for Gcc {
             let path = self
                 .paths
                 .entry(0)
-                .or_insert_with(|| Box::new(DelayPath::new(time_base)));
+                .or_insert_with(|| Box::new(DelayPath::new(delay_estimator, time_base)));
             for report in reports {
-                if !report.arrived || report.ecn == Ecn::Ce {
+                if !report.arrived || (ce_as_loss && report.ecn == Ecn::Ce) {
                     lost += 1;
                 }
-                if report.arrived
-                    && let Some(arrival) = report.arrival
-                {
-                    let (anchor_arrival, anchor_instant) =
-                        *arrival_anchor.get_or_insert((arrival, now));
-                    let at = if arrival >= anchor_arrival {
-                        anchor_instant + (arrival - anchor_arrival)
-                    } else {
-                        anchor_instant
-                            .checked_sub(anchor_arrival - arrival)
-                            .unwrap_or(anchor_instant)
-                    };
-                    rate.add_unexpired(at, report.size);
-                    *newest_arrival = Some(newest_arrival.map_or(at, |newest| newest.max(at)));
+                if report.arrived {
+                    match report.ecn {
+                        Ecn::Ce => ce_count += 1,
+                        Ecn::Ect0 | Ecn::Ect1 => ect_non_ce += 1,
+                        Ecn::NotEct => {}
+                    }
+                    if let Some(arrival) = report.arrival {
+                        let (anchor_arrival, anchor_instant) =
+                            *arrival_anchor.get_or_insert((arrival, now));
+                        let at = if arrival >= anchor_arrival {
+                            anchor_instant + (arrival - anchor_arrival)
+                        } else {
+                            anchor_instant
+                                .checked_sub(anchor_arrival - arrival)
+                                .unwrap_or(anchor_instant)
+                        };
+                        rate.add_unexpired(at, report.size);
+                        *newest_arrival = Some(newest_arrival.map_or(at, |newest| newest.max(at)));
+                    }
                 }
-                if let Some(trend) = path.slope.accumulate(report) {
-                    path.deltas = (path.deltas + 1).min(MAX_SCALED_DELTAS);
-                    path.detector.update_with_arrival(
-                        trend.at,
-                        trend.arrival,
-                        trend.estimate_ms * f64::from(path.deltas),
-                    );
-                }
+                path.on_report(report);
             }
         } else {
             for report in reports {
-                if !report.arrived || report.ecn == Ecn::Ce {
+                if !report.arrived || (ce_as_loss && report.ecn == Ecn::Ce) {
                     lost += 1;
+                }
+                if report.arrived {
+                    match report.ecn {
+                        Ecn::Ce => ce_count += 1,
+                        Ecn::Ect0 | Ecn::Ect1 => ect_non_ce += 1,
+                        Ecn::NotEct => {}
+                    }
                 }
                 // The received rate is what arrived per unit of the *receiver's* time
                 // (draft-ietf-rmcat-gcc-02 5.5). Counting acknowledged bytes at the instant their
@@ -548,28 +682,22 @@ impl BandwidthEstimator for Gcc {
                         Some(self.newest_arrival.map_or(at, |newest| newest.max(at)));
                 }
                 let codepoint = self.codepoints.get(&report.ssrc).copied().unwrap_or(0);
+                let delay_estimator = self.delay_estimator;
                 let time_base = self.threshold_time_base;
                 let path = self
                     .paths
                     .entry(codepoint)
-                    .or_insert_with(|| Box::new(DelayPath::new(time_base)));
-                if let Some(trend) = path.slope.accumulate(report) {
-                    path.deltas = (path.deltas + 1).min(MAX_SCALED_DELTAS);
-                    path.detector.update_with_arrival(
-                        trend.at,
-                        trend.arrival,
-                        trend.estimate_ms * f64::from(path.deltas),
-                    );
-                }
+                    .or_insert_with(|| Box::new(DelayPath::new(delay_estimator, time_base)));
+                path.on_report(report);
             }
         }
         let mut usage = if self.paths.len() == 1 {
             self.paths
                 .values()
                 .next()
-                .map_or(Usage::Normal, |path| path.detector.usage())
+                .map_or(Usage::Normal, |path| path.usage())
         } else {
-            combine_usage(self.paths.values().map(|path| path.detector.usage()))
+            combine_usage(self.paths.values().map(|path| path.usage()))
         };
 
         let received = self
@@ -611,7 +739,19 @@ impl BandwidthEstimator for Gcc {
         );
 
         // Whichever half is more pessimistic wins, clamped once (D3).
-        self.target = delay_target.min(loss_target).clamp(self.min, self.max);
+        let mut target = delay_target.min(loss_target);
+        if self.ecn_reaction == EcnReaction::L4sPrague && (ect_non_ce + ce_count) > 0 {
+            let rtt = self.round_trip_time.unwrap_or(Duration::from_millis(50));
+            if let Some(prague_target) = self
+                .prague
+                .on_feedback(now, ect_non_ce, ce_count, rtt, target)
+            {
+                target = target.min(prague_target);
+                self.delay_control.set_target(target);
+                self.loss_control.cap(target);
+            }
+        }
+        self.target = target.clamp(self.min, self.max);
         // With `LossBasedBweV2` deciding, the draft's controller (still the half for receiver
         // reports and ECN counts) goes on from the target, not from where its own reading of
         // this feedback would have left it.
@@ -752,10 +892,12 @@ impl BandwidthEstimator for Gcc {
     fn on_path_change(&mut self, _now: Instant) {
         // Delay measurements across two paths mean nothing, and neither does where the old
         // path converged.
+        let delay_estimator = self.delay_estimator;
         let time_base = self.threshold_time_base;
         for path in self.paths.values_mut() {
-            **path = DelayPath::new(time_base);
+            **path = DelayPath::new(delay_estimator, time_base);
         }
+        self.prague.reset();
         self.rate = RateCalculator::default();
         self.sent_rate = RateCalculator::default();
         // libwebrtc restarts its loss-based estimator with the rest of the estimate
@@ -1176,5 +1318,73 @@ mod tests {
         assert!(stats.delay_based_bitrate.is_some());
         assert!(stats.loss_based_bitrate.is_some());
         assert!(stats.packet_loss.is_some());
+    }
+
+    #[test]
+    fn trendline_delay_estimator_backs_off_on_growing_queue() {
+        let epoch = Instant::now();
+        let mut gcc = Gcc::new(1_000_000.0, 100_000.0, 5_000_000.0)
+            .with_delay_estimator(DelayEstimator::Trendline);
+        assert_eq!(gcc.delay_estimator(), DelayEstimator::Trendline);
+
+        let mut arrival_ms = 50u64;
+        let mut saw_over = false;
+        for step in 0..80u64 {
+            let dep = epoch + Duration::from_millis(step * 20);
+            arrival_ms += 24; // 4 ms queue buildup per 20 ms send interval
+            let rep = report(step, dep, Some(arrival_ms));
+            gcc.on_reports(dep + Duration::from_millis(20), &[rep]);
+            if gcc.usage() == Usage::Over {
+                saw_over = true;
+            }
+        }
+        assert!(saw_over, "Trendline GCC must declare Over on queue buildup");
+        assert!(
+            gcc.target_bitrate() < 1_000_000.0,
+            "Trendline GCC must reduce target bitrate, got {}",
+            gcc.target_bitrate()
+        );
+    }
+
+    #[test]
+    fn l4s_prague_does_not_double_count_ce_as_packet_loss() {
+        let epoch = Instant::now();
+        let mut classic = Gcc::new(2_000_000.0, 100_000.0, 10_000_000.0)
+            .with_ecn_reaction(EcnReaction::ClassicLoss);
+        let mut prague = Gcc::new(2_000_000.0, 100_000.0, 10_000_000.0)
+            .with_loss_based_estimator(LossBasedEstimator::LossBasedBweV2)
+            .with_ecn_reaction(EcnReaction::L4sPrague);
+        assert_eq!(prague.ecn_reaction(), EcnReaction::L4sPrague);
+
+        // Feed 10 batches with 15% ECN-CE marks and 0% packet loss.
+        for batch in 0..10u64 {
+            let at = epoch + Duration::from_millis(batch * 50);
+            let reports: Vec<PacketReport> = (0..20u64)
+                .map(|i| {
+                    let id = batch * 20 + i;
+                    let dep = at + Duration::from_millis(i * 2);
+                    let mut r = report(id, dep, Some(batch * 50 + i * 2 + 20));
+                    r.ecn = if i < 3 { Ecn::Ce } else { Ecn::Ect1 };
+                    r
+                })
+                .collect();
+            classic.on_reports(at, &reports);
+            prague.on_reports(at, &reports);
+        }
+
+        // Under L4sPrague, packet_loss must stay 0.0 (CE is NOT counted as loss), and the
+        // gentle Prague reduction leaves a higher target than ClassicLoss's 15% loss backoff.
+        assert_eq!(prague.stats().packet_loss, Some(0.0));
+        assert!(
+            prague.target_bitrate() < 2_000_000.0,
+            "L4sPrague must still respond proportionally to CE marks, got {}",
+            prague.target_bitrate()
+        );
+        assert!(
+            prague.target_bitrate() > classic.target_bitrate(),
+            "L4sPrague ({}) should reduce more gently than ClassicLoss ({})",
+            prague.target_bitrate(),
+            classic.target_bitrate()
+        );
     }
 }
