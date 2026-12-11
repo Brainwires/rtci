@@ -57,9 +57,9 @@ merged"; the first definition of a label is the one that counts. -->
     hardware encoding with `OSStatus -12900` onto a software path that dropped frames including
     forced keyframes during bitrate changes) and removed the tight 1.25×
     `kVTCompressionPropertyKey_DataRateLimits` cap.
-  - Switched frame PTS/duration pacing from fixed `frame_index / fps` to real monotonic wall-clock
-    elapsed time (floor-clamped to `1 / fps`) so idle screen-capture keyframe intervals accurately
-    advance VideoToolbox's rate-control clock.
+  - Added `VideoToolboxEncoder::encode_bgra_with_pts` so callers can pass explicit capture
+    timestamps (preserving Sans-I/O determinism while accurately pacing VideoToolbox's rate
+    controller across idle screen-capture intervals).
   - Added non-contiguous `CMBlockBuffer` handling (`length_at_offset < total_len` fallback to
     `CMBlockBufferCopyDataBytes`).
 

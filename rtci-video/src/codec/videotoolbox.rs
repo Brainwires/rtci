@@ -33,7 +33,6 @@ mod mac {
     use std::ffi::{c_char, c_int, c_void};
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, OnceLock};
-    use std::time::Instant;
 
     use libloading::Library;
 
@@ -866,7 +865,7 @@ mod mac {
         height: u32,
         fps: f64,
         frames_in: u64,
-        started_at: Instant,
+        pts_origin_us: Option<u64>,
         last_pts_us: i64,
         is_hw: bool,
     }
@@ -1036,7 +1035,7 @@ mod mac {
                     height,
                     fps: fps.max(1) as f64,
                     frames_in: 0,
-                    started_at: Instant::now(),
+                    pts_origin_us: None,
                     last_pts_us: 0,
                     is_hw: false,
                 };
@@ -1085,6 +1084,34 @@ mod mac {
             stride: usize,
             keyframe: bool,
         ) -> Result<Option<EncodedPicture>, EncodeError> {
+            self.encode_bgra_inner(bgra, stride, None, keyframe)
+        }
+
+        /// Like [`Self::encode_bgra`], with an explicit capture timestamp in microseconds so
+        /// VideoToolbox's rate controller observes true inter-frame gaps (e.g. idle screen-capture
+        /// intervals) without reading any ambient clock.
+        ///
+        /// # Errors
+        ///
+        /// [`EncodeError::InvalidPicture`] if the session was not created for BGRA or dimensions
+        /// mismatch; [`EncodeError::Failed`] on VideoToolbox error.
+        pub fn encode_bgra_with_pts(
+            &mut self,
+            bgra: &[u8],
+            stride: usize,
+            pts_micros: u64,
+            keyframe: bool,
+        ) -> Result<Option<EncodedPicture>, EncodeError> {
+            self.encode_bgra_inner(bgra, stride, Some(pts_micros), keyframe)
+        }
+
+        fn encode_bgra_inner(
+            &mut self,
+            bgra: &[u8],
+            stride: usize,
+            pts_micros: Option<u64>,
+            keyframe: bool,
+        ) -> Result<Option<EncodedPicture>, EncodeError> {
             if self.input_format != VideoToolboxInputFormat::Bgra {
                 return Err(EncodeError::InvalidPicture(
                     "encoder not configured for BGRA input".into(),
@@ -1118,7 +1145,7 @@ mod mac {
                 }
                 (self.api.CVPixelBufferUnlockBaseAddress)(pb.ptr as CVPixelBufferRef, 0);
             }
-            self.submit_pixel_buffer(pb, keyframe)
+            self.submit_pixel_buffer(pb, pts_micros, keyframe)
         }
 
         fn acquire_pixel_buffer(&self) -> Result<CfOwned, EncodeError> {
@@ -1154,23 +1181,30 @@ mod mac {
         fn submit_pixel_buffer(
             &mut self,
             pb: CfOwned,
+            pts_micros: Option<u64>,
             keyframe: bool,
         ) -> Result<Option<EncodedPicture>, EncodeError> {
             let source_index = self.frames_in;
             self.frames_in += 1;
             let force = keyframe || source_index == 0;
             let frame_dur_us = (1_000_000.0 / self.fps.max(1.0)).round() as i64;
-            let wall_us = self.started_at.elapsed().as_micros() as i64;
-            let pts_us = if source_index == 0 {
-                self.started_at = Instant::now();
-                0
+            let (pts_us, dur_us) = if let Some(ts) = pts_micros {
+                let origin = *self.pts_origin_us.get_or_insert(ts);
+                let rel = ts.saturating_sub(origin).min(i64::MAX as u64) as i64;
+                let pts = if source_index == 0 {
+                    0
+                } else {
+                    rel.max(self.last_pts_us + 1_000)
+                };
+                let dur = if source_index == 0 {
+                    frame_dur_us
+                } else {
+                    (pts - self.last_pts_us).max(frame_dur_us)
+                };
+                (pts, dur)
             } else {
-                wall_us.max(self.last_pts_us + frame_dur_us)
-            };
-            let dur_us = if source_index == 0 {
-                frame_dur_us
-            } else {
-                (pts_us - self.last_pts_us).max(frame_dur_us)
+                let pts = (source_index as i64) * frame_dur_us;
+                (pts, frame_dur_us)
             };
             self.last_pts_us = pts_us;
             let pts = CMTime::make(pts_us, 1_000_000);
@@ -1277,7 +1311,7 @@ mod mac {
                 );
                 (self.api.CVPixelBufferUnlockBaseAddress)(pb.ptr as CVPixelBufferRef, 0);
             }
-            self.submit_pixel_buffer(pb, keyframe)
+            self.submit_pixel_buffer(pb, None, keyframe)
         }
 
         fn set_bitrate(&mut self, bitrate_bps: u32) {
@@ -1941,6 +1975,19 @@ mod stub {
             &mut self,
             _bgra: &[u8],
             _stride: usize,
+            _keyframe: bool,
+        ) -> Result<Option<EncodedPicture>, EncodeError> {
+            Err(EncodeError::Failed(
+                "VideoToolbox is only available on macOS".into(),
+            ))
+        }
+
+        /// Unavailable on non-macOS targets.
+        pub fn encode_bgra_with_pts(
+            &mut self,
+            _bgra: &[u8],
+            _stride: usize,
+            _pts_micros: u64,
             _keyframe: bool,
         ) -> Result<Option<EncodedPicture>, EncodeError> {
             Err(EncodeError::Failed(
