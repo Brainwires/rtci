@@ -50,6 +50,28 @@ merged"; the first definition of a label is the one that counts. -->
 
 ## [Unreleased]
 
+### Added (`rtci-video` 0.8.1)
+
+- **Cross-Platform Hardware Video Codecs (`rtci-video`, zero C/SDK build via runtime `libloading`):**
+  - **Apple VideoToolbox (`videotoolbox`):** `VideoToolboxEncoder` & `VideoToolboxDecoder` for H.264
+    and HEVC on macOS (Apple Silicon & Intel Quick Sync), with native NV12 (`420v`) IOSurface pool,
+    direct zero-conversion `BGRA` input (`VideoToolboxInputFormat::Bgra`, `encode_bgra`), and live
+    `set_bitrate` / `set_rates`.
+  - **Windows Media Foundation (`mediafoundation`):** `MediaFoundationEncoder` &
+    `MediaFoundationDecoder` for H.264 and HEVC (`mfplat.dll` + `ole32.dll`), supporting async
+    hardware MFTs (Intel Quick Sync, AMD AMF, NVIDIA, Qualcomm) with automatic sync software MFT
+    fallback, `MF_MT_MINIMUM_DISPLAY_APERTURE` 1080p cropping, and live `set_bitrate`.
+  - **Linux VA-API (`vaapi`):** `VaApiEncoder` for H.264 Constrained Baseline on Intel (`iHD`/`i965`)
+    and AMD (`radeonsi`) via `libva.so.2` + `libva-drm.so.2` (`/dev/dri/renderD*`), preferring
+    low-power fixed-function `VAEntrypointEncSliceLP` with clean error fallback on headless hosts.
+  - **NVIDIA NVENC (`nvcodec`):** `NvEncEncoder` for H.264 and HEVC ultra-low-latency (`P1`, CBR,
+    zero B-frames) on 64-bit Linux and Windows via `libcuda.so.1`/`nvcuda.dll` and
+    `libnvidia-encode.so.1`/`nvEncodeAPI64.dll` with live `nvEncReconfigureEncoder` bitrate control.
+  - **Unified Hardware-First Factory (`codec::hw`):** Added `HwCodec`, `open_hardware_encoder`, and
+    `open_hardware_decoder` selecting the platform's hardware backends in priority order
+    (`VideoToolbox` on macOS, `MediaFoundation → NvCodec` on Windows, `NvCodec → VaApi` on Linux)
+    and returning a clean error when no GPU is present for seamless software fallback.
+
 ## [0.8.0] - 2026-12-10
 
 Zero breaking changes relative to `0.7.0` (100% additive public API, verified by `cargo-semver-checks`).

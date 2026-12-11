@@ -36,8 +36,20 @@ pub mod isolated;
 #[cfg(feature = "libvpx")]
 #[allow(unsafe_code)]
 pub mod libvpx;
+#[cfg(feature = "mediafoundation")]
+#[allow(unsafe_code)]
+pub mod mediafoundation;
+#[cfg(feature = "nvcodec")]
+#[allow(unsafe_code)]
+pub mod nvcodec;
 #[cfg(feature = "openh264")]
 pub mod openh264;
+#[cfg(feature = "vaapi")]
+#[allow(unsafe_code)]
+pub mod vaapi;
+#[cfg(feature = "videotoolbox")]
+#[allow(unsafe_code)]
+pub mod videotoolbox;
 #[cfg(feature = "vp8")]
 pub mod vp8;
 
