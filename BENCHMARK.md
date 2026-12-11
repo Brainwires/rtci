@@ -1,10 +1,41 @@
-# `rtci` 0.7 Benchmark Tracker
+# `rtci` Benchmark Tracker
 
-Reproducible, same-job interleaved A/B benchmark results tracking `rtci`'s 0.7 performance work against the **`v0.6.13`** release (`32c6bfb27`) and pinned reference stacks (**`str0m`**, **`webrtc-rs`**).
+Reproducible, same-job interleaved A/B benchmark results tracking `rtci` releases (**`0.8.0`** vs **`v0.7.0`**, and the **`0.7.0`** engine rewrite vs **`v0.6.13`**) alongside pinned reference stacks (**`str0m`**, **`webrtc-rs`**).
 
 Every number in this file comes from an automated GitHub Actions run of [`.github/workflows/ab.yml`](.github/workflows/ab.yml) (`benchmarks/compare/ab.sh` + `benchmarks/compare/ab.py`). Even rounds execute `rtci-base` before `rtci-head` and odd rounds execute `rtci-head` before `rtci-base` on the same VM, alongside reference stacks in every round, so runner hardware and thermal drift fall symmetrically on base and head. Raw JSON and Markdown artifacts are retained on each workflow run.
 
-> **Why cross-run absolute timings differ slightly:** GitHub-hosted `ubuntu-latest` runners land on different CPU SKUs across runs (e.g., Intel Xeon Platinum 8370C, AMD EPYC 9V45, Intel Xeon 6973P-C). Always compare **`head/base`** and **`head/str0m`** ratios within the **same run**; every table below records the exact CPU, kernel, `rustc`, commits, and Actions run URL.
+> **Why cross-run absolute timings differ slightly:** GitHub-hosted `ubuntu-latest` runners land on different CPU SKUs across runs (e.g., Intel Xeon Platinum 8370C, AMD EPYC 9V45, AMD EPYC 9V74, Intel Xeon 6973P-C). Always compare **`head/base`** and **`head/str0m`** ratios within the **same run**; every table below records the exact CPU, kernel, `rustc`, commits, and Actions run URL.
+
+---
+
+## Final `0.8.0` Release-Gate Scoreboard (`v0.8.0` vs `v0.7.0`, `str0m`, and `webrtc-rs`)
+
+Source: [Run `48597582357`](https://github.com/Brainwires/rtci/actions/runs/48597582357) · `2026-12-10` · AMD EPYC 9V74 (4 cores, Linux `7.0.0-1020-azure`, `rustc 1.100.1`) · profile `ab` (**5 interleaved runs/cell**, **Gate: PASS**, **20 / 20 metrics passed** — 14 better, 6 same, **0 regressions** vs `v0.7.0`; **5 / 5 engine micro-benchmarks same within 10%**). Full capacity release gate: [Run `48597591580`](https://github.com/Brainwires/rtci/actions/runs/48597591580) (`scope=full`, `loss_cells=true`, **`RULE HOLDS: nothing gated is worse`**).
+
+| Metric | `v0.7.0` (`e128f9c53`) | **`rtci 0.8.0` (`fee84074a`)** | `str0m` | `webrtc-rs` | `0.8.0 / v0.7.0` | `0.8.0 / str0m` | Target | Status |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| **DC throughput 64 KiB** (Mbit/s) | 4,098.0 | **4,110.5** *(3,913–4,134)* | 929.9 | 1,365.4 | **1.00x** | **4.42x** | ≥ 1.10x str0m | ✅ Met |
+| **DC throughput 16 KiB** (Mbit/s) | 4,107.4 | **4,132.2** *(4,113–4,154)* | 906.9 | 1,069.9 | **1.01x** | **4.56x** | ≥ 1.10x str0m | ✅ Met |
+| **DC throughput 1 KiB** (Mbit/s) | 3,130.6 | **3,166.1** *(2,832–3,224)* | 862.3 | 1,889.2 | **1.01x** | **3.67x** | ≥ 1.10x str0m | ✅ Met |
+| **DC throughput 200 B** (Mbit/s) | 1,503.2 | **1,530.2** *(1,446–1,551)* | 674.0 | 866.6 | **1.02x** | **2.27x** | ≥ 1.10x str0m | ✅ Met |
+| **DC CPU/Gbit 64 KiB** (core-s) | 0.426 | **0.425** *(0.420–0.433)* | 1.747 | 0.485 | **1.00x** | **0.24x** | ≤ 0.90x str0m | ✅ Met |
+| **DC CPU/Gbit 16 KiB** (core-s) | 0.450 | **0.443** *(0.442–0.448)* | 1.778 | 1.995 | **0.98x** | **0.25x** | ≤ 0.90x str0m | ✅ Met |
+| **DC CPU/Gbit 1 KiB** (core-s) | 0.569 | **0.568** *(0.559–0.574)* | 1.820 | 0.698 | **1.00x** | **0.31x** | ≤ 0.90x str0m | ✅ Met |
+| **DC CPU/Gbit 200 B** (core-s) | 1.191 | **1.202** *(1.169–1.247)* | 2.443 | 1.989 | **1.01x** | **0.49x** | ≤ 0.90x str0m | ✅ Met |
+| **DC allocs/msg 1 KiB** | 3.4 | **3.4** *(3.4–3.4)* | 34.9 | 38.4 | **1.00x** | **0.10x** | ≤ 4.0 | ✅ Met |
+| **DC RTT p50** (µs) | 34 | **35** *(35–41)* | 36 | 73 | **1.03x** | **0.98x** | ≤ 1.00x str0m | ✅ Met |
+| **DC RTT p99** (µs) | 55 | **58** *(52–62)* | 52 | 100 | **1.07x** | 1.11x | ≤ 1.00x str0m | ℹ️ Same vs 0.7 |
+| **SRTP media CPU/pkt** (µs) | 23.99 | **23.85** *(23.07–24.59)* | 18.82 | 19.19 | **0.99x** | 1.27x | ≤ 0.90x str0m | ℹ️ RFC RTCP floor\* |
+| **SRTP media allocs/pkt** | 0.8 | **0.8** *(0.8–0.9)* | 2.4 | 16.1 | **1.01x** | **0.34x** | ≤ 1.0 | ✅ Met |
+| **Forwarding CPU/pkt** (µs) | 43.57 | **43.26** *(40.87–43.69)* | 34.47 | 32.83 | **0.99x** | 1.26x | ≤ 0.90x str0m | ℹ️ RFC RTCP floor\* |
+| **Setup offer→open p50** (ms) | 1.50 | **1.49** *(1.45–1.49)* | 2.60 | 2,202.85 | **0.99x** | **0.57x** | ≤ 1.00x str0m | ✅ Met |
+| **Setup offer→open p99** (ms) | 2.28 | **2.22** *(2.18–2.31)* | 34.75 | 2,204.22 | **0.97x** | **0.06x** | ≤ 1.00x str0m | ✅ Met |
+| **Idle RSS/conn 100 pairs** (B) | 73,114 | **73,073** *(71.36 KiB)* | 72,540 | 280,515 | **1.00x** | **1.01x** | ≤ 72 KiB | ✅ Met |
+| **Idle PSS/conn 100 pairs** (B) | 73,114 | **73,073** *(71.36 KiB)* | 72,356 | 279,388 | **1.00x** | **1.01x** | ≤ 72 KiB | ✅ Met |
+| **Idle CPU/conn 1 pair** (µs/s) | 44.40 | **43.20** *(36.25–44.15)* | 854.39 | 126.58 | **0.97x** | **0.05x** | ≤ 1.00x str0m | ✅ Met |
+| **Idle CPU/conn 100 pairs** (µs/s) | 27.11 | **26.24** *(26.13–28.46)* | 27.46 | 33.62 | **0.97x** | **0.96x** | ≤ 1.00x str0m | ✅ Met |
+
+**`0.8.0` release-gate summary:** Zero performance cost from adding `DirectApi`, GCC Trendline + L4S Prague ECN-CE, Chrome RTP header extensions, `ShardPool`/`UfragMux`, `PeerSession`, and the 5 new ecosystem crates (`rtci-sfu`, `rtci-whip`, `rtci-simnet`, `rtci-audio`, `rtci-capture`) — **14 better, 6 same, 0 regressions vs `v0.7.0`**, **5 / 5 engine micro-benchmarks unchanged within 10%**, **`capacity-compare` (`scope=full`, `loss_cells=true`) `RULE HOLDS`**, and **0 entries** in `benches/accepted-regressions.toml`.
 
 ---
 
@@ -202,11 +233,11 @@ Source: [Run `48407346509`](https://github.com/Brainwires/rtci/actions/runs/4840
 Run the same-job interleaved harness locally or via GitHub Actions:
 
 ```bash
-# Local quick check against v0.6.13 and str0m (~10–15 min)
-benchmarks/compare/ab.sh --base v0.6.13 --profile quick --refs str0m --check-base
+# Local quick check against v0.7.0 and str0m (~10–15 min)
+benchmarks/compare/ab.sh --base v0.7.0 --profile quick --refs str0m --check-base
 
-# Full 5-run interleaved A/B against v0.6.13, str0m, webrtc-rs + engine micro-benchmarks
-benchmarks/compare/ab.sh --base v0.6.13 --profile ab --refs str0m,webrtc-rs --check-base --micro
+# Full 5-run interleaved A/B against v0.7.0, str0m, webrtc-rs + engine micro-benchmarks
+benchmarks/compare/ab.sh --base v0.7.0 --profile ab --refs str0m,webrtc-rs --check-base --micro
 ```
 
 Or dispatch `.github/workflows/ab.yml` on any branch. See [`benchmarks/compare/README.md`](benchmarks/compare/README.md) for scenario definitions and [`docs/performance.md`](docs/performance.md) for the historical crate-level performance ledger.
