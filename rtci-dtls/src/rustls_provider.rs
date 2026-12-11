@@ -111,6 +111,50 @@ pub fn is_post_quantum_hybrid(group: NamedGroup) -> bool {
     group == NamedGroup::X25519MLKEM768 || group == NamedGroup::from(SECP384R1MLKEM1024_CODE)
 }
 
+/// [`rustls::client::KeyShareSelector`] matching the engine's post-quantum key-share policy:
+///
+/// - Honors any `hint` (e.g. after a `HelloRetryRequest`).
+/// - Always selects the most preferred group (`supported[0]`).
+/// - When `supported[0]` is `SecP384r1MLKEM1024`, also selects `X25519MLKEM768` (if offered) so
+///   servers supporting only `X25519MLKEM768` complete in 1 RTT without a `HelloRetryRequest`.
+/// - When `supported[0]` is `X25519MLKEM768`, also selects the first non-hybrid classical group
+///   (if any — omitted when `require_post_quantum_key_exchange` strips classical groups), avoiding
+///   a wasted `SecP384r1MLKEM1024` share under rustls 0.23.49's `PostQuantumAndClassical`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HybridKeyShareSelector;
+
+impl rustls::client::KeyShareSelector for HybridKeyShareSelector {
+    fn select_key_shares(
+        &self,
+        hint: Option<usize>,
+        supported: &[&'static dyn SupportedKxGroup],
+    ) -> rustls::client::KeyShareSelection {
+        if let Some(hint) = hint {
+            return rustls::client::KeyShareSelection::new().with(hint);
+        }
+        let Some(first) = supported.first() else {
+            return rustls::client::KeyShareSelection::new();
+        };
+        let mut selection = rustls::client::KeyShareSelection::new().with(0);
+        let first_name = first.name();
+        if first_name == NamedGroup::from(SECP384R1MLKEM1024_CODE) {
+            if let Some(idx) = supported
+                .iter()
+                .position(|g| g.name() == NamedGroup::X25519MLKEM768)
+            {
+                selection.insert(idx);
+            }
+        } else if first_name == NamedGroup::X25519MLKEM768
+            && let Some(idx) = supported
+                .iter()
+                .position(|g| !is_post_quantum_hybrid(g.name()))
+        {
+            selection.insert(idx);
+        }
+        selection
+    }
+}
+
 /// `provider` requiring a post-quantum key exchange: its key exchange groups retained to the
 /// hybrids ([`is_post_quantum_hybrid`]), in their order, everything else as it is. A rustls
 /// client on it offers the hybrids alone and fails a handshake whose server selects anything
