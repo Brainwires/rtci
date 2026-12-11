@@ -33,6 +33,7 @@ mod mac {
     use std::ffi::{c_char, c_int, c_void};
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
 
     use libloading::Library;
 
@@ -151,12 +152,6 @@ mod mac {
             the_type: CFIndex,
             value_ptr: *const c_void,
         ) -> CFNumberRef,
-        CFArrayCreate: unsafe extern "C" fn(
-            allocator: CFAllocatorRef,
-            values: *const *const c_void,
-            num_values: CFIndex,
-            callbacks: *const c_void,
-        ) -> CFArrayRef,
         CFArrayGetCount: unsafe extern "C" fn(array: CFArrayRef) -> CFIndex,
         CFArrayGetValueAtIndex:
             unsafe extern "C" fn(array: CFArrayRef, idx: CFIndex) -> *const c_void,
@@ -166,7 +161,6 @@ mod mac {
         kCFAllocatorNull: CFAllocatorRef,
         kCFTypeDictionaryKeyCallBacks: *const c_void,
         kCFTypeDictionaryValueCallBacks: *const c_void,
-        kCFTypeArrayCallBacks: *const c_void,
 
         // CoreVideo
         CVPixelBufferCreate: unsafe extern "C" fn(
@@ -224,6 +218,12 @@ mod mac {
             length_at_offset_out: *mut usize,
             total_length_out: *mut usize,
             data_pointer_out: *mut *mut c_char,
+        ) -> OSStatus,
+        CMBlockBufferCopyDataBytes: unsafe extern "C" fn(
+            the_source_buffer: CMBlockBufferRef,
+            offset_to_data: usize,
+            data_length: usize,
+            destination: *mut c_void,
         ) -> OSStatus,
         CMBlockBufferCreateWithMemoryBlock: unsafe extern "C" fn(
             structure_allocator: CFAllocatorRef,
@@ -337,13 +337,11 @@ mod mac {
         VTDecompressionSessionInvalidate: unsafe extern "C" fn(session: VTDecompressionSessionRef),
 
         kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: CFStringRef,
-        kVTVideoEncoderSpecification_EnableLowLatencyRateControl: Option<CFStringRef>,
         kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder: CFStringRef,
         kVTCompressionPropertyKey_RealTime: CFStringRef,
         kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef,
         kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: Option<CFStringRef>,
         kVTCompressionPropertyKey_AverageBitRate: CFStringRef,
-        kVTCompressionPropertyKey_DataRateLimits: CFStringRef,
         kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef,
         kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef,
         kVTCompressionPropertyKey_ProfileLevel: CFStringRef,
@@ -416,9 +414,6 @@ mod mac {
                 let dict_val_cbs = *cf
                     .get::<*const c_void>(b"kCFTypeDictionaryValueCallBacks\0")
                     .map_err(|e| format!("kCFTypeDictionaryValueCallBacks: {e}"))?;
-                let array_cbs = *cf
-                    .get::<*const c_void>(b"kCFTypeArrayCallBacks\0")
-                    .map_err(|e| format!("kCFTypeArrayCallBacks: {e}"))?;
 
                 let api = VtApi {
                     CFRelease: sym(&cf, b"CFRelease\0")?,
@@ -426,7 +421,6 @@ mod mac {
                     CFDictionarySetValue: sym(&cf, b"CFDictionarySetValue\0")?,
                     CFDictionaryGetValue: sym(&cf, b"CFDictionaryGetValue\0")?,
                     CFNumberCreate: sym(&cf, b"CFNumberCreate\0")?,
-                    CFArrayCreate: sym(&cf, b"CFArrayCreate\0")?,
                     CFArrayGetCount: sym(&cf, b"CFArrayGetCount\0")?,
                     CFArrayGetValueAtIndex: sym(&cf, b"CFArrayGetValueAtIndex\0")?,
                     CFBooleanGetValue: sym(&cf, b"CFBooleanGetValue\0")?,
@@ -435,7 +429,6 @@ mod mac {
                     kCFAllocatorNull: cf_const(&cf, b"kCFAllocatorNull\0")?,
                     kCFTypeDictionaryKeyCallBacks: dict_key_cbs,
                     kCFTypeDictionaryValueCallBacks: dict_val_cbs,
-                    kCFTypeArrayCallBacks: array_cbs,
 
                     CVPixelBufferCreate: sym(&cv, b"CVPixelBufferCreate\0")?,
                     CVPixelBufferPoolCreatePixelBuffer: sym(
@@ -478,6 +471,7 @@ mod mac {
                     )?,
                     CMSampleBufferCreateReady: sym(&cm, b"CMSampleBufferCreateReady\0")?,
                     CMBlockBufferGetDataPointer: sym(&cm, b"CMBlockBufferGetDataPointer\0")?,
+                    CMBlockBufferCopyDataBytes: sym(&cm, b"CMBlockBufferCopyDataBytes\0")?,
                     CMBlockBufferCreateWithMemoryBlock: sym(
                         &cm,
                         b"CMBlockBufferCreateWithMemoryBlock\0",
@@ -541,10 +535,6 @@ mod mac {
                         &vt,
                         b"kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder\0",
                     )?,
-                    kVTVideoEncoderSpecification_EnableLowLatencyRateControl: cf_const_opt(
-                        &vt,
-                        b"kVTVideoEncoderSpecification_EnableLowLatencyRateControl\0",
-                    ),
                     kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder: cf_const(
                         &vt,
                         b"kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder\0",
@@ -564,10 +554,6 @@ mod mac {
                     kVTCompressionPropertyKey_AverageBitRate: cf_const(
                         &vt,
                         b"kVTCompressionPropertyKey_AverageBitRate\0",
-                    )?,
-                    kVTCompressionPropertyKey_DataRateLimits: cf_const(
-                        &vt,
-                        b"kVTCompressionPropertyKey_DataRateLimits\0",
                     )?,
                     kVTCompressionPropertyKey_ExpectedFrameRate: cf_const(
                         &vt,
@@ -735,21 +721,41 @@ mod mac {
                 state.out = None;
                 return;
             }
+            let mut length_at_offset = 0usize;
             let mut total_len = 0usize;
             let mut data_ptr: *mut c_char = null_mut();
             let rc = (api.CMBlockBufferGetDataPointer)(
                 data_buf,
                 0,
-                null_mut(),
+                &mut length_at_offset,
                 &mut total_len,
                 &mut data_ptr,
             );
-            if rc != 0 || data_ptr.is_null() {
+            if rc != 0 || total_len == 0 {
                 state.out = Some(Err(EncodeError::Failed(format!(
                     "CMBlockBufferGetDataPointer failed: {rc}"
                 ))));
                 return;
             }
+            let mut contiguous_copy: Vec<u8> = Vec::new();
+            let raw: &[u8] = if !data_ptr.is_null() && length_at_offset >= total_len {
+                std::slice::from_raw_parts(data_ptr.cast::<u8>(), total_len)
+            } else {
+                contiguous_copy.resize(total_len, 0);
+                let cpy = (api.CMBlockBufferCopyDataBytes)(
+                    data_buf,
+                    0,
+                    total_len,
+                    contiguous_copy.as_mut_ptr().cast(),
+                );
+                if cpy != 0 {
+                    state.out = Some(Err(EncodeError::Failed(format!(
+                        "CMBlockBufferCopyDataBytes failed: {cpy}"
+                    ))));
+                    return;
+                }
+                &contiguous_copy
+            };
 
             let mut annex_b = Vec::with_capacity(total_len + 128);
             let mut nal_len_size: usize = 4;
@@ -816,7 +822,6 @@ mod mac {
                 }
             }
 
-            let raw = std::slice::from_raw_parts(data_ptr.cast::<u8>(), total_len);
             let mut offset = 0usize;
             while offset + nal_len_size <= raw.len() {
                 let nalu_len = match nal_len_size {
@@ -861,6 +866,8 @@ mod mac {
         height: u32,
         fps: f64,
         frames_in: u64,
+        started_at: Instant,
+        last_pts_us: i64,
         is_hw: bool,
     }
 
@@ -928,19 +935,12 @@ mod mac {
 
             // SAFETY: Valid CoreFoundation dictionaries and callback pointer outliving session.
             unsafe {
-                let enc_spec = CfOwned::new(api, make_dict(api, 2));
+                let enc_spec = CfOwned::new(api, make_dict(api, 1));
                 (api.CFDictionarySetValue)(
                     enc_spec.ptr as CFMutableDictionaryRef,
                     api.kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
                     api.kCFBooleanTrue,
                 );
-                if let Some(ll_key) = api.kVTVideoEncoderSpecification_EnableLowLatencyRateControl {
-                    (api.CFDictionarySetValue)(
-                        enc_spec.ptr as CFMutableDictionaryRef,
-                        ll_key,
-                        api.kCFBooleanTrue,
-                    );
-                }
 
                 let src_attrs = CfOwned::new(api, make_dict(api, 4));
                 let cf_fmt = cf_i32(api, pixel_fmt as i32);
@@ -1036,6 +1036,8 @@ mod mac {
                     height,
                     fps: fps.max(1) as f64,
                     frames_in: 0,
+                    started_at: Instant::now(),
+                    last_pts_us: 0,
                     is_hw: false,
                 };
                 enc.set_rates(bitrate_bps, fps.max(1) as f64);
@@ -1157,9 +1159,22 @@ mod mac {
             let source_index = self.frames_in;
             self.frames_in += 1;
             let force = keyframe || source_index == 0;
-            let timescale = (self.fps.round().max(1.0) as i32) * 1000;
-            let pts = CMTime::make((source_index as i64) * 1000, timescale);
-            let dur = CMTime::make(1000, timescale);
+            let frame_dur_us = (1_000_000.0 / self.fps.max(1.0)).round() as i64;
+            let wall_us = self.started_at.elapsed().as_micros() as i64;
+            let pts_us = if source_index == 0 {
+                self.started_at = Instant::now();
+                0
+            } else {
+                wall_us.max(self.last_pts_us + frame_dur_us)
+            };
+            let dur_us = if source_index == 0 {
+                frame_dur_us
+            } else {
+                (pts_us - self.last_pts_us).max(frame_dur_us)
+            };
+            self.last_pts_us = pts_us;
+            let pts = CMTime::make(pts_us, 1_000_000);
+            let dur = CMTime::make(dur_us, 1_000_000);
 
             if let Ok(mut st) = self.cb_state.lock() {
                 st.out = None;
@@ -1267,32 +1282,15 @@ mod mac {
 
         fn set_bitrate(&mut self, bitrate_bps: u32) {
             let bps = bitrate_bps.max(30_000) as i32;
-            let bytes_per_sec = ((bps as i64) * 5 / 32).max(4_000) as i32; // ~1.25x average cap
-            let window_s = 1.0f64;
             // SAFETY: Live VideoToolbox property updates require no session restart.
+            // Use `AverageBitRate` without a tight `DataRateLimits` cap so VideoToolbox
+            // never hard-drops forced keyframes during bitrate transitions.
             unsafe {
                 let cf_bps = cf_i32(self.api, bps);
                 let _ = (self.api.VTSessionSetProperty)(
                     self.session,
                     self.api.kVTCompressionPropertyKey_AverageBitRate,
                     cf_bps.ptr,
-                );
-                let cf_bytes = cf_i32(self.api, bytes_per_sec);
-                let cf_win = cf_f64(self.api, window_s);
-                let vals = [cf_bytes.ptr, cf_win.ptr];
-                let limits = CfOwned::new(
-                    self.api,
-                    (self.api.CFArrayCreate)(
-                        null(),
-                        vals.as_ptr(),
-                        2,
-                        self.api.kCFTypeArrayCallBacks,
-                    ),
-                );
-                let _ = (self.api.VTSessionSetProperty)(
-                    self.session,
-                    self.api.kVTCompressionPropertyKey_DataRateLimits,
-                    limits.ptr,
                 );
             }
         }
@@ -2071,5 +2069,54 @@ mod tests {
         let pic = dec.picture().expect("decoded view");
         let q = psnr(&frame.view(), &pic).expect("psnr");
         assert!(q > 30.0, "expected HEVC PSNR > 30 dB, got {q:.1} dB");
+    }
+
+    #[test]
+    fn videotoolbox_h264_bgra_bitrate_ramp_preserves_keyframes() {
+        let (w, h) = (640u32, 360u32);
+        let stride = (w * 4) as usize;
+        let mut enc = VideoToolboxEncoder::with_input_format(
+            VideoToolboxCodec::H264,
+            w,
+            h,
+            30,
+            4_000_000,
+            VideoToolboxInputFormat::Bgra,
+        )
+        .expect("create VT BGRA H.264 encoder");
+        let mut dec =
+            VideoToolboxDecoder::new(VideoToolboxCodec::H264).expect("create VT H.264 decoder");
+
+        let mut bgra = vec![0u8; stride * h as usize];
+        for frame_idx in 0..30u32 {
+            if frame_idx == 1 {
+                enc.set_bitrate(400_000);
+            } else if frame_idx == 15 {
+                enc.set_bitrate(2_000_000);
+            }
+            for y in 0..h {
+                let row = (y as usize) * stride;
+                for x in 0..w {
+                    let i = row + (x as usize) * 4;
+                    bgra[i] = ((x + frame_idx * 7) & 0xff) as u8;
+                    bgra[i + 1] = ((y + frame_idx * 3) & 0xff) as u8;
+                    bgra[i + 2] = (((x ^ y) + frame_idx) & 0xff) as u8;
+                    bgra[i + 3] = 255;
+                }
+            }
+            let force_kf = frame_idx == 0 || frame_idx == 10 || frame_idx == 20;
+            let encoded = enc
+                .encode_bgra(&bgra, stride, force_kf)
+                .expect("encode BGRA")
+                .expect("no frame dropped by rate control");
+            if force_kf {
+                assert!(encoded.keyframe, "forced keyframe at {frame_idx}");
+            }
+            let decoded = dec
+                .decode_bytes(&encoded.data)
+                .expect("decode")
+                .expect("picture decoded");
+            assert_eq!((decoded.width, decoded.height), (w, h));
+        }
     }
 }
