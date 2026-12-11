@@ -26,6 +26,7 @@ smol or a runtime of your own when you would rather not write the loop.
 **Status:** `0.x` (a minor release may still break the API), one maintainer, not externally audited.
 In use in two Brainwires applications ([Built with rtci](#built-with-rtci)).
 
+- [Highlights](#highlights)
 - [What it does](#what-it-does)
 - [Limitations](#limitations)
 - [Built with rtci](#built-with-rtci)
@@ -50,6 +51,41 @@ In use in two Brainwires applications ([Built with rtci](#built-with-rtci)).
 - [Semantic Versioning](#semantic-versioning)
 - [Contributing](#contributing)
 - [License](#license)
+
+## Highlights
+
+Capabilities shipped in `rtci` and its companion crates (`0.8.0`):
+
+- **Post-quantum hybrid key exchange in DTLS 1.3 & TURN over TLS:** `X25519MLKEM768` and
+  `SecP384r1MLKEM1024` (RFC 10024) are enabled by default between `rtci` peers and verified in CI
+  against Chromium and Firefox, with `with_require_post_quantum_key_exchange` for strict enforcement
+  and test-verified heap and stack secret-key erasure ([docs/key-erasure.md](docs/key-erasure.md)).
+- **Both JSEP/SDP and SDP-less `DirectApi` on one sans-I/O engine:** Full W3C / RFC 9429
+  negotiation (`BehaviourProfile::Chrome` for browsers, plus `PeerSession` Perfect Negotiation in
+  `rtci-stream-driver`) alongside `RTCPeerConnection::direct_api()` for encrypted SRTP media and
+  SCTP data-channel links between servers or SFU nodes with no SDP exchange.
+- **End-to-end & header security:** RFC 9605 **SFrame** (`rtci-sframe`), RFC 9335 **Cryptex**
+  encrypted RTP header extensions, and a per-connection pluggable `RTCCryptoProvider` (`ring`,
+  `aws-lc-rs`, or a custom FIPS/HSM backend — no process-global crypto state).
+- **Modern congestion control & media resilience:** GCC with OLS **Trendline** delay estimation,
+  **L4S Prague ECN-CE** (RFC 9330 / 9331 / 9332), RFC 8888 and TWCC feedback, pacing, **FlexFEC**
+  (RFC 8627 and `flexfec-03`), ULPFEC, RTX, and Simulcast / AV1 & VP9 SVC (Dependency Descriptor,
+  `VideoLayersAllocation`).
+- **Complete, batteries-optional ecosystem (25 published crates):**
+  - **Server building blocks:** sans-I/O `rtci-sfu` (multi-room, RID + SVC layer routing, VP8/VP9/AV1
+    Descriptor rewriting, RFC 6464 active speaker, priority-weighted BWE allocation, `DirectApi`
+    cascading), single-port multi-core `ShardPool` / `UfragMux` (`SO_REUSEPORT`), `rtci-whip`
+    (RFC 9725 WHIP/WHEP with ICE restart and DataChannels), and hardened `rtci-turn` server
+    (dual-stack IPv4/IPv6, RFC 6062 TCP relay, SHA-256 `PASSWORD-ALGORITHMS` / `USERHASH`, TLS + PQ).
+  - **Native media & capture:** `rtci-video` (simulcast/SVC rate allocators, adaptation, A/V
+    lip-sync, software & runtime-probed HW codecs), `rtci-audio` (pure-Rust Opus, WebRTC
+    AEC3/NS/AGC2, adaptive jitter buffer, G.711/DTMF), and `rtci-capture` (camera, cross-platform
+    screen capture, SIMD scaling and colorspace conversion).
+- **Deterministic simulation & measured performance:** Zero ambient clocks (`rtci-simnet` simulates
+  NATs, burst loss, bandwidth schedules, AQM + L4S ECN marking, and interface roaming in virtual
+  time), 8,300+ tests, 169 fuzz targets, clause-by-clause audit against 114 specifications, and
+  reproducible A/B benchmarks ([BENCHMARK.md](BENCHMARK.md) — `v0.8.0`: **4.13 Gbit/s** 16 KiB
+  data channel, **1.49 ms** p50 setup, **73 KiB** idle RSS/conn, **0.8** allocs/SRTP packet).
 
 ## What it does
 
@@ -78,11 +114,13 @@ reproducible A/B results are tracked in [BENCHMARK.md](BENCHMARK.md).
 
 ## Limitations
 
-- **No codecs in the engine.** rtci is the transport: encoding, decoding, capture and playout
-  are the application's. Its frame-level API (`rtci::frame`, [docs/media.md](docs/media.md))
-  takes and gives whole encoded frames; `rtci-video` adds a full video receiver and sender with
-  opt-in codecs. Its sender has no encoder-driven simulcast, SVC or rate allocator yet (the
-  frame API sends application-encoded simulcast and SVC).
+- **No codecs in the core engine.** `rtci` itself is the sans-I/O transport: its frame-level API
+  (`rtci::frame`, [docs/media.md](docs/media.md)) takes and delivers whole encoded frames. When you
+  want ready-made native media pipelines, the workspace publishes companion crates beside it:
+  [`rtci-video`](rtci-video/README.md) (receive jitter buffer/playout, simulcast & SVC rate
+  allocators, quality/cadence adaptation, A/V lip-sync, and opt-in SW/HW codecs),
+  [`rtci-audio`](rtci-audio/README.md) (pure-Rust Opus, WebRTC AEC3/NS/AGC2, audio I/O), and
+  [`rtci-capture`](rtci-capture/README.md) (camera, screen capture, SIMD scaling & conversion).
 - **Rust API only.** A C / C++ API is planned ([#112](https://github.com/Brainwires/rtci/issues/112)).
 - **Browser coverage** is Playwright's Linux builds of Chromium, Firefox and WebKit: not Safari on
   Apple platforms, not mobile browsers, not H.264 with Firefox.
@@ -157,10 +195,10 @@ To use the same code in a crate of your own:
 
 ```toml
 [dependencies]
-rtci = "0.7"
+rtci = "0.8"
 # The socket driver the quick start uses (optional: the engine runs without it). Its default
 # features, `peer` and `runtime-tokio`, are the ones the quick start needs.
-rtci-stream-driver = "0.7"
+rtci-stream-driver = "0.8"
 # What the quick start itself uses: the tokio main function, and base64 for copy and paste.
 tokio = { version = "1", features = ["macros", "rt"] }
 base64 = "0.22"
@@ -445,7 +483,7 @@ What can be checked in this repository:
   | [GHSA-xrh4-9crw-x4p9](https://github.com/Brainwires/rtci/security/advisories/GHSA-xrh4-9crw-x4p9): DTLS 1.2, a forged ChangeCipherSpec ends an established association without keys | `rtci-dtls`, `rtci` 0.1.0 to 0.4.0 | 0.4.1 |
   | [GHSA-qj4c-qcw2-j445](https://github.com/Brainwires/rtci/security/advisories/GHSA-qj4c-qcw2-j445): DTLS 1.3, forged unprotected handshake, alert and ACK records end or stall the handshake without keys | `rtci-dtls`, `rtci` 0.1.0 to 0.6.8 | 0.6.9 |
 
-- **Supported versions.** 0.7.x and 0.6.x from 0.6.9 receive fixes; older releases do not
+- **Supported versions.** 0.8.x, 0.7.x and 0.6.x from 0.6.9 receive fixes; older releases do not
   ([SECURITY.md](SECURITY.md#supported-versions)).
 - **Not done.** There has been no external security audit; the checks above are the project's own.
   [docs/security-review-brief.md](docs/security-review-brief.md) sets out the scope, threat model
@@ -473,11 +511,11 @@ Cargo features are **additive**: enabling both builds, and `ring` is preferred w
 ```toml
 # Default: the ring provider. Like ring, it compiles C and assembly with the `cc` crate, so the
 # build needs a C compiler (cc, clang or MSVC); no CMake and no system library.
-rtci = "0.7"
+rtci = "0.8"
 
 # aws-lc-rs instead: aws-lc-sys builds AWS-LC (C), with a C compiler and, on some targets,
 # CMake (and NASM on Windows); see aws-lc-rs's platform requirements.
-rtci = { version = "0.7", default-features = false, features = ["crypto-aws-lc-rs"] }
+rtci = { version = "0.8", default-features = false, features = ["crypto-aws-lc-rs"] }
 ```
 
 The default graph carries two copies of ring's code. rtci's own cryptography uses
@@ -867,7 +905,8 @@ that ported code trips over first:
 - **DTLS** (Datagram Transport Layer Security) - Encryption for media and data
 - **SCTP** (Stream Control Transmission Protocol) - Reliable data channels
 - **RTP/RTCP** - Real-time media transport and control
-- **SDP** (Session Description Protocol) - Offer/answer negotiation, Unified Plan
+- **SDP** (Session Description Protocol) - Offer/answer negotiation, Unified Plan, plus `PeerSession` Perfect Negotiation in `rtci-stream-driver`
+- **SDP-less `DirectApi`** (`RTCPeerConnection::direct_api()`) - Wire encrypted SRTP media streams and SCTP data channels directly between servers or SFU nodes with no SDP offer/answer exchange while keeping full ICE/DTLS/SRTP/SCTP security
 - **Data Channels** - Bidirectional peer-to-peer data transfer, in-band (DCEP) and out-of-band
 - **Media Tracks** - Audio/video RTP transport (encoding, decoding, capture and playout are the application's)
 - **Frame-level media API** (`rtci::frame`, types in `rtci_media::frame`) - encoded frames in and out of a
@@ -877,10 +916,19 @@ that ported code trips over first:
   frame assembly with reordering, a NACK wait and key-frame requests (PLI / FIR). Bring your own encoder. See
   [docs/media.md](docs/media.md)
 - **Video pipeline** (`rtci-video`) - beside the engine: frame assembly for VP8, VP9, AV1, H.264 and H.265, the
-  frame reference finder, a jitter buffer with libwebrtc's playout timing, key-frame requests (PLI) and the W3C
-  video statistics; a send pipeline with rate control and degradation; decoders and encoders behind traits, with
-  opt-in codec features (pure-Rust VP8 and AV1; libvpx, libdav1d and OpenH264 loaded at run time). See
-  [docs/video-pipeline.md](docs/video-pipeline.md)
+  frame reference finder, a jitter buffer with libwebrtc's playout timing, key-frame requests (PLI) and W3C
+  video statistics; a send pipeline with `SimulcastRateAllocator`, `SvcRateAllocator`, `EncoderBitrateAdjuster`,
+  `QualityScaler`, `CadenceAdapter`, `OveruseFrameDetector`, `StreamSynchronization` A/V lip-sync, and opt-in
+  software (`openh264`, `rav1e`, `libvpx`, `libdav1d`) and runtime-probed hardware (`videotoolbox`, `vaapi`,
+  `nvcodec`, `mediafoundation`) codec backends. See [docs/video-pipeline.md](docs/video-pipeline.md)
+- **Audio & capture pipelines** (`rtci-audio`, `rtci-capture`) - pure-Rust sans-I/O PCM framing, resampling,
+  full-duplex playout, adaptive jitter buffer, G.711/DTMF, RFC 6464 audio-level/VAD, opt-in pure-Rust Opus
+  (`opus-rs`), WebRTC AEC3/NS/AGC2 (`sonora`) and audio I/O (`cpal`); camera (`nokhwa`), cross-platform screen
+  capture (ScreenCaptureKit, X11, PipeWire/Mutter, WGC/DXGI), SIMD scaling (`fast_image_resize`), and colorspace
+  conversion
+- **Deterministic network simulation** (`rtci-simnet`) - virtual-time network simulator modeling NATs
+  (EIM/ADM/Symmetric), firewalls, Gilbert-Elliott burst loss, time-varying bandwidth schedules, AQM with L4S
+  ECN-CE marking, and interface roaming, integrated with `rtci-stream-driver`'s `MockRuntime`
 - **Trickle ICE** - Progressive candidate gathering, and ICE restart
 - **ICE over TCP** - Active, passive and simultaneous-open, built into the engine (it gathers the TCP candidates,
   opens, frames, reuses and closes the connections; the application's driver owns the sockets only)
@@ -892,9 +940,11 @@ that ported code trips over first:
   verifier from the application, Mozilla roots with feature `turn-tls-webpki-roots`), relayed candidates with
   `relayProtocol`; TURN over DTLS (RFC 7350) and over plain UDP on the application's socket as well (who gathers
   from `turn:` servers over UDP: `with_relay_gathering`)
-- **A TURN server** - `rtci_turn::server`, a sans-I/O TURN server (RFC 8656: UDP relaying, long-term and coturn REST
-  credentials, quotas, a bandwidth limit, special-purpose peer ranges denied by default), and `examples/turn-server` on
-  tokio ([docs/turn-server.md](docs/turn-server.md))
+- **A hardened TURN server** - `rtci_turn::server`, a sans-I/O TURN server (RFC 8656 dual-stack IPv4/IPv6
+  allocations, RFC 6062 TCP relay, RFC 8489 SHA-256 `PASSWORD-ALGORITHMS` / `USERHASH` and nonce security
+  cookies, long-term and coturn REST credentials, `DONT-FRAGMENT` + ICMP relaying, quotas, bandwidth limits,
+  special-purpose peer ranges denied by default), and `examples/turn-server` on tokio with TLS (`:5349`, BCP 195
+  + post-quantum hybrid) ([docs/turn-server.md](docs/turn-server.md))
 - **NAT-assisted candidates in the reference driver** - `rtci_stream_driver::nat_mapping` (opt-in, no dependency): a
   PCP (RFC 6887) MAP request with a NAT-PMP (RFC 6886) fallback to the gateway the application names; the mapping is
   added as a server-reflexive candidate with type preference 105 (RFC 6544 section 5.3)
@@ -904,8 +954,11 @@ that ported code trips over first:
   check, `UfragMux`, `accept_by_ufrag`, `RTCPeerConnection::ice_username_fragment`); 1:1 NAT addresses
   (`with_nat_1to1_ips`) apply to every host candidate, the engine's TCP ones included
 - **Simulcast** - RID-based simulcast, sending and receiving
-- **SFU building blocks** - WHIP (RFC 9725) and WHEP for any HTTP stack (`rtci-whip`), the video layers allocation
-  extension, and `examples/sfu`: a layer-switching SFU with every peer connection on one UDP port
+- **SFU & ingest crates** - publishable [`rtci-sfu`](rtci-sfu/README.md) (sans-I/O multi-room `RoomManager`,
+  unified simulcast RID + SVC `SvcLayerRouter`, VP8/VP9/AV1 Dependency Descriptor rewriting, RFC 6464
+  `ActiveSpeakerDetector`, priority-weighted GCC `BweAllocator`, `DirectApi` cross-node cascading), publishable
+  [`rtci-whip`](rtci-whip/README.md) (RFC 9725 WHIP/WHEP with ICE restart, `ETag` rotation and DataChannels),
+  multi-core `ShardPool` / `UfragMux` (`SO_REUSEPORT`) in `rtci-stream-driver`, and `examples/sfu`
   ([docs/sfu.md](docs/sfu.md))
 - **SVC signalling in `rtci-rtp`** - the W3C scalability modes and their layer structures, VP8 / VP9 layer descriptors, the AV1 Dependency Descriptor, and forwarder-side layer selectors (`scalabilityMode` on an encoding, `RTCRtpSender::set_configured_scalability_mode`)
 - **RTX & FEC** - RFC 4588 retransmission; FlexFEC through opt-in interceptors, both as browsers send it
@@ -916,7 +969,7 @@ that ported code trips over first:
   encoder, decoder or playout are left out, not reported as 0); the transport's key exchange group, webrtc-provisional-stats
   `tlsGroup` (`X25519MLKEM768` between rtci peers by default), through `RTCStatsReport::tls_group`
 - **Interceptors** - Composable RTP/RTCP pipeline: the RTCP session (reports, CNAME, BYE, RFC 3550 / RFC 4585 timing, compound packets), NACK, TWCC and RFC 8888 feedback,
-  bandwidth estimation (GCC) with a pacer, the RTP circuit breaker and key-frame requests by default; the jitter buffer, FlexFEC and ULPFEC are opt-in.
+  GCC bandwidth estimation (OLS Trendline delay filter + L4S Prague ECN-CE reaction) with a pacer, the RTP circuit breaker and key-frame requests by default; the jitter buffer, FlexFEC and ULPFEC are opt-in.
   The encoder's target: `register_default_interceptors_with_handles` (`DefaultInterceptorHandles::congestion_control`) or `RTCRtpSender::target_bitrates`
 - **Pluggable crypto** - `ring` or `aws-lc-rs` built in, or bring your own provider; both built-ins offer the hybrid post-quantum key exchanges of RFC 10024 in DTLS 1.3 and TURN over TLS: X25519MLKEM768 first, and SecP384r1MLKEM1024 (P-384 and ML-KEM-1024), which `SettingEngineBuilder::with_prefer_post_quantum_1024` puts first; `with_require_post_quantum_key_exchange` makes a hybrid the only key exchange the DTLS associations accept (off by default: Chromium, Firefox and WebKit negotiate DTLS 1.3 with rtci in CI, but which group each settles on is being measured, see [docs/interop.md](docs/interop.md#browsers-dtls-version-and-key-exchange-group))
 
@@ -1025,8 +1078,15 @@ The repository has examples for the common cases (they are not part of the publi
   PeerConnection
 - [stun-server](examples/stun-server/README.md) - A STUN server (UDP and TCP, IPv4 and IPv6)
   for your clients' `iceServers`
-- [turn-server](examples/turn-server/README.md) - A TURN server (UDP and TCP listeners, REST
-  credentials, coturn's hardening defaults) on `rtci_turn::server`
+- [turn-server](examples/turn-server/README.md) - A TURN server (UDP, TCP and TLS `:5349`
+  listeners, dual-stack, RFC 6062 TCP relay, REST credentials, coturn's hardening defaults) on `rtci_turn::server`
+- [sfu](examples/sfu/) - A layer-switching SFU with WHIP/WHEP on a single shared UDP port
+- [svc-av1-sfu](examples/svc-av1-sfu/) - Multi-subscriber AV1 SVC forwarding through `rtci-sfu`
+- [direct-cascade](examples/direct-cascade/) - Server-to-server / SFU-to-SFU cascading over SDP-less `DirectApi`
+- [shard-pool-server](examples/shard-pool-server/) - Multi-core `ShardPool` server sharing one UDP port via `UfragMux`
+- [sframe-e2ee](examples/sframe-e2ee/) - End-to-end encrypted media using RFC 9605 `rtci-sframe`
+- [file-transfer](examples/file-transfer/) - Back-pressured binary file transfer over SCTP data channels
+- [video-frame-browser](examples/video-frame-browser/) - Browser video streaming using the `rtci::frame` and `rtci-video` APIs
 
 Run one with its registered example name. `data-channels-offer` and `data-channels-answer` are
 the two halves of one connection: start the answer side, then the offer side in a second
@@ -1063,13 +1123,17 @@ The engine is the root crate, `rtci`; each protocol is a crate of its own, usabl
 | [`rtci-sdp`](rtci-sdp/README.md) | SDP parsing and serialization |
 | [`rtci-media`](rtci-media/README.md) | Media samples, container readers and writers, and the frame-level API (`frame`) |
 | [`rtci-sframe`](rtci-sframe/README.md) | SFrame end-to-end media encryption (RFC 9605) |
-| [`rtci-stream-driver`](examples/stream-driver/README.md) | The tokio driver for the engine's stream transports (it does I/O) |
-| [`rtci-video`](rtci-video/README.md) | The video pipeline: frame assembly, playout timing, send pipeline, opt-in codecs |
+| [`rtci-stream-driver`](examples/stream-driver/README.md) | The tokio/smol driver for the engine's stream transports, `PeerSession`, and `ShardPool` (it does I/O) |
+| [`rtci-video`](rtci-video/README.md) | The video pipeline: frame assembly, playout timing, simulcast/SVC rate allocators, lip-sync, opt-in SW/HW codecs |
+| [`rtci-audio`](rtci-audio/README.md) | Pure-Rust audio pipeline: PCM, resampling, jitter buffer, G.711/DTMF, opt-in Opus, WebRTC AEC3/NS/AGC2, audio I/O |
+| [`rtci-capture`](rtci-capture/README.md) | Camera and cross-platform screen capture, synthetic sources, SIMD scaling and colorspace conversion |
+| [`rtci-whip`](rtci-whip/README.md) | Sans-I/O WHIP (RFC 9725, incl. ICE restart & DataChannels) and WHEP over `http` types |
+| [`rtci-sfu`](rtci-sfu/README.md) | Sans-I/O multi-room SFU: simulcast RID + SVC routing, Dependency Descriptor rewriting, active speaker, BWE, `DirectApi` cascading |
+| [`rtci-simnet`](rtci-simnet/README.md) | Deterministic virtual-time network simulator: NATs, firewalls, burst loss, AQM + L4S ECN, roaming |
 
-These are the crates published to crates.io ([docs/releasing.md](docs/releasing.md) has the order). Not published:
+All 25 crates above are published to crates.io ([docs/releasing.md](docs/releasing.md) has the order). Not published:
 `rtci-signal`, the examples' signalling helper; `rtci-video-interop`, the video interop peer;
-[`rtci-whip`](rtci-whip/README.md), WHIP and WHEP over `http` types (not on the release list yet);
-`rtci-sfu-example` ([docs/sfu.md](docs/sfu.md)); the fuzz crates, the benchmark and the test environment's peers.
+`rtci-sfu-example` ([docs/sfu.md](docs/sfu.md)); the showcase examples; the fuzz crates, the benchmark and the test environment's peers.
 
 ## Common Use Cases
 
@@ -1214,11 +1278,11 @@ This implementation follows these specifications:
 | Layer | Specification |
 | --- | --- |
 | API | [W3C WebRTC 1.0](https://www.w3.org/TR/webrtc/), [W3C WebRTC Statistics](https://www.w3.org/TR/webrtc-stats/) |
-| Signaling | [RFC 9429](https://datatracker.ietf.org/doc/html/rfc9429) (JSEP), [RFC 8866](https://datatracker.ietf.org/doc/html/rfc8866) (SDP), [RFC 8843](https://datatracker.ietf.org/doc/html/rfc8843) (BUNDLE), [RFC 8853](https://datatracker.ietf.org/doc/html/rfc8853) (Simulcast) |
-| Connectivity | [RFC 8445](https://datatracker.ietf.org/doc/html/rfc8445) (ICE), [RFC 8838](https://datatracker.ietf.org/doc/html/rfc8838) (Trickle ICE), [RFC 8839](https://datatracker.ietf.org/doc/html/rfc8839) (SDP for ICE), [RFC 8489](https://datatracker.ietf.org/doc/html/rfc8489) (STUN), [RFC 8656](https://datatracker.ietf.org/doc/html/rfc8656) (TURN) |
-| Security | [RFC 9147](https://datatracker.ietf.org/doc/html/rfc9147) (DTLS 1.3), [RFC 6347](https://datatracker.ietf.org/doc/html/rfc6347) (DTLS 1.2), [RFC 5764](https://datatracker.ietf.org/doc/html/rfc5764) (DTLS-SRTP), [RFC 3711](https://datatracker.ietf.org/doc/html/rfc3711) (SRTP) |
+| Signaling | [RFC 9429](https://datatracker.ietf.org/doc/html/rfc9429) (JSEP), [RFC 8866](https://datatracker.ietf.org/doc/html/rfc8866) (SDP), [RFC 8843](https://datatracker.ietf.org/doc/html/rfc8843) (BUNDLE), [RFC 8853](https://datatracker.ietf.org/doc/html/rfc8853) (Simulcast), [RFC 9725](https://datatracker.ietf.org/doc/html/rfc9725) (WHIP) |
+| Connectivity | [RFC 8445](https://datatracker.ietf.org/doc/html/rfc8445) (ICE), [RFC 8838](https://datatracker.ietf.org/doc/html/rfc8838) (Trickle ICE), [RFC 8839](https://datatracker.ietf.org/doc/html/rfc8839) (SDP for ICE), [RFC 8489](https://datatracker.ietf.org/doc/html/rfc8489) (STUN), [RFC 8656](https://datatracker.ietf.org/doc/html/rfc8656) (TURN), [RFC 6062](https://datatracker.ietf.org/doc/html/rfc6062) (TURN-TCP) |
+| Security | [RFC 9147](https://datatracker.ietf.org/doc/html/rfc9147) (DTLS 1.3), [RFC 6347](https://datatracker.ietf.org/doc/html/rfc6347) (DTLS 1.2), [RFC 10024](https://datatracker.ietf.org/doc/html/rfc10024) (PQ Hybrid Key Exchange), [RFC 5764](https://datatracker.ietf.org/doc/html/rfc5764) (DTLS-SRTP), [RFC 3711](https://datatracker.ietf.org/doc/html/rfc3711) (SRTP), [RFC 9335](https://datatracker.ietf.org/doc/html/rfc9335) (Cryptex), [RFC 9605](https://datatracker.ietf.org/doc/html/rfc9605) (SFrame) |
 | Data | [RFC 9260](https://datatracker.ietf.org/doc/html/rfc9260) (SCTP), [RFC 8261](https://datatracker.ietf.org/doc/html/rfc8261) (SCTP over DTLS), [RFC 8831](https://datatracker.ietf.org/doc/html/rfc8831) (Data Channels), [RFC 8832](https://datatracker.ietf.org/doc/html/rfc8832) (DCEP) |
-| Media | [RFC 3550](https://datatracker.ietf.org/doc/html/rfc3550) (RTP/RTCP), [RFC 4588](https://datatracker.ietf.org/doc/html/rfc4588) (RTX), [RFC 8285](https://datatracker.ietf.org/doc/html/rfc8285) (Header Extensions), [RFC 5761](https://datatracker.ietf.org/doc/html/rfc5761) (RTP/RTCP Mux) |
+| Media & CC | [RFC 3550](https://datatracker.ietf.org/doc/html/rfc3550) (RTP/RTCP), [RFC 4588](https://datatracker.ietf.org/doc/html/rfc4588) (RTX), [RFC 8285](https://datatracker.ietf.org/doc/html/rfc8285) (Header Extensions), [RFC 5761](https://datatracker.ietf.org/doc/html/rfc5761) (RTP/RTCP Mux), [RFC 8627](https://datatracker.ietf.org/doc/html/rfc8627) (FlexFEC), [RFC 8888](https://datatracker.ietf.org/doc/html/rfc8888) (CCFB), [RFC 9330](https://datatracker.ietf.org/doc/html/rfc9330)–[9332](https://datatracker.ietf.org/doc/html/rfc9332) (L4S ECN) |
 
 Which sections of each are implemented, and which are not, is in [docs/conformance.md](docs/conformance.md).
 
