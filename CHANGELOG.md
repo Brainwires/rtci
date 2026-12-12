@@ -50,6 +50,19 @@ merged"; the first definition of a label is the one that counts. -->
 
 ## [Unreleased]
 
+### Fixed (`rtci-video` 0.8.2)
+
+- **Apple VideoToolbox (`videotoolbox`):**
+  - Removed `kVTVideoEncoderSpecification_EnableLowLatencyRateControl` (which forced Apple Silicon off
+    hardware encoding with `OSStatus -12900` onto a software path that dropped frames including
+    forced keyframes during bitrate changes) and removed the tight 1.25×
+    `kVTCompressionPropertyKey_DataRateLimits` cap.
+  - Added `VideoToolboxEncoder::encode_bgra_with_pts` so callers can pass explicit capture
+    timestamps (preserving Sans-I/O determinism while accurately pacing VideoToolbox's rate
+    controller across idle screen-capture intervals).
+  - Added non-contiguous `CMBlockBuffer` handling (`length_at_offset < total_len` fallback to
+    `CMBlockBufferCopyDataBytes`).
+
 ### Added (`rtci-video` 0.8.1)
 
 - **Cross-Platform Hardware Video Codecs (`rtci-video`, zero C/SDK build via runtime `libloading`):**

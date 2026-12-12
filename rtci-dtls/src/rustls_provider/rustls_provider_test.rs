@@ -155,11 +155,12 @@ fn tls_client_on(
     provider: CryptoProvider,
     roots: rustls::RootCertStore,
 ) -> rustls::ClientConnection {
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
+    config.kx_selector = &HybridKeyShareSelector;
     rustls::ClientConnection::new(Arc::new(config), "localhost".try_into().expect("a name"))
         .expect("a client")
 }
@@ -201,6 +202,16 @@ fn classical_only() -> CryptoProvider {
     provider
 }
 
+/// Classical-only server offering X25519 and P-256 (without P-384, which rustls 0.23.49 servers
+/// rank ahead of X25519 regardless of client key-share preference).
+fn classical_x25519() -> CryptoProvider {
+    let mut provider = classical_only();
+    provider
+        .kx_groups
+        .retain(|group| group.name() != NamedGroup::secp384r1);
+    provider
+}
+
 /// The engine's ring provider with one hybrid and no other: X25519MLKEM768 or
 /// SecP384r1MLKEM1024 and the curves.
 fn without(group: NamedGroup) -> CryptoProvider {
@@ -219,7 +230,7 @@ fn a_classical_only_server_needs_no_hello_retry_request() {
     for (what, server_provider, group) in [
         (
             "classical-only server",
-            classical_only(),
+            classical_x25519(),
             NamedGroup::X25519,
         ),
         (
@@ -496,7 +507,7 @@ fn a_client_preferring_1024_gets_1024_where_the_server_has_it_and_768_without_a_
             "prefer / classical only",
             prefer(),
             classical_only(),
-            (NamedGroup::X25519, FullWithHelloRetryRequest),
+            (NamedGroup::secp384r1, FullWithHelloRetryRequest),
         ),
         (
             "default / prefer",

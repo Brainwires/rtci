@@ -531,7 +531,14 @@ fn turn_over_tls_negotiates_the_hybrid_post_quantum_group() {
 #[test]
 fn turn_over_tls_falls_back_to_x25519_where_the_server_lacks_the_hybrid() {
     for (name, provider, hybrid_component) in backends() {
-        let (server_config, roots) = server_on("turn.rtc.test", without_hybrid(&provider));
+        // rustls 0.23.49 servers rank secp384r1 above X25519 regardless of the client's
+        // presumptive key share; omit secp384r1 here so the server picks X25519 and exercises
+        // 1-RTT fallback to the hybrid's X25519 share.
+        let mut classical = (*without_hybrid(&provider)).clone();
+        classical
+            .kx_groups
+            .retain(|group| group.name() != rustls::NamedGroup::secp384r1);
+        let (server_config, roots) = server_on("turn.rtc.test", Arc::new(classical));
         let client = TurnTlsConfig {
             roots: Some(roots),
             ..Default::default()

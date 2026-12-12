@@ -240,6 +240,10 @@ impl TurnTlsConfig {
         } else {
             return Ok(None);
         };
+        #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+        {
+            config.kx_selector = &dtls::rustls_provider::HybridKeyShareSelector;
+        }
         config.alpn_protocols = vec![ALPN_STUN_TURN.to_vec()];
         Ok(Some(Arc::new(config)))
     }
