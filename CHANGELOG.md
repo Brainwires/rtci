@@ -50,6 +50,11 @@ merged"; the first definition of a label is the one that counts. -->
 
 ## [Unreleased]
 
+### Fixed (`rtci-dtls` 0.8.1, `rtci` 0.8.1)
+
+- **`rustls 0.23.49` PQ compatibility (`rtci-dtls`, `rtci` TURN-TLS):**
+  - Added `HybridKeyShareSelector` in `rtci-dtls/src/rustls_provider.rs` and `src/peer_connection/turn_tls.rs` so DTLS and TURN-TLS handshakes remain compatible with `rustls 0.23.49`'s hybrid post-quantum key-share selection.
+
 ### Fixed (`rtci-video` 0.8.2)
 
 - **Apple VideoToolbox (`videotoolbox`):**

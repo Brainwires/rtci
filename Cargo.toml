@@ -65,7 +65,7 @@ repository = "https://github.com/Brainwires/rtci"
 [workspace.dependencies]
 crypto = { version = "0.8.0", path = "rtci-crypto", package = "rtci-crypto", default-features = false }
 datachannel = { version = "0.8.0", path = "rtci-datachannel", package = "rtci-datachannel" }
-dtls = { version = "0.8.0", path = "rtci-dtls", package = "rtci-dtls", default-features = false }
+dtls = { version = "0.8.1", path = "rtci-dtls", package = "rtci-dtls", default-features = false }
 ice = { version = "0.8.0", path = "rtci-ice", package = "rtci-ice", default-features = false }
 interceptor = { version = "0.8.0", path = "rtci-interceptor", package = "rtci-interceptor" }
 interceptor-derive = { version = "0.8.0", path = "rtci-interceptor-derive", package = "rtci-interceptor-derive" }
@@ -184,7 +184,7 @@ anyhow = "1.0.80"
 
 [package]
 name = "rtci"
-version.workspace = true
+version = "0.8.1"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
