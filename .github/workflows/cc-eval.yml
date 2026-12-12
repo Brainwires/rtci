@@ -1,0 +1,91 @@
+name: cc-eval
+
+# Real-network head-to-head RFC 8867 congestion control evaluation:
+# Chromium (libwebrtc GoogCC) vs rtci (Draft & LossBasedBweV2 + Trendline)
+# over Linux network namespaces + tc htb/netem in the cached rtc-testenv image.
+#
+# Dispatched on demand (no push/PR trigger). Publishes the RFC 8867 table to
+# $GITHUB_STEP_SUMMARY and uploads results.json / results.md / logs as cc-eval-results.
+on:
+  workflow_dispatch:
+    inputs:
+      cases:
+        description: 'Comma-separated RFC 8867 cases to run (5.1,5.2,5.3,5.6,5.7,5.8)'
+        required: false
+        default: '5.1,5.2,5.3,5.6,5.7,5.8'
+      profiles:
+        description: 'Comma-separated sender legs (chromium,rfc,chrome)'
+        required: false
+        default: 'chromium,rfc,chrome'
+      scale:
+        description: 'Duration scale factor (1.0 = full RFC 8867 windows; 0.5 = faster smoke run)'
+        required: false
+        default: '1.0'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cc-eval:
+    name: RFC 8867 CC eval (Chromium vs rtci)
+    # GitHub's ubuntu-latest has a rootful Docker daemon required for Linux network namespaces.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE_REPO: ghcr.io/brainwires/rtc-testenv
+      RTC_TESTENV_ARTIFACTS: target/cc-eval
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Pull cached rtc-testenv image
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          TAG=$(scripts/test-env/image-tag.sh)
+          IMAGE="$IMAGE_REPO:$TAG"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin || true
+          if ! docker pull -q "$IMAGE"; then
+            docker build -t "$IMAGE" -f scripts/test-env/Dockerfile scripts/test-env
+          fi
+          echo "RTC_TESTENV_IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      - name: Run RFC 8867 head-to-head evaluation
+        shell: bash
+        env:
+          RTC_TESTENV_CPUS: '4'
+          CARGO_BUILD_JOBS: '4'
+          CC_EVAL_CASES: ${{ inputs.cases || '5.1,5.2,5.3,5.6,5.7,5.8' }}
+          CC_EVAL_PROFILES: ${{ inputs.profiles || 'chromium,rfc,chrome' }}
+          CC_EVAL_SCALE: ${{ inputs.scale || '1.0' }}
+        run: |
+          set -euo pipefail
+          bash scripts/test-env/cc-eval/run.sh
+
+      - name: Publish RFC 8867 summary table
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          if [ -f target/cc-eval/results.md ]; then
+            cat target/cc-eval/results.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload cc-eval-results artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cc-eval-results
+          path: |
+            target/cc-eval/results.json
+            target/cc-eval/results.md
+            target/cc-eval/*.log
+          if-no-files-found: ignore
