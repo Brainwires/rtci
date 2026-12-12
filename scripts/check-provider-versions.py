@@ -28,8 +28,8 @@ ROOT = Path(__file__).resolve().parent.parent
 # must resolve to exactly those.
 CITED = {
     "rtci-ring": "0.17.14",
-    "aws-lc-sys": "0.47.0",
-    "aws-lc-rs": "1.19.0",
+    "aws-lc-sys": "0.48.0",
+    "aws-lc-rs": "1.20.0",
     "aes": ("0.8.4", "0.9.4"),
     "ctr": ("0.9.2", "0.10.1"),
     "ccm": ("0.5.0", "0.6.1"),

@@ -16,6 +16,11 @@ FAILED=()
 log() { echo "== $*" | tee -a "$A/run.log"; }
 
 finish() {
+  if [ -f /run/rtc-env/rtci-turn.pid ]; then
+    kill "$(cat /run/rtc-env/rtci-turn.pid)" 2>/dev/null || true
+    rm -f /run/rtc-env/rtci-turn.pid
+  fi
+  cp /run/rtc-env/rtci-turn.log "$A/" 2>/dev/null || true
   # Hand the artifacts and target dir back to the invoking user.
   [ -n "${HOST_UID:-}" ] && chown -R "$HOST_UID:${HOST_GID:-$HOST_UID}" "$A" /target 2>/dev/null
   "$HERE/topology.sh" down >/dev/null 2>&1 || true
@@ -27,6 +32,16 @@ log "topology"
 "$HERE/topology.sh" show > "$A/topology.txt" 2>&1
 log "coturn"
 "$HERE/coturn/start.sh" || exit 1
+NEED_RTCI_TURN=0
+for s in "${STAGES[@]}"; do
+  if [ "$s" = "env" ] || [ "$s" = "interop" ]; then
+    NEED_RTCI_TURN=1
+  fi
+done
+if [ "$NEED_RTCI_TURN" -eq 1 ]; then
+  log "rtci-turn"
+  "$HERE/rtci-turn/start.sh" || exit 1
+fi
 
 export RTC_TESTENV=1
 export RTC_TESTENV_TURN_UDP=203.0.113.10:3478
@@ -35,6 +50,9 @@ export RTC_TESTENV_TURN_TLS=203.0.113.10:5349
 export RTC_TESTENV_TURN_TLS_NAME=turn.rtc.test
 # The TLS 1.2-only coturn (coturn/turnserver-tls12.conf).
 export RTC_TESTENV_TURN_TLS12=203.0.113.10:5350
+export RTC_TESTENV_RTCI_TURN_UDP=203.0.113.10:3482
+export RTC_TESTENV_RTCI_TURN_TCP=203.0.113.10:3482
+export RTC_TESTENV_RTCI_TURN_TLS=203.0.113.10:5351
 export RTC_TESTENV_TURN_USER=test RTC_TESTENV_TURN_PASS=test RTC_TESTENV_TURN_REALM=rtc.test
 export RTC_TESTENV_TURN_CA=/run/rtc-env/ca.crt
 export RTC_TESTENV_TURN_STALE_UDP=203.0.113.10:3479
@@ -180,7 +198,7 @@ stage_layers() {
 stage_env() {
   log "stage env: real networks (NAT matrix, TURN, mDNS) and netem impairment"
   cargo test --test testenv_ice --test testenv_mdns --test testenv_impairment \
-    --test testenv_turn --test testenv_turn_client --test testenv_dtls --test testenv_ice_tcp --test testenv_turn_streams \
+    --test testenv_turn --test testenv_turn_client --test testenv_turn_server --test testenv_dtls --test testenv_ice_tcp --test testenv_turn_streams \
     --test testenv_media_fixtures \
     --no-fail-fast -- --ignored --nocapture > "$A/env.log" 2>&1
   local rc=$?

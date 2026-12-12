@@ -19,7 +19,7 @@ shared = { workspace = true, default-features = false, features = ["marshal"] }
 
 bytes.workspace = true
 
-[dev-dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 criterion.workspace = true
 
 [[bench]]
