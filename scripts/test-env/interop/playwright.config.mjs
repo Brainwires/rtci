@@ -54,6 +54,7 @@ export default defineConfig({
             "media.autoplay.default": 0,
             "media.autoplay.block-webaudio": false,
             "media.navigator.permission.disabled": true,
+            "media.navigator.streams.fake": true,
           },
         },
       },

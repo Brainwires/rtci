@@ -2055,14 +2055,25 @@ test("SCTP: a gap filled through a closed receive window, with_sctp_zero_window_
 // Verifies continuous decoded PCM output, bounded concealment ratio and jitter buffer delay,
 // W3C `RTCInboundRtpStreamStats` population, and records the measured metrics as an annotation.
 test("audio NetEQ: Opus at 5% loss and 100 ms jitter with concealment measured", async ({ page }) => {
-  await page.evaluate(async (ws) => {
-    const s = await Interop.open(ws, { media: "audio-neteq" });
-    window.S = s;
-    const tr = s.pc.addTransceiver(Interop.audioStream().getAudioTracks()[0], { direction: "sendonly" });
-    Interop.prefer(tr, "audio", "audio/opus");
-    await s.negotiate();
-    await s.connected();
-  }, WS);
+  // In headless Linux containers without PulseAudio/ALSA, Firefox's AudioContext
+  // MediaStreamAudioDestinationNode emits silence because cubeb has no output sink; Firefox's
+  // built-in fake audio capture (`media.navigator.streams.fake` in playwright.config.mjs)
+  // produces a real 1 kHz sine tone on Gecko's SystemClockDriver instead.
+  const useFakeMic = test.info().project.name === "firefox";
+  await page.evaluate(
+    async ([ws, useFakeMic]) => {
+      const s = await Interop.open(ws, { media: "audio-neteq" });
+      window.S = s;
+      const stream = useFakeMic && navigator.mediaDevices?.getUserMedia
+        ? await navigator.mediaDevices.getUserMedia({ audio: true })
+        : Interop.audioStream();
+      const tr = s.pc.addTransceiver(stream.getAudioTracks()[0], { direction: "sendonly" });
+      Interop.prefer(tr, "audio", "audio/opus");
+      await s.negotiate();
+      await s.connected();
+    },
+    [WS, useFakeMic],
+  );
   const answer = await page.evaluate(() => S.pc.remoteDescription.sdp);
   const dropsBefore = netemJitterDrops();
   const restore = impairJitter(rustUdpPort(answer));
@@ -2081,7 +2092,10 @@ test("audio NetEQ: Opus at 5% loss and 100 ms jitter with concealment measured",
     restore();
   }
   const drops = netemJitterDrops() - dropsBefore;
-  await page.evaluate(() => S.close());
+  await page.evaluate(() => {
+    S.pc.getSenders().forEach((x) => x.track?.stop());
+    S.close();
+  });
 
   expect(r.report.errors).toEqual([]);
   expect(drops, "netem 1:5 (5% loss, 100 ms jitter) dropped nothing: the filter did not apply").toBeGreaterThan(0);
