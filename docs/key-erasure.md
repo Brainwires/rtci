@@ -241,7 +241,11 @@ bytes of `aes`'s union, carried from the stack). Cost: docs/performance.md, row 
   overwrite remain on CPUs without SHA instructions and in FIPS mode)
   (`crypto::set_record_stack_erasure`, on by default; `with_aws_lc_key_handling_leaves_no_key_in_dead_stack_frames`
   asserts every step; `with_aws_lc_and_the_record_overwrite_off_the_packet_path_leaves_keys` shows
-  the residue returns with it off). Before: AWS-LC computes each HMAC on a copy of the keyed
+  the residue returns with it off on hardware paths — since `aws-lc-rs` 1.20.0 moved `HMAC_CTX`
+  into a wiped heap box and wipes one-shot `sign`/`verify` working state, only the CLMUL/PMULL
+  AES-GCM `H*x` table entry remains with the overwrite off (6 forms on x86-64 Linux), so on the
+  emulated portable pass (`RTCI_EXPECT_PORTABLE_CRYPTO`) the negative control prints the count
+  without asserting `> 0`, matching `rtci-dtls/tests/key_residue.rs`). Before: AWS-LC computes each HMAC on a copy of the keyed
   context in a stack frame of its own, and its AES-GCM leaves a GHASH table entry in one: every
   protected or unprotected packet leaves the SRTP / SRTCP HMAC-SHA1 states (AES-CM and NULL
   profiles) or a form of the GCM key in dead stack frames, 78 key forms over the profiles in an
