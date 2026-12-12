@@ -1,10 +1,78 @@
 # `rtci` Benchmark Tracker
 
-Reproducible, same-job interleaved A/B benchmark results tracking `rtci` releases (**`0.8.0`** vs **`v0.7.0`**, and the **`0.7.0`** engine rewrite vs **`v0.6.13`**) alongside pinned reference stacks (**`str0m`**, **`webrtc-rs`**).
+Reproducible, same-job comparative benchmark results tracking `rtci` across all six pinned WebRTC stacks (**`rtci`**, **`str0m`**, **`webrtc-rs`**, **`rustrtc`**, **`Pion`**, **`libdatachannel`**) and interleaved A/B release gates (**`0.8.0`** vs **`v0.7.0`**, **`0.7.0`** vs **`v0.6.13`**).
 
-Every number in this file comes from an automated GitHub Actions run of [`.github/workflows/ab.yml`](.github/workflows/ab.yml) (`benchmarks/compare/ab.sh` + `benchmarks/compare/ab.py`). Even rounds execute `rtci-base` before `rtci-head` and odd rounds execute `rtci-head` before `rtci-base` on the same VM, alongside reference stacks in every round, so runner hardware and thermal drift fall symmetrically on base and head. Raw JSON and Markdown artifacts are retained on each workflow run.
+Every number in this file comes from an automated GitHub Actions run of [`.github/workflows/bench-compare.yml`](.github/workflows/bench-compare.yml) or [`.github/workflows/ab.yml`](.github/workflows/ab.yml) (`benchmarks/compare/ab.sh` + `benchmarks/compare/ab.py`). Even rounds execute `rtci-base` before `rtci-head` and odd rounds execute `rtci-head` before `rtci-base` on the same VM, alongside reference stacks in every round, so runner hardware and thermal drift fall symmetrically on base and head. Raw JSON and Markdown artifacts are retained on each workflow run.
 
-> **Why cross-run absolute timings differ slightly:** GitHub-hosted `ubuntu-latest` runners land on different CPU SKUs across runs (e.g., Intel Xeon Platinum 8370C, AMD EPYC 9V45, AMD EPYC 9V74, Intel Xeon 6973P-C). Always compare **`head/base`** and **`head/str0m`** ratios within the **same run**; every table below records the exact CPU, kernel, `rustc`, commits, and Actions run URL.
+> **Why cross-run absolute timings differ slightly:** GitHub-hosted `ubuntu-latest` runners land on different CPU SKUs across runs (e.g., Intel Xeon Platinum 8573C, Intel Xeon Platinum 8370C, AMD EPYC 9V45, AMD EPYC 9V74, Intel Xeon 6973P-C). Always compare ratios within the **same run**; every table below records the exact CPU, kernel, compilers, commits, and Actions run URL.
+
+---
+
+## Full 6-Stack Comparison (`rtci` vs `str0m`, `webrtc-rs`, `rustrtc`, `Pion`, `libdatachannel`)
+
+Source: [Run `48961295535`](https://github.com/Brainwires/rtci/actions/runs/48961295535) · `2026-12-12` · Intel Xeon Platinum 8573C (4 cores, 16 GiB RAM, Linux `7.0.0-1020-azure`, governor `schedutil`, `rustc 1.100.1`, `go 1.25.0`, `gcc 15.2.0`) · profile `full` (**5 runs per cell**, median and min–max range).
+
+**Pinned versions:** `rtci v0.8.0-8-g72dae4b74` · `str0m 0.26.0` · `webrtc-rs 0.21.3` · `rustrtc 0.6.15` · `pion v4.2.29` · `libdatachannel v0.25.0`
+
+### Data channel throughput, Mbit/s (higher is better)
+
+| Scenario | **`rtci`** | `str0m` | `webrtc-rs` | `rustrtc` | `pion` | `libdatachannel` |
+|---|---:|---:|---:|---:|---:|---:|
+| 1024 B, ordered, N=1 | **3,284.8** *(3,150.3–3,305.6)* | 992.5 *(977.8–999.6)* | 1,809.2 *(1,591.1–1,818.1)* | 1,030.5 *(1,024.0–1,032.3)* | 669.5 *(666.3–672.5)* | 682.1 *(675.0–688.0)* |
+| 16384 B, ordered, N=1 | **4,178.4** *(4,148.8–4,184.9)* | 881.7 *(871.5–1,007.9)* | 1,357.8 *(1,194.5–1,401.9)* | 1,203.8 *(1,198.1–1,209.2)* | 696.2 *(686.0–699.2)* | 918.7 *(902.1–930.0)* |
+| 65536 B, ordered, N=1 | **4,199.8** *(3,650.6–4,228.2)* | 909.5 *(903.5–919.0)* | 1,461.1 *(1,066.1–1,877.1)* | 1,184.9 *(1,177.1–1,193.5)* | 729.8 *(717.9–736.5)* | 982.5 *(977.8–995.1)* |
+| 1024 B, unordered, N=1 | **3,248.6** *(3,206.8–3,288.7)* | 269.2 *(136.6–376.4)* | 1,739.2 *(1,642.9–1,840.8)* | 1,026.8 *(1,024.1–1,032.8)* | 673.5 *(669.0–675.6)* | 677.8 *(666.5–690.5)* |
+| 1024 B, ordered, N=10 | **4,701.4** *(4,587.5–4,745.9)* | 1,788.2 *(1,737.2–1,813.3)* | 3,089.5 *(3,021.8–3,120.4)* | 2,405.4 *(2,400.1–2,407.1)* | 1,033.8 *(1,004.8–1,046.3)* | 852.3 *(847.7–862.1)* |
+| 200 B, ordered, N=1 | **1,346.1** *(1,311.8–1,362.3)* | 570.6 *(557.2–576.0)* | 396.3 *(341.3–445.2)* | 577.3 *(572.6–578.8)* | 480.0 *(479.1–487.9)* | 293.1 *(293.1–298.7)* |
+
+### Data channel messages/s (higher is better) & CPU/Gbit, core-s (lower is better)
+
+| Scenario | **`rtci`** | `str0m` | `webrtc-rs` | `rustrtc` | `pion` | `libdatachannel` |
+|---|---:|---:|---:|---:|---:|---:|
+| 200 B, ordered, N=1 (msg/s) | **841,326** | 356,608 | 247,671 | 360,796 | 299,986 | 183,216 |
+| 1024 B, ordered, N=1 (msg/s) | **400,976** | 121,156 | 220,844 | 125,793 | 81,724 | 83,267 |
+| 1024 B, ordered, N=10 (msg/s) | **573,898** | 218,284 | 377,133 | 293,630 | 126,193 | 104,035 |
+| CPU/Gbit, 1024 B ordered N=1 | **0.550** | 1.553 | 0.823 | 3.113 | 4.881 | 3.311 |
+| CPU/Gbit, 16384 B ordered N=1 | **0.435** | 1.542 | 1.514 | 2.682 | 4.607 | 2.606 |
+| CPU/Gbit, 65536 B ordered N=1 | **0.417** | 1.507 | 0.480 | 2.717 | 4.403 | 2.456 |
+| CPU/Gbit, 200 B ordered N=1 | **1.246** | 2.407 | 2.445 | 4.929 | 6.640 | 7.391 |
+| Allocs/msg, 1024 B / 200 B | **3.4 / 3.9** | 34.8 / 14.2 | 38.8 / 18.6 | 21.9 / 10.5 | 84.8 / 38.0 | n/a¹ |
+
+### Data channel round-trip latency, µs (lower is better)
+
+| Scenario | **`rtci`** | `str0m` | `webrtc-rs` | `rustrtc` | `pion` | `libdatachannel` |
+|---|---:|---:|---:|---:|---:|---:|
+| 200 B p50 / p99 | **39** / 72 | 43 / **65** | 83 / 128 | 69 / 91 | 71 / 131 | 109 / 146 |
+| 1024 B p50 / p99 | **40** / 73 | 44 / **67** | 84 / 126 | 76 / 98 | 79 / 295 | 119 / 160 |
+
+### SRTP media & SFU forwarding (1,000 pps × 1,200 B, 100% delivery across all stacks)
+
+| Scenario | **`rtci`** | `str0m` | `webrtc-rs` | `rustrtc` | `pion` | `libdatachannel` |
+|---|---:|---:|---:|---:|---:|---:|
+| Media 1 conn CPU/pkt (µs) | 19.47\* | 13.16 | **12.69** | 18.52 | 28.35 | 26.61 |
+| Media 10 conn CPU/pkt (µs) | 14.39\* | **11.12** | 15.84 | 16.84 | 14.91 | 19.62 |
+| Media 10 conn pkts/core-s | 69,473\* | **89,909** | 63,144 | 59,402 | 67,088 | 50,970 |
+| Media allocs/pkt (both ends) | **0.8** | 2.4 | 16.1 | 19.5 | 5.1 | n/a¹ |
+| Forward 1→1 CPU/pkt (µs) | 37.01\* | 26.09 | **22.49** | 43.74 | 46.48 | 42.31 |
+| Forward 1→10 CPU/pkt (µs) | 16.73\* | **12.18** | 16.48 | 18.66 | 22.22 | 17.22 |
+| Forward 1→100 CPU/pkt (µs) | 13.25\* | **10.44** | 14.82 | 15.90 | 19.55 | 15.20 |
+| Forward 1→100 pkts/core-s | 75,463\* | **95,794** | 67,484 | 62,892 | 51,151 | 65,800 |
+| Forward 1→10 allocs/pkt | **0.6** | 2.7 | 17.8 | 21.4 | 5.6 | n/a¹ |
+
+### Setup latency, idle footprint & connection scaling (lower is better)
+
+| Scenario | **`rtci`** | `str0m` | `webrtc-rs` | `rustrtc` | `pion` | `libdatachannel` |
+|---|---:|---:|---:|---:|---:|---:|
+| Setup offer→open p50 / p99 (ms) | **1.92 / 2.39** | 3.00 / 31.52 | 2,203.32 / 2,204.51 | 2.08 / 2.93 | 3.05 / 4.30 | 3.13 / 5.06 |
+| Idle RSS/conn, 100 pairs (B) | **72,438** | 72,540 | 280,433 | 136,069 | 299,848 | 316,314 |
+| Idle RSS/conn, 1000 pairs (B) | **31,484** *(30.7 KiB)* | 54,235 *(53.0 KiB)* | 264,606 | 113,463 | 274,254 | 300,956 |
+| Idle PSS/conn, 1000 pairs (B) | **31,484** *(30.7 KiB)* | 54,213 *(52.9 KiB)* | 264,515 | 113,310 | 274,246 | 300,559 |
+| Idle CPU/conn, 1 pair (µs/s) | **52.25** | 736.95 | 110.48 | 165.73 | 850.65 | 466.00 |
+| Idle CPU/conn, 100 pairs (µs/s) | **21.62** | 24.24 | 32.03 | 44.46 | 152.66 | 61.40 |
+| Idle CPU/conn, 1000 pairs (µs/s) | **11.44** | 18.69 | 33.09 | 50.99 | 90.98 | 314.99 |
+| Time to connect 1000 pairs (s) | 1.18 | 2.46 | 44.10 | **0.82** | 1.27 | 23.70 |
+
+¹ `libdatachannel`: no allocator hook in the C driver. \* See the `BehaviourProfile::Rfc` 5 ms RTCP floor note below (at 10 connections / 1→100 forwarding, `rtci` beats `webrtc-rs`, `rustrtc`, `pion`, and `libdatachannel` while running full DTLS 1.3 + ML-KEM-768, GCC, pacer, TWCC, RFC 8888, NACK, RTX, and 5 ms RTCP).
 
 ---
 

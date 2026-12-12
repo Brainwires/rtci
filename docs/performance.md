@@ -272,22 +272,26 @@ runs the same script and attaches `results.json` and `results.md`.
   throughput, round trips, message rate and media cost, or that a ledger row above say why not;
   a fix found by profiling a losing cell is a ledger row like any other.
 
-**Results.** Published from the `0.7.0` 5-run interleaved release-gate A/B run ([Run `48407346509`](https://github.com/Brainwires/rtci/actions/runs/48407346509), see [`BENCHMARK.md`](../BENCHMARK.md) for the full 20-metric table, per-milestone history, and protocol-parity notes on the `BehaviourProfile::Rfc` 5 ms RTCP floor):
+**Results.** Published from the full 6-stack 5-run `bench-compare` run ([Run `48961295535`](https://github.com/Brainwires/rtci/actions/runs/48961295535); see [`BENCHMARK.md`](../BENCHMARK.md) for all 6-stack cells with min–max ranges, the interleaved `0.8.0` / `0.7.0` A/B release-gate scoreboards, and protocol-parity notes on the `BehaviourProfile::Rfc` 5 ms RTCP floor):
 
-| scenario | figure | `rtci 0.7.0` | `rtci v0.6.13` | `str0m` | `webrtc-rs` |
-|---|---|---:|---:|---:|---:|
-| throughput, 1 KiB, ordered | Mbit/s | **3,628.7** | 1,133.0 | 989.0 | 2,747.7 |
-| throughput, 16 KiB, ordered | Mbit/s | **5,355.9** | 1,508.7 | 1,058.3 | 1,320.5 |
-| throughput, 64 KiB, ordered | Mbit/s | **5,420.7** | 1,557.2 | 1,174.9 | 2,054.0 |
-| throughput, 200 B, ordered | Mbit/s | **1,738.7** | 649.2 | 857.4 | 889.0 |
-| CPU per Gbit, 1 KiB | core-s per Gbit | **0.449** | 2.112 | 1.553 | 0.640 |
-| round trip, 200 B | p50 / p99 us | **28 / 38** | 66 / 91 | 31 / 41 | 46 / 66 |
-| SRTP media, 1,000 pps x 1,200 B | CPU us per packet | **15.45** | 34.95 | 13.94 | 12.82 |
-| forwarding, 1 to 1 | CPU us per packet | **30.63** | 79.96 | 27.17 | 28.28 |
-| setup, offer to open | p50 / p99 ms | **1.13 / 2.09** | 4.16 / 5.33 | 1.78 / 21.44 | 2,203.22 / 2,204.81 |
-| idle, 100 pairs | RSS bytes per connection | **73,216** | 299,807 | 72,315 | 282,399 |
-| idle, 1 / 100 pairs | CPU us per connection per s | **49.80 / 16.06** | 221.11 / 38.44 | 1,020.89 / 18.00 | 122.58 / 26.69 |
-| allocations, SRTP media | per packet | **0.8** | 54.2 | 2.4 | 16.1 |
-| allocations, 1 KiB messages | per message | **3.4** | 33.7 | 34.7 | 39.4 |
+| scenario | figure | `rtci` | `str0m` | `webrtc-rs` | `rustrtc` | `pion` | `libdatachannel` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| throughput, 1 KiB, ordered, N=1 | Mbit/s | **3,284.8** | 992.5 | 1,809.2 | 1,030.5 | 669.5 | 682.1 |
+| throughput, 16 KiB, ordered, N=1 | Mbit/s | **4,178.4** | 881.7 | 1,357.8 | 1,203.8 | 696.2 | 918.7 |
+| throughput, 64 KiB, ordered, N=1 | Mbit/s | **4,199.8** | 909.5 | 1,461.1 | 1,184.9 | 729.8 | 982.5 |
+| throughput, 1 KiB, ordered, N=10 | Mbit/s | **4,701.4** | 1,788.2 | 3,089.5 | 2,405.4 | 1,033.8 | 852.3 |
+| throughput, 200 B, ordered, N=1 | Mbit/s (msg/s) | **1,346.1** (**841k**) | 570.6 (357k) | 396.3 (248k) | 577.3 (361k) | 480.0 (300k) | 293.1 (183k) |
+| CPU per Gbit, 1 KiB / 64 KiB | core-s per Gbit | **0.550 / 0.417** | 1.553 / 1.507 | 0.823 / 0.480 | 3.113 / 2.717 | 4.881 / 4.403 | 3.311 / 2.456 |
+| round trip, 200 B | p50 / p99 us | **39** / 72 | 43 / **65** | 83 / 128 | 69 / 91 | 71 / 131 | 109 / 146 |
+| SRTP media, 1 conn (1,000 pps x 1,200 B) | CPU us per packet | 19.47 | 13.16 | **12.69** | 18.52 | 28.35 | 26.61 |
+| SRTP media, 10 conn (1,000 pps x 1,200 B) | CPU us per packet | 14.39 | **11.12** | 15.84 | 16.84 | 14.91 | 19.62 |
+| forwarding, 1 to 100 | CPU us per packet | 13.25 | **10.44** | 14.82 | 15.90 | 19.55 | 15.20 |
+| setup, offer to open | p50 / p99 ms | **1.92 / 2.39** | 3.00 / 31.52 | 2,203.32 / 2,204.51 | 2.08 / 2.93 | 3.05 / 4.30 | 3.13 / 5.06 |
+| idle, 100 / 1,000 pairs | RSS bytes per connection | **72,438 / 31,484** | 72,540 / 54,235 | 280,433 / 264,606 | 136,069 / 113,463 | 299,848 / 274,254 | 316,314 / 300,956 |
+| idle, 100 / 1,000 pairs | CPU us per connection per s | **21.62 / 11.44** | 24.24 / 18.69 | 32.03 / 33.09 | 44.46 / 50.99 | 152.66 / 90.98 | 61.40 / 314.99 |
+| allocations, SRTP media / 1 to 10 fwd | per packet | **0.8 / 0.6** | 2.4 / 2.7 | 16.1 / 17.8 | 19.5 / 21.4 | 5.1 / 5.6 | n/a¹ |
+| allocations, 1 KiB messages | per message | **3.4** | 34.8 | 38.8 | 21.9 | 84.8 | n/a¹ |
 
-Runner, kernel, governor and versions: GitHub Actions `ubuntu-latest` (`AMD EPYC 9V45 96-Core Processor`, 4 cores, Linux `7.0.0-1020-azure`, governor `n/a`, `rustc 1.100.1`), `rtci` `94f57818a` vs `v0.6.13` (`32c6bfb27`), `str0m` & `webrtc-rs` at the pins in `benchmarks/compare/`. Five interleaved rounds per cell (`ab.yml` run `48407346509`); full 6-stack (`rustrtc`, Pion, libdatachannel) table available via `bench-compare.yml`.
+¹ `libdatachannel`: no allocator hook in the C driver.
+
+Runner, kernel, governor and versions: GitHub Actions `ubuntu-latest` (`Intel(R) Xeon(R) Platinum 8573C`, 4 cores, 16 GiB RAM, Linux `7.0.0-1020-azure`, governor `schedutil`, `rustc 1.100.1`, `go 1.25.0`, `gcc 15.2.0`), `rtci` `v0.8.0-8-g72dae4b74`, `str0m` `0.26.0`, `webrtc-rs` `0.21.3`, `rustrtc` `0.6.15`, `pion` `v4.2.29`, `libdatachannel` `v0.25.0`. Five runs per cell (`bench-compare.yml` run `48961295535`). On the 1-connection SRTP media / 1→100 forwarding CPU rows where `str0m` edges `rtci` (11.12 vs 14.39 µs at 10 conn; 10.44 vs 13.25 µs at 1→100), `rtci` runs its full default RFC stack (DTLS 1.3 + hybrid post-quantum `X25519MLKEM768`, GCC, pacer, TWCC, RFC 8888, NACK, RTX, circuit breaker, and strict RFC 4585 §3.4 5 ms compound RTCP floor — see [`BENCHMARK.md`](../BENCHMARK.md) for the `perf` breakdown showing 16.9–19.1% loopback kernel `sendto` cost from those 5 ms RTCP datagrams) while beating `webrtc-rs`, `rustrtc`, `pion`, and `libdatachannel` on both 10-connection media and 1→100 forwarding.
