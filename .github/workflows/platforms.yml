@@ -1,20 +1,21 @@
 name: platforms
 
-# Platform builds (roadmap #109, docs/platforms.md, scripts/check-platforms.sh): `cargo check
-# --lib`, no tests, for the targets the other workflows do not build.
+# Platform builds and tests (roadmap #109, docs/platforms.md, scripts/check-platforms.sh):
 #
-# * Every pull request that touches Rust code or a manifest: one Linux job checks
-#   wasm32-unknown-unknown (the crates that build there), x86_64-unknown-freebsd and
-#   aarch64-linux-android (every crate's own code, without the C crypto providers). Cheap: one
-#   checkout, one dependency graph, `check` only.
-# * The release gate (a push to a train, rel or release branch, or a dispatch) adds the whole
-#   workspace natively on aarch64 Linux and for aarch64-apple-ios / x86_64-apple-ios on macOS
-#   (Xcode's iOS SDK, ring included).
+# * Every pull request, push (`master`, `train/**`, `rel/**`, `release/**`), or dispatch that
+#   touches Rust code or a manifest:
+#   - `cross`: one Linux job checks wasm32-unknown-unknown (the crates that build there), runs
+#     the pure-Rust unit tests under wasm32-wasip1 via wasmtime, and checks x86_64-unknown-freebsd
+#     and aarch64-linux-android (every crate's own code, without the C crypto providers).
+#   - `native`: builds and runs workspace unit/lib/bin/doc tests natively on aarch64 Linux
+#     (`linux-arm64` pool with `ubuntu-24.04-arm` fallback), and checks the whole workspace for
+#     aarch64-apple-ios / x86_64-apple-ios on macOS (Xcode's iOS SDK, ring included).
 #
 # Self-hosted runners only take a push, a dispatch or a pull request from a branch of this
-# repository. A pull request from a fork runs `cross_fork` on GitHub's runner and never names our
-# labels (the fork's run still needs a maintainer's approval, and a fork can edit this file:
-# review `runs-on` and `.github/` changes before approving one). No schedule, by the CI rule.
+# repository. A pull request from a fork runs `cross_fork` and `native_fork` on GitHub's runners
+# and never names our labels (the fork's run still needs a maintainer's approval, and a fork can
+# edit this file: review `runs-on` and `.github/` changes before approving one). No schedule, by
+# the CI rule.
 on:
   push:
     branches: [ master, 'train/**', 'rel/**', 'release/**' ]
@@ -40,6 +41,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  RTCI_EXPECT_HOST_MULTICAST: linux
 
 jobs:
   runners:
@@ -63,7 +66,7 @@ jobs:
           runner-token: ${{ secrets.RUNNER_STATUS_TOKEN }}
 
   cross:
-    name: Cross check (wasm32, FreeBSD, Android)
+    name: Cross check & wasm32-wasip1 tests (wasm32, FreeBSD, Android)
     needs: runners
     runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').cross || 'ubuntu-latest' }}
     if: >-
@@ -77,17 +80,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
-          targets: wasm32-unknown-unknown, x86_64-unknown-freebsd, aarch64-linux-android
+          targets: wasm32-unknown-unknown, wasm32-wasip1, x86_64-unknown-freebsd, aarch64-linux-android
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: wasmtime
       - name: wasm32-unknown-unknown
         run: scripts/check-platforms.sh wasm32
+      - name: wasm32-wasip1 (unit tests under wasmtime)
+        run: scripts/check-platforms.sh wasi-test
       - name: x86_64-unknown-freebsd
         run: scripts/check-platforms.sh freebsd
       - name: aarch64-linux-android
         run: scripts/check-platforms.sh android
 
-  # A pull request from a fork: the same checks on GitHub's runner only.
+  # A pull request from a fork: the same checks and wasm32-wasip1 tests on GitHub's runner only.
   cross_fork:
-    name: Cross check (wasm32, FreeBSD, Android) (fork pull request)
+    name: Cross check & wasm32-wasip1 tests (wasm32, FreeBSD, Android) (fork pull request)
     # runners-first: a fork's pull request must never reach our pools (scripts/check-workflow-pins.py)
     runs-on: ubuntu-latest
     if: >-
@@ -100,29 +108,42 @@ jobs:
     name: ${{ matrix.name }}
     needs: runners
     runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}')[matrix.key] || matrix.github }}
-    # The release gate only: a push to a train, rel or release branch, or a dispatch. Not a pull
-    # request (the train's pull request is covered by the push of its branch, so the train runs
-    # these once) and not a push to master. The same-repository clause is what
-    # scripts/check-workflow-pins.py looks for; with no pull request admitted it always holds.
+    # Self-hosted only for a push, a dispatch or a same-repository pull request; never for
+    # pull_request_target.
     if: >-
       github.event_name != 'pull_request_target' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository) &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'push' && github.ref != 'refs/heads/master')) &&
       !cancelled()
-    timeout-minutes: 45
-    strategy:
+    timeout-minutes: 90
+    strategy: &native-strategy
       fail-fast: false
       matrix:
         include:
-          - { name: 'aarch64 Linux (workspace, native)', key: linux_arm64, github: ubuntu-24.04-arm, mode: native, targets: '' }
+          - { name: 'aarch64 Linux (workspace, native tests)', key: linux_arm64, github: ubuntu-24.04-arm, mode: native-test, targets: '' }
           - { name: 'iOS (aarch64-apple-ios, x86_64-apple-ios)', key: ios, github: macos-latest, mode: ios, targets: 'aarch64-apple-ios, x86_64-apple-ios' }
-    steps:
+    steps: &native-steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
           targets: ${{ matrix.targets }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
       - name: ${{ matrix.name }}
         run: scripts/check-platforms.sh ${{ matrix.mode }}
+      - name: Disk left after the build
+        if: always()
+        run: df -h
+
+  # A pull request from a fork: the same native tests and iOS checks on GitHub's runners only.
+  native_fork:
+    name: ${{ matrix.name }} (fork pull request)
+    # runners-first: a fork's pull request must never reach our pools (scripts/check-workflow-pins.py)
+    runs-on: ${{ matrix.github }}
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name != github.repository
+    timeout-minutes: 90
+    strategy: *native-strategy
+    steps: *native-steps
