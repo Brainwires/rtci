@@ -80,7 +80,10 @@
 //! only counts (simulcast: packets per RID); `{"media":"pipeline","video":"VP8|AV1"}` takes the
 //! browser's video through `rtci-video`'s receive pipeline and its pure-Rust decoder (frame
 //! assembly, jitter buffer, PLI, decode) and reports what it decoded under `pipeline` in the
-//! `report` reply (frames decoded and dropped, freezes, size, decoder errors); that scenario needs
+//! `report` reply (frames decoded and dropped, freezes, size, decoder errors); `{"media":"audio-neteq"}`
+//! takes the browser's Opus audio through `rtci-audio`'s NetEQ jitter buffer (`NetEq<OpusNetEqDecoder>`),
+//! pulls 10 ms PCM frames, feeds `RTCPeerConnection::update_audio_receiver_stats`, and reports
+//! concealment, jitter buffer delay, WSOLA stretch, FEC, and RMS under `audioNetEq`; both scenarios need
 //! the peer built from the `rtci-video-interop` package with its `pipeline` feature (the `rtci`
 //! crate itself does not depend on `rtci-video`): `cargo build -p rtci-video-interop --features
 //! pipeline`, binary `interop-peer-video`; built as `rtci`'s example it answers with an error.
@@ -152,6 +155,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "pipeline")]
+use rtci_audio::neteq::{NetEq, NetEqConfig, OpusNetEqDecoder};
 #[cfg(feature = "pipeline")]
 use rtci_video::decoder::VideoDecoder;
 #[cfg(feature = "pipeline")]
@@ -764,6 +769,9 @@ struct Session {
     /// Scenario `pipeline`: the browser's video through the video receive pipeline.
     #[cfg(feature = "pipeline")]
     video_pipeline: Option<VideoPipeline>,
+    /// Scenario `audio-neteq`: the browser's Opus audio through `rtci-audio`'s NetEQ jitter buffer.
+    #[cfg(feature = "pipeline")]
+    audio_neteq: Option<AudioNetEqPipeline>,
     scenario: Value,
     media_dir: String,
     outgoing: Vec<Outgoing>,
@@ -962,6 +970,8 @@ impl Session {
             media: String::new(),
             #[cfg(feature = "pipeline")]
             video_pipeline: None,
+            #[cfg(feature = "pipeline")]
+            audio_neteq: None,
             scenario: Value::Null,
             media_dir,
             outgoing: vec![],
@@ -1003,7 +1013,9 @@ impl Session {
         let mut mbuf = vec![0u8; 2048];
         let mut tbuf = vec![0u8; 2048];
         loop {
-            s.pump_video_pipeline(Instant::now());
+            let tick_now = Instant::now();
+            s.pump_video_pipeline(tick_now);
+            s.pump_audio_neteq(tick_now);
             s.drive()?;
             for v in s.out.drain(..) {
                 ws_tx.send(Message::Text(v.to_string().into())).await?;
@@ -1018,6 +1030,9 @@ impl Session {
                 }
             }
             if let Some(t) = s.video_pipeline_timeout(now) {
+                wake = wake.min(t);
+            }
+            if let Some(t) = s.audio_neteq_timeout() {
                 wake = wake.min(t);
             }
             let delay = wake
@@ -1533,6 +1548,7 @@ impl Session {
                     .local_description()
                     .map(|d| d.sdp)
                     .unwrap_or_default();
+                let audio_neteq = self.audio_neteq_report();
                 let stats = self.stats();
                 let sctp = self.pc.sctp().map(|t| {
                     json!({
@@ -1592,6 +1608,7 @@ impl Session {
                     "fec": self.fec_stats(),
                     "videoDropped": self.video_dropped.load(Ordering::Relaxed),
                     "pipeline": pipeline,
+                    "audioNetEq": audio_neteq,
                     "cc": self.cc.report(self.session_options.profile, &self.interceptor_handles),
                     "errors": self.errors,
                 }));
@@ -2048,6 +2065,9 @@ impl Session {
                     if self.media == "pipeline" && kind == RtpCodecKind::Video {
                         self.start_video_pipeline(init.receiver_id);
                     }
+                    if self.media == "audio-neteq" && kind == RtpCodecKind::Audio {
+                        self.start_audio_neteq(init.ssrc);
+                    }
                     self.tracks.insert(
                         init.track_id,
                         (kind, init.rid.map(|r| r.to_string()), init.receiver_id),
@@ -2148,6 +2168,9 @@ impl Session {
                 .record_rx_video(Instant::now(), pkt.header.timestamp, pkt.payload.len() + 12);
         }
         if kind == RtpCodecKind::Video && self.video_pipeline_rtp(&pkt) {
+            return;
+        }
+        if kind == RtpCodecKind::Audio && self.audio_neteq_rtp(&pkt) {
             return;
         }
         if self.media != "reflect" {
@@ -2858,6 +2881,141 @@ impl Session {
             "height": vp.size.map(|s| s.1),
         })
     }
+
+    /// Scenario `audio-neteq`: initializes NetEQ with an Opus decoder for the inbound audio track.
+    fn start_audio_neteq(&mut self, ssrc: u32) {
+        if self.audio_neteq.is_some() {
+            return;
+        }
+        match OpusNetEqDecoder::new() {
+            Ok(dec) => {
+                let neteq = NetEq::new(dec, NetEqConfig::default());
+                let frame_len = neteq.frame_10ms();
+                self.audio_neteq = Some(AudioNetEqPipeline {
+                    neteq,
+                    ssrc: (ssrc != 0).then_some(ssrc),
+                    origin: Instant::now(),
+                    next_pull: None,
+                    packets_pushed: 0,
+                    pulls: 0,
+                    sum_sq: 0.0,
+                    total_pcm_samples: 0,
+                    pcm_buf: vec![0.0; frame_len],
+                });
+            }
+            Err(e) => self.errors.push(format!("audio-neteq: {e}")),
+        }
+    }
+
+    /// Scenario `audio-neteq`: next 10 ms playout tick deadline.
+    fn audio_neteq_timeout(&self) -> Option<Instant> {
+        self.audio_neteq.as_ref().and_then(|a| a.next_pull)
+    }
+
+    /// Scenario `audio-neteq`: feeds one inbound audio RTP packet into NetEQ.
+    fn audio_neteq_rtp(&mut self, pkt: &rtci::rtp::Packet) -> bool {
+        let now = Instant::now();
+        let Some(ap) = &mut self.audio_neteq else {
+            return false;
+        };
+        if ap.ssrc.is_none() && pkt.header.ssrc != 0 {
+            ap.ssrc = Some(pkt.header.ssrc);
+        }
+        if ap.next_pull.is_none() {
+            ap.origin = now;
+            ap.next_pull = Some(now);
+        }
+        let rel = now.saturating_duration_since(ap.origin);
+        ap.neteq.push_rtp(rel, pkt);
+        ap.packets_pushed += 1;
+        self.pump_audio_neteq(now);
+        true
+    }
+
+    /// Scenario `audio-neteq`: pulls due 10 ms frames from NetEQ and pushes W3C stats to `pc`.
+    fn pump_audio_neteq(&mut self, now: Instant) {
+        let Some(ap) = &mut self.audio_neteq else {
+            return;
+        };
+        let mut pulled = 0usize;
+        while let Some(tick_at) = ap.next_pull
+            && tick_at <= now
+            && pulled < 20
+        {
+            let rel = tick_at.saturating_duration_since(ap.origin);
+            let _ = ap.neteq.get_audio(rel, &mut ap.pcm_buf);
+            ap.sum_sq += ap
+                .pcm_buf
+                .iter()
+                .map(|&s| {
+                    let v = f64::from(s);
+                    v * v
+                })
+                .sum::<f64>();
+            ap.total_pcm_samples += ap.pcm_buf.len() as u64;
+            ap.pulls += 1;
+            ap.next_pull = Some(tick_at + Duration::from_millis(10));
+            pulled += 1;
+        }
+        if let Some(ssrc) = ap.ssrc {
+            self.pc
+                .update_audio_receiver_stats(ssrc, ap.neteq.stats().to_stats_update());
+        }
+    }
+
+    /// Scenario `audio-neteq`: JSON metrics for the `report` reply (flushing stats into `pc`).
+    fn audio_neteq_report(&mut self) -> Value {
+        self.pump_audio_neteq(Instant::now());
+        let Some(ap) = &self.audio_neteq else {
+            return Value::Null;
+        };
+        let st = ap.neteq.stats();
+        let rms = if ap.total_pcm_samples > 0 {
+            (ap.sum_sq / ap.total_pcm_samples as f64).sqrt()
+        } else {
+            0.0
+        };
+        json!({
+            "ssrc": ap.ssrc,
+            "packetsPushed": ap.packets_pushed,
+            "pulls": ap.pulls,
+            "totalSamplesReceived": st.total_samples_received,
+            "concealedSamples": st.concealed_samples,
+            "silentConcealedSamples": st.silent_concealed_samples,
+            "concealmentEvents": st.concealment_events,
+            "concealmentRatio": st.concealment_ratio(),
+            "inBandFecPacketsReceived": st.in_band_fec_packets_received,
+            "inBandFecBytesReceived": st.in_band_fec_bytes_received,
+            "fecPacketsRecovered": st.fec_packets_recovered,
+            "fecPacketsDiscarded": st.fec_packets_discarded,
+            "jitterBufferDelay": st.jitter_buffer_delay,
+            "jitterBufferTargetDelay": st.jitter_buffer_target_delay,
+            "jitterBufferMinimumDelay": st.jitter_buffer_minimum_delay,
+            "jitterBufferEmittedCount": st.jitter_buffer_emitted_count,
+            "meanJitterBufferDelayMs": st.mean_jitter_buffer_delay().as_secs_f64() * 1000.0,
+            "targetDelayMs": ap.neteq.target_delay().as_secs_f64() * 1000.0,
+            "insertedSamplesForDeceleration": st.inserted_samples_for_deceleration,
+            "removedSamplesForAcceleration": st.removed_samples_for_acceleration,
+            "audioLevel": st.audio_level,
+            "totalAudioEnergy": st.total_audio_energy,
+            "rms": rms,
+        })
+    }
+}
+
+/// Scenario `audio-neteq`: browser Opus audio decoded through `rtci-audio`'s NetEQ jitter buffer
+/// (package `rtci-video-interop`, feature `pipeline`).
+#[cfg(feature = "pipeline")]
+struct AudioNetEqPipeline {
+    neteq: NetEq<OpusNetEqDecoder>,
+    ssrc: Option<u32>,
+    origin: Instant,
+    next_pull: Option<Instant>,
+    packets_pushed: u64,
+    pulls: u64,
+    sum_sq: f64,
+    total_pcm_samples: u64,
+    pcm_buf: Vec<f32>,
 }
 
 /// Built without the `pipeline` feature (as `rtci`'s example): the scenario is refused.
@@ -2882,6 +3040,28 @@ impl Session {
     fn pump_video_pipeline(&mut self, _now: Instant) {}
 
     fn video_pipeline_report(&mut self) -> Value {
+        Value::Null
+    }
+
+    fn start_audio_neteq(&mut self, _ssrc: u32) {
+        self.errors.push(
+            "audio-neteq: this interop peer was built without it (build the rtci-video-interop \
+             package with its pipeline feature)"
+                .into(),
+        );
+    }
+
+    fn audio_neteq_timeout(&self) -> Option<Instant> {
+        None
+    }
+
+    fn audio_neteq_rtp(&mut self, _pkt: &rtci::rtp::Packet) -> bool {
+        false
+    }
+
+    fn pump_audio_neteq(&mut self, _now: Instant) {}
+
+    fn audio_neteq_report(&mut self) -> Value {
         Value::Null
     }
 }

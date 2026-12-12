@@ -74,17 +74,21 @@ for _ in $(seq 1 50); do
   sleep 0.2
 done
 
-# A lossy band on the browser host's WAN interface that no packet takes unless a test adds a tc
-# filter for its own session (common.mjs impair()): the loss-recovery tests run beside others.
-# Bands 1-3 are the default priomap's; band 4 (1:4) is netem.
-# The same band on the Rust host's WAN interface, for the peer cells that impair what Rust
-# sends (peers.mjs: "to-peer").
-for ns in open-a open-b; do
-  ip netns exec $ns tc qdisc del dev eth0 root 2>/dev/null || true
-  ip netns exec $ns tc qdisc add dev eth0 root handle 1: prio bands 4 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1 \
-    && ip netns exec $ns tc qdisc add dev eth0 parent 1:4 handle 40: netem delay 20ms loss 5% \
-    || { echo "tc setup for the loss tests failed ($ns)"; exit 1; }
-done
+# Lossy bands on the browser host's WAN interface (open-a) that no packet takes unless a test
+# adds a tc filter for its own session (common.mjs impair() / impairJitter()):
+# - Bands 1-3 are the default priomap's.
+# - Band 4 (1:4, handle 40:) is 20 ms delay + 5% loss (NACK/RTX & ULPFEC cells).
+# - Band 5 (1:5, handle 50:) is 60 ms +/- 50 ms (~100 ms jitter spread) + 5% loss (NetEQ cell).
+# On open-b, band 4 (1:4) impairs what Rust sends (impairFromRust / peers.mjs "to-peer").
+ip netns exec open-a tc qdisc del dev eth0 root 2>/dev/null || true
+ip netns exec open-a tc qdisc add dev eth0 root handle 1: prio bands 5 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1 \
+  && ip netns exec open-a tc qdisc add dev eth0 parent 1:4 handle 40: netem delay 20ms loss 5% \
+  && ip netns exec open-a tc qdisc add dev eth0 parent 1:5 handle 50: netem delay 60ms 50ms loss 5% \
+  || { echo "tc setup for the loss/jitter tests failed (open-a)"; exit 1; }
+ip netns exec open-b tc qdisc del dev eth0 root 2>/dev/null || true
+ip netns exec open-b tc qdisc add dev eth0 root handle 1: prio bands 4 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1 \
+  && ip netns exec open-b tc qdisc add dev eth0 parent 1:4 handle 40: netem delay 20ms loss 5% \
+  || { echo "tc setup for the loss tests failed (open-b)"; exit 1; }
 
 # The runner and its node_modules live in the image; the specs come from the checkout.
 cp "$HERE"/*.mjs "$HERE"/peer.js /opt/interop/

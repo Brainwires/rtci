@@ -18,6 +18,7 @@ mod error;
 pub mod frame;
 pub mod g711;
 pub mod jitter;
+pub mod neteq;
 #[cfg(feature = "opus")]
 pub mod opus;
 pub mod processing;
@@ -29,6 +30,7 @@ pub mod vad;
 pub use error::MediaError;
 pub use frame::AudioFrame;
 pub use jitter::AudioJitterBuffer;
+pub use neteq::{NetEq, NetEqConfig, NetEqStats, PlayoutDecision};
 pub use processing::{AudioProcessor, Passthrough, ProcessingConfig};
 pub use source::{AudioSink, AudioSource, DeviceInfo};
 
