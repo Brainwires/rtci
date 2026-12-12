@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "rtci-audio",
+    "rtci-c",
     "rtci-capture",
     "rtci-crypto",
     "rtci-datachannel",

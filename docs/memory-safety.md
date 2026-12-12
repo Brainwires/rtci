@@ -6,6 +6,8 @@ added. The protocol stacks (SDP, RTP, RTCP, SCTP, STUN, TURN, ICE, DTLS, SRTP, S
 channel, the interceptors, the peer connection itself) are among them. The `unsafe` that remains
 is at four kinds of boundary:
 
+- **rtci-c**: the C11 / C++ FFI boundary (`#[unsafe(no_mangle)]` `extern "C"` entry points and
+  raw-pointer marshaling for opaque handles, byte buffers, and NUL-terminated strings).
 - **rtci-crypto**: the key erasure helpers (volatile writes that overwrite key schedules and
   dead stack frames, [key-erasure.md](key-erasure.md)) and the ring provider's in-place key slot.
 - **rtci-shared**: the operating system's interface tables (the `SIOCGIFAFLAG_IN6` ioctl on
@@ -36,6 +38,7 @@ crate without unsafe code does not forbid it, or when the table below is out of 
 | `benchmarks/compare/common` | 0 | 10 | not a library |
 | `rtci-stream-driver` (examples/stream-driver) | 39 | 0 | `deny(unsafe_op_in_unsafe_fn)` |
 | `rtci-audio` | 0 | 0 | `forbid(unsafe_code)` |
+| `rtci-c` | 101 | 0 | `deny(unsafe_op_in_unsafe_fn)` |
 | `rtci-capture` | 46 | 0 | `deny(unsafe_op_in_unsafe_fn)` |
 | `rtci-crypto` | 16 | 21 | `deny(unsafe_op_in_unsafe_fn)` |
 | `rtci-datachannel` | 0 | 0 | `forbid(unsafe_code)` |
@@ -58,7 +61,7 @@ crate without unsafe code does not forbid it, or when the table below is out of 
 | `rtci-turn` | 0 | 0 | `forbid(unsafe_code)` |
 | `rtci-video` | 228 | 0 | `deny(unsafe_op_in_unsafe_fn)` |
 | `rtci-whip` | 0 | 0 | `forbid(unsafe_code)` |
-| **Total** | **351** | **124** | |
+| **Total** | **452** | **124** | |
 <!-- unsafe-inventory:end -->
 
 ## Miri and the sanitizers

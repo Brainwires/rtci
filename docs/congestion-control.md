@@ -168,9 +168,67 @@ draft's controller under otherwise the same profile; the `paced` cells must not 
 is unchanged). The cells use only the instrument (`tests/capacity_common`), so a base without
 `LossBasedBweV2` builds them.
 
-### Still open for #102
+### RFC 8867 virtual-time suite (`rtci-interceptor/tests/rfc8867_scenarios.rs`, every `cargo test`)
 
-The head-to-head the issue asks for, real Chromium sending to rtci and rtci to Chromium over the
-RFC 8867 netem cases in the test environment, with a table per case (goodput, p95 queueing delay,
-loss, time to recover) of rtci against libwebrtc, is not built yet; the replays above compare
-rtci's estimators with libwebrtc's own expectations, not with a running libwebrtc.
+`rtci-interceptor/tests/rfc8867_scenarios.rs` runs all eight core RFC 8867 section 5 scenarios
+(§5.1–§5.8) deterministically in virtual time with `Gcc` + `ProbeController`, comparing the
+`Rfc` profile (`Draft` loss controller + `Kalman` delay filter) against the `Chrome` profile
+(`LossBasedBweV2` + `Trendline` delay filter). Run with:
+
+    cargo test -p rtci-interceptor --test rfc8867_scenarios -- --nocapture
+
+Measured locally (deterministic, bit-identical across runs):
+
+| RFC 8867 Case | Profile | Goodput (kbps) | Utilization | p95 Queue (ms) | Loss | Jain's Fairness |
+|---|---|---:|---:|---:|---:|---:|
+| §5.1 Variable capacity (single flow) | Draft (Rfc) | 1018 | 80.9% | 86.9 | 0.46% | - |
+| §5.1 Variable capacity (single flow) | LossBasedBweV2+Trendline (Chrome) | 998 | 79.3% | 18.7 | 0.45% | - |
+| §5.2 Variable capacity (2 flows) | Draft (Rfc) | 2446 | 89.6% | 163.8 | 0.13% | 1.000 |
+| §5.2 Variable capacity (2 flows) | LossBasedBweV2+Trendline (Chrome) | 2268 | 83.0% | 38.6 | 0.08% | 0.999 |
+| §5.3 Congested feedback link | Draft (Rfc) | 1686 | 84.3% | 0.0 | 0.00% | - |
+| §5.3 Congested feedback link | LossBasedBweV2+Trendline (Chrome) | 1801 | 90.0% | 0.0 | 0.00% | - |
+| §5.4 Competing flows (same RTT) | Draft (Rfc) | 3410 | 97.4% | 252.9 | 0.04% | 0.966 |
+| §5.4 Competing flows (same RTT) | LossBasedBweV2+Trendline (Chrome) | 3355 | 95.8% | 16.4 | 0.00% | 1.000 |
+| §5.5 RTT fairness (20 vs 100 ms) | Draft (Rfc) | 1960 | 98.0% | 24.8 | 0.00% | 0.999 |
+| §5.5 RTT fairness (20 vs 100 ms) | LossBasedBweV2+Trendline (Chrome) | 1915 | 95.7% | 16.9 | 0.00% | 0.997 |
+| §5.6 Media vs long-lived TCP | Draft (Rfc) | 812 | 99.9% | 291.1 | 0.18% | 0.966 |
+| §5.6 Media vs long-lived TCP | LossBasedBweV2+Trendline (Chrome) | 282 | 100.0% | 290.0 | 0.00% | 0.660 |
+| §5.7 Media pause & resume | Draft (Rfc) | 2446 | 97.8% | 244.3 | 0.00% | 0.950 |
+| §5.7 Media pause & resume | LossBasedBweV2+Trendline (Chrome) | 2346 | 93.8% | 16.3 | 0.00% | 0.971 |
+| §5.8 Wireless jitter + 2-5% burst loss | Draft (Rfc) | 1715 | 85.8% | 33.3 | 2.76% | - |
+| §5.8 Wireless jitter + 2-5% burst loss | LossBasedBweV2+Trendline (Chrome) | 1784 | 89.2% | 3.3 | 3.07% | - |
+
+Key takeaways from the virtual-time comparison:
+
+- **Queueing delay**: `LossBasedBweV2+Trendline` cuts p95 bottleneck queueing delay by 4–15× across
+  variable-capacity (§5.1: 18.7 vs 86.9 ms; §5.2: 38.6 vs 163.8 ms), multi-flow (§5.4: 16.4 vs
+  252.9 ms), pause/resume (§5.7: 16.3 vs 244.3 ms), and wireless jitter/loss (§5.8: 3.3 vs
+  33.3 ms) scenarios while maintaining comparable utilization and near-ideal Jain's fairness.
+- **Wireless & congested feedback**: `LossBasedBweV2+Trendline` sustains higher goodput under
+  2–5% Gilbert bursty loss with 25 ms jitter (§5.8: 1784 vs 1715 kbps) and under a congested
+  reverse feedback path (§5.3: 1801 vs 1686 kbps).
+- **Long-lived TCP Cubic (§5.6)**: against a queue-filling Cubic flow (`beta = 0.7`) on a 300 ms
+  tail-drop buffer, `Trendline` yields more politely to the standing queue than `Kalman` (282 vs
+  812 kbps media share, still well above the 50 kbps floor without starvation).
+
+### Real-network Chromium vs rtci head-to-head (`scripts/test-env/cc-eval/`, dispatched)
+
+`scripts/test-env/cc-eval/run.sh` and `scripts/test-env/cc-eval/eval.mjs` drive real headless
+Chromium (libwebrtc GoogCC) against `examples/interop-peer` (`cc-send` scenario, pacing synthetic
+VP8 frames to GCC's `target_bitrate()`) across the `open-a` ↔ `open-b` Linux network namespaces
+in the cached `rtc-testenv` image (`tc htb` + `netem`, with a built-in Node.js TCP bulk generator
+for §5.6). Each of RFC 8867 §5.1, §5.2, §5.3, §5.6, §5.7 and §5.8 runs three symmetric sender
+legs (`chromium` → `rtci`, `rtci` `Rfc`/`Draft` → `chromium`, `rtci` `Chrome`/`LossBasedBweV2` →
+`chromium`) and writes goodput, utilization, p95 delay, loss, and Jain's fairness to
+`results.json` and `results.md`.
+
+Run locally with Docker:
+
+    scripts/test-env/cc-eval/run.sh
+    # Optional subset / smoke run:
+    CC_EVAL_CASES=5.1,5.8 CC_EVAL_SCALE=0.5 scripts/test-env/cc-eval/run.sh
+
+Or dispatch `.github/workflows/cc-eval.yml` (`workflow_dispatch`) to run on `ubuntu-latest` with
+the cached `ghcr.io/brainwires/rtc-testenv` image, publish the Markdown table to
+`$GITHUB_STEP_SUMMARY`, and upload the `cc-eval-results` artifact. Once the first CI dispatch
+completes, record the real-network Chromium vs `rtci` head-to-head table here to close #102.

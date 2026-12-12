@@ -880,16 +880,34 @@ mod residue_tests {
     /// The overwrite is what erases them, and the measurement sees the packet path: with
     /// `crypto::set_record_stack_erasure(false)` the AWS-LC packet path leaves key forms in dead
     /// stack frames again (and building and tearing down still leave none).
+    ///
+    /// On the portable pass (`RTCI_EXPECT_PORTABLE_CRYPTO`, an emulated CPU without CLMUL/AES-NI)
+    /// the premise does not hold since `aws-lc-rs` 1.20.0: AWS-LC's `LcHmacCtx` now keeps its
+    /// keyed state in a wiped heap allocation and wipes one-shot `sign`/`verify` working state
+    /// before returning, and the portable 4-bit GHASH path does not leave the CLMUL `H*x` table
+    /// entry in dead frames. Mirroring `rtci-dtls/tests/key_residue.rs`, the count is printed on
+    /// the portable pass while `check` and the high-water depth probe still hold for the record
+    /// path.
     #[cfg(feature = "crypto-aws-lc-rs")]
     #[test]
     fn with_aws_lc_and_the_record_overwrite_off_the_packet_path_leaves_keys() {
+        let portable =
+            std::env::var("RTCI_EXPECT_PORTABLE_CRYPTO").is_ok_and(|v| !v.trim().is_empty());
         let inventory = measure(5, "aws-lc-rs", false);
         check(&inventory);
-        assert!(
-            inventory.forms > 0,
-            "with the overwrite off the AWS-LC packet path left nothing: the measurement no \
-             longer shows what the overwrite does"
-        );
+        if portable {
+            println!(
+                "PORTABLE PASS aws-lc-rs: with the overwrite off the packet path left {} key \
+                 forms (not asserted on an emulated CPU)",
+                inventory.forms
+            );
+        } else {
+            assert!(
+                inventory.forms > 0,
+                "with the overwrite off the AWS-LC packet path left nothing: the measurement no \
+                 longer shows what the overwrite does"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------------------------

@@ -156,6 +156,28 @@ export function netemDrops() {
   return m ? Number(m[1]) : 0;
 }
 
+// Sends this test's packets to the Rust side's `port` through the jitter+loss netem band
+// (run.sh: open-a 1:5, handle 50:, "delay 60ms 50ms loss 5%" = ~100 ms jitter spread + 5% loss)
+// until the returned function is called.
+export function impairJitter(port) {
+  const prio = String(500 + test.info().parallelIndex);
+  const tc = (...args) => execFileSync("tc", args, { stdio: ["ignore", "pipe", "pipe"] }).toString();
+  tc("filter", "add", "dev", "eth0", "parent", "1:", "protocol", "ip", "prio", prio, "u32",
+    "match", "ip", "protocol", "17", "0xff", "match", "ip", "dport", String(port), "0xffff", "flowid", "1:5");
+  return () => {
+    try {
+      tc("filter", "del", "dev", "eth0", "parent", "1:", "prio", prio);
+    } catch {}
+  };
+}
+
+// Packets the jitter+loss netem band (handle 50:) on open-a has dropped so far.
+export function netemJitterDrops() {
+  const out = execFileSync("tc", ["-s", "qdisc", "show", "dev", "eth0"]).toString();
+  const m = out.match(/qdisc netem 50:[\s\S]*?dropped (\d+)/);
+  return m ? Number(m[1]) : 0;
+}
+
 // Caps or impairs UDP packets leaving open-b eth0 destined for a browser's local UDP port
 // (default band 1:5 = 180 kbit/s tbf from run.sh). Returns a cleanup closure.
 export function capToBrowserPort(browserUdpPort, band = "1:5", prioOffset = 0) {
@@ -178,7 +200,7 @@ export function capToBrowserPort(browserUdpPort, band = "1:5", prioOffset = 0) {
 // Routes UDP packets leaving open-a eth0 destined for `destUdpPort` in open-b through `band`
 // (default 1:6 = netem delay 30ms 10ms from run.sh). Returns a cleanup closure.
 export function impairToOpenBPort(destUdpPort, band = "1:6", prioOffset = 0) {
-  const prio = String(500 + test.info().parallelIndex * 10 + prioOffset);
+  const prio = String(600 + test.info().parallelIndex * 10 + prioOffset);
   const tc = (...args) => execFileSync("tc", args, { stdio: ["ignore", "pipe", "pipe"] }).toString();
   tc(
     "filter", "add", "dev", "eth0", "parent", "1:", "protocol", "ip", "prio", prio, "u32",

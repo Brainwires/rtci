@@ -67,6 +67,116 @@ impl OpusSendLimits {
     }
 }
 
+/// Inspects an RFC 6716 Opus packet header and first frame's SILK/Hybrid header to determine
+/// whether the packet carries in-band Forward Error Correction (LBRR) data.
+///
+/// Matches WebRTC's `WebRtcOpus_PacketHasFec`: CELT-only packets (TOC configs 16..=31) and
+/// empty or 1-byte ToC-only DTX packets never carry in-band FEC.
+#[must_use]
+pub fn opus_packet_has_fec(packet: &[u8]) -> bool {
+    if packet.len() <= 1 {
+        return false;
+    }
+    let toc = packet[0];
+    let config = toc >> 3;
+    // RFC 6716 §3.1: configs 0..=11 are SILK-only, 12..=15 are Hybrid, 16..=31 are CELT-only.
+    if config >= 16 {
+        return false;
+    }
+    let stereo = ((toc >> 2) & 1) != 0;
+    let code = toc & 3;
+
+    // Locate the first Opus frame's payload slice after TOC and framing bytes (RFC 6716 §3.2).
+    let frame_offset = match code {
+        0 | 1 => 1usize,
+        2 => {
+            if packet.len() < 3 {
+                return false;
+            }
+            if packet[1] < 252 { 2 } else { 3 }
+        }
+        3 => {
+            if packet.len() < 3 {
+                return false;
+            }
+            let frame_count_byte = packet[1];
+            let vbr = (frame_count_byte & 0x80) != 0;
+            let padding = (frame_count_byte & 0x40) != 0;
+            let num_frames = (frame_count_byte & 0x3F) as usize;
+            if num_frames == 0 {
+                return false;
+            }
+            let mut idx = 2usize;
+            if padding {
+                loop {
+                    if idx >= packet.len() {
+                        return false;
+                    }
+                    let pad = packet[idx];
+                    idx += 1;
+                    if pad != 255 {
+                        break;
+                    }
+                }
+            }
+            if vbr {
+                for _ in 0..num_frames.saturating_sub(1) {
+                    if idx >= packet.len() {
+                        return false;
+                    }
+                    let b = packet[idx];
+                    idx += 1;
+                    if b >= 252 {
+                        idx += 1;
+                    }
+                }
+            }
+            idx
+        }
+        _ => return false,
+    };
+
+    if frame_offset >= packet.len() {
+        return false;
+    }
+
+    // Number of 20 ms SILK frames inside each Opus frame for SILK/Hybrid configs.
+    // Configs 0..=11: mod 4 -> 0: 10ms (1), 1: 20ms (1), 2: 40ms (2), 3: 60ms (3).
+    // Configs 12..=15 (Hybrid): always 10ms or 20ms (1 SILK frame).
+    let silk_frames: usize = if config < 12 {
+        match config % 4 {
+            0 | 1 => 1,
+            2 => 2,
+            _ => 3,
+        }
+    } else {
+        1
+    };
+
+    // RFC 6716 §4.2.1: Each channel begins with `silk_frames` VAD bits followed by 1 LBRR bit,
+    // packed MSB-first into the range-coded first bytes of the frame payload.
+    let b0 = u16::from(packet[frame_offset]);
+    let b1 = packet
+        .get(frame_offset + 1)
+        .copied()
+        .map_or(0u16, u16::from);
+    let bits = (b0 << 8) | b1;
+
+    // Channel 0 LBRR bit is at MSB index `silk_frames` (0-based from bit 15).
+    let ch0_lbrr = ((bits >> (15 - silk_frames)) & 1) != 0;
+    if ch0_lbrr {
+        return true;
+    }
+    if stereo {
+        // Channel 1 LBRR bit follows channel 0's (silk_frames + 1) bits + channel 1's silk_frames VAD bits.
+        let ch1_bit = 2 * silk_frames + 1;
+        if ch1_bit < 16 && ((bits >> (15 - ch1_bit)) & 1) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// An Opus encoder for voice: one packet per 20 ms frame.
 pub struct OpusEncoder {
     inner: opus_rs::OpusEncoder,
@@ -75,7 +185,6 @@ pub struct OpusEncoder {
 
 impl OpusEncoder {
     /// A VoIP-tuned encoder at 48 kHz mono.
-    /// Creates a mono 48 kHz Opus decoder.
     pub fn new() -> Result<Self, MediaError> {
         let inner = opus_rs::OpusEncoder::new(SAMPLE_RATE as i32, 1, opus_rs::Application::Voip)
             .map_err(|e| MediaError::Codec(format!("Opus encoder: {e}")))?;
@@ -91,6 +200,57 @@ impl OpusEncoder {
     pub fn apply_limits(&mut self, limits: OpusSendLimits) {
         self.inner.bitrate_bps = limits.bitrate() as i32;
         self.inner.set_max_bandwidth(limits.max_bandwidth());
+    }
+
+    /// Enables or disables Opus in-band Forward Error Correction (LBRR, RFC 6716 §2.1.7).
+    ///
+    /// When enabled and [`Self::packet_loss_perc`] is currently `0`, initializes the expected
+    /// packet-loss hint to `10%` so the encoder immediately emits LBRR redundancy frames; call
+    /// [`Self::set_packet_loss_perc`] to tune the loss hint explicitly.
+    pub fn set_inband_fec(&mut self, enabled: bool) {
+        self.inner.use_inband_fec = enabled;
+        if enabled && self.inner.packet_loss_perc == 0 {
+            self.inner.packet_loss_perc = 10;
+        }
+    }
+
+    /// Returns whether in-band FEC (LBRR) is enabled on this encoder.
+    #[must_use]
+    pub fn inband_fec(&self) -> bool {
+        self.inner.use_inband_fec
+    }
+
+    /// Sets the encoder's expected packet loss percentage (`0..=100`), used to decide whether
+    /// and at what rate to embed in-band FEC (LBRR) frames.
+    pub fn set_packet_loss_perc(&mut self, percent: u8) {
+        self.inner.packet_loss_perc = i32::from(percent.min(100));
+    }
+
+    /// Returns the encoder's configured expected packet loss percentage (`0..=100`).
+    #[must_use]
+    pub fn packet_loss_perc(&self) -> u8 {
+        self.inner.packet_loss_perc.clamp(0, 100) as u8
+    }
+
+    /// Enables or disables Opus Discontinuous Transmission (DTX, `OPUS_SET_DTX`).
+    ///
+    /// When enabled, periods of silence produce 1-byte ToC-only packets with periodic comfort
+    /// noise refreshes.
+    pub fn set_dtx(&mut self, enabled: bool) {
+        self.inner.set_dtx(enabled);
+    }
+
+    /// Returns whether DTX is enabled (`OPUS_GET_DTX`).
+    #[must_use]
+    pub fn dtx(&self) -> bool {
+        self.inner.dtx()
+    }
+
+    /// Returns whether the encoder is currently in DTX (`OPUS_GET_IN_DTX`), meaning the most
+    /// recent encoded packet was (or would be) a 1-byte ToC-only silence packet.
+    #[must_use]
+    pub fn in_dtx(&self) -> bool {
+        self.inner.in_dtx()
     }
 
     /// Encode one 20 ms frame ([`FRAME_20MS`] samples). The packet is valid until the next
@@ -134,6 +294,72 @@ impl OpusDecoder {
             .decode(packet, MAX_FRAME, &mut self.pcm)
             .map_err(|e| MediaError::Codec(format!("Opus decode: {e}")))?;
         Ok(&self.pcm[..n.min(MAX_FRAME)])
+    }
+
+    /// Generates `frame_samples` of Packet Loss Concealment (PLC) audio in `f32` PCM
+    /// (`-1.0..=1.0`).
+    ///
+    /// `frame_samples` must be a valid Opus frame duration (a multiple of 2.5 ms = 120 samples
+    /// at 48 kHz, up to 120 ms = 5760 samples).
+    pub fn decode_plc_f32(&mut self, frame_samples: usize) -> Result<&[f32], MediaError> {
+        if frame_samples == 0 || frame_samples > MAX_FRAME {
+            return Err(MediaError::Format(format!(
+                "Opus PLC frame_samples must be in 1..={MAX_FRAME}, got {frame_samples}"
+            )));
+        }
+        let n = self
+            .inner
+            .decode(&[], frame_samples, &mut self.pcm)
+            .map_err(|e| MediaError::Codec(format!("Opus PLC decode: {e}")))?;
+        Ok(&self.pcm[..n.min(MAX_FRAME)])
+    }
+
+    /// Generates `frame_samples` of Packet Loss Concealment (PLC) audio as signed 16-bit PCM.
+    pub fn decode_plc(&mut self, frame_samples: usize) -> Result<Vec<i16>, MediaError> {
+        let samples = self.decode_plc_f32(frame_samples)?;
+        Ok(samples
+            .iter()
+            .map(|&s| (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16)
+            .collect())
+    }
+
+    /// Recovers a lost frame of `frame_samples` using the in-band FEC (LBRR) carried in
+    /// `next_packet`, returning `f32` PCM (`-1.0..=1.0`).
+    ///
+    /// `next_packet` itself is not consumed and should still be passed to [`Self::decode`]
+    /// for its own playout slot.
+    pub fn decode_fec_f32(
+        &mut self,
+        next_packet: &[u8],
+        frame_samples: usize,
+    ) -> Result<&[f32], MediaError> {
+        if frame_samples == 0 || frame_samples > MAX_FRAME {
+            return Err(MediaError::Format(format!(
+                "Opus FEC frame_samples must be in 1..={MAX_FRAME}, got {frame_samples}"
+            )));
+        }
+        let n = self
+            .inner
+            .decode_fec(next_packet, frame_samples, &mut self.pcm)
+            .map_err(|e| MediaError::Codec(format!("Opus FEC decode: {e}")))?;
+        Ok(&self.pcm[..n.min(MAX_FRAME)])
+    }
+
+    /// Recovers a lost frame of `frame_samples` using the in-band FEC (LBRR) carried in
+    /// `next_packet`, returning signed 16-bit PCM.
+    ///
+    /// `next_packet` itself is not consumed and should still be passed to [`Self::decode`]
+    /// for its own playout slot.
+    pub fn decode_fec(
+        &mut self,
+        next_packet: &[u8],
+        frame_samples: usize,
+    ) -> Result<Vec<i16>, MediaError> {
+        let samples = self.decode_fec_f32(next_packet, frame_samples)?;
+        Ok(samples
+            .iter()
+            .map(|&s| (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16)
+            .collect())
     }
 }
 
@@ -247,5 +473,93 @@ mod tests {
         // Garbage either decodes to something or fails; it must not panic.
         let _ = dec.decode(&[0xff, 0xff, 0xff]);
         let _ = dec.decode(&[]);
+        assert!(dec.decode_plc(0).is_err());
+        assert!(dec.decode_fec(&[], 0).is_err());
+    }
+
+    #[test]
+    fn inband_fec_and_plc_recover_lost_frames() {
+        let mut enc = OpusEncoder::new().unwrap();
+        enc.set_inband_fec(true);
+        enc.set_packet_loss_perc(15);
+        assert!(enc.inband_fec());
+        assert_eq!(enc.packet_loss_perc(), 15);
+
+        let mut dec = OpusDecoder::new().unwrap();
+        let mut tone = Tone::new(SAMPLE_RATE, 300.0, 0.35);
+        let mut frame = Vec::new();
+        let mut packets = Vec::new();
+        for _ in 0..30 {
+            frame.clear();
+            tone.generate(FRAME_20MS, &mut frame);
+            packets.push(enc.encode(&frame).unwrap().to_vec());
+        }
+
+        // After SILK/LBRR warmup, packets must carry in-band FEC.
+        let fec_count = packets
+            .iter()
+            .skip(5)
+            .filter(|p| opus_packet_has_fec(p))
+            .count();
+        assert!(
+            fec_count >= 15,
+            "expected in-band FEC on encoded VoIP packets, got {fec_count}/25"
+        );
+
+        // Decode up to packet 15, drop packet 16, recover 16 using packet 17's FEC, then decode 17.
+        for pkt in &packets[..16] {
+            let pcm = dec.decode(pkt).unwrap();
+            assert_eq!(pcm.len(), FRAME_20MS);
+        }
+        let fec_i16 = dec.decode_fec(&packets[17], FRAME_20MS).unwrap();
+        assert_eq!(fec_i16.len(), FRAME_20MS);
+        let fec_energy: f64 = fec_i16
+            .iter()
+            .map(|&s| (f64::from(s) / 32_768.0).powi(2))
+            .sum::<f64>()
+            / fec_i16.len() as f64;
+        assert!(
+            fec_energy > 0.01,
+            "expected non-silent FEC recovery, got energy {fec_energy}"
+        );
+        let next_pcm = dec.decode(&packets[17]).unwrap();
+        assert_eq!(next_pcm.len(), FRAME_20MS);
+
+        // PLC also generates valid non-empty concealed audio.
+        let plc_i16 = dec.decode_plc(FRAME_20MS).unwrap();
+        assert_eq!(plc_i16.len(), FRAME_20MS);
+    }
+
+    #[test]
+    fn dtx_enters_inactive_mode_on_silence() {
+        let mut enc = OpusEncoder::new().unwrap();
+        enc.set_dtx(true);
+        assert!(enc.dtx());
+
+        let mut tone = Tone::new(SAMPLE_RATE, 300.0, 0.3);
+        let mut frame = Vec::new();
+        // Start with active speech, then feed digital silence so DTX engages.
+        for _ in 0..10 {
+            frame.clear();
+            tone.generate(FRAME_20MS, &mut frame);
+            let _ = enc.encode(&frame).unwrap();
+        }
+        let silence = vec![0.0f32; FRAME_20MS];
+        let mut saw_dtx = false;
+        let mut saw_one_byte_toc = false;
+        for _ in 0..40 {
+            let pkt_len = enc.encode(&silence).unwrap().len();
+            if enc.in_dtx() {
+                saw_dtx = true;
+            }
+            if pkt_len == 1 {
+                saw_one_byte_toc = true;
+            }
+        }
+        assert!(saw_dtx, "expected encoder to enter DTX during silence");
+        assert!(
+            saw_one_byte_toc,
+            "expected 1-byte ToC-only DTX packets during silence"
+        );
     }
 }
