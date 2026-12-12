@@ -48,6 +48,11 @@ ctrlc.workspace = true
 name = "bench"
 harness = false
 
+[[test]]
+name = "server_soak"
+path = "tests/server_soak.rs"
+required-features = ["server"]
+
 [[example]]
 name = "turn_client_udp"
 path = "examples/turn_client_udp.rs"

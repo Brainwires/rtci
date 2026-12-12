@@ -9,7 +9,7 @@
 import { test, expect } from "@playwright/test";
 import { naBrowser, naEnv } from "./na.mjs";
 import {
-  WS, TURN, setupPage, rustUdpPort, impair, netemDrops, impairFromRust, netemDropsFromRust, unlessOffFormat,
+  WS, TURN, RTCI_TURN_UDP, RTCI_TURN_TCP, setupPage, rustUdpPort, impair, netemDrops, impairFromRust, netemDropsFromRust, unlessOffFormat,
 } from "./common.mjs";
 
 setupPage();
@@ -438,6 +438,82 @@ test("relay only: the browser reaches Rust through coturn", async ({ page }) => 
       return { echoed: e.got.length, local: sel?.local, candidates: s.localCandidates };
     },
     [WS, TURN],
+  );
+  expect(r.candidates.every((c) => / typ relay/.test(c)), JSON.stringify(r.candidates)).toBe(true);
+  expect(r.echoed).toBe(30);
+  expect(r.local?.candidateType, JSON.stringify(r.local)).toBe("relay");
+});
+
+// ---- TURN: relay-only through rtci-turn (examples/turn-server) ----
+
+test("relay only: the browser reaches Rust through rtci-turn", async ({ page }) => {
+  const r = await page.evaluate(
+    async ([ws, turn]) => {
+      const s = await Interop.open(
+        ws,
+        { media: "reflect", audio: true },
+        { rtc: { iceServers: [turn], iceTransportPolicy: "relay" } },
+      );
+      const dc = s.pc.createDataChannel("relay-rtci");
+      s.pc.addTransceiver(Interop.audioStream().getAudioTracks()[0], { direction: "sendrecv" });
+      s.pc.ontrack = (e) => Interop.sink(new MediaStream([e.track]));
+      await s.negotiate();
+      await s.connected();
+      const e = await Interop.echo(dc, 30);
+      await e.wait(30, 15000);
+      const audio = await Interop.until(async () => {
+        const a = await Interop.inbound(s.pc, "audio");
+        return a && a.packetsReceived > 50 && a;
+      }, 20000, "50 relayed audio packets").catch(async (err) => ({
+        error: String(err),
+        last: await Interop.inbound(s.pc, "audio"),
+      }));
+      const sel = await Interop.selectedPair(s.pc);
+      s.close();
+      return { echoed: e.got.length, audio, local: sel?.local, candidates: s.localCandidates };
+    },
+    [WS, RTCI_TURN_UDP],
+  );
+  expect(r.candidates.length, "at least one relay candidate gathered").toBeGreaterThan(0);
+  expect(r.candidates.every((c) => / typ relay/.test(c)), JSON.stringify(r.candidates)).toBe(true);
+  expect(r.echoed).toBe(30);
+  expect(r.audio.error, JSON.stringify(r.audio)).toBeUndefined();
+  expect(r.audio?.packetsReceived || 0, JSON.stringify(r.audio)).toBeGreaterThan(50);
+  expect(r.local?.candidateType, JSON.stringify(r.local)).toBe("relay");
+});
+
+test("relay only (TCP): the browser reaches Rust through rtci-turn", async ({ page }) => {
+  const r = await page.evaluate(
+    async ([ws, turn]) => {
+      const s = await Interop.open(
+        ws,
+        {},
+        { rtc: { iceServers: [turn], iceTransportPolicy: "relay" } },
+      );
+      const dc = s.pc.createDataChannel("relay-rtci-tcp");
+      await s.negotiate();
+      await Interop.until(
+        () => s.localCandidates.length > 0 || s.pc.iceGatheringState === "complete",
+        10000,
+        "relay gathering over TCP",
+      ).catch(() => {});
+      if (s.localCandidates.length === 0) {
+        s.close();
+        return { noRelay: true, candidates: s.localCandidates };
+      }
+      await s.connected();
+      const e = await Interop.echo(dc, 30);
+      await e.wait(30, 15000);
+      const sel = await Interop.selectedPair(s.pc);
+      s.close();
+      return { echoed: e.got.length, local: sel?.local, candidates: s.localCandidates };
+    },
+    [WS, RTCI_TURN_TCP],
+  );
+  naBrowser(
+    r.noRelay,
+    "this browser gathered no relay candidate over TURN-TCP",
+    `iceServers=[${RTCI_TURN_TCP.urls}], iceTransportPolicy="relay" yielded no relay candidates`,
   );
   expect(r.candidates.every((c) => / typ relay/.test(c)), JSON.stringify(r.candidates)).toBe(true);
   expect(r.echoed).toBe(30);
