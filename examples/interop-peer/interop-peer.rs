@@ -111,7 +111,7 @@ use rtci::media::io::ivf_reader::IVFReader;
 use rtci::media::io::ogg_reader::OggReader;
 use rtci::media_stream::{MediaStreamTrack, MediaStreamTrackId};
 use rtci::peer_connection::configuration::interceptor_registry::{
-    DefaultInterceptorOptions, configure_simulcast_extension_headers,
+    DefaultInterceptorHandles, DefaultInterceptorOptions, configure_simulcast_extension_headers,
     register_default_interceptors_with_options,
 };
 use rtci::peer_connection::configuration::media_engine::{
@@ -375,12 +375,192 @@ fn linear_to_alaw(sample: i16) -> u8 {
     byte ^ sign
 }
 
-/// A media file streamed to the browser, paced in real time.
+/// Paced synthetic video generator matching GCC's `target_bitrate()` (`cc-send` scenario).
+struct SyntheticVideo {
+    fps: u32,
+    initial_bps: f64,
+    min_bps: f64,
+    max_bps: f64,
+    frame_index: u64,
+}
+
+impl SyntheticVideo {
+    fn next_frame(&mut self, target_bps: f64) -> Bytes {
+        let bps = target_bps.clamp(self.min_bps, self.max_bps);
+        let bytes = ((bps / 8.0) / f64::from(self.fps))
+            .round()
+            .clamp(64.0, 250_000.0) as usize;
+        let is_key = self.frame_index.is_multiple_of(u64::from(self.fps) * 2);
+        self.frame_index += 1;
+        let mut buf = vec![0x5au8; bytes];
+        if is_key {
+            // Minimal VP8 keyframe uncompressed data chunk (640x480, show_frame=1).
+            let hdr: [u8; 10] = [0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02, 0xe0, 0x01];
+            buf[..10].copy_from_slice(&hdr);
+        } else {
+            // VP8 interframe frame tag (bit 0 = 1 -> interframe, show_frame = 1).
+            buf[0] = 0x11;
+            buf[1] = 0x00;
+            buf[2] = 0x00;
+        }
+        Bytes::from(buf)
+    }
+}
+
+/// A media file or synthetic source streamed to the browser, paced in real time.
 enum Source {
     Ivf(IVFReader<BufReader<File>>),
     /// H.264 or H.265 access units.
     H26x(H26xSampleReader<BufReader<File>>),
     Ogg(Box<OggReader<BufReader<File>>>),
+    /// Synthetic video paced to GCC's `target_bitrate()` (`cc-send` scenario).
+    SyntheticVideo(SyntheticVideo),
+}
+
+/// Per-session congestion control telemetry for `cc-send` and receiver-side evaluation.
+struct CcTelemetry {
+    start: Instant,
+    next_sample: Instant,
+    first_tx: Option<Instant>,
+    last_tx: Option<Instant>,
+    tx_bytes: u64,
+    tx_packets: u64,
+    first_rx: Option<Instant>,
+    last_rx: Option<Instant>,
+    rx_bytes: u64,
+    rx_packets: u64,
+    /// Relative one-way delay tracker on received video RTP packets:
+    /// `(last_ts_32, unwrapped_ts_64, first_ts_64, min_transit_ms)`.
+    rx_delay_state: Option<(u32, i64, i64, f64)>,
+    /// Sampled relative one-way queueing delays (ms) on received video RTP packets.
+    rx_queue_delays_ms: Vec<f64>,
+    /// Periodic telemetry snapshots (every 250 ms, up to 2000 samples).
+    trace: Vec<Value>,
+}
+
+impl CcTelemetry {
+    fn new(now: Instant) -> Self {
+        Self {
+            start: now,
+            next_sample: now + Duration::from_millis(250),
+            first_tx: None,
+            last_tx: None,
+            tx_bytes: 0,
+            tx_packets: 0,
+            first_rx: None,
+            last_rx: None,
+            rx_bytes: 0,
+            rx_packets: 0,
+            rx_delay_state: None,
+            rx_queue_delays_ms: Vec::new(),
+            trace: Vec::new(),
+        }
+    }
+
+    fn record_tx(&mut self, now: Instant, bytes: usize) {
+        self.first_tx.get_or_insert(now);
+        self.last_tx = Some(now);
+        self.tx_bytes += bytes as u64;
+        self.tx_packets += 1;
+    }
+
+    fn record_rx_video(&mut self, now: Instant, rtp_timestamp: u32, payload_bytes: usize) {
+        self.first_rx.get_or_insert(now);
+        self.last_rx = Some(now);
+        self.rx_bytes += payload_bytes as u64;
+        self.rx_packets += 1;
+        let arrival_ms = now.saturating_duration_since(self.start).as_secs_f64() * 1_000.0;
+        match &mut self.rx_delay_state {
+            None => {
+                let ts = i64::from(rtp_timestamp);
+                self.rx_delay_state = Some((rtp_timestamp, ts, ts, arrival_ms));
+                self.rx_queue_delays_ms.push(0.0);
+            }
+            Some((last_ts, unwrapped, first_ts, min_transit)) => {
+                let delta = rtp_timestamp.wrapping_sub(*last_ts) as i32;
+                *last_ts = rtp_timestamp;
+                *unwrapped += i64::from(delta);
+                let send_rel_ms = (*unwrapped - *first_ts) as f64 / 90.0;
+                let transit = arrival_ms - send_rel_ms;
+                if transit < *min_transit {
+                    *min_transit = transit;
+                }
+                let q_ms = (transit - *min_transit).max(0.0);
+                if self.rx_queue_delays_ms.len() < 200_000 {
+                    self.rx_queue_delays_ms.push(q_ms);
+                }
+            }
+        }
+    }
+
+    fn maybe_sample(&mut self, now: Instant, handles: &DefaultInterceptorHandles) {
+        if now < self.next_sample || self.trace.len() >= 2_000 {
+            return;
+        }
+        while self.next_sample <= now {
+            self.next_sample += Duration::from_millis(250);
+        }
+        let target_bps = handles.congestion_control.target_bitrate();
+        let st = handles.congestion_control.stats();
+        let rtt_ms = st.round_trip_time.map(|d| d.as_secs_f64() * 1_000.0);
+        self.trace.push(json!({
+            "tMs": now.saturating_duration_since(self.start).as_millis() as u64,
+            "targetBps": target_bps,
+            "delayBps": st.delay_based_bitrate,
+            "lossBps": st.loss_based_bitrate,
+            "bytesSent": self.tx_bytes,
+            "packetsSent": self.tx_packets,
+            "bytesReceived": self.rx_bytes,
+            "packetsReceived": self.rx_packets,
+            "rttMs": rtt_ms,
+            "loss": st.packet_loss,
+        }));
+    }
+
+    fn percentiles_ms(&self) -> (Option<f64>, Option<f64>) {
+        if self.rx_queue_delays_ms.is_empty() {
+            return (None, None);
+        }
+        let mut sorted = self.rx_queue_delays_ms.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let p50 = sorted[sorted.len() / 2];
+        let p95 = sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)];
+        (Some(p50), Some(p95))
+    }
+
+    fn report(&self, profile: BehaviourProfile, handles: &DefaultInterceptorHandles) -> Value {
+        let st = handles.congestion_control.stats();
+        let tx_dur_s = self
+            .first_tx
+            .zip(self.last_tx)
+            .map(|(a, b)| b.saturating_duration_since(a).as_secs_f64())
+            .filter(|&d| d > 0.05);
+        let rx_dur_s = self
+            .first_rx
+            .zip(self.last_rx)
+            .map(|(a, b)| b.saturating_duration_since(a).as_secs_f64())
+            .filter(|&d| d > 0.05);
+        let (rx_p50, rx_p95) = self.percentiles_ms();
+        json!({
+            "profile": profile.name(),
+            "hasFeedback": handles.congestion_control.has_feedback(),
+            "feedbackReports": handles.congestion_control.feedback_reports(),
+            "targetBitrateBps": handles.congestion_control.target_bitrate(),
+            "delayBasedBps": st.delay_based_bitrate,
+            "lossBasedBps": st.loss_based_bitrate,
+            "rttMs": st.round_trip_time.map(|d| d.as_secs_f64() * 1_000.0),
+            "packetLoss": st.packet_loss,
+            "txBytes": self.tx_bytes,
+            "txPackets": self.tx_packets,
+            "txGoodputBps": tx_dur_s.map(|d| (self.tx_bytes as f64 * 8.0) / d),
+            "rxBytes": self.rx_bytes,
+            "rxPackets": self.rx_packets,
+            "rxGoodputBps": rx_dur_s.map(|d| (self.rx_bytes as f64 * 8.0) / d),
+            "rxQueueDelayP50Ms": rx_p50,
+            "rxQueueDelayP95Ms": rx_p95,
+            "trace": self.trace,
+        })
+    }
 }
 
 /// The sequence numbers received on one SSRC, extended past wrap-around (RFC 3550 A.1), so
@@ -490,6 +670,7 @@ fn renumber(next_sequence: &mut Option<u16>, p: &mut rtci::rtp::Packet) {
 type TcpOut = mpsc::UnboundedSender<Vec<u8>>;
 
 /// What the WebSocket URL's query asks of a session.
+#[derive(Clone)]
 struct SessionOptions {
     ssrc_per_clock_rate: Option<bool>,
     /// `previous_addresses=1`: `with_dtls_new_association_on_previous_addresses(true)`.
@@ -553,6 +734,9 @@ impl InboundDataDrop {
 
 struct Session {
     pc: RTCPeerConnection,
+    interceptor_handles: DefaultInterceptorHandles,
+    session_options: SessionOptions,
+    cc: CcTelemetry,
     sock: UdpSocket,
     local: SocketAddr,
     /// One UDP socket per further transport (an m= section outside the BUNDLE group, RFC
@@ -647,45 +831,30 @@ struct Session {
 }
 
 impl Session {
-    async fn run(
-        ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-        ip: IpAddr,
-        media_dir: String,
-        options: SessionOptions,
-    ) -> Result<()> {
-        let SessionOptions {
-            ssrc_per_clock_rate,
-            previous_addresses,
-            video_red_ulpfec,
-            drop_video_every,
-            profile,
-            bundle_policy,
-            sctp_receive_buffer,
-            zero_window_renege,
-            drop_inbound_data,
-        } = options;
-        let (mut ws_tx, mut ws_rx) = ws.split();
-        let sock = UdpSocket::bind(SocketAddr::new(ip, 0)).await?;
-        let local = sock.local_addr()?;
+    fn build_peer_connection(
+        local: SocketAddr,
+        options: &SessionOptions,
+        video_dropped: Arc<AtomicU64>,
+    ) -> Result<(RTCPeerConnection, DefaultInterceptorHandles)> {
+        let profile = options.profile;
         let mut me = MediaEngine::for_profile(profile);
         me.register_default_codecs()?;
         configure_simulcast_extension_headers(&mut me)?;
         let mut interceptor_options = DefaultInterceptorOptions::for_profile(profile);
-        if let Some(on) = video_red_ulpfec {
+        if let Some(on) = options.video_red_ulpfec {
             interceptor_options.video_red_ulpfec = on;
         }
-        let (registry, _) = register_default_interceptors_with_options(
+        let (registry, handles) = register_default_interceptors_with_options(
             Registry::new(),
             &mut me,
             &interceptor_options,
         )?;
         // Below the FEC encoder's wire tap (`Slot::FecWireImage`, 1 500) and the transport-wide
         // numbering: the packet was protected and numbered, then lost on its way.
-        let video_dropped = Arc::new(AtomicU64::new(0));
-        let registry = match drop_video_every {
+        let registry = match options.drop_video_every {
             Some(every) => registry.with(
                 rtci::interceptor::Slot::from(1_400),
-                DropEveryNthRedMedia::new(every, video_dropped.clone()),
+                DropEveryNthRedMedia::new(every, video_dropped),
             ),
             None => registry,
         };
@@ -702,20 +871,20 @@ impl Session {
             .with_sctp_message_size_limit_without_interleaving(false)
             .with_multicast_dns_mode(MulticastDnsMode::QueryOnly);
         // The profile's value unless the URL names one (`Rfc`: a new SSRC per clock rate).
-        let setting_engine = if previous_addresses {
+        let setting_engine = if options.previous_addresses {
             setting_engine.with_dtls_new_association_on_previous_addresses(true)
         } else {
             setting_engine
         };
-        let setting_engine = match ssrc_per_clock_rate {
+        let setting_engine = match options.ssrc_per_clock_rate {
             Some(per_clock_rate) => setting_engine.with_ssrc_per_clock_rate(per_clock_rate),
             None => setting_engine,
         };
-        let setting_engine = match sctp_receive_buffer {
+        let setting_engine = match options.sctp_receive_buffer {
             Some(size) => setting_engine.with_sctp_max_receive_buffer_size(size),
             None => setting_engine,
         };
-        let setting_engine = if zero_window_renege {
+        let setting_engine = if options.zero_window_renege {
             setting_engine.with_sctp_zero_window_renege(true)
         } else {
             setting_engine
@@ -723,9 +892,9 @@ impl Session {
         .build();
         println!(
             "session on {local}: behaviour profile {profile}, bundle policy {}",
-            bundle_policy.unwrap_or_default()
+            options.bundle_policy.unwrap_or_default()
         );
-        let builder = match bundle_policy {
+        let builder = match options.bundle_policy {
             Some(policy) => RTCPeerConnectionBuilder::new().with_configuration(
                 RTCConfigurationBuilder::new()
                     .with_bundle_policy(policy)
@@ -738,6 +907,22 @@ impl Session {
             .with_setting_engine(setting_engine)
             .with_interceptor_registry(registry)
             .build(Instant::now())?;
+        Ok((pc, handles))
+    }
+
+    async fn run(
+        ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        ip: IpAddr,
+        media_dir: String,
+        options: SessionOptions,
+    ) -> Result<()> {
+        let (mut ws_tx, mut ws_rx) = ws.split();
+        let sock = UdpSocket::bind(SocketAddr::new(ip, 0)).await?;
+        let local = sock.local_addr()?;
+        let video_dropped = Arc::new(AtomicU64::new(0));
+        let (pc, interceptor_handles) =
+            Self::build_peer_connection(local, &options, video_dropped.clone())?;
+        let drop_inbound_data = options.drop_inbound_data;
         let mdns = match ip {
             IpAddr::V4(v4) => match rtci::mdns::MulticastSocket::new()
                 .with_interface(v4)
@@ -757,6 +942,9 @@ impl Session {
         let (tcp_in, mut tcp_in_rx) = mpsc::unbounded_channel();
         let mut s = Session {
             pc,
+            interceptor_handles,
+            session_options: options,
+            cc: CcTelemetry::new(Instant::now()),
             sock,
             local,
             transport_socks: vec![],
@@ -1306,6 +1494,20 @@ impl Session {
                     o.paused_at.get_or_insert(now);
                 }
             }
+            "cc-pause" => {
+                let paused = v["paused"].as_bool().unwrap_or(true);
+                let now = Instant::now();
+                for o in &mut self.outgoing {
+                    if matches!(o.source, Some(Source::SyntheticVideo(_))) {
+                        o.suspended = paused;
+                        if paused {
+                            o.paused_at.get_or_insert(now);
+                        } else {
+                            o.next = now;
+                        }
+                    }
+                }
+            }
             "report" => {
                 let mut sent: Vec<Value> = vec![];
                 for o in &self.outgoing {
@@ -1390,6 +1592,7 @@ impl Session {
                     "fec": self.fec_stats(),
                     "videoDropped": self.video_dropped.load(Ordering::Relaxed),
                     "pipeline": pipeline,
+                    "cc": self.cc.report(self.session_options.profile, &self.interceptor_handles),
                     "errors": self.errors,
                 }));
             }
@@ -1571,6 +1774,20 @@ impl Session {
 
     fn setup_scenario(&mut self) -> Result<()> {
         let sc = self.scenario.clone();
+        if let Some(name) = sc["profile"].as_str() {
+            let named = BehaviourProfile::from_name(name)
+                .ok_or_else(|| anyhow!("scenario: unknown profile {name:?}"))?;
+            if named != self.session_options.profile {
+                self.session_options.profile = named;
+                let (pc, handles) = Self::build_peer_connection(
+                    self.local,
+                    &self.session_options,
+                    self.video_dropped.clone(),
+                )?;
+                self.pc = pc;
+                self.interceptor_handles = handles;
+            }
+        }
         for n in sc["negotiated"].as_array().cloned().unwrap_or_default() {
             let init = RTCDataChannelInit {
                 ordered: n["ordered"].as_bool().unwrap_or(true),
@@ -1589,6 +1806,11 @@ impl Session {
         };
         self.pc.set_rtp_header_encryption_policy(policy)?;
         self.media = sc["media"].as_str().unwrap_or("").to_owned();
+        if self.media == "cc-send" {
+            let video_codec = sc["video"].as_str().unwrap_or("VP8").to_ascii_uppercase();
+            self.add_cc_send_track(&video_codec)?;
+            return Ok(());
+        }
         if self.media != "reflect" && self.media != "send" {
             return Ok(());
         }
@@ -1603,6 +1825,61 @@ impl Session {
         for name in names {
             self.add_send_track(&name, with_source)?;
         }
+        Ok(())
+    }
+
+    /// Adds a synthetic video track paced to GCC's `target_bitrate()` (`cc-send` scenario).
+    fn add_cc_send_track(&mut self, name: &str) -> Result<()> {
+        let (c, kind) = codec(name).ok_or_else(|| anyhow!("unknown codec {name}"))?;
+        if kind != RtpCodecKind::Video {
+            return Err(anyhow!("cc-send requires a video codec, got {name}"));
+        }
+        let ssrc = rand::random::<u32>();
+        let track = MediaStreamTrack::new(
+            format!("rust-stream-{kind}"),
+            format!("rust-track-cc-{name}"),
+            format!("rust-track-{kind}"),
+            kind,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(ssrc),
+                    ..Default::default()
+                },
+                codec: c.clone(),
+                ..Default::default()
+            }],
+        );
+        let sender = self.pc.add_track(track.clone())?;
+        let fps = self.scenario["fps"].as_u64().unwrap_or(30).clamp(5, 60) as u32;
+        let initial_bps = self.scenario["initial_kbps"].as_f64().unwrap_or(300.0) * 1_000.0;
+        let min_bps = self.scenario["min_kbps"].as_f64().unwrap_or(50.0) * 1_000.0;
+        let max_bps = self.scenario["max_kbps"].as_f64().unwrap_or(4_000.0) * 1_000.0;
+        self.interceptor_handles
+            .congestion_control
+            .set_min_bitrate(Some(min_bps));
+        self.interceptor_handles
+            .congestion_control
+            .set_session_bitrate_limit(Some(max_bps));
+        self.outgoing.push(Outgoing {
+            sender,
+            ssrc,
+            codec: c,
+            source: Some(Source::SyntheticVideo(SyntheticVideo {
+                fps,
+                initial_bps,
+                min_bps,
+                max_bps,
+                frame_index: 0,
+            })),
+            packetizer: None,
+            next: Instant::now(),
+            sent_frames: 0,
+            tone: None,
+            paused_at: None,
+            track,
+            suspended: false,
+            next_sequence: None,
+        });
         Ok(())
     }
 
@@ -1705,9 +1982,16 @@ impl Session {
             }
         }
         while let Some(m) = self.pc.poll_write() {
+            let now = Instant::now();
             count_wire_rtp(&mut self.wire_rtp_sent, &m.message);
+            if m.message.len() >= 12
+                && (128..=191).contains(&m.message[0])
+                && !(192..=223).contains(&m.message[1])
+            {
+                self.cc.record_tx(now, m.message.len());
+            }
             self.wire_timeline
-                .count(Instant::now(), WireDirection::Sent, &m.message);
+                .count(now, WireDirection::Sent, &m.message);
             let peer = m.transport.peer_addr;
             if self.udp_blocked
                 && m.transport.transport_protocol == TransportProtocol::UDP
@@ -1831,6 +2115,8 @@ impl Session {
         }
         if self.connected() {
             self.send_media()?;
+            self.cc
+                .maybe_sample(Instant::now(), &self.interceptor_handles);
         }
         Ok(())
     }
@@ -1857,6 +2143,10 @@ impl Session {
         let cov = self.coverage.entry(pkt.header.ssrc).or_default();
         cov.key = key;
         cov.add(pkt.header.sequence_number);
+        if kind == RtpCodecKind::Video {
+            self.cc
+                .record_rx_video(Instant::now(), pkt.header.timestamp, pkt.payload.len() + 12);
+        }
         if kind == RtpCodecKind::Video && self.video_pipeline_rtp(&pkt) {
             return;
         }
@@ -1960,6 +2250,18 @@ impl Session {
             }) else {
                 continue;
             };
+            // Read current GCC target bitrate (honouring pacer pause when sender share is 0).
+            let sender_id = self.outgoing[i].sender;
+            let sender_share = self.pc.rtp_sender(sender_id).and_then(|s| {
+                let targets = s.target_bitrates();
+                (!targets.is_empty()).then(|| targets.iter().map(|(_, bps)| *bps).sum::<f64>())
+            });
+            let cc_target = self.interceptor_handles.transports.target_bitrate();
+            let cc_target = if cc_target > 0.0 {
+                cc_target
+            } else {
+                self.interceptor_handles.congestion_control.target_bitrate()
+            };
             let o = &mut self.outgoing[i];
             let pk = o.packetizer.get_or_insert_with(|| {
                 Box::new(rtci::rtp::packetizer::new_packetizer(
@@ -1972,7 +2274,7 @@ impl Session {
                     o.codec.clock_rate,
                 ))
             });
-            // One frame (an H.264 / H.265 access unit, or an Opus packet) per turn.
+            // One frame (an H.264 / H.265 access unit, an Opus packet, or a synthetic frame) per turn.
             let (data, samples, step): (Bytes, u32, Duration) = match o.source.as_mut().unwrap() {
                 Source::Ivf(r) => match r.parse_next_frame() {
                     Ok((f, _)) => (f.freeze(), 3000, Duration::from_millis(33)),
@@ -2013,6 +2315,21 @@ impl Session {
                         continue;
                     }
                 },
+                Source::SyntheticVideo(synth) => {
+                    let step = Duration::from_micros(1_000_000 / u64::from(synth.fps));
+                    let samples = 90_000 / synth.fps;
+                    // When the pacer pauses this sender (allocated target == 0), skip this frame.
+                    if sender_share.is_some_and(|share| share <= 0.0) {
+                        o.paused_at.get_or_insert(now);
+                        o.next = now + step;
+                        continue;
+                    }
+                    let effective_bps = sender_share
+                        .filter(|&b| b > 0.0)
+                        .or((cc_target > 0.0).then_some(cc_target))
+                        .unwrap_or(synth.initial_bps);
+                    (synth.next_frame(effective_bps), samples, step)
+                }
             };
             // Back from the tone: the fixture's timestamps skip the time it was not sent.
             if let Some(paused) = o.paused_at.take() {
