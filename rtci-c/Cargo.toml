@@ -1,0 +1,26 @@
+[package]
+name = "rtci-c"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "C11 and C++ FFI bindings for the rtci sans-I/O WebRTC engine"
+license.workspace = true
+repository.workspace = true
+keywords = ["webrtc", "sans-io", "ffi", "c-api", "datachannel"]
+categories = ["network-programming", "api-bindings"]
+readme = "README.md"
+publish = true
+
+[lib]
+name = "rtci_c"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["crypto-ring"]
+crypto-ring = ["rtci/crypto-ring"]
+crypto-aws-lc-rs = ["rtci/crypto-aws-lc-rs"]
+
+[dependencies]
+rtci = { version = "0.8.0", path = "..", default-features = false }
+bytes.workspace = true

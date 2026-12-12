@@ -1,0 +1,51 @@
+@PACKAGE_INIT@
+
+set(_rtci_inc "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@")
+set(_rtci_lib "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@")
+
+if(WIN32)
+  set(_rtci_shared_file "${_rtci_lib}/rtci_c.dll")
+  set(_rtci_shared_implib "${_rtci_lib}/rtci_c.dll.lib")
+  set(_rtci_static_file "${_rtci_lib}/rtci_c.lib")
+  set(_rtci_sys_libs ws2_32 bcrypt userenv ntdll advapi32 crypt32)
+elseif(APPLE)
+  set(_rtci_shared_file "${_rtci_lib}/librtci_c.dylib")
+  set(_rtci_static_file "${_rtci_lib}/librtci_c.a")
+  set(_rtci_sys_libs "-framework Security" "-framework CoreFoundation" pthread m)
+else()
+  set(_rtci_shared_file "${_rtci_lib}/librtci_c.so")
+  set(_rtci_static_file "${_rtci_lib}/librtci_c.a")
+  set(_rtci_sys_libs pthread dl m)
+endif()
+
+if(EXISTS "${_rtci_shared_file}" AND NOT TARGET rtci::rtci_shared)
+  add_library(rtci::rtci_shared SHARED IMPORTED)
+  set_target_properties(rtci::rtci_shared PROPERTIES
+    IMPORTED_LOCATION "${_rtci_shared_file}"
+    INTERFACE_INCLUDE_DIRECTORIES "${_rtci_inc}"
+  )
+  if(WIN32 AND EXISTS "${_rtci_shared_implib}")
+    set_target_properties(rtci::rtci_shared PROPERTIES
+      IMPORTED_IMPLIB "${_rtci_shared_implib}"
+    )
+  endif()
+endif()
+
+if(EXISTS "${_rtci_static_file}" AND NOT TARGET rtci::rtci_static)
+  add_library(rtci::rtci_static STATIC IMPORTED)
+  set_target_properties(rtci::rtci_static PROPERTIES
+    IMPORTED_LOCATION "${_rtci_static_file}"
+    INTERFACE_INCLUDE_DIRECTORIES "${_rtci_inc}"
+    INTERFACE_LINK_LIBRARIES "${_rtci_sys_libs}"
+  )
+endif()
+
+if(NOT TARGET rtci::rtci)
+  if(TARGET rtci::rtci_shared)
+    add_library(rtci::rtci ALIAS rtci::rtci_shared)
+  elseif(TARGET rtci::rtci_static)
+    add_library(rtci::rtci ALIAS rtci::rtci_static)
+  endif()
+endif()
+
+check_required_components(rtci)

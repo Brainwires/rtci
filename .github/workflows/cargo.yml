@@ -913,6 +913,7 @@ jobs:
           cargo check --package rtci-ice    --no-default-features --features ${{ matrix.backend }} --all-targets --verbose
           cargo check --package rtci-turn   --no-default-features --features ${{ matrix.backend }} --all-targets --verbose
           cargo check --package rtci-sframe --no-default-features --features ${{ matrix.backend }} --all-targets --verbose
+          cargo check --package rtci-c      --no-default-features --features ${{ matrix.backend }} --all-targets --verbose
       # These perform no cryptography and must not have acquired a provider dependency.
       - name: Check crates that must stay crypto-free
         run: |
@@ -1101,3 +1102,45 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps
+
+  # C API (rtci-c, issue #112): verifies rtci-c/include/rtci.h matches cbindgen output,
+  # builds shared and static libraries, builds and runs the C11 and C++17 loopback examples
+  # through CMake with -Wall -Wextra -Werror, and checks installation packaging.
+  c_api:
+    timeout-minutes: 25
+    name: C API (rtci-c, header drift, CMake, C11 & C++17 examples)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cbindgen
+      - name: Committed C header matches cbindgen output
+        run: bash scripts/check-c-header.sh
+      - name: rtci-c library compiles without default crypto features
+        run: cargo check --package rtci-c --lib --no-default-features --verbose
+      - name: Build and test rtci-c (cdylib + staticlib + rlib)
+        run: |
+          cargo build --package rtci-c --verbose
+          cargo test --package rtci-c --verbose
+      - name: Build and run C11 and C++17 examples via CMake (shared)
+        run: |
+          cmake -S rtci-c -B build-rtci-c-shared -DRTCI_LIB_DIR="$(pwd)/target/debug" -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build build-rtci-c-shared
+          ctest --test-dir build-rtci-c-shared --output-on-failure
+          cmake --install build-rtci-c-shared --prefix "$(pwd)/install-rtci-c"
+          test -f install-rtci-c/include/rtci.h
+          test -f install-rtci-c/lib/cmake/rtci/rtciConfig.cmake
+          test -f install-rtci-c/lib/pkgconfig/rtci.pc
+      - name: Build and run C11 and C++17 examples via CMake (static)
+        run: |
+          cmake -S rtci-c -B build-rtci-c-static -DRTCI_LIB_DIR="$(pwd)/target/debug" -DRTCI_DEFAULT_STATIC=ON
+          cmake --build build-rtci-c-static
+          ctest --test-dir build-rtci-c-static --output-on-failure
