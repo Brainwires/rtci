@@ -46,3 +46,7 @@ path = "examples/whip-server.rs"
 [[example]]
 name = "whep-client"
 path = "examples/whep-client.rs"
+
+[[example]]
+name = "whip-client"
+path = "examples/whip-client.rs"

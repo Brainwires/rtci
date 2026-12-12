@@ -65,6 +65,12 @@ gst-launch-1.0 -q videotestsrc num-buffers=300 pattern=ball ! video/x-raw,width=
   && gst-launch-1.0 -q videotestsrc num-buffers=150 ! video/x-raw,width=640,height=480,framerate=30/1 \
   ! x264enc speed-preset=ultrafast bframes=0 key-int-max=30 option-string=slices=4 \
   ! video/x-h264,stream-format=byte-stream,profile=constrained-baseline ! filesink location="$M/h264-slices.h264" \
+  && gst-launch-1.0 -q videotestsrc num-buffers=300 pattern=ball ! video/x-raw,width=320,height=180,framerate=30/1 \
+  ! vp8enc deadline=1 keyframe-max-dist=30 target-bitrate=120000 ! avmux_ivf ! filesink location="$M/vp8-q.ivf" \
+  && gst-launch-1.0 -q videotestsrc num-buffers=300 pattern=ball ! video/x-raw,width=640,height=360,framerate=30/1 \
+  ! vp8enc deadline=1 keyframe-max-dist=30 target-bitrate=400000 ! avmux_ivf ! filesink location="$M/vp8-h.ivf" \
+  && gst-launch-1.0 -q videotestsrc num-buffers=300 pattern=ball ! video/x-raw,width=1280,height=720,framerate=30/1 \
+  ! vp8enc deadline=1 keyframe-max-dist=30 target-bitrate=1000000 ! avmux_ivf ! filesink location="$M/vp8-f.ivf" \
   || { echo "fixture generation failed"; exit 1; }
 # H.265 and AV1 for the browser matrix. An encoder the image's GStreamer lacks leaves its file
 # out; the interop specs then report those cells na-env with this log as the citation.
@@ -191,6 +197,11 @@ stage_env() {
     echo "stream-driver-loopback example: $(tail -1 "$A/stream-driver-loopback.log")" >> "$REPORT"
   else
     echo "stream-driver-loopback example FAILED (see stream-driver-loopback.log)" >> "$REPORT"; rc=1
+  fi
+  if cargo run --quiet --example stream-file > "$A/stream-file.log" 2>&1; then
+    echo "stream-file example: $(tail -1 "$A/stream-file.log")" >> "$REPORT"
+  else
+    echo "stream-file example FAILED (see stream-file.log)" >> "$REPORT"; rc=1
   fi
   grep -E '^test .* FAILED' "$A/env.log" | sed 's/^/    /' >> "$REPORT"
   { echo; echo '### NAT matrix'; grep -E '^NAT-MATRIX' "$A/env.log" | sort; } >> "$REPORT"

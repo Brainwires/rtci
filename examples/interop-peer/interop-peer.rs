@@ -153,9 +153,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "pipeline")]
+use rtci::frame::{EncodedFrame, FrameSender};
+#[cfg(feature = "pipeline")]
+use rtci::rtp::codec::svc::{ScalabilityMode, ScalabilityPattern};
+#[cfg(feature = "pipeline")]
+use rtci_video::codec::libvpx::VpxSvcEncoder;
+#[cfg(feature = "pipeline")]
 use rtci_video::decoder::VideoDecoder;
 #[cfg(feature = "pipeline")]
 use rtci_video::engine::VideoReceiver;
+#[cfg(feature = "pipeline")]
+use rtci_video::picture::I420;
 #[cfg(feature = "pipeline")]
 use rtci_video::{DecodeOutcome, ReceiveConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -580,6 +588,9 @@ struct Session {
     /// Scenario `pipeline`: the browser's video through the video receive pipeline.
     #[cfg(feature = "pipeline")]
     video_pipeline: Option<VideoPipeline>,
+    /// Scenario `send-svc`: VP9 L3T3 SVC sender through libvpx + FrameSender.
+    #[cfg(feature = "pipeline")]
+    svc_sender: Option<SvcSender>,
     scenario: Value,
     media_dir: String,
     outgoing: Vec<Outgoing>,
@@ -774,6 +785,8 @@ impl Session {
             media: String::new(),
             #[cfg(feature = "pipeline")]
             video_pipeline: None,
+            #[cfg(feature = "pipeline")]
+            svc_sender: None,
             scenario: Value::Null,
             media_dir,
             outgoing: vec![],
@@ -830,6 +843,9 @@ impl Session {
                 }
             }
             if let Some(t) = s.video_pipeline_timeout(now) {
+                wake = wake.min(t);
+            }
+            if let Some(t) = s.svc_next() {
                 wake = wake.min(t);
             }
             let delay = wake
@@ -1306,6 +1322,11 @@ impl Session {
                     o.paused_at.get_or_insert(now);
                 }
             }
+            "svc-target" => {
+                let spatial = v["spatial"].as_u64().unwrap_or(2).min(2) as u8;
+                let temporal = v["temporal"].as_u64().unwrap_or(2).min(2) as u8;
+                self.set_svc_target(spatial, temporal);
+            }
             "report" => {
                 let mut sent: Vec<Value> = vec![];
                 for o in &self.outgoing {
@@ -1357,6 +1378,7 @@ impl Session {
                     .as_ref()
                     .map(|d| json!({"count": d.dropped, "size": d.size, "largeSeen": d.seen}));
                 let pipeline = self.video_pipeline_report();
+                let svc = self.svc_report();
                 self.out.push(json!({
                     "type": "report",
                     "rtp": self.rtp_by_key,
@@ -1390,6 +1412,7 @@ impl Session {
                     "fec": self.fec_stats(),
                     "videoDropped": self.video_dropped.load(Ordering::Relaxed),
                     "pipeline": pipeline,
+                    "svc": svc,
                     "errors": self.errors,
                 }));
             }
@@ -1589,6 +1612,10 @@ impl Session {
         };
         self.pc.set_rtp_header_encryption_policy(policy)?;
         self.media = sc["media"].as_str().unwrap_or("").to_owned();
+        if self.media == "send-svc" {
+            self.start_svc_sender()?;
+            return Ok(());
+        }
         if self.media != "reflect" && self.media != "send" {
             return Ok(());
         }
@@ -1734,6 +1761,7 @@ impl Session {
             }
         }
         while let Some(e) = self.pc.poll_event() {
+            self.on_svc_event(&e);
             match e {
                 // Scenario `engine_tcp`: the engine's TCP candidates come after the
                 // description; they are trickled (RFC 8838).
@@ -1831,6 +1859,7 @@ impl Session {
         }
         if self.connected() {
             self.send_media()?;
+            self.pump_svc(Instant::now())?;
         }
         Ok(())
     }
@@ -2426,7 +2455,12 @@ impl Session {
         if self.video_pipeline.is_some() {
             return;
         }
-        match VideoReceiver::new(&mut self.pc, receiver_id, ReceiveConfig::default()) {
+        let config = if self.scenario["receiveConfig"].as_str() == Some("chrome") {
+            ReceiveConfig::chrome()
+        } else {
+            ReceiveConfig::default()
+        };
+        match VideoReceiver::new(&mut self.pc, receiver_id, config) {
             Ok(rx) => {
                 self.video_pipeline = Some(VideoPipeline {
                     rx,
@@ -2473,8 +2507,10 @@ impl Session {
                 .decoders
                 .entry(ssrc)
                 .or_insert_with(|| rtci_video::codec::decoder_for(codec));
+            let decode_started = Instant::now();
             let outcome = match decoder.as_mut().map(|d| d.decode(&request.frame)) {
                 Some(Ok(Some(p))) => {
+                    let decode_time = decode_started.elapsed();
                     vp.size = Some((p.width, p.height));
                     if let Some(d) = decoder.as_ref() {
                         vp.decoder_name = d.implementation_name().to_owned();
@@ -2483,7 +2519,7 @@ impl Session {
                         width: p.width,
                         height: p.height,
                         qp: p.qp,
-                        decode_time: Duration::ZERO,
+                        decode_time,
                         request_key_frame: false,
                     }
                 }
@@ -2528,6 +2564,10 @@ impl Session {
                     "totalFreezesDuration": st.total_freezes_duration,
                     "longestIntervalMs": st.longest_render_interval * 1000.0,
                     "keyFrameRequests": st.key_frame_requests_total(),
+                    "jitterBufferDelay": st.jitter_buffer_delay,
+                    "jitterBufferEmittedCount": st.jitter_buffer_emitted_count,
+                    "jitterBufferTargetDelay": st.jitter_buffer_target_delay,
+                    "jitterBufferMinimumDelay": st.jitter_buffer_minimum_delay,
                 }))
             })
             .collect();
@@ -2541,6 +2581,250 @@ impl Session {
             "height": vp.size.map(|s| s.1),
         })
     }
+
+    fn start_svc_sender(&mut self) -> Result<()> {
+        let (c, kind) = codec("VP9").ok_or_else(|| anyhow!("no VP9 codec"))?;
+        let ssrc = rand::random::<u32>();
+        let track = MediaStreamTrack::new(
+            "rust-stream-svc".to_owned(),
+            "rust-track-video-VP9-L3T3".to_owned(),
+            "rust-track-video".to_owned(),
+            kind,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(ssrc),
+                    ..Default::default()
+                },
+                codec: c,
+                active: true,
+                ..Default::default()
+            }],
+        );
+        let sender_id = self.pc.add_track(track)?;
+        let width = 1280u32;
+        let height = 720u32;
+        match VpxSvcEncoder::new_l3t3(width, height, 30, 1_500_000) {
+            Ok(encoder) => {
+                let y_len = (width * height) as usize;
+                let uv_len = ((width / 2) * (height / 2)) as usize;
+                self.svc_sender = Some(SvcSender {
+                    sender_id,
+                    frame_sender: None,
+                    encoder,
+                    pattern: ScalabilityPattern::new(ScalabilityMode::L3T3),
+                    width,
+                    height,
+                    target_spatial: 2,
+                    target_temporal: 2,
+                    targets_dirty: true,
+                    force_keyframe: true,
+                    timestamp: 0,
+                    next: Instant::now(),
+                    pictures: 0,
+                    emitted_pictures: 0,
+                    emitted_frames: 0,
+                    latest_emitted: [[None; 3]; 3],
+                    chain_latest_emitted: [None; 3],
+                    by_layer: BTreeMap::new(),
+                    y: vec![16; y_len],
+                    u: vec![128; uv_len],
+                    v: vec![128; uv_len],
+                });
+            }
+            Err(e) => self.errors.push(format!("send-svc: {e}")),
+        }
+        Ok(())
+    }
+
+    fn set_svc_target(&mut self, spatial: u8, temporal: u8) {
+        if let Some(svc) = &mut self.svc_sender {
+            if spatial > svc.target_spatial {
+                svc.force_keyframe = true;
+            }
+            svc.target_spatial = spatial.min(2);
+            svc.target_temporal = temporal.min(2);
+            svc.targets_dirty = true;
+        }
+    }
+
+    fn on_svc_event(&mut self, event: &RTCPeerConnectionEvent) {
+        if let Some(svc) = &mut self.svc_sender
+            && let Some(fs) = &svc.frame_sender
+            && !fs.key_frames_requested(event).is_empty()
+        {
+            svc.force_keyframe = true;
+        }
+    }
+
+    fn svc_next(&self) -> Option<Instant> {
+        self.svc_sender.as_ref().map(|s| s.next)
+    }
+
+    fn pump_svc(&mut self, now: Instant) -> Result<()> {
+        let Some(svc) = &mut self.svc_sender else {
+            return Ok(());
+        };
+        if now < svc.next {
+            return Ok(());
+        }
+        if svc.frame_sender.is_none() {
+            let mut fs = FrameSender::new(&mut self.pc, svc.sender_id)?;
+            fs.set_scalability_mode(
+                &mut self.pc,
+                0,
+                Some(ScalabilityMode::L3T3),
+                Some((svc.width, svc.height)),
+            )?;
+            svc.frame_sender = Some(fs);
+            svc.targets_dirty = true;
+            svc.force_keyframe = true;
+        }
+        let fs = svc.frame_sender.as_mut().expect("frame sender");
+        if svc.targets_dirty {
+            let mut mask = 0u32;
+            for (i, (ds, dt)) in svc.pattern.decode_target_layers().into_iter().enumerate() {
+                if ds <= svc.target_spatial && dt <= svc.target_temporal {
+                    mask |= 1u32 << i;
+                }
+            }
+            if let Some(pk) = fs.packetizer(0) {
+                let _ = pk.set_active_decode_targets(mask);
+            }
+            svc.targets_dirty = false;
+        }
+
+        // Fill an animated test pattern in I420.
+        let w = svc.width as usize;
+        let h = svc.height as usize;
+        let shift = (svc.pictures as usize * 11) % w;
+        let base_y = 40 + ((svc.pictures * 5) % 160) as u8;
+        svc.y.fill(base_y);
+        for row in 0..h {
+            let line = &mut svc.y[row * w..(row + 1) * w];
+            let bar_end = (shift + 96).min(w);
+            line[shift..bar_end].fill(235);
+        }
+        let u_val = 64 + ((svc.pictures * 3) % 128) as u8;
+        let v_val = 192 - ((svc.pictures * 3) % 128) as u8;
+        svc.u.fill(u_val);
+        svc.v.fill(v_val);
+
+        let pic = I420 {
+            width: svc.width,
+            height: svc.height,
+            y: &svc.y,
+            u: &svc.u,
+            v: &svc.v,
+            y_stride: w,
+            uv_stride: w / 2,
+        };
+        let key = svc.force_keyframe;
+        svc.force_keyframe = false;
+        let encoded_layers = svc
+            .encoder
+            .encode_l3t3(&pic, key)
+            .map_err(|e| anyhow!("VP9 L3T3 encode: {e}"))?;
+        let pattern_frames = svc.pattern.next_picture(key);
+        if key {
+            svc.latest_emitted = [[None; 3]; 3];
+            svc.chain_latest_emitted = [None; 3];
+        }
+        let tid = pattern_frames.first().map_or(0, |f| f.temporal_id);
+        if tid <= svc.target_temporal || key {
+            for (enc, mut lf) in encoded_layers.into_iter().zip(pattern_frames) {
+                if lf.spatial_id > svc.target_spatial {
+                    continue;
+                }
+                let s = usize::from(lf.spatial_id);
+                let t = usize::from(lf.temporal_id);
+                lf.end_of_picture = lf.spatial_id == svc.target_spatial;
+                lf.referenced_by_upper_layers = lf.spatial_id < svc.target_spatial;
+                let candidates = if t == 0 { 0..1 } else { 0..t };
+                let temp_ref = svc.latest_emitted[s][candidates]
+                    .iter()
+                    .flatten()
+                    .max_by_key(|(_, p)| *p)
+                    .copied();
+                lf.temporal_reference =
+                    temp_ref.map(|(_, ref_pic)| (svc.emitted_pictures - ref_pic) as u8);
+                let mut fdiffs = Vec::new();
+                if let Some((ref_frame, _)) = temp_ref {
+                    fdiffs.push((svc.emitted_frames - ref_frame) as u16);
+                }
+                if lf.inter_layer_dependency {
+                    fdiffs.push(1);
+                }
+                lf.fdiffs = fdiffs;
+                lf.key_frame = lf.fdiffs.is_empty();
+                let mut chain_fdiffs = Vec::with_capacity(3);
+                for chain in 0..3 {
+                    chain_fdiffs.push(
+                        svc.chain_latest_emitted[chain]
+                            .map_or(0, |latest| (svc.emitted_frames - latest).min(255) as u8),
+                    );
+                    if t == 0 && s <= chain {
+                        svc.chain_latest_emitted[chain] = Some(svc.emitted_frames);
+                    }
+                }
+                lf.chain_fdiffs = chain_fdiffs;
+
+                let frame = EncodedFrame::new(enc.data, svc.timestamp)
+                    .with_keyframe(lf.key_frame)
+                    .with_layer(lf);
+                fs.write_frame(&mut self.pc, now, 0, &frame)?;
+                svc.latest_emitted[s][t] = Some((svc.emitted_frames, svc.emitted_pictures));
+                svc.emitted_frames += 1;
+                *svc.by_layer.entry(format!("s{s}t{t}")).or_default() += 1;
+            }
+            svc.emitted_pictures += 1;
+        }
+        svc.pictures += 1;
+        svc.timestamp = svc.timestamp.wrapping_add(3000);
+        svc.next += Duration::from_millis(33);
+        if svc.next + Duration::from_millis(100) < now {
+            svc.next = now;
+        }
+        Ok(())
+    }
+
+    fn svc_report(&self) -> Value {
+        let Some(svc) = &self.svc_sender else {
+            return Value::Null;
+        };
+        json!({
+            "encoder": svc.encoder.implementation_name(),
+            "pictures": svc.pictures,
+            "emittedPictures": svc.emitted_pictures,
+            "targetSpatial": svc.target_spatial,
+            "targetTemporal": svc.target_temporal,
+            "byLayer": svc.by_layer,
+        })
+    }
+}
+
+#[cfg(feature = "pipeline")]
+struct SvcSender {
+    sender_id: RTCRtpSenderId,
+    frame_sender: Option<FrameSender>,
+    encoder: VpxSvcEncoder,
+    pattern: ScalabilityPattern,
+    width: u32,
+    height: u32,
+    target_spatial: u8,
+    target_temporal: u8,
+    targets_dirty: bool,
+    force_keyframe: bool,
+    timestamp: u32,
+    next: Instant,
+    pictures: u64,
+    emitted_pictures: u64,
+    emitted_frames: u64,
+    latest_emitted: [[Option<(u64, u64)>; 3]; 3],
+    chain_latest_emitted: [Option<u64>; 3],
+    by_layer: BTreeMap<String, u64>,
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
 }
 
 /// Built without the `pipeline` feature (as `rtci`'s example): the scenario is refused.
@@ -2565,6 +2849,31 @@ impl Session {
     fn pump_video_pipeline(&mut self, _now: Instant) {}
 
     fn video_pipeline_report(&mut self) -> Value {
+        Value::Null
+    }
+
+    fn start_svc_sender(&mut self) -> Result<()> {
+        self.errors.push(
+            "send-svc: this interop peer was built without the pipeline feature (build the \
+             rtci-video-interop package with its pipeline feature)"
+                .into(),
+        );
+        Ok(())
+    }
+
+    fn set_svc_target(&mut self, _spatial: u8, _temporal: u8) {}
+
+    fn on_svc_event(&mut self, _event: &RTCPeerConnectionEvent) {}
+
+    fn svc_next(&self) -> Option<Instant> {
+        None
+    }
+
+    fn pump_svc(&mut self, _now: Instant) -> Result<()> {
+        Ok(())
+    }
+
+    fn svc_report(&self) -> Value {
         Value::Null
     }
 }

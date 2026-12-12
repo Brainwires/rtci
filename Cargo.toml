@@ -575,6 +575,11 @@ name = "direct-cascade"
 path = "examples/direct-cascade/direct-cascade.rs"
 bench = false
 
+[[example]]
+name = "stream-file"
+path = "examples/stream-file/stream-file.rs"
+bench = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(fuzzing)',

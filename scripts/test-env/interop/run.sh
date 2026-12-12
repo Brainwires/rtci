@@ -38,8 +38,14 @@ rm -f "$A/interop-results-wan.json" "$A/interop-results-mdns.json" "$A/interop-r
 # same peer plus the video pipeline scenario (the browser's video through rtci-video and its
 # pure-Rust codecs), which the `rtci` crate's own build of the example leaves out (rtc does not
 # depend on rtci-video).
-cargo build -p rtci-video-interop --features pipeline --bin interop-peer-video > "$A/interop-build.log" 2>&1 || { echo "interop-peer build failed"; tail -30 "$A/interop-build.log"; exit 1; }
-PEER=${CARGO_TARGET_DIR:-/src/target}/debug/interop-peer-video
+cargo build -p rtci-video-interop --features pipeline --bin interop-peer-video > "$A/interop-build.log" 2>&1 \
+  && cargo build -p rtci-sfu-example --bin sfu >> "$A/interop-build.log" 2>&1 \
+  && cargo build -p rtci-whip --example whip-client >> "$A/interop-build.log" 2>&1 \
+  || { echo "interop binaries build failed"; tail -30 "$A/interop-build.log"; exit 1; }
+TARGET_DEBUG=${CARGO_TARGET_DIR:-/src/target}/debug
+PEER=$TARGET_DEBUG/interop-peer-video
+export RTC_INTEROP_SFU_BIN=$TARGET_DEBUG/sfu
+export RTC_INTEROP_WHIP_CLIENT_BIN=$TARGET_DEBUG/examples/whip-client
 
 ip netns exec open-b "$PEER" --listen 203.0.113.51:8080 --ice-ip 203.0.113.51 \
   --media-dir "${RTC_TESTENV_MEDIA:-/run/rtc-env/media}" > "$A/interop-peer.log" 2>&1 &
@@ -56,16 +62,19 @@ for _ in $(seq 1 50); do
   sleep 0.2
 done
 
-# A lossy band on the browser host's WAN interface that no packet takes unless a test adds a tc
-# filter for its own session (common.mjs impair()): the loss-recovery tests run beside others.
-# Bands 1-3 are the default priomap's; band 4 (1:4) is netem.
-# The same band on the Rust host's WAN interface, for the peer cells that impair what Rust
-# sends (peers.mjs: "to-peer").
+# Per-session traffic shaping bands on open-a and open-b's WAN interfaces that no packet takes
+# unless a test adds a tc filter for its own session (common.mjs):
+#   bands 1-3: default priomap
+#   1:4 -> 40: netem delay 20ms loss 5% (loss-recovery tests)
+#   1:5 -> 50: tbf rate 180kbit burst 16kb latency 100ms (low-BW SFU subscriber cap)
+#   1:6 -> 60: netem delay 30ms 10ms (steady jitter trace for Chromium-vs-rtci comparison)
 for ns in open-a open-b; do
   ip netns exec $ns tc qdisc del dev eth0 root 2>/dev/null || true
-  ip netns exec $ns tc qdisc add dev eth0 root handle 1: prio bands 4 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1 \
+  ip netns exec $ns tc qdisc add dev eth0 root handle 1: prio bands 6 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1 \
     && ip netns exec $ns tc qdisc add dev eth0 parent 1:4 handle 40: netem delay 20ms loss 5% \
-    || { echo "tc setup for the loss tests failed ($ns)"; exit 1; }
+    && ip netns exec $ns tc qdisc add dev eth0 parent 1:5 handle 50: tbf rate 180kbit burst 16kb latency 100ms \
+    && ip netns exec $ns tc qdisc add dev eth0 parent 1:6 handle 60: netem delay 30ms 10ms \
+    || { echo "tc setup for the impairment tests failed ($ns)"; exit 1; }
 done
 
 # The runner and its node_modules live in the image; the specs come from the checkout.

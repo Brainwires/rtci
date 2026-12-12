@@ -7,9 +7,12 @@
 //
 // Every skip goes through na.mjs with its kind and citation (gate.mjs fails an uncited one).
 import { test, expect } from "@playwright/test";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { naBrowser, naEnv } from "./na.mjs";
 import {
-  WS, TURN, setupPage, rustUdpPort, impair, netemDrops, impairFromRust, netemDropsFromRust, unlessOffFormat,
+  WS, TURN, setupPage, rustUdpPort, impair, netemDrops, impairFromRust, netemDropsFromRust,
+  unlessOffFormat, impairToOpenBPort,
 } from "./common.mjs";
 
 setupPage();
@@ -1952,7 +1955,6 @@ test("SCTP: a gap filled through a closed receive window, the default: taken wit
   expect(r.sctpStats?.reneged, JSON.stringify(r)).toBe(0);
   expect(r.received, `messages delivered: ${JSON.stringify(r)}`).toBe(r.count);
 });
-
 test("SCTP: a gap filled through a closed receive window, with_sctp_zero_window_renege(true): the browser sends the reneged chunk again", async ({ page }) => {
   test.setTimeout(120_000);
   const r = await zeroWindowGapFill(page, "&zero_window_renege=1");
@@ -1968,4 +1970,191 @@ test("SCTP: a gap filled through a closed receive window, with_sctp_zero_window_
       `the browser's bufferedAmount ${r.bufferedAmount}; net/dcsctp/tx/outstanding_data.cc @ a222406d (NackItem, NackAll)`,
   );
   expect(r.received, `messages delivered: ${JSON.stringify(r)}`).toBe(r.count);
+});
+
+// ---- video receive pipeline vs Chromium-to-Chromium under netem (issue #103) ----
+
+async function spawnChromeReceiver(port) {
+  const script = fileURLToPath(new URL("./chrome-receiver.mjs", import.meta.url));
+  let logs = "";
+  const proc = spawn(
+    "ip",
+    ["netns", "exec", "open-b", "node", script, "--listen", `203.0.113.51:${port}`],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  proc.stdout.on("data", (d) => { logs += d.toString(); });
+  proc.stderr.on("data", (d) => { logs += d.toString(); });
+  const url = `http://203.0.113.51:${port}`;
+  const deadline = Date.now() + 15_000;
+  let ready = false;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) break;
+    try {
+      const r = await fetch(`${url}/health`);
+      if (r.ok) {
+        ready = true;
+        break;
+      }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  const stop = async () => {
+    try {
+      await fetch(`${url}/close`, { method: "POST" }).catch(() => {});
+    } catch {}
+    if (proc.exitCode === null && proc.signalCode === null) {
+      const exited = new Promise((res) => proc.once("exit", res));
+      try { proc.kill("SIGTERM"); } catch {}
+      await Promise.race([exited, new Promise((r) => setTimeout(r, 3000))]);
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try { proc.kill("SIGKILL"); } catch {}
+      }
+    }
+  };
+  if (!ready) {
+    await stop();
+    throw new Error(`chrome-receiver failed to listen on ${url}: ${logs}`);
+  }
+  return { url, logs: () => logs, stop };
+}
+
+test("video receive pipeline matches Chromium-to-Chromium freeze count and jitter-buffer delay within 10% under netem", async ({ page }) => {
+  const project = test.info().project.name;
+  naBrowser(
+    project !== "chromium",
+    "ReceiveConfig::chrome() parity cell compares rtci-video against Chromium-to-Chromium libwebrtc on the same netem trace",
+    "ReceiveConfig::chrome() models Chromium/libwebrtc's jitter-buffer and freeze definitions; Firefox and WebKit use different jitter-buffer/freeze models",
+  );
+  test.setTimeout(90_000);
+
+  // 1. Chromium (open-a) -> rtci-video ReceiveConfig::chrome() (open-b) under band 1:6 (netem delay 30ms 10ms).
+  await page.evaluate(async (ws) => {
+    const s = await Interop.open(ws, { media: "pipeline", video: "VP8", receiveConfig: "chrome" });
+    window.S = s;
+    const tr = s.pc.addTransceiver(Interop.canvasStream(320, 240).getVideoTracks()[0], { direction: "sendonly" });
+    Interop.prefer(tr, "video", "video/VP8");
+    await s.negotiate();
+    await s.connected();
+  }, WS);
+  const rtciAnswer = await page.evaluate(() => S.pc.remoteDescription.sdp);
+  const restoreRtci = impairToOpenBPort(rustUdpPort(rtciAnswer), "1:6", 0);
+  let rtci1;
+  let rtci2;
+  try {
+    await new Promise((r) => setTimeout(r, 2500));
+    rtci1 = await page.evaluate(() => S.report());
+    await new Promise((r) => setTimeout(r, 10_000));
+    rtci2 = await page.evaluate(() => S.report());
+  } finally {
+    restoreRtci();
+    await page.evaluate(() => {
+      S.pc.getSenders().forEach((x) => x.track && x.track.stop());
+      S.close();
+    });
+  }
+
+  // 2. Chromium (open-a) -> Chromium receiver (open-b) under the identical band 1:6 netem trace.
+  const rx = await spawnChromeReceiver(18900 + test.info().parallelIndex);
+  let restoreChrome = null;
+  let ch1;
+  let ch2;
+  try {
+    const offerSdp = await page.evaluate(async () => {
+      const pc = new RTCPeerConnection();
+      window.__chTx = pc;
+      const tr = pc.addTransceiver(Interop.canvasStream(320, 240).getVideoTracks()[0], { direction: "sendonly" });
+      Interop.prefer(tr, "video", "video/VP8");
+      await pc.setLocalDescription(await pc.createOffer());
+      await new Promise((resolve) => {
+        if (pc.iceGatheringState === "complete") return resolve();
+        const check = () => {
+          if (
+            pc.iceGatheringState === "complete" ||
+            /^a=candidate:\S+ \d+ udp \d+ \S+ \d+ typ host/im.test(pc.localDescription?.sdp || "")
+          ) {
+            pc.removeEventListener("icegatheringstatechange", check);
+            pc.removeEventListener("icecandidate", check);
+            resolve();
+          }
+        };
+        pc.addEventListener("icegatheringstatechange", check);
+        pc.addEventListener("icecandidate", check);
+        setTimeout(resolve, 3000);
+      });
+      return pc.localDescription.sdp;
+    });
+    const offerRes = await fetch(`${rx.url}/offer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sdp: offerSdp }),
+    });
+    expect(offerRes.ok, `chrome-receiver /offer failed: ${rx.logs()}`).toBe(true);
+    const { sdp: answerSdp } = await offerRes.json();
+    await page.evaluate(async (sdp) => {
+      const pc = window.__chTx;
+      await pc.setRemoteDescription({ type: "answer", sdp });
+      await Interop.until(() => pc.connectionState === "connected", 20_000, "Chromium-to-Chromium connected");
+    }, answerSdp);
+    const rxInit = await (await fetch(`${rx.url}/stats`)).json();
+    const rxPort = rxInit.selectedLocalPort || rustUdpPort(answerSdp);
+    restoreChrome = impairToOpenBPort(rxPort, "1:6", 1);
+
+    await new Promise((r) => setTimeout(r, 2500));
+    ch1 = (await (await fetch(`${rx.url}/stats`)).json()).inbound;
+    await new Promise((r) => setTimeout(r, 10_000));
+    ch2 = (await (await fetch(`${rx.url}/stats`)).json()).inbound;
+  } finally {
+    if (restoreChrome) restoreChrome();
+    await page.evaluate(() => {
+      if (window.__chTx) {
+        window.__chTx.getSenders().forEach((x) => x.track && x.track.stop());
+        window.__chTx.close();
+        window.__chTx = null;
+      }
+    });
+    await rx.stop();
+  }
+
+  const rs1 = rtci1.pipeline?.streams?.[0];
+  const rs2 = rtci2.pipeline?.streams?.[0];
+  expect(rs1 && rs2, `rtci pipeline stats missing: ${JSON.stringify({ rtci1, rtci2 })}`).toBeTruthy();
+  expect(ch1 && ch2, `chrome-receiver stats missing: ${JSON.stringify({ ch1, ch2 })}`).toBeTruthy();
+  expect(rtci2.pipeline.decoderErrors).toBe(0);
+
+  const rtciFrames = rs2.framesDecoded - rs1.framesDecoded;
+  const chromeFrames = ch2.framesDecoded - ch1.framesDecoded;
+  const rtciFreezes = rs2.freezeCount - rs1.freezeCount;
+  const chromeFreezes = ch2.freezeCount - ch1.freezeCount;
+  const rtciEmitted = Math.max(1, rs2.jitterBufferEmittedCount - rs1.jitterBufferEmittedCount);
+  const chromeEmitted = Math.max(1, ch2.jitterBufferEmittedCount - ch1.jitterBufferEmittedCount);
+  const rtciJbMs = ((rs2.jitterBufferDelay - rs1.jitterBufferDelay) / rtciEmitted) * 1000;
+  const chromeJbMs = ((ch2.jitterBufferDelay - ch1.jitterBufferDelay) / chromeEmitted) * 1000;
+  const rtciTargetMs = ((rs2.jitterBufferTargetDelay - rs1.jitterBufferTargetDelay) / rtciEmitted) * 1000;
+  const chromeTargetMs = ((ch2.jitterBufferTargetDelay - ch1.jitterBufferTargetDelay) / chromeEmitted) * 1000;
+
+  const summary = {
+    rtciFrames,
+    chromeFrames,
+    rtciFreezes,
+    chromeFreezes,
+    rtciJbMs: Number(rtciJbMs.toFixed(2)),
+    chromeJbMs: Number(chromeJbMs.toFixed(2)),
+    rtciTargetMs: Number(rtciTargetMs.toFixed(2)),
+    chromeTargetMs: Number(chromeTargetMs.toFixed(2)),
+  };
+  console.log(`[${project}] pipeline vs Chromium under netem (delay 30ms 10ms): ${JSON.stringify(summary)}`);
+  test.info().annotations.push({ type: "video-pipeline-comparison", description: JSON.stringify(summary) });
+
+  expect(rtciFrames, JSON.stringify(summary)).toBeGreaterThan(100);
+  expect(chromeFrames, JSON.stringify(summary)).toBeGreaterThan(100);
+  expect(
+    Math.abs(rtciFreezes - chromeFreezes),
+    `freeze count diverged: ${JSON.stringify(summary)}`,
+  ).toBeLessThanOrEqual(Math.max(1, Math.ceil(chromeFreezes * 0.10)));
+  expect(rtciJbMs, JSON.stringify(summary)).toBeGreaterThan(0);
+  expect(chromeJbMs, JSON.stringify(summary)).toBeGreaterThan(0);
+  expect(
+    Math.abs(rtciJbMs - chromeJbMs),
+    `jitterBufferDelay diverged: ${JSON.stringify(summary)}`,
+  ).toBeLessThanOrEqual(Math.max(5.0, chromeJbMs * 0.10));
 });
