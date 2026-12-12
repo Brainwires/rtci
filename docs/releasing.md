@@ -10,7 +10,7 @@ choosing the version. Read the whole procedure before starting.
 
 ## What is published
 
-Twenty-five crates, all at the workspace version. Dependencies come first: normal and build
+Twenty-six crates, all at the workspace version. Dependencies come first: normal and build
 dependencies, and dev-dependencies that carry a version (cargo keeps those in the published
 manifest, so they must resolve on crates.io too).
 
@@ -34,17 +34,18 @@ manifest, so they must resolve on crates.io too).
 17. `rtci-ice`
 18. `rtci-turn`
 19. `rtci`
-20. `rtci-audio` (sans-I/O audio pipeline: PCM frames, resampling, full-duplex AEC3/NS/AGC,
-    jitter buffer, G.711, DTMF, VAD, pure-Rust Opus, opt-in `audio-io` and `engine`)
-21. `rtci-stream-driver` (its default feature `peer` depends on `rtci`; the root crate's
+20. `rtci-c` (C11 / C++17 sans-I/O opaque-handle FFI crate, CMake & `pkg-config` bindings)
+21. `rtci-audio` (sans-I/O audio pipeline: PCM frames, resampling, full-duplex AEC3/NS/AGC,
+    NetEQ jitter buffer, G.711, DTMF, VAD, pure-Rust Opus, opt-in `audio-io` and `engine`)
+22. `rtci-stream-driver` (its default feature `peer` depends on `rtci`; the root crate's
     dev-dependency on it has no version, so `cargo publish` drops it)
-22. `rtci-simnet` (deterministic simulated network: NAT, AQM, latency/loss/jitter/duplication,
+23. `rtci-simnet` (deterministic simulated network: NAT, AQM, latency/loss/jitter/duplication,
     bandwidth pacing; its optional `mock-runtime` feature depends on `rtci-stream-driver`)
-23. `rtci-video` (its default feature `engine` depends on `rtci`; every codec is an opt-in
+24. `rtci-video` (its default feature `engine` depends on `rtci`; every codec is an opt-in
     feature, and the default build is pure Rust)
-24. `rtci-whip` (sans-I/O HTTP WHIP/WHEP crate; zero engine coupling — its examples and
+25. `rtci-whip` (sans-I/O HTTP WHIP/WHEP crate; zero engine coupling — its examples and
     integration tests stay in the repository via `include`)
-25. `rtci-sfu` (sans-I/O Selective Forwarding Unit: multi-room/multi-publisher routing,
+26. `rtci-sfu` (sans-I/O Selective Forwarding Unit: multi-room/multi-publisher routing,
     simulcast/SVC layer switching, VP8/VP9/AV1-DD rewriting, active speaker, BWE allocator,
     and `DirectApi` cross-node cascading; depends on `rtci-whip` and `rtci-stream-driver`)
 

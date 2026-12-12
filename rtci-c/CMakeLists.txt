@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(rtci_c VERSION 0.8.0 LANGUAGES C CXX)
+project(rtci_c VERSION 0.8.3 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
