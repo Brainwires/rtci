@@ -25,6 +25,8 @@ if [ ! -d /opt/interop/node_modules ]; then
   ARTIFACTS=${RTC_TESTENV_ARTIFACTS:-$ROOT/target/cc-eval}
   TARGET=${RTC_TESTENV_TARGET:-$ROOT/target/test-env/cargo}
   mkdir -p "$ARTIFACTS" "$TARGET"
+  ARTIFACTS=$(cd "$ARTIFACTS" && pwd)
+  TARGET=$(cd "$TARGET" && pwd)
 
   if [ -n "${RTC_TESTENV_IMAGE:-}" ]; then
     IMAGE=$RTC_TESTENV_IMAGE
