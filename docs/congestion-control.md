@@ -230,5 +230,49 @@ Run locally with Docker:
 
 Or dispatch `.github/workflows/cc-eval.yml` (`workflow_dispatch`) to run on `ubuntu-latest` with
 the cached `ghcr.io/brainwires/rtc-testenv` image, publish the Markdown table to
-`$GITHUB_STEP_SUMMARY`, and upload the `cc-eval-results` artifact. Once the first CI dispatch
-completes, record the real-network Chromium vs `rtci` head-to-head table here to close #102.
+`$GITHUB_STEP_SUMMARY`, and upload the `cc-eval-results` artifact.
+
+Measured on `ubuntu-latest` (CI run `48968085998`, `ghcr.io/brainwires/rtc-testenv:40fcb80b585b`,
+duration scale `1x`, full RFC 8867 windows):
+
+| RFC 8867 Case | Sender | Media Goodput (kbps) | Utilization | p95 Delay (ms) | Loss | Jain's Fairness | Notes |
+|---|---|---:|---:|---:|---:|---:|---|
+| §5.1 Variable capacity (single flow) | Chromium (libwebrtc GoogCC) | 550 | 42.1% | 425.4 | 0.00% | - | |
+| §5.1 Variable capacity (single flow) | rtci Draft (Rfc) | 826 | 63.3% | 40.3 | 0.58% | - | |
+| §5.1 Variable capacity (single flow) | rtci LossBasedBweV2+Trendline (Chrome) | 820 | 62.8% | 329.9 | 0.71% | - | |
+| §5.2 Variable capacity (2 flows) | Chromium (libwebrtc GoogCC) | 1182 | 43.5% | 394.0 | 0.00% | 0.936 | flows 745/437 |
+| §5.2 Variable capacity (2 flows) | rtci Draft (Rfc) | 2094 | 77.0% | 213.4 | 0.68% | 0.981 | flows 1191/903 |
+| §5.2 Variable capacity (2 flows) | rtci LossBasedBweV2+Trendline (Chrome) | 1998 | 73.5% | 41.8 | 0.21% | 1.000 | flows 1004/994 |
+| §5.3 Congested feedback link | Chromium (libwebrtc GoogCC) | 1404 | 70.2% | 389.0 | 0.00% | - | |
+| §5.3 Congested feedback link | rtci Draft (Rfc) | 1611 | 80.6% | 16.6 | 0.00% | - | |
+| §5.3 Congested feedback link | rtci LossBasedBweV2+Trendline (Chrome) | 1586 | 79.3% | 16.7 | 0.00% | - | |
+| §5.6 Media vs long-lived TCP | Chromium (libwebrtc GoogCC) | 167 | 95.4% | 1069.7 | 0.00% | 0.595 | TCP 1741 kbps |
+| §5.6 Media vs long-lived TCP | rtci Draft (Rfc) | 855 | 92.8% | 398.7 | 2.53% | 0.994 | TCP 1002 kbps |
+| §5.6 Media vs long-lived TCP | rtci LossBasedBweV2+Trendline (Chrome) | 234 | 95.0% | 604.7 | 0.37% | 0.638 | TCP 1665 kbps |
+| §5.7 Media pause & resume | Chromium (libwebrtc GoogCC) | 1899 | 76.0% | 1081.4 | 0.00% | 0.638 | flows 1665/234 |
+| §5.7 Media pause & resume | rtci Draft (Rfc) | 2218 | 88.7% | 231.1 | 0.44% | 0.979 | flows 945/1273 |
+| §5.7 Media pause & resume | rtci LossBasedBweV2+Trendline (Chrome) | 2115 | 84.6% | 12.0 | 0.00% | 1.000 | flows 1056/1059 |
+| §5.8 Wireless jitter + 3% burst loss | Chromium (libwebrtc GoogCC) | 1437 | 71.9% | 274.1 | 0.00% | - | |
+| §5.8 Wireless jitter + 3% burst loss | rtci Draft (Rfc) | 1474 | 73.7% | 36.0 | 0.04% | - | |
+| §5.8 Wireless jitter + 3% burst loss | rtci LossBasedBweV2+Trendline (Chrome) | 934 | 46.7% | 7.9 | 0.03% | - | |
+
+Key findings from the real-network head-to-head run:
+
+- **Variable capacity (§5.1, §5.2) and pause/resume (§5.7)**: both `rtci` profiles track
+  stepped bottlenecks faster and more fairly than Chromium's VP8+GoogCC leg (`rtci` Draft: 826 vs
+  550 kbps in §5.1, 2094 vs 1182 kbps in §5.2, 2218 vs 1899 kbps in §5.7; `rtci` Chrome
+  `LossBasedBweV2+Trendline` achieves 1.000 Jain's fairness in both §5.2 and §5.7 with 12–42 ms
+  p95 delay vs 394–1081 ms for Chromium). Note that Chromium's leg encodes real VP8 frames whose
+  encoder ramp-up is naturally more conservative than `cc-send`'s immediate synthetic pacing, so
+  utilization differences partly reflect encoder-loop vs synthetic-pacer responsiveness.
+- **Congested reverse feedback (§5.3)**: both `rtci` profiles sustain ~1.6 Mbps (79–81%
+  utilization) with 16.6 ms p95 delay and 0.00% loss, vs 1404 kbps / 389.0 ms p95 for Chromium.
+- **TCP coexistence (§5.6)**: `rtci` Draft holds an almost exact 50/50 split against a long-lived
+  Linux Cubic bulk flow (855 kbps media / 1002 kbps TCP, Jain's fairness 0.994), whereas
+  `LossBasedBweV2+Trendline` mirrors Chromium's polite yield to standing TCP queues (234 kbps vs
+  167 kbps for Chromium, both without starvation).
+- **Wireless jitter + 3% burst loss (§5.8)**: `rtci` Draft matches/exceeds Chromium (1474 vs
+  1437 kbps at 36.0 vs 274.1 ms p95 delay). `LossBasedBweV2+Trendline` is noticeably more
+  conservative under 3% non-congestion burst loss (934 kbps, 46.7% utilization, 7.9 ms p95 delay)
+  because its loss-based model backs off when sustained burst loss combines with random jitter —
+  a concrete tuning opportunity recorded here for future `LossBasedBweV2` parameter work.
