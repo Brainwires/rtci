@@ -33,10 +33,10 @@ use rtci::turn::server::{
 use rtci::turn::{self as turn};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use socket2::{Domain, Protocol, Socket, Type};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 /// The environment variable the REST secret may come from.
@@ -392,7 +392,10 @@ fn settings() -> Result<Settings> {
     {
         bail!("no credentials: give user=name:password, or use-auth-secret with a secret");
     }
-    if !settings.udp && !settings.tcp {
+    if !settings.udp
+        && !settings.tcp
+        && !(settings.tls && settings.cert.is_some() && settings.pkey.is_some())
+    {
         bail!("no-udp and no-tcp leave no listener");
     }
     if settings.min_port == 0 || settings.min_port > settings.max_port {
@@ -436,6 +439,7 @@ enum Input {
         FiveTuple,
         mpsc::Sender<Vec<u8>>,
         oneshot::Sender<(RelayId, u32, TcpStream)>,
+        Arc<Notify>,
     ),
     TcpClosed(FiveTuple),
     PeerTcpAccepted(RelayId, SocketAddr, TcpStream),
@@ -450,13 +454,38 @@ struct RelayAddress {
     advertised: IpAddr,
 }
 
+struct RelayUdpSocket {
+    socket: Arc<UdpSocket>,
+    task: JoinHandle<()>,
+    ipv6: bool,
+    df_enabled: bool,
+}
+
+impl RelayUdpSocket {
+    fn send_to(&mut self, data: &[u8], peer: SocketAddr, dont_fragment: bool, relay: RelayId) {
+        if self.df_enabled != dont_fragment {
+            match stream_driver::runtime::set_dont_fragment(
+                SockRef::from(&*self.socket),
+                self.ipv6,
+                dont_fragment,
+            ) {
+                Ok(()) => self.df_enabled = dont_fragment,
+                Err(e) => {
+                    debug!("relay {relay:?} set_dont_fragment({dont_fragment}): {e}");
+                }
+            }
+        }
+        let _ = self.socket.try_send_to(data, peer);
+    }
+}
+
 struct Relays {
     v4: Option<RelayAddress>,
     v6: Option<RelayAddress>,
     min_port: u16,
     max_port: u16,
     provider: Arc<dyn RTCCryptoProvider>,
-    sockets: HashMap<RelayId, (Arc<UdpSocket>, JoinHandle<()>)>,
+    sockets: HashMap<RelayId, RelayUdpSocket>,
     tcp_listeners: HashMap<RelayId, JoinHandle<()>>,
     pending_peer_streams: HashMap<(RelayId, u32), TcpStream>,
 }
@@ -569,6 +598,353 @@ async fn serve_relay(socket: Arc<UdpSocket>, relay: RelayId, inputs: mpsc::Sende
     }
 }
 
+/// Token-bucket byte rate limiter for RFC 6062 TCP data connections (`max-bps`).
+///
+/// Matches the core's `ByteBucket`: `max_bps` bytes/second sustained with 1 second of burst
+/// capacity (`max_bps == 0` disables limiting).
+#[derive(Debug, Clone)]
+struct RateLimiter {
+    rate: f64,
+    capacity: f64,
+    tokens: f64,
+    last: tokio::time::Instant,
+}
+
+impl RateLimiter {
+    fn new(max_bps: u64) -> Self {
+        Self::at(max_bps, tokio::time::Instant::now())
+    }
+
+    fn at(max_bps: u64, now: tokio::time::Instant) -> Self {
+        let rate = max_bps as f64;
+        Self {
+            rate,
+            capacity: rate,
+            tokens: rate,
+            last: now,
+        }
+    }
+
+    /// Consumes `bytes` from the bucket at `now`, returning how long the caller should wait
+    /// before reading or forwarding the next chunk so sustained throughput stays within `max-bps`.
+    fn delay_for(&mut self, now: tokio::time::Instant, bytes: usize) -> Duration {
+        if self.rate <= 0.0 || bytes == 0 {
+            return Duration::ZERO;
+        }
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * self.rate).min(self.capacity);
+        if now > self.last {
+            self.last = now;
+        }
+        let need = bytes as f64;
+        if self.tokens >= need {
+            self.tokens -= need;
+            Duration::ZERO
+        } else {
+            let deficit = need - self.tokens;
+            self.tokens = 0.0;
+            let wait = Duration::from_secs_f64(deficit / self.rate);
+            self.last = now + wait;
+            wait
+        }
+    }
+
+    async fn acquire(&mut self, bytes: usize) {
+        let wait = self.delay_for(tokio::time::Instant::now(), bytes);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+fn rate_chunk_size(max_bps: u64) -> usize {
+    if max_bps == 0 {
+        16 * 1024
+    } else {
+        usize::try_from(max_bps)
+            .unwrap_or(16 * 1024)
+            .clamp(256, 16 * 1024)
+    }
+}
+
+async fn write_limited<W: AsyncWrite + Unpin>(
+    dst: &mut W,
+    data: &[u8],
+    limiter: &mut RateLimiter,
+    chunk_size: usize,
+) -> std::io::Result<()> {
+    for slice in data.chunks(chunk_size) {
+        limiter.acquire(slice.len()).await;
+        dst.write_all(slice).await?;
+    }
+    Ok(())
+}
+
+async fn copy_one_way_limited<R, W>(
+    mut src: R,
+    mut dst: W,
+    initial: &[u8],
+    max_bps: u64,
+) -> std::io::Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let chunk_size = rate_chunk_size(max_bps);
+    let mut limiter = RateLimiter::new(max_bps);
+    let mut total = 0u64;
+    if !initial.is_empty() {
+        write_limited(&mut dst, initial, &mut limiter, chunk_size).await?;
+        total += initial.len() as u64;
+    }
+    let mut buf = vec![0u8; chunk_size];
+    loop {
+        let n = src.read(&mut buf).await?;
+        if n == 0 {
+            let _ = dst.shutdown().await;
+            return Ok(total);
+        }
+        limiter.acquire(n).await;
+        dst.write_all(&buf[..n]).await?;
+        total += n as u64;
+    }
+}
+
+/// Bidirectional stream relay enforcing `max_bps` per direction (0 = unlimited).
+async fn copy_bidirectional_limited<A, B>(
+    a: A,
+    b: B,
+    initial_a_to_b: &[u8],
+    max_bps: u64,
+) -> (u64, u64)
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (a_read, a_write) = tokio::io::split(a);
+    let (b_read, b_write) = tokio::io::split(b);
+    let a_to_b = copy_one_way_limited(a_read, b_write, initial_a_to_b, max_bps);
+    let b_to_a = copy_one_way_limited(b_read, a_write, &[], max_bps);
+    let (ab, ba) = tokio::join!(a_to_b, b_to_a);
+    (ab.unwrap_or(0), ba.unwrap_or(0))
+}
+
+/// Feeds a slice of TLS ciphertext into `conn`, looping until all bytes are consumed so multiple
+/// TLS records or partial reads in one TCP chunk never drop trailing ciphertext.
+/// Returns `Ok(true)` when the peer sends a clean TLS `close_notify`.
+fn feed_tls_ciphertext(
+    conn: &mut rustls::ServerConnection,
+    mut slice: &[u8],
+    plain_chunk: &mut [u8],
+    plain_buf: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    let mut saw_eof = false;
+    let mut zero_reads = 0u8;
+    while !slice.is_empty() {
+        let before = slice.len();
+        match conn.read_tls(&mut slice) {
+            Ok(0) => {
+                zero_reads += 1;
+                if zero_reads > 1 && slice.len() == before {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "TLS deframer stalled",
+                    ));
+                }
+            }
+            Ok(_) => {
+                zero_reads = 0;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => return Err(e),
+        }
+        let state = conn
+            .process_new_packets()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if state.plaintext_bytes_to_read() > 0 {
+            loop {
+                match conn.reader().read(plain_chunk) {
+                    Ok(0) => {
+                        saw_eof = true;
+                        break;
+                    }
+                    Ok(m) => plain_buf.extend_from_slice(&plain_chunk[..m]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        saw_eof = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if state.peer_has_closed() {
+            saw_eof = true;
+        }
+    }
+    Ok(saw_eof)
+}
+
+/// Bidirectional relay between a rustls-terminated client connection and a plaintext peer
+/// stream (RFC 6062 `ConnectionBind` over TLS), enforcing `max_bps` independently per direction.
+async fn copy_tls_peer_limited<C, P>(
+    client: &mut C,
+    conn: &mut rustls::ServerConnection,
+    peer: &mut P,
+    initial_to_peer: &[u8],
+    max_bps: u64,
+) -> (u64, u64)
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    P: AsyncRead + AsyncWrite + Unpin,
+{
+    let chunk_size = rate_chunk_size(max_bps);
+    let mut to_peer = RateLimiter::new(max_bps);
+    let mut to_client = RateLimiter::new(max_bps);
+    let mut client_to_peer_bytes = 0u64;
+    let mut peer_to_client_bytes = 0u64;
+
+    if !initial_to_peer.is_empty() {
+        if write_limited(peer, initial_to_peer, &mut to_peer, chunk_size)
+            .await
+            .is_err()
+        {
+            return (0, 0);
+        }
+        client_to_peer_bytes += initial_to_peer.len() as u64;
+    }
+
+    let mut cipher_in = vec![0u8; 16 * 1024];
+    let mut cipher_out = Vec::with_capacity(16 * 1024);
+    let mut plain_chunk = vec![0u8; 16 * 1024];
+    let mut plain_buf = Vec::new();
+    let mut peer_in = vec![0u8; chunk_size];
+    let mut client_eof = false;
+    let mut peer_eof = false;
+    let now = tokio::time::Instant::now();
+    let mut client_ready_at = now;
+    let mut peer_ready_at = now;
+
+    while !client_eof || !peer_eof {
+        while conn.wants_write() {
+            cipher_out.clear();
+            if conn.write_tls(&mut cipher_out).is_err() {
+                return (client_to_peer_bytes, peer_to_client_bytes);
+            }
+            if !cipher_out.is_empty() && client.write_all(&cipher_out).await.is_err() {
+                return (client_to_peer_bytes, peer_to_client_bytes);
+            }
+        }
+        let now = tokio::time::Instant::now();
+        let client_can_read = !client_eof && now >= client_ready_at;
+        let peer_can_read = !peer_eof && now >= peer_ready_at;
+        let client_waiting = !client_eof && client_ready_at > now;
+        let peer_waiting = !peer_eof && peer_ready_at > now;
+
+        tokio::select! {
+            _ = tokio::time::sleep_until(client_ready_at), if client_waiting => {}
+            _ = tokio::time::sleep_until(peer_ready_at), if peer_waiting => {}
+            res = client.read(&mut cipher_in), if client_can_read => {
+                match res {
+                    Ok(0) => {
+                        client_eof = true;
+                        let _ = peer.shutdown().await;
+                    }
+                    Ok(n) => {
+                        let eof = match feed_tls_ciphertext(
+                            conn,
+                            &cipher_in[..n],
+                            &mut plain_chunk,
+                            &mut plain_buf,
+                        ) {
+                            Ok(eof) => eof,
+                            Err(_) => return (client_to_peer_bytes, peer_to_client_bytes),
+                        };
+                        if !plain_buf.is_empty() {
+                            if peer.write_all(&plain_buf).await.is_err() {
+                                return (client_to_peer_bytes, peer_to_client_bytes);
+                            }
+                            let len = plain_buf.len();
+                            client_to_peer_bytes += len as u64;
+                            plain_buf.clear();
+                            let wait = to_peer.delay_for(tokio::time::Instant::now(), len);
+                            if !wait.is_zero() {
+                                client_ready_at = tokio::time::Instant::now() + wait;
+                            }
+                        }
+                        if eof {
+                            client_eof = true;
+                            let _ = peer.shutdown().await;
+                        }
+                    }
+                    Err(_) => return (client_to_peer_bytes, peer_to_client_bytes),
+                }
+            }
+            res = peer.read(&mut peer_in), if peer_can_read => {
+                match res {
+                    Ok(0) => {
+                        peer_eof = true;
+                        conn.send_close_notify();
+                        while conn.wants_write() {
+                            cipher_out.clear();
+                            if conn.write_tls(&mut cipher_out).is_err() {
+                                return (client_to_peer_bytes, peer_to_client_bytes);
+                            }
+                            if !cipher_out.is_empty() && client.write_all(&cipher_out).await.is_err() {
+                                return (client_to_peer_bytes, peer_to_client_bytes);
+                            }
+                        }
+                        let _ = client.shutdown().await;
+                    }
+                    Ok(n) => {
+                        if conn.writer().write_all(&peer_in[..n]).is_err() {
+                            return (client_to_peer_bytes, peer_to_client_bytes);
+                        }
+                        peer_to_client_bytes += n as u64;
+                        let wait = to_client.delay_for(tokio::time::Instant::now(), n);
+                        if !wait.is_zero() {
+                            peer_ready_at = tokio::time::Instant::now() + wait;
+                        }
+                    }
+                    Err(_) => {
+                        conn.send_close_notify();
+                        return (client_to_peer_bytes, peer_to_client_bytes);
+                    }
+                }
+            }
+        }
+    }
+    (client_to_peer_bytes, peer_to_client_bytes)
+}
+
+/// Connects an outbound TCP socket to `peer`, binding its local IP to `bind_ip` when set
+/// so multi-homed hosts use the allocation's configured relay address (RFC 6062 §5.2).
+async fn connect_tcp_from(bind_ip: Option<IpAddr>, peer: SocketAddr) -> std::io::Result<TcpStream> {
+    let socket = match peer {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    if let Some(ip) = bind_ip {
+        socket.bind(SocketAddr::new(ip, 0))?;
+    }
+    let stream = socket.connect(peer).await?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+async fn write_all_or_abort<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    data: &[u8],
+    close: &Notify,
+    timeout: Duration,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = close.notified() => false,
+        res = tokio::time::timeout(timeout, stream.write_all(data)) => matches!(res, Ok(Ok(()))),
+    }
+}
+
 /// TURN over TCP: STUN and (padded) ChannelData messages back to back (RFC 8656 section
 /// 12.5), or transitions into raw bidirectional TCP relay after RFC 6062 `ConnectionBind`.
 async fn serve_connection(
@@ -576,11 +952,13 @@ async fn serve_connection(
     tuple: FiveTuple,
     inputs: mpsc::Sender<Input>,
     idle: Duration,
+    max_bps: u64,
 ) {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
     let (bind_tx, mut bind_rx) = oneshot::channel::<(RelayId, u32, TcpStream)>();
+    let close = Arc::new(Notify::new());
     if inputs
-        .send(Input::TcpOpened(tuple, tx, bind_tx))
+        .send(Input::TcpOpened(tuple, tx, bind_tx, close.clone()))
         .await
         .is_err()
     {
@@ -607,15 +985,24 @@ async fn serve_connection(
         }
         tokio::select! {
             biased;
-            Some(message) = rx.recv() => {
-                if stream.write_all(&message).await.is_err() {
+            _ = close.notified() => {
+                break 'read;
+            }
+            msg = rx.recv() => {
+                let Some(message) = msg else {
+                    if let Ok(bound) = bind_rx.try_recv() {
+                        bound_peer = Some(bound);
+                    }
+                    break 'read;
+                };
+                if !write_all_or_abort(&mut stream, &message, &close, idle).await {
                     break 'read;
                 }
             }
             Ok(bound) = &mut bind_rx => {
                 // Drain the ConnectionBind success response before switching to raw byte relay.
                 while let Ok(message) = rx.try_recv() {
-                    if stream.write_all(&message).await.is_err() {
+                    if !write_all_or_abort(&mut stream, &message, &close, idle).await {
                         break 'read;
                     }
                 }
@@ -634,12 +1021,8 @@ async fn serve_connection(
             }
         }
     }
-    if let Some((relay, cid, mut peer_stream)) = bound_peer {
-        if !buf.is_empty() && peer_stream.write_all(&buf).await.is_err() {
-            let _ = inputs.send(Input::PeerTcpClosed(relay, cid)).await;
-            return;
-        }
-        let _ = tokio::io::copy_bidirectional(&mut stream, &mut peer_stream).await;
+    if let Some((relay, cid, peer_stream)) = bound_peer {
+        let _ = copy_bidirectional_limited(stream, peer_stream, &buf, max_bps).await;
         let _ = inputs.send(Input::PeerTcpClosed(relay, cid)).await;
         return;
     }
@@ -671,21 +1054,24 @@ fn build_tls_server_config(cert_path: &str, key_path: &str) -> Result<Arc<rustls
     Ok(Arc::new(cfg))
 }
 
-/// TURN over TLS (RFC 8656 / RFC 7350): drives `rustls::ServerConnection` over `TcpStream`.
+/// TURN over TLS (RFC 8656 / RFC 7350): drives `rustls::ServerConnection` over `TcpStream`,
+/// or transitions into raw bidirectional TLS<->TCP relay after RFC 6062 `ConnectionBind`.
 async fn serve_tls_connection(
     mut stream: TcpStream,
     tls_cfg: Arc<rustls::ServerConfig>,
     tuple: FiveTuple,
     inputs: mpsc::Sender<Input>,
     idle: Duration,
+    max_bps: u64,
 ) {
     let Ok(mut conn) = rustls::ServerConnection::new(tls_cfg) else {
         return;
     };
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
-    let (bind_tx, _bind_rx) = oneshot::channel::<(RelayId, u32, TcpStream)>();
+    let (bind_tx, mut bind_rx) = oneshot::channel::<(RelayId, u32, TcpStream)>();
+    let close = Arc::new(Notify::new());
     if inputs
-        .send(Input::TcpOpened(tuple, tx, bind_tx))
+        .send(Input::TcpOpened(tuple, tx, bind_tx, close.clone()))
         .await
         .is_err()
     {
@@ -695,6 +1081,7 @@ async fn serve_tls_connection(
     let mut cipher_out = Vec::with_capacity(16 * 1024);
     let mut plain_buf = Vec::with_capacity(4096);
     let mut plain_chunk = vec![0u8; 16 * 1024];
+    let mut bound_peer: Option<(RelayId, u32, TcpStream)> = None;
     let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
 
     'outer: loop {
@@ -704,7 +1091,9 @@ async fn serve_tls_connection(
             if conn.write_tls(&mut cipher_out).is_err() {
                 break 'outer;
             }
-            if !cipher_out.is_empty() && stream.write_all(&cipher_out).await.is_err() {
+            if !cipher_out.is_empty()
+                && !write_all_or_abort(&mut stream, &cipher_out, &close, idle).await
+            {
                 break 'outer;
             }
         }
@@ -725,42 +1114,97 @@ async fn serve_tls_connection(
             }
         }
         let timeout_dur = if conn.is_handshaking() {
-            handshake_deadline
-                .saturating_duration_since(tokio::time::Instant::now())
-                .max(Duration::from_millis(1))
+            let now = tokio::time::Instant::now();
+            if now >= handshake_deadline {
+                debug!("tls {}: handshake timed out; closing", tuple.client);
+                break 'outer;
+            }
+            handshake_deadline.saturating_duration_since(now)
         } else {
             idle
         };
         tokio::select! {
             biased;
-            Some(message) = rx.recv(), if !conn.is_handshaking() => {
+            _ = close.notified() => {
+                break 'outer;
+            }
+            msg = rx.recv(), if !conn.is_handshaking() => {
+                let Some(message) = msg else {
+                    if let Ok(bound) = bind_rx.try_recv() {
+                        bound_peer = Some(bound);
+                    }
+                    break 'outer;
+                };
                 if conn.writer().write_all(&message).is_err() {
                     break 'outer;
                 }
+            }
+            Ok(bound) = &mut bind_rx, if !conn.is_handshaking() => {
+                // Drain the ConnectionBind success response and flush TLS before switching to raw relay.
+                while let Ok(message) = rx.try_recv() {
+                    if conn.writer().write_all(&message).is_err() {
+                        break 'outer;
+                    }
+                }
+                while conn.wants_write() {
+                    cipher_out.clear();
+                    if conn.write_tls(&mut cipher_out).is_err() {
+                        break 'outer;
+                    }
+                    if !cipher_out.is_empty()
+                        && !write_all_or_abort(&mut stream, &cipher_out, &close, idle).await
+                    {
+                        break 'outer;
+                    }
+                }
+                bound_peer = Some(bound);
+                break 'outer;
             }
             res = tokio::time::timeout(timeout_dur, stream.read(&mut cipher_in)) => {
                 match res {
                     Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break 'outer,
                     Ok(Ok(n)) => {
-                        let mut slice = &cipher_in[..n];
-                        if conn.read_tls(&mut slice).is_err() {
-                            break 'outer;
-                        }
-                        if conn.process_new_packets().is_err() {
-                            break 'outer;
-                        }
-                        loop {
-                            match conn.reader().read(&mut plain_chunk) {
-                                Ok(0) => break,
-                                Ok(m) => plain_buf.extend_from_slice(&plain_chunk[..m]),
-                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                                Err(_) => break 'outer,
+                        match feed_tls_ciphertext(
+                            &mut conn,
+                            &cipher_in[..n],
+                            &mut plain_chunk,
+                            &mut plain_buf,
+                        ) {
+                            Ok(true) => break 'outer,
+                            Ok(false) => {}
+                            Err(e) => {
+                                debug!("tls {}: {e}; closing", tuple.client);
+                                break 'outer;
                             }
                         }
                     }
                 }
             }
         }
+    }
+    if let Some((relay, cid, mut peer_stream)) = bound_peer {
+        // Ensure any remaining TLS records (such as the ConnectionBind response) are flushed first.
+        while conn.wants_write() {
+            cipher_out.clear();
+            if conn.write_tls(&mut cipher_out).is_err() {
+                let _ = inputs.send(Input::PeerTcpClosed(relay, cid)).await;
+                return;
+            }
+            if !cipher_out.is_empty() && stream.write_all(&cipher_out).await.is_err() {
+                let _ = inputs.send(Input::PeerTcpClosed(relay, cid)).await;
+                return;
+            }
+        }
+        let _ = copy_tls_peer_limited(
+            &mut stream,
+            &mut conn,
+            &mut peer_stream,
+            &plain_buf,
+            max_bps,
+        )
+        .await;
+        let _ = inputs.send(Input::PeerTcpClosed(relay, cid)).await;
+        return;
     }
     let _ = inputs.send(Input::TcpClosed(tuple)).await;
 }
@@ -771,6 +1215,7 @@ async fn serve_tls(
     inputs: mpsc::Sender<Input>,
     connections: Arc<Semaphore>,
     idle: Duration,
+    max_bps: u64,
 ) {
     let local = match listener.local_addr() {
         Ok(local) => local,
@@ -797,7 +1242,7 @@ async fn serve_tls(
         let tls_cfg = tls_cfg.clone();
         let inputs = inputs.clone();
         tokio::spawn(async move {
-            serve_tls_connection(stream, tls_cfg, tuple, inputs, idle).await;
+            serve_tls_connection(stream, tls_cfg, tuple, inputs, idle, max_bps).await;
             drop(permit);
         });
     }
@@ -825,6 +1270,7 @@ async fn serve_tcp(
     inputs: mpsc::Sender<Input>,
     connections: Arc<Semaphore>,
     idle: Duration,
+    max_bps: u64,
 ) {
     let local = match listener.local_addr() {
         Ok(local) => local,
@@ -851,7 +1297,7 @@ async fn serve_tcp(
         };
         let inputs = inputs.clone();
         tokio::spawn(async move {
-            serve_connection(stream, tuple, inputs, idle).await;
+            serve_connection(stream, tuple, inputs, idle, max_bps).await;
             drop(permit);
         });
     }
@@ -862,6 +1308,7 @@ type BindSender = oneshot::Sender<(RelayId, u32, TcpStream)>;
 struct TcpConnEntry {
     tx: mpsc::Sender<Vec<u8>>,
     bind_tx: Option<BindSender>,
+    close: Arc<Notify>,
 }
 
 /// The core task: the only owner of the server.
@@ -880,7 +1327,23 @@ impl Core {
                 Output::ToClient { tuple, data } => match tuple.protocol {
                     TransportProtocol::TCP => {
                         if let Some(entry) = self.connections.get(&tuple) {
-                            let _ = entry.tx.try_send(data);
+                            match entry.tx.try_send(data) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    warn!(
+                                        "tcp {}: outbound queue full; closing slow client",
+                                        tuple.client
+                                    );
+                                    if let Some(removed) = self.connections.remove(&tuple) {
+                                        removed.close.notify_one();
+                                    }
+                                    self.server.client_closed(tuple);
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    self.connections.remove(&tuple);
+                                    self.server.client_closed(tuple);
+                                }
+                            }
                         }
                     }
                     _ => {
@@ -889,10 +1352,14 @@ impl Core {
                         }
                     }
                 },
-                Output::ToPeer { relay, peer, data }
-                | Output::ToPeerDontFragment { relay, peer, data } => {
-                    if let Some((socket, _)) = self.relays.sockets.get(&relay) {
-                        let _ = socket.try_send_to(&data, peer);
+                Output::ToPeer { relay, peer, data } => {
+                    if let Some(entry) = self.relays.sockets.get_mut(&relay) {
+                        entry.send_to(&data, peer, false, relay);
+                    }
+                }
+                Output::ToPeerDontFragment { relay, peer, data } => {
+                    if let Some(entry) = self.relays.sockets.get_mut(&relay) {
+                        entry.send_to(&data, peer, true, relay);
                     }
                 }
                 Output::OpenRelay {
@@ -903,7 +1370,15 @@ impl Core {
                     Ok((socket, advertised)) => {
                         let task =
                             tokio::spawn(serve_relay(socket.clone(), relay, self.inputs.clone()));
-                        self.relays.sockets.insert(relay, (socket, task));
+                        self.relays.sockets.insert(
+                            relay,
+                            RelayUdpSocket {
+                                socket,
+                                task,
+                                ipv6: family == AddressFamily::Ipv6,
+                                df_enabled: false,
+                            },
+                        );
                         self.server.relay_opened(now, relay, Some(advertised));
                         debug!("relay {relay:?} for {tuple} at {advertised}");
                     }
@@ -935,17 +1410,29 @@ impl Core {
                     peer,
                     tuple,
                 } => {
+                    let family = if peer.is_ipv4() {
+                        AddressFamily::Ipv4
+                    } else {
+                        AddressFamily::Ipv6
+                    };
+                    let bind_ip = self.relays.relay_addr(family).ok().map(|r| r.bind);
                     let inputs = self.inputs.clone();
                     tokio::spawn(async move {
-                        let res =
-                            tokio::time::timeout(Duration::from_secs(25), TcpStream::connect(peer))
-                                .await;
+                        let res = tokio::time::timeout(
+                            Duration::from_secs(25),
+                            connect_tcp_from(bind_ip, peer),
+                        )
+                        .await;
                         let stream = match res {
-                            Ok(Ok(s)) => {
-                                let _ = s.set_nodelay(true);
-                                Some(s)
+                            Ok(Ok(s)) => Some(s),
+                            Ok(Err(e)) => {
+                                debug!("tcp peer connect {peer} (bind {bind_ip:?}): {e}");
+                                None
                             }
-                            _ => None,
+                            Err(_) => {
+                                debug!("tcp peer connect {peer}: timed out");
+                                None
+                            }
                         };
                         let _ = inputs
                             .send(Input::PeerTcpConnectDone(
@@ -967,7 +1454,7 @@ impl Core {
                         .relays
                         .pending_peer_streams
                         .remove(&(relay, connection_id))
-                        && let Some(entry) = self.connections.get_mut(&data_tuple)
+                        && let Some(mut entry) = self.connections.remove(&data_tuple)
                         && let Some(tx) = entry.bind_tx.take()
                     {
                         let _ = tx.send((relay, connection_id, peer_stream));
@@ -982,8 +1469,8 @@ impl Core {
                         .remove(&(relay, connection_id));
                 }
                 Output::CloseRelay { relay } => {
-                    if let Some((_, task)) = self.relays.sockets.remove(&relay) {
-                        task.abort();
+                    if let Some(entry) = self.relays.sockets.remove(&relay) {
+                        entry.task.abort();
                     }
                     if let Some(task) = self.relays.tcp_listeners.remove(&relay) {
                         task.abort();
@@ -1131,6 +1618,7 @@ async fn main() -> Result<()> {
                 inputs.clone(),
                 connections.clone(),
                 settings.idle_timeout,
+                settings.config.max_bps,
             ));
         }
         if let Some(tls_cfg) = &tls_cfg {
@@ -1147,6 +1635,7 @@ async fn main() -> Result<()> {
                 inputs.clone(),
                 connections.clone(),
                 settings.idle_timeout,
+                settings.config.max_bps,
             ));
         }
     }
@@ -1213,12 +1702,13 @@ async fn main() -> Result<()> {
                 match input {
                     Input::Client(tuple, data) => core.server.handle_client(now, tuple, &data),
                     Input::Peer(relay, peer, data) => core.server.handle_peer(now, relay, peer, &data),
-                    Input::TcpOpened(tuple, sender, bind_tx) => {
+                    Input::TcpOpened(tuple, sender, bind_tx, close) => {
                         core.connections.insert(
                             tuple,
                             TcpConnEntry {
                                 tx: sender,
                                 bind_tx: Some(bind_tx),
+                                close,
                             },
                         );
                     }
@@ -1316,5 +1806,293 @@ mod tests {
         );
         assert_eq!(decode_hex("abc"), None);
         assert_eq!(decode_hex("zz"), None);
+    }
+
+    #[test]
+    fn rate_limiter_enforces_burst_and_sustained_bps() {
+        let t0 = tokio::time::Instant::now();
+        let mut unlimited = RateLimiter::at(0, t0);
+        assert_eq!(unlimited.delay_for(t0, 1_000_000), Duration::ZERO);
+
+        let mut rl = RateLimiter::at(1000, t0);
+        // Full 1s burst is allowed immediately.
+        assert_eq!(rl.delay_for(t0, 1000), Duration::ZERO);
+        // Next 500 bytes require 500 ms pacing.
+        assert_eq!(rl.delay_for(t0, 500), Duration::from_millis(500));
+        // Advancing past the paced instant refills tokens at 1000 B/s.
+        let t1 = t0 + Duration::from_millis(1500);
+        assert_eq!(rl.delay_for(t1, 1000), Duration::ZERO);
+        assert_eq!(rl.delay_for(t1, 250), Duration::from_millis(250));
+    }
+
+    fn test_tls_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+        #[cfg(feature = "crypto-aws-lc-rs")]
+        let provider = Arc::new(rtci::dtls::rustls_provider::aws_lc_rs_crypto_provider());
+        #[cfg(all(not(feature = "crypto-aws-lc-rs"), feature = "crypto-ring"))]
+        let provider = Arc::new(rtci::dtls::rustls_provider::ring_crypto_provider());
+
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        server_cfg.alpn_protocols = vec![b"stun.turn".to_vec()];
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_cfg.alpn_protocols = vec![b"stun.turn".to_vec()];
+        (Arc::new(server_cfg), Arc::new(client_cfg))
+    }
+
+    #[test]
+    fn feed_tls_ciphertext_consumes_multiple_records_without_truncation() {
+        let (server_cfg, client_cfg) = test_tls_configs();
+        let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+        let mut client = rustls::ClientConnection::new(
+            client_cfg,
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+
+        let mut plain_chunk = vec![0u8; 4096];
+        let mut server_plain = Vec::new();
+        let mut wire = Vec::new();
+
+        // Complete the TLS handshake in memory.
+        for _ in 0..16 {
+            wire.clear();
+            while client.wants_write() {
+                client.write_tls(&mut wire).unwrap();
+            }
+            if !wire.is_empty() {
+                let eof =
+                    feed_tls_ciphertext(&mut server, &wire, &mut plain_chunk, &mut server_plain)
+                        .unwrap();
+                assert!(!eof);
+            }
+            wire.clear();
+            while server.wants_write() {
+                server.write_tls(&mut wire).unwrap();
+            }
+            if !wire.is_empty() {
+                let mut slice = wire.as_slice();
+                while !slice.is_empty() {
+                    client.read_tls(&mut slice).unwrap();
+                    client.process_new_packets().unwrap();
+                }
+            }
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+
+        // Produce >48 KiB of plaintext across multiple TLS records and feed the entire
+        // concatenated ciphertext buffer in a single call.
+        let payload: Vec<u8> = (0..50_000usize).map(|i| (i % 251) as u8).collect();
+        client.writer().write_all(&payload).unwrap();
+        wire.clear();
+        while client.wants_write() {
+            client.write_tls(&mut wire).unwrap();
+        }
+        assert!(wire.len() > 50_000);
+
+        let eof =
+            feed_tls_ciphertext(&mut server, &wire, &mut plain_chunk, &mut server_plain).unwrap();
+        assert!(!eof);
+        assert_eq!(server_plain, payload);
+    }
+
+    #[tokio::test]
+    async fn copy_bidirectional_limited_transfers_and_enforces_max_bps() {
+        let (mut client, relay_client) = tokio::io::duplex(64 * 1024);
+        let (relay_peer, mut peer) = tokio::io::duplex(64 * 1024);
+
+        let initial = b"early-bytes:".to_vec();
+        let client_body = vec![0xABu8; 4096];
+        let peer_body = vec![0xCDu8; 4096];
+
+        let initial_clone = initial.clone();
+        let relay_task = tokio::spawn(async move {
+            copy_bidirectional_limited(relay_client, relay_peer, &initial_clone, 32 * 1024).await
+        });
+
+        let c_body = client_body.clone();
+        let client_task = tokio::spawn(async move {
+            client.write_all(&c_body).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).await.unwrap();
+            got
+        });
+
+        let p_body = peer_body.clone();
+        let peer_task = tokio::spawn(async move {
+            peer.write_all(&p_body).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            peer.read_to_end(&mut got).await.unwrap();
+            got
+        });
+
+        let (ab, ba) = relay_task.await.unwrap();
+        let client_got = client_task.await.unwrap();
+        let peer_got = peer_task.await.unwrap();
+
+        let mut expected_peer = initial;
+        expected_peer.extend_from_slice(&client_body);
+        assert_eq!(peer_got, expected_peer);
+        assert_eq!(client_got, peer_body);
+        assert_eq!(ab as usize, expected_peer.len());
+        assert_eq!(ba as usize, peer_body.len());
+    }
+
+    #[tokio::test]
+    async fn copy_tls_peer_limited_relays_bidirectionally_with_initial_bytes() {
+        let (server_cfg, client_cfg) = test_tls_configs();
+        let mut server_conn = rustls::ServerConnection::new(server_cfg).unwrap();
+        let mut client_conn = rustls::ClientConnection::new(
+            client_cfg,
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+
+        let (mut client_io, mut relay_client_io) = tokio::io::duplex(64 * 1024);
+        let (mut relay_peer_io, mut peer_io) = tokio::io::duplex(64 * 1024);
+
+        // Complete TLS handshake over the duplex channel.
+        let mut c_out = Vec::new();
+        let mut s_out = Vec::new();
+        let mut c_in = vec![0u8; 16 * 1024];
+        let mut s_in = vec![0u8; 16 * 1024];
+        let mut p_chunk = vec![0u8; 4096];
+        let mut p_buf = Vec::new();
+        while client_conn.is_handshaking() || server_conn.is_handshaking() {
+            c_out.clear();
+            while client_conn.wants_write() {
+                client_conn.write_tls(&mut c_out).unwrap();
+            }
+            if !c_out.is_empty() {
+                client_io.write_all(&c_out).await.unwrap();
+                let n = relay_client_io.read(&mut s_in).await.unwrap();
+                feed_tls_ciphertext(&mut server_conn, &s_in[..n], &mut p_chunk, &mut p_buf)
+                    .unwrap();
+            }
+            s_out.clear();
+            while server_conn.wants_write() {
+                server_conn.write_tls(&mut s_out).unwrap();
+            }
+            if !s_out.is_empty() {
+                relay_client_io.write_all(&s_out).await.unwrap();
+                let n = client_io.read(&mut c_in).await.unwrap();
+                let mut slice = &c_in[..n];
+                while !slice.is_empty() {
+                    client_conn.read_tls(&mut slice).unwrap();
+                    client_conn.process_new_packets().unwrap();
+                }
+            }
+        }
+
+        let initial = b"pre-bound-tls:".to_vec();
+        let to_peer_msg = vec![0x42u8; 8192];
+        let to_client_msg = vec![0x77u8; 8192];
+
+        let initial_clone = initial.clone();
+        let relay_task = tokio::spawn(async move {
+            copy_tls_peer_limited(
+                &mut relay_client_io,
+                &mut server_conn,
+                &mut relay_peer_io,
+                &initial_clone,
+                64 * 1024,
+            )
+            .await
+        });
+
+        let to_peer_clone = to_peer_msg.clone();
+        let client_task = tokio::spawn(async move {
+            client_conn.writer().write_all(&to_peer_clone).unwrap();
+            client_conn.send_close_notify();
+            let mut out = Vec::new();
+            while client_conn.wants_write() {
+                client_conn.write_tls(&mut out).unwrap();
+            }
+            client_io.write_all(&out).await.unwrap();
+
+            let mut received = Vec::new();
+            let mut wire = vec![0u8; 16 * 1024];
+            let mut dec = vec![0u8; 16 * 1024];
+            loop {
+                let n = client_io.read(&mut wire).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let mut slice = &wire[..n];
+                while !slice.is_empty() {
+                    client_conn.read_tls(&mut slice).unwrap();
+                    let state = client_conn.process_new_packets().unwrap();
+                    if state.plaintext_bytes_to_read() > 0 {
+                        loop {
+                            match client_conn.reader().read(&mut dec) {
+                                Ok(0) => break,
+                                Ok(m) => received.extend_from_slice(&dec[..m]),
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                                Err(e) => panic!("client read: {e}"),
+                            }
+                        }
+                    }
+                    if state.peer_has_closed() {
+                        return received;
+                    }
+                }
+            }
+            received
+        });
+
+        let to_client_clone = to_client_msg.clone();
+        let peer_task = tokio::spawn(async move {
+            peer_io.write_all(&to_client_clone).await.unwrap();
+            peer_io.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            peer_io.read_to_end(&mut got).await.unwrap();
+            got
+        });
+
+        let (ab, ba) = relay_task.await.unwrap();
+        let client_got = client_task.await.unwrap();
+        let peer_got = peer_task.await.unwrap();
+
+        let mut expected_peer = initial;
+        expected_peer.extend_from_slice(&to_peer_msg);
+        assert_eq!(peer_got, expected_peer);
+        assert_eq!(client_got, to_client_msg);
+        assert_eq!(ab as usize, expected_peer.len());
+        assert_eq!(ba as usize, to_client_msg.len());
+    }
+
+    #[tokio::test]
+    async fn connect_tcp_from_binds_specified_relay_ip() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap().1 });
+        let stream = connect_tcp_from(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), target)
+            .await
+            .unwrap();
+        let peer_seen = accept.await.unwrap();
+        assert_eq!(
+            stream.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(peer_seen, stream.local_addr().unwrap());
     }
 }

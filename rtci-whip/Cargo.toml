@@ -25,7 +25,7 @@ bytes.workspace = true
 url.workspace = true
 thiserror.workspace = true
 
-[dev-dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # The examples: an axum WHIP ingest server and a hyper WHEP player, both on the engine.
 rtci = { path = ".." }
 stream-driver = { workspace = true, features = ["peer"] }

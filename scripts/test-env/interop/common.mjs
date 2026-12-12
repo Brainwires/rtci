@@ -14,6 +14,16 @@ export const TURN = {
   username: process.env.RTC_TESTENV_TURN_USER || "test",
   credential: process.env.RTC_TESTENV_TURN_PASS || "test",
 };
+export const RTCI_TURN_UDP = {
+  urls: `turn:${process.env.RTC_TESTENV_RTCI_TURN_UDP || "203.0.113.10:3482"}?transport=udp`,
+  username: process.env.RTC_TESTENV_TURN_USER || "test",
+  credential: process.env.RTC_TESTENV_TURN_PASS || "test",
+};
+export const RTCI_TURN_TCP = {
+  urls: `turn:${process.env.RTC_TESTENV_RTCI_TURN_TCP || "203.0.113.10:3482"}?transport=tcp`,
+  username: process.env.RTC_TESTENV_TURN_USER || "test",
+  credential: process.env.RTC_TESTENV_TURN_PASS || "test",
+};
 const PEER_JS = readFileSync(new URL("./peer.js", import.meta.url), "utf8");
 
 // Writes every description the browser sent in a test (peer.js keeps them, as the browser
