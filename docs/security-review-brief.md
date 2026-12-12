@@ -31,7 +31,7 @@ Every published crate ([README.md](../README.md), the crate table under "Crates"
 |---|---|---|
 | `rtci` (root, `src/`) | Peer connection: demultiplexing (RFC 7983), transports, handlers, SDP / JSEP, settings | every datagram, every description |
 | `rtci-stun`, `rtci-ice` | STUN messages and integrity; the ICE agent, consent, candidate pairs | anyone who can send a UDP / TCP datagram |
-| `rtci-turn` | TURN client (UDP, TCP, TLS allocations) | the TURN server, or anyone passing its address filter |
+| `rtci-turn` | TURN client (UDP, TCP, TLS allocations) and sans-I/O TURN server (`rtci_turn::server`, feature `server`) | the TURN server or any unauthenticated TURN/STUN sender on the server's listeners |
 | `rtci-mdns` | mDNS responder and resolver for `.local` candidates | anyone on the link |
 | `rtci-dtls` | DTLS 1.2 and 1.3, cookies, resumption, connection ids, exporter | anyone who can send a datagram (pre-handshake) |
 | `rtci-srtp` | SRTP / SRTCP, replay, key derivation, Cryptex | the authenticated peer; on-path attacker (forgeries) |
@@ -79,8 +79,7 @@ how rtci calls them, wraps their key objects and handles their outputs is in sco
 
 - `rtci-video` (published from 0.6.12; codec back-ends that parse peer video, with their own risk
   write-up in `docs/video-pipeline.md` sections 4.7 and 4.8, lines 460-640).
-- The other example programs, the fuzz crates, benchmarks, the test environment and its peers.
-- A TURN server: rtci has none (`docs/conformance.md`, "Not implemented, on purpose").
+- The other example programs (except `examples/turn-server`, documented in [TURN server](#turn-server-rtci-turnserver-and-examplesturn-server) below), the fuzz crates, benchmarks, the test environment and its peers.
 
 ### What the application owns
 
@@ -224,6 +223,89 @@ where it lives (line 12), ring's key objects (line 45), SRTP and DTLS stack meas
   derives each nonce from the key's own counter (`rtci-sframe/src/context.rs:233`); the
   application must persist it across restarts. DTLS 1.3 session tickets are sealed with
   AES-256-GCM under a random nonce (`rtci-dtls/src/dtls13/psk.rs:514`).
+
+## TURN server (`rtci_turn::server` and `examples/turn-server`)
+
+`rtci-turn` ships a sans-I/O TURN server (`rtci-turn/src/server/`, feature `server`, default on)
+paired with a tokio socket driver (`examples/turn-server/turn-server.rs`). Both use
+`#![forbid(unsafe_code)]`; `DONT-FRAGMENT` socket options go through
+`rtci-stream-driver`'s `set_dont_fragment` helper.
+
+### Attack surface
+
+| Surface | Entry point | Exposure |
+|---|---|---|
+| UDP / TCP / TLS client listeners | `examples/turn-server/turn-server.rs` (`serve_udp`, `serve_tcp`, `serve_tls`), `Server::handle_client` (`rtci-turn/src/server/mod.rs`) | Any unauthenticated sender on the Internet |
+| Stream framing (STUN + padded ChannelData) | `rtci-turn/src/server/framing.rs` (`stream_frame_len`, capped at `MAX_STREAM_FRAME`) | Unauthenticated TCP/TLS byte streams |
+| TLS termination | `examples/turn-server/turn-server.rs` (`build_tls_server_config`, `serve_tls_connection`, `feed_tls_ciphertext`) | Unauthenticated TCP clients on `--tls-listening-port`; 10 s handshake deadline |
+| Long-term credentials & stateless nonces | `rtci-turn/src/server/mod.rs` (`authenticate`, `verify_nonce`, `Credentials`) | Unauthenticated STUN requests (`MESSAGE-INTEGRITY`, `MESSAGE-INTEGRITY-SHA256`, `PASSWORD-ALGORITHMS`, `USERHASH`, REST HMAC-SHA1) |
+| Peer address policy & loop prevention | `rtci-turn/src/server/policy.rs` (`PeerPolicy`, `embedded_ipv4`), `Server::check_peer` | Authenticated clients attempting SSRF into private/metadata networks or self-loops |
+| UDP & RFC 6062 TCP relay sockets | `Server::handle_peer`, `peer_connected`, `connect`, `connection_bind`; `examples/turn-server/turn-server.rs` (`serve_relay`, `serve_tcp_relay`, `copy_bidirectional_limited`, `copy_tls_peer_limited`) | External peers sending to allocated relay ports and spliced client↔peer byte streams |
+
+### Hardening invariants
+
+- **SSRF & special-purpose peer denial by default:** `DEFAULT_DENIED_IPV4` and
+  `DEFAULT_DENIED_IPV6` reject loopback, RFC 1918 private ranges, CGNAT (`100.64/10`),
+  link-local / cloud metadata (`169.254/16`, `fe80::/10`), documentation/benchmarking,
+  multicast, and broadcast across `CreatePermission`, `ChannelBind`, `Connect`, `Send`, and
+  `Data`. IPv4-mapped (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`), and 6to4 (`2002::/16`)
+  addresses are unwrapped and checked against the IPv4 policy (`embedded_ipv4`). An explicit
+  `allowed-peer-ip` allow-list overrides denial only for ranges the operator names.
+- **Loop prevention:** `ServerConfig::own_addresses` covers every listening, relay, and
+  external IP on the listening and TLS ports; `ChannelBind` and `Connect` targeting them are
+  refused with 403, and relayed payloads to them are dropped and counted (`loop_drops`).
+- **Cryptographic and credential hygiene:** Passwords, derived MD5/SHA-256 long-term keys, the
+  REST shared secret, and the 32-byte random `nonce_key` are held in `SecretVec` (erased on
+  drop, redacted in `Debug`). Nonces are stateless (`expiry || HMAC-SHA256(nonce_key, expiry ||
+  five_tuple)`) and compared with `constant_time_eq`, preventing both nonce-table memory
+  exhaustion and cross-client nonce replay. Every request on an allocation must authenticate as
+  the allocation's owner (441).
+- **Resource & bandwidth bounds:**
+  - `user-quota` (keyed by the REST user id after `rest-api-separator`, so timestamp rotation
+    cannot bypass it) and `total-quota` (486 past either); pending allocations expire after 10 s
+    and release their quota.
+  - Per-allocation, per-direction token buckets (`max-bps`, 1 s burst) enforced on both UDP
+    relaying (excess dropped) and RFC 6062 TCP/TLS spliced streams (excess paced independently
+    per direction).
+  - Caps on permissions per allocation (`max-permissions`, default 1024), RFC 6062 TCP peer
+    connections (64 per allocation, 4096 total, 30 s `Connect`/`ConnectionBind` timeout), open
+    client TCP/TLS connections (`max-connections`, default 4096), idle timeout (`idle-timeout`,
+    default 600 s), and STUN Binding request rate (`PerSourceRateLimiter`: 20 burst, 10/s).
+  - Randomized relay port selection (RFC 8656 §7.2) from `min-port..=max-port`.
+
+### Phase 3 security review findings fixed
+
+An internal security review of `examples/turn-server/turn-server.rs` (issue #117 Phase 3) found
+and resolved six issues in the driver path:
+
+1. **TLS ciphertext truncation (`serve_tls_connection`):** `rustls::ServerConnection::read_tls`
+   was previously called once per TCP read; when multiple TLS records or large fragments arrived
+   in one read, trailing ciphertext could be silently dropped. Fixed by looping `read_tls` +
+   `process_new_packets` + plaintext drain until the input slice is empty (with a deframer-stall
+   guard against infinite loops) in `feed_tls_ciphertext`, plus enforcing the 10 s handshake
+   deadline strictly.
+2. **RFC 6062 `ConnectionBind` over TLS:** `serve_tls_connection` previously dropped `bind_rx`,
+   causing TLS clients attempting `ConnectionBind` to hang. Wired `bind_rx` symmetrically to
+   plaintext TCP, flushing the encrypted `ConnectionBind` success response before transitioning
+   to bidirectional TLS↔TCP stream relay (`copy_tls_peer_limited`).
+3. **Unbounded RFC 6062 TCP data relay:** `Output::BindDataConnection` previously spliced TCP
+   streams with `tokio::io::copy_bidirectional`, bypassing `max-bps`. Replaced with
+   `copy_bidirectional_limited` (TCP) and `copy_tls_peer_limited` (TLS), enforcing `max-bps`
+   independently in each direction without one direction stalling the other.
+4. **Silent control-plane drops and map leak on TCP client backpressure:** `Output::ToClient`
+   previously ignored `TrySendError::Full` on `entry.tx`, silently dropping framed STUN
+   responses on slow/wedged TCP clients, and `Output::BindDataConnection` left bound data
+   connections in `Core::connections`. Now `Full`/`Closed` logs, immediately aborts the slow
+   connection via `Notify` (including across blocked writes), removes the entry, and calls
+   `Server::client_closed`; `BindDataConnection` removes the data-connection entry once handed
+   off.
+5. **Multi-homed outbound RFC 6062 source IP (`Output::ConnectPeer`):** Outbound peer TCP
+   connections previously used `TcpStream::connect(peer)` with the OS default source IP. Now
+   bound explicitly to the allocation's configured `relay-ip` (`connect_tcp_from`).
+6. **`DONT-FRAGMENT` ignored on relay sockets (`Output::ToPeerDontFragment`):** Previously
+   merged with `Output::ToPeer`. Now wired via `stream_driver::runtime::set_dont_fragment`
+   (`IP_MTU_DISCOVER` on Linux/Android, `IP_DONTFRAG`/`IPV6_DONTFRAG` on Apple/FreeBSD), lazily
+   toggling per send and restoring DF=0 on subsequent normal datagrams.
 
 ## What has been done
 

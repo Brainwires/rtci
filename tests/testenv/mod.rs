@@ -53,6 +53,11 @@ pub struct Env {
     /// allocations live 30 s (`coturn/turnserver-stale.conf`), and its log.
     pub turn_stale_udp: Option<SocketAddr>,
     pub turn_stale_log: Option<String>,
+    /// `examples/turn-server` (`rtci-turn::server`) started on dedicated ports by
+    /// `scripts/test-env/rtci-turn/start.sh`.
+    pub rtci_turn_udp: Option<SocketAddr>,
+    pub rtci_turn_tcp: Option<SocketAddr>,
+    pub rtci_turn_tls: Option<SocketAddr>,
 }
 
 impl Env {
@@ -84,7 +89,32 @@ impl Env {
                 .ok()
                 .map(|v| v.parse().unwrap()),
             turn_stale_log: std::env::var("RTC_TESTENV_TURN_STALE_LOG").ok(),
+            rtci_turn_udp: std::env::var("RTC_TESTENV_RTCI_TURN_UDP")
+                .ok()
+                .map(|v| v.parse().unwrap()),
+            rtci_turn_tcp: std::env::var("RTC_TESTENV_RTCI_TURN_TCP")
+                .ok()
+                .map(|v| v.parse().unwrap()),
+            rtci_turn_tls: std::env::var("RTC_TESTENV_RTCI_TURN_TLS")
+                .ok()
+                .map(|v| v.parse().unwrap()),
         }
+    }
+
+    /// This environment with `examples/turn-server` (`rtci-turn::server`) as its TURN server
+    /// over UDP, TCP, and TLS.
+    pub fn with_rtci_turn(&self) -> Env {
+        let mut env = self.clone();
+        env.turn_udp = self.rtci_turn_udp.expect(
+            "RTC_TESTENV_RTCI_TURN_UDP is not set: scripts/test-env/rtci-turn/start.sh starts that server",
+        );
+        env.turn_tcp = self.rtci_turn_tcp.expect(
+            "RTC_TESTENV_RTCI_TURN_TCP is not set: scripts/test-env/rtci-turn/start.sh starts that server",
+        );
+        env.turn_tls = self.rtci_turn_tls.expect(
+            "RTC_TESTENV_RTCI_TURN_TLS is not set: scripts/test-env/rtci-turn/start.sh starts that server",
+        );
+        env
     }
 
     /// This environment with the short-nonce coturn as its STUN/TURN server.
