@@ -3,10 +3,12 @@
 // lossy band interop/run.sh sets up on open-a's eth0).
 import { test, expect } from "@playwright/test";
 import { readFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 
 export const WS = process.env.RTC_INTEROP_WS || "ws://127.0.0.1:8080";
 export const MEDIA = process.env.RTC_TESTENV_MEDIA || "/run/rtc-env/media";
+export const SFU_BIN = process.env.RTC_INTEROP_SFU_BIN || "";
+export const WHIP_CLIENT_BIN = process.env.RTC_INTEROP_WHIP_CLIENT_BIN || "";
 export const TURN = {
   urls: `turn:${process.env.RTC_TESTENV_TURN_UDP || "203.0.113.10:3478"}?transport=udp`,
   username: process.env.RTC_TESTENV_TURN_USER || "test",
@@ -174,6 +176,114 @@ export function netemJitterDrops() {
   const out = execFileSync("tc", ["-s", "qdisc", "show", "dev", "eth0"]).toString();
   const m = out.match(/qdisc netem 50:[\s\S]*?dropped (\d+)/);
   return m ? Number(m[1]) : 0;
+}
+
+// Caps or impairs UDP packets leaving open-b eth0 destined for a browser's local UDP port
+// (default band 1:5 = 180 kbit/s tbf from run.sh). Returns a cleanup closure.
+export function capToBrowserPort(browserUdpPort, band = "1:5", prioOffset = 0) {
+  const prio = String(400 + test.info().parallelIndex * 10 + prioOffset);
+  const tc = (...args) =>
+    execFileSync("ip", ["netns", "exec", "open-b", "tc", ...args], { stdio: ["ignore", "pipe", "pipe"] }).toString();
+  tc(
+    "filter", "add", "dev", "eth0", "parent", "1:", "protocol", "ip", "prio", prio, "u32",
+    "match", "ip", "protocol", "17", "0xff",
+    "match", "ip", "dport", String(browserUdpPort), "0xffff",
+    "flowid", band,
+  );
+  return () => {
+    try {
+      tc("filter", "del", "dev", "eth0", "parent", "1:", "prio", prio);
+    } catch {}
+  };
+}
+
+// Routes UDP packets leaving open-a eth0 destined for `destUdpPort` in open-b through `band`
+// (default 1:6 = netem delay 30ms 10ms from run.sh). Returns a cleanup closure.
+export function impairToOpenBPort(destUdpPort, band = "1:6", prioOffset = 0) {
+  const prio = String(600 + test.info().parallelIndex * 10 + prioOffset);
+  const tc = (...args) => execFileSync("tc", args, { stdio: ["ignore", "pipe", "pipe"] }).toString();
+  tc(
+    "filter", "add", "dev", "eth0", "parent", "1:", "protocol", "ip", "prio", prio, "u32",
+    "match", "ip", "protocol", "17", "0xff",
+    "match", "ip", "dport", String(destUdpPort), "0xffff",
+    "flowid", band,
+  );
+  return () => {
+    try {
+      tc("filter", "del", "dev", "eth0", "parent", "1:", "prio", prio);
+    } catch {}
+  };
+}
+
+async function stopChild(proc, signal = "SIGTERM", graceMs = 5000) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  const exited = new Promise((res) => proc.once("exit", res));
+  try {
+    proc.kill(signal);
+  } catch {}
+  await Promise.race([exited, new Promise((r) => setTimeout(r, graceMs))]);
+  if (proc.exitCode === null && proc.signalCode === null) {
+    try {
+      proc.kill("SIGKILL");
+    } catch {}
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 1000))]);
+  }
+}
+
+// Spawns `examples/sfu` in open-b on 203.0.113.51:<httpPort> (HTTP) and :<udpPort> (shared UDP).
+export async function spawnSfu(httpPort, udpPort) {
+  if (!SFU_BIN || !existsSync(SFU_BIN)) {
+    throw new Error(`SFU binary not built (RTC_INTEROP_SFU_BIN=${SFU_BIN})`);
+  }
+  let logs = "";
+  const proc = spawn(
+    "ip",
+    ["netns", "exec", "open-b", SFU_BIN, "--http", `203.0.113.51:${httpPort}`, "--udp", `203.0.113.51:${udpPort}`],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  proc.stdout.on("data", (d) => { logs += d.toString(); });
+  proc.stderr.on("data", (d) => { logs += d.toString(); });
+  const url = `http://203.0.113.51:${httpPort}`;
+  const deadline = Date.now() + 10_000;
+  let ready = false;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) break;
+    try {
+      const r = await fetch(`${url}/layers`);
+      if (r.ok) {
+        ready = true;
+        break;
+      }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  if (!ready) {
+    await stopChild(proc);
+    throw new Error(`SFU failed to listen on ${url}: ${logs}`);
+  }
+  return {
+    url,
+    httpPort,
+    udpPort,
+    logs: () => logs,
+    stop: () => stopChild(proc),
+  };
+}
+
+// Spawns `rtci-whip`'s `whip-client` example in the current namespace (open-a).
+export function spawnWhipClient(args) {
+  if (!WHIP_CLIENT_BIN || !existsSync(WHIP_CLIENT_BIN)) {
+    throw new Error(`whip-client binary not built (RTC_INTEROP_WHIP_CLIENT_BIN=${WHIP_CLIENT_BIN})`);
+  }
+  let logs = "";
+  const proc = spawn(WHIP_CLIENT_BIN, args, { stdio: ["ignore", "pipe", "pipe"] });
+  proc.stdout.on("data", (d) => { logs += d.toString(); });
+  proc.stderr.on("data", (d) => { logs += d.toString(); });
+  return {
+    proc,
+    logs: () => logs,
+    stop: () => stopChild(proc, "SIGTERM", 5000),
+  };
 }
 
 // A browser that sends its media on a payload type its own offer does not have.

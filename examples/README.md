@@ -30,6 +30,8 @@ package is named).
   receives using the same PeerConnection.
 - ✅ [Play from Disk VPx](play-from-disk-vpx): The play-from-disk-vpx example demonstrates how to send VP8/VP9 video to
   your browser from a file saved to disk.
+- ✅ [Stream File](stream-file): Minimal ~15-line `main()` example streaming a VP8 IVF file over WebRTC with
+  `rtci::frame::FrameSender`, `FrameReceiver`, and `IVFReader` (`cargo run --example stream-file`).
 - ✅ [Play from Disk H26x](play-from-disk-h26x): The play-from-disk-h26x example demonstrates how to send H264/H265 video
   to your browser from a file saved to disk.
 - ✅ [Play from Disk Renegotiation](play-from-disk-renegotiation): The play-from-disk-renegotiation example is an

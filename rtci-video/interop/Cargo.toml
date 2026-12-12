@@ -14,7 +14,7 @@ publish = false
 # feature nothing is built (the binary requires it), so the workspace's ordinary builds and
 # tests compile no codec.
 [features]
-pipeline = ["dep:rtci-video", "rtci-video/vp8", "rtci-video/av1", "dep:rtci-audio"]
+pipeline = ["dep:rtci-video", "rtci-video/vp8", "rtci-video/av1", "rtci-video/libvpx", "dep:rtci-audio"]
 
 [[bin]]
 name = "interop-peer-video"

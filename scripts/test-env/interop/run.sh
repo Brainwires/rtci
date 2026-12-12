@@ -38,19 +38,25 @@ rm -f "$A/interop-results-wan.json" "$A/interop-results-mdns.json" "$A/interop-r
 # same peer plus the video pipeline scenario (the browser's video through rtci-video and its
 # pure-Rust codecs), which the `rtci` crate's own build of the example leaves out (rtc does not
 # depend on rtci-video).
-cargo build -p rtci-video-interop --features pipeline --bin interop-peer-video > "$A/interop-build.log" 2>&1 || { echo "interop-peer build failed"; tail -30 "$A/interop-build.log"; exit 1; }
+cargo build -p rtci-video-interop --features pipeline --bin interop-peer-video > "$A/interop-build.log" 2>&1 \
+  && cargo build -p rtci-sfu-example --bin sfu >> "$A/interop-build.log" 2>&1 \
+  && cargo build -p rtci-whip --example whip-client >> "$A/interop-build.log" 2>&1 \
+  || { echo "interop binaries build failed"; tail -30 "$A/interop-build.log"; exit 1; }
 TARGET_DIR=${CARGO_TARGET_DIR:-/src/target}
-PEER="$TARGET_DIR/debug/interop-peer-video"
+TARGET_DEBUG="$TARGET_DIR/debug"
+PEER="$TARGET_DEBUG/interop-peer-video"
+export RTC_INTEROP_SFU_BIN="$TARGET_DEBUG/sfu"
+export RTC_INTEROP_WHIP_CLIENT_BIN="$TARGET_DEBUG/examples/whip-client"
 REPO_ROOT=$(cd "$HERE/../../.." && pwd)
 
 C_PEER_PID=""
 if [ ${#BROWSERS[@]} -gt 0 ]; then
   cargo build -p rtci-c > "$A/c-api-build.log" 2>&1 || { echo "rtci-c build failed"; tail -30 "$A/c-api-build.log"; exit 1; }
-  C_PEER="$TARGET_DIR/debug/c-browser-peer"
+  C_PEER="$TARGET_DEBUG/c-browser-peer"
   cc -std=c11 -Wall -Wextra -Werror \
     -I"$REPO_ROOT/rtci-c/include" \
     "$REPO_ROOT/rtci-c/examples/c_browser_peer.c" \
-    -L"$TARGET_DIR/debug" -lrtci_c -Wl,-rpath,"$TARGET_DIR/debug" \
+    -L"$TARGET_DEBUG" -lrtci_c -Wl,-rpath,"$TARGET_DEBUG" \
     -o "$C_PEER" >> "$A/c-api-build.log" 2>&1 || { echo "c_browser_peer compile failed"; tail -30 "$A/c-api-build.log"; exit 1; }
   ip netns exec open-b "$C_PEER" --listen 203.0.113.51:8081 --ice-ip 203.0.113.51 > "$A/c-browser-peer.log" 2>&1 &
   C_PEER_PID=$!
@@ -74,21 +80,27 @@ for _ in $(seq 1 50); do
   sleep 0.2
 done
 
-# Lossy bands on the browser host's WAN interface (open-a) that no packet takes unless a test
-# adds a tc filter for its own session (common.mjs impair() / impairJitter()):
-# - Bands 1-3 are the default priomap's.
-# - Band 4 (1:4, handle 40:) is 20 ms delay + 5% loss (NACK/RTX & ULPFEC cells).
-# - Band 5 (1:5, handle 50:) is 60 ms +/- 50 ms (~100 ms jitter spread) + 5% loss (NetEQ cell).
-# On open-b, band 4 (1:4) impairs what Rust sends (impairFromRust / peers.mjs "to-peer").
+# Per-session traffic shaping bands on open-a and open-b's WAN interfaces that no packet takes
+# unless a test adds a tc filter for its own session (common.mjs):
+#   bands 1-3: default priomap
+#   open-a 1:4 -> 40: netem delay 20ms loss 5% (NACK/RTX & ULPFEC cells)
+#   open-a 1:5 -> 50: netem delay 60ms 50ms loss 5% (~100 ms jitter spread + 5% loss, NetEQ cell)
+#   open-a 1:6 -> 60: netem delay 30ms 10ms (steady jitter trace for Chromium-vs-rtci comparison)
+#   open-b 1:4 -> 40: netem delay 20ms loss 5% (impairFromRust / peers.mjs "to-peer")
+#   open-b 1:5 -> 50: tbf rate 180kbit burst 16kb latency 100ms (low-BW SFU subscriber cap)
+#   open-b 1:6 -> 60: netem delay 30ms 10ms (steady jitter trace)
 ip netns exec open-a tc qdisc del dev eth0 root 2>/dev/null || true
-ip netns exec open-a tc qdisc add dev eth0 root handle 1: prio bands 5 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1 \
+ip netns exec open-a tc qdisc add dev eth0 root handle 1: prio bands 6 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1 \
   && ip netns exec open-a tc qdisc add dev eth0 parent 1:4 handle 40: netem delay 20ms loss 5% \
   && ip netns exec open-a tc qdisc add dev eth0 parent 1:5 handle 50: netem delay 60ms 50ms loss 5% \
+  && ip netns exec open-a tc qdisc add dev eth0 parent 1:6 handle 60: netem delay 30ms 10ms \
   || { echo "tc setup for the loss/jitter tests failed (open-a)"; exit 1; }
 ip netns exec open-b tc qdisc del dev eth0 root 2>/dev/null || true
-ip netns exec open-b tc qdisc add dev eth0 root handle 1: prio bands 4 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1 \
+ip netns exec open-b tc qdisc add dev eth0 root handle 1: prio bands 6 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1 \
   && ip netns exec open-b tc qdisc add dev eth0 parent 1:4 handle 40: netem delay 20ms loss 5% \
-  || { echo "tc setup for the loss tests failed (open-b)"; exit 1; }
+  && ip netns exec open-b tc qdisc add dev eth0 parent 1:5 handle 50: tbf rate 180kbit burst 16kb latency 100ms \
+  && ip netns exec open-b tc qdisc add dev eth0 parent 1:6 handle 60: netem delay 30ms 10ms \
+  || { echo "tc setup for the impairment tests failed (open-b)"; exit 1; }
 
 # The runner and its node_modules live in the image; the specs come from the checkout.
 cp "$HERE"/*.mjs "$HERE"/peer.js /opt/interop/

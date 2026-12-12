@@ -113,7 +113,33 @@ const ERROR_RESILIENT_DEFAULT: u32 = 1;
 const VP8E_SET_CPUUSED: c_int = 13;
 const VP8E_SET_NOISE_SENSITIVITY: c_int = 15;
 const VP8E_SET_STATIC_THRESHOLD: c_int = 17;
+const VP9E_SET_FRAME_PARALLEL_DECODING: c_int = 35;
+const VP9E_SET_AQ_MODE: c_int = 36;
+const VP9E_SET_SVC: c_int = 39;
+const VP9E_SET_SVC_PARAMETERS: c_int = 41;
+const VP9E_SET_SVC_LAYER_ID: c_int = 42;
 const VP9E_SET_ROW_MT: c_int = 55;
+const VP9E_SET_SVC_INTER_LAYER_PRED: c_int = 60;
+const VP9E_TEMPORAL_LAYERING_MODE_0212: c_int = 3;
+const INTER_LAYER_PRED_ON: c_uint = 0;
+
+#[repr(C)]
+struct SvcExtraCfg {
+    max_quantizers: [c_int; MAX_LAYERS],
+    min_quantizers: [c_int; MAX_LAYERS],
+    scaling_factor_num: [c_int; MAX_LAYERS],
+    scaling_factor_den: [c_int; MAX_LAYERS],
+    speed_per_layer: [c_int; MAX_LAYERS],
+    temporal_layering_mode: c_int,
+    loopfilter_ctrl: [c_int; MAX_LAYERS],
+}
+
+#[repr(C)]
+struct SvcLayerId {
+    spatial_layer_id: c_int,
+    temporal_layer_id: c_int,
+    temporal_layer_id_per_spatial: [c_int; SS_MAX_LAYERS],
+}
 
 #[repr(C)]
 struct Image {
@@ -790,6 +816,376 @@ impl VideoEncoder for VpxEncoder {
     }
 }
 
+/// Whether a supported `libvpx` shared library can be loaded at run time.
+#[must_use]
+pub fn is_available() -> bool {
+    Api::load_any().and_then(|api| api.encoder_abi()).is_ok()
+}
+
+/// One spatial layer frame emitted by [`VpxSvcEncoder::encode_l3t3`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SvcEncodedFrame {
+    /// Spatial layer index (`0..3`).
+    pub spatial_id: u8,
+    /// Temporal layer index (`0..3`).
+    pub temporal_id: u8,
+    /// Whether this layer frame is a key frame (spatial layer 0 of a key picture).
+    pub keyframe: bool,
+    /// Encoded VP9 bitstream bytes for this spatial layer.
+    pub data: Vec<u8>,
+}
+
+/// Real-time VP9 L3T3 (3 spatial × 3 temporal layers) SVC encoder on libvpx.
+///
+/// Produces three spatial layers per input picture (`1/4`, `1/2`, `1/1` resolution) in a 3-layer
+/// temporal pyramid (`0, 2, 1, 2`), matching `ScalabilityMode::L3T3`.
+pub struct VpxSvcEncoder {
+    api: Arc<Api>,
+    ctx: Box<Slack<CodecCtx>>,
+    cfg: Box<Slack<EncCfg>>,
+    name: String,
+    frames_in: u64,
+    picture_in_gop: u64,
+    pts_step: u64,
+    input: Vec<u8>,
+}
+
+// SAFETY: the context is used through `&mut self` only; libvpx contexts may move between threads.
+unsafe impl Send for VpxSvcEncoder {}
+
+impl VpxSvcEncoder {
+    /// Creates a VP9 L3T3 SVC encoder for `width` × `height` at `fps` and total `bitrate_bps`.
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError::InvalidConfig`] when `libvpx` cannot load, its ABI is unsupported, or it
+    /// refuses the SVC configuration.
+    pub fn new_l3t3(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+    ) -> Result<Self, EncodeError> {
+        let api = Api::load_any().map_err(EncodeError::InvalidConfig)?;
+        let abi = api.encoder_abi().map_err(EncodeError::InvalidConfig)?;
+        let api = Arc::new(api);
+        // SAFETY: `vpx_codec_vp9_cx` takes no arguments and returns a static codec interface.
+        let iface = unsafe { (api.vp9_cx)() };
+        let mut slack = Slack::<EncCfg>::zeroed();
+        // SAFETY: `slack` is valid to write a default encoder configuration with trailing slack.
+        let r = unsafe { (api.enc_config_default)(iface, &mut slack.v, 0) };
+        if r != 0 {
+            return Err(EncodeError::InvalidConfig(format!(
+                "vpx_codec_enc_config_default: {r}"
+            )));
+        }
+
+        let total_kbps = (bitrate_bps / 1000).max(240);
+        let s0_kbps = (total_kbps / 10).max(40);
+        let s1_kbps = (total_kbps * 3 / 10).max(80);
+        let s2_kbps = total_kbps.saturating_sub(s0_kbps + s1_kbps).max(120);
+        let spatial_kbps = [s0_kbps, s1_kbps, s2_kbps];
+
+        let cfg = &mut slack.v;
+        cfg.g_w = width;
+        cfg.g_h = height;
+        cfg.g_threads = 1;
+        cfg.g_timebase = Rational {
+            num: 1,
+            den: 90_000,
+        };
+        cfg.g_pass = RC_ONE_PASS;
+        cfg.g_lag_in_frames = 0;
+        cfg.g_error_resilient = ERROR_RESILIENT_DEFAULT;
+        cfg.rc_end_usage = CBR;
+        cfg.rc_dropframe_thresh = 0;
+        cfg.rc_resize_allowed = 0;
+        cfg.rc_min_quantizer = 2;
+        cfg.rc_max_quantizer = 56;
+        cfg.rc_undershoot_pct = 50;
+        cfg.rc_overshoot_pct = 50;
+        cfg.rc_buf_sz = 1000;
+        cfg.rc_buf_initial_sz = 500;
+        cfg.rc_buf_optimal_sz = 600;
+        cfg.kf_mode = KF_DISABLED;
+
+        cfg.ss_number_layers = 3;
+        cfg.ts_number_layers = 3;
+        cfg.temporal_layering_mode = VP9E_TEMPORAL_LAYERING_MODE_0212;
+        cfg.ts_periodicity = 4;
+        cfg.ts_layer_id[0] = 0;
+        cfg.ts_layer_id[1] = 2;
+        cfg.ts_layer_id[2] = 1;
+        cfg.ts_layer_id[3] = 2;
+        cfg.ts_rate_decimator[0] = 4;
+        cfg.ts_rate_decimator[1] = 2;
+        cfg.ts_rate_decimator[2] = 1;
+
+        let mut ts_sum = [0u32; 3];
+        for (sl, &sb) in spatial_kbps.iter().enumerate() {
+            let t0 = (sb * 50 / 100).max(1);
+            let t1 = (sb * 75 / 100).max(t0 + 1);
+            let t2 = sb.max(t1 + 1);
+            cfg.ss_target_bitrate[sl] = t2;
+            cfg.layer_target_bitrate[sl * 3] = t0;
+            cfg.layer_target_bitrate[sl * 3 + 1] = t1;
+            cfg.layer_target_bitrate[sl * 3 + 2] = t2;
+            ts_sum[0] += t0;
+            ts_sum[1] += t1;
+            ts_sum[2] += t2;
+        }
+        cfg.ts_target_bitrate[0] = ts_sum[0];
+        cfg.ts_target_bitrate[1] = ts_sum[1];
+        cfg.ts_target_bitrate[2] = ts_sum[2];
+        cfg.rc_target_bitrate = ts_sum[2];
+
+        let mut ctx = zeroed_ctx();
+        // SAFETY: `ctx` and `slack.v` are valid; `abi` is the loaded release's verified ABI.
+        let r = unsafe { (api.enc_init_ver)(&mut ctx.v, iface, &slack.v, 0, abi) };
+        if r != 0 {
+            return Err(EncodeError::InvalidConfig(format!(
+                "vpx_codec_enc_init (VP9 SVC): {r} ({})",
+                api.error_of(&ctx.v)
+            )));
+        }
+
+        let mut svc_params = SvcExtraCfg {
+            max_quantizers: [56; MAX_LAYERS],
+            min_quantizers: [2; MAX_LAYERS],
+            scaling_factor_num: [0; MAX_LAYERS],
+            scaling_factor_den: [0; MAX_LAYERS],
+            speed_per_layer: [7; MAX_LAYERS],
+            temporal_layering_mode: VP9E_TEMPORAL_LAYERING_MODE_0212,
+            loopfilter_ctrl: [0; MAX_LAYERS],
+        };
+        svc_params.scaling_factor_num[0] = 1;
+        svc_params.scaling_factor_den[0] = 4;
+        svc_params.scaling_factor_num[1] = 1;
+        svc_params.scaling_factor_den[1] = 2;
+        svc_params.scaling_factor_num[2] = 1;
+        svc_params.scaling_factor_den[2] = 1;
+
+        // SAFETY: `ctx` is an initialised VP9 encoder; each control uses the exact C type from
+        // `vpx/vp8cx.h` (verified identical in libvpx 1.12.0 through 1.17.0).
+        let (r_svc, r_params) = unsafe {
+            let r_svc = (api.control)(&mut ctx.v, VP9E_SET_SVC, 1 as c_int);
+            let r_params = (api.control)(
+                &mut ctx.v,
+                VP9E_SET_SVC_PARAMETERS,
+                &svc_params as *const SvcExtraCfg,
+            );
+            (api.control)(
+                &mut ctx.v,
+                VP9E_SET_SVC_INTER_LAYER_PRED,
+                INTER_LAYER_PRED_ON,
+            );
+            (api.control)(&mut ctx.v, VP8E_SET_CPUUSED, 7 as c_int);
+            (api.control)(&mut ctx.v, VP9E_SET_ROW_MT, 0 as c_uint);
+            (api.control)(&mut ctx.v, VP9E_SET_AQ_MODE, 3 as c_uint);
+            (api.control)(&mut ctx.v, VP9E_SET_FRAME_PARALLEL_DECODING, 0 as c_uint);
+            (r_svc, r_params)
+        };
+        if r_svc != 0 || r_params != 0 {
+            let err = api.error_of(&ctx.v);
+            // SAFETY: `ctx` was initialised above and will not be wrapped in `Self`.
+            unsafe { (api.destroy)(&mut ctx.v) };
+            return Err(EncodeError::InvalidConfig(format!(
+                "VP9 SVC setup failed (svc={r_svc}, params={r_params}): {err}"
+            )));
+        }
+
+        let name = format!("libvpx {} (VP9 L3T3)", api.version());
+        Ok(Self {
+            api,
+            ctx,
+            cfg: slack,
+            name,
+            frames_in: 0,
+            picture_in_gop: 0,
+            pts_step: u64::from(90_000 / fps.max(1)),
+            input: Vec::new(),
+        })
+    }
+
+    /// Encodes one input picture into its three VP9 spatial layer frames (`S0`, `S1`, `S2`) at
+    /// the current L3T3 temporal layer (`0, 2, 1, 2`).
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError::InvalidPicture`] if the picture dimensions or layout do not match;
+    /// [`EncodeError::Failed`] if libvpx fails to encode or does not emit three spatial layers.
+    pub fn encode_l3t3(
+        &mut self,
+        picture: &I420<'_>,
+        keyframe: bool,
+    ) -> Result<Vec<SvcEncodedFrame>, EncodeError> {
+        if picture.width != self.cfg.v.g_w
+            || picture.height != self.cfg.v.g_h
+            || !picture.is_valid()
+        {
+            return Err(EncodeError::InvalidPicture(format!(
+                "{}x{} for a {}x{} encoder",
+                picture.width, picture.height, self.cfg.v.g_w, self.cfg.v.g_h
+            )));
+        }
+        self.input.clear();
+        for row in picture.rows() {
+            self.input.extend_from_slice(row);
+        }
+        let mut img = Slack::<Image>::zeroed();
+        // SAFETY: `input` holds a packed I420 picture matching `picture.width` x `picture.height`
+        // for the full duration of `vpx_codec_encode`.
+        let wrapped = unsafe {
+            (self.api.img_wrap)(
+                &mut img.v,
+                IMG_FMT_I420,
+                picture.width,
+                picture.height,
+                1,
+                self.input.as_mut_ptr(),
+            )
+        };
+        if wrapped.is_null() {
+            return Err(EncodeError::Failed("vpx_img_wrap failed".into()));
+        }
+
+        let force_kf = keyframe || self.frames_in == 0;
+        if force_kf {
+            self.picture_in_gop = 0;
+        }
+        let temporal_id = [0u8, 2, 1, 2][(self.picture_in_gop % 4) as usize];
+        let layer_id = SvcLayerId {
+            spatial_layer_id: 0,
+            temporal_layer_id: c_int::from(temporal_id),
+            temporal_layer_id_per_spatial: [c_int::from(temporal_id); SS_MAX_LAYERS],
+        };
+        // SAFETY: `ctx` is an initialised VP9 SVC encoder; `layer_id` is a valid `vpx_svc_layer_id_t`.
+        let r_lid = unsafe {
+            (self.api.control)(
+                &mut self.ctx.v,
+                VP9E_SET_SVC_LAYER_ID,
+                &layer_id as *const SvcLayerId,
+            )
+        };
+        if r_lid != 0 {
+            return Err(EncodeError::Failed(format!(
+                "VP9E_SET_SVC_LAYER_ID: {r_lid} ({})",
+                self.api.error_of(&self.ctx.v)
+            )));
+        }
+
+        let source_index = self.frames_in;
+        self.frames_in += 1;
+        self.picture_in_gop += 1;
+        let pts = (source_index * self.pts_step) as i64;
+        let flags = if force_kf { EFLAG_FORCE_KF } else { 0 };
+
+        // SAFETY: `ctx` is initialised; `img` wraps `self.input` which remains alive for the call.
+        let r = unsafe {
+            (self.api.encode)(
+                &mut self.ctx.v,
+                &img.v,
+                pts,
+                self.pts_step as c_ulong,
+                flags,
+                DL_REALTIME,
+            )
+        };
+        if r != 0 {
+            return Err(EncodeError::Failed(format!(
+                "vpx_codec_encode (VP9 SVC): {r} ({})",
+                self.api.error_of(&self.ctx.v)
+            )));
+        }
+
+        let mut iter: *const c_void = std::ptr::null();
+        let mut superframe = Vec::new();
+        let mut is_key = false;
+        loop {
+            // SAFETY: `ctx` is initialised; `iter` is libvpx's packet iteration cursor.
+            let pkt = unsafe { (self.api.get_cx_data)(&mut self.ctx.v, &mut iter) };
+            if pkt.is_null() {
+                break;
+            }
+            // SAFETY: a packet returned by `vpx_codec_get_cx_data` is valid until the next call.
+            let pkt = unsafe { &*pkt };
+            if pkt.kind != CX_FRAME_PKT {
+                continue;
+            }
+            // SAFETY: `pkt.frame.buf` holds `pkt.frame.sz` encoded bytes.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(pkt.frame.buf.cast::<u8>(), pkt.frame.sz) };
+            superframe.extend_from_slice(bytes);
+            is_key |= pkt.frame.flags & FRAME_IS_KEY != 0;
+        }
+
+        let slices = split_vp9_superframe(&superframe);
+        let out: Vec<SvcEncodedFrame> = slices
+            .into_iter()
+            .enumerate()
+            .map(|(sl, data)| SvcEncodedFrame {
+                spatial_id: sl as u8,
+                temporal_id,
+                keyframe: is_key && sl == 0,
+                data: data.to_vec(),
+            })
+            .collect();
+        Ok(out)
+    }
+
+    /// Name and version of the loaded libvpx encoder.
+    #[must_use]
+    pub fn implementation_name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Drop for VpxSvcEncoder {
+    fn drop(&mut self) {
+        // SAFETY: the context was initialised and is destroyed once.
+        unsafe { (self.api.destroy)(&mut self.ctx.v) };
+    }
+}
+
+/// Splits a VP9 Annex B superframe into its individual spatial-layer frames, or returns the
+/// whole buffer as a single slice if no valid superframe index is present.
+pub(crate) fn split_vp9_superframe(data: &[u8]) -> Vec<&[u8]> {
+    let Some(&marker) = data.last() else {
+        return Vec::new();
+    };
+    if (marker & 0xe0) != 0xc0 {
+        return vec![data];
+    }
+    let count = usize::from(marker & 0x07) + 1;
+    let bytes_per_size = usize::from((marker >> 3) & 0x03) + 1;
+    let index_sz = 2 + count * bytes_per_size;
+    if data.len() < index_sz || data[data.len() - index_sz] != marker {
+        return vec![data];
+    }
+    let index_start = data.len() - index_sz;
+    let mut sizes = Vec::with_capacity(count);
+    let mut total = 0usize;
+    for i in 0..count {
+        let mut sz = 0usize;
+        let base = index_start + 1 + i * bytes_per_size;
+        for b in 0..bytes_per_size {
+            sz |= usize::from(data[base + b]) << (b * 8);
+        }
+        total = total.saturating_add(sz);
+        sizes.push(sz);
+    }
+    if total != index_start {
+        return vec![data];
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut offset = 0;
+    for sz in sizes {
+        out.push(&data[offset..offset + sz]);
+        offset += sz;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -810,5 +1206,80 @@ mod tests {
         assert_eq!(encoder_abi_version((1, 11, 0)), None);
         assert_eq!(encoder_abi_version((1, 16, 1)), None);
         assert_eq!(encoder_abi_version((1, 18, 0)), None);
+    }
+
+    #[test]
+    fn vp9_superframe_splitting_extracts_all_spatial_layers() {
+        let f0 = vec![0x82u8; 300];
+        let f1 = vec![0x86u8; 512];
+        let f2 = vec![0x86u8; 1024];
+        let mut sf = Vec::new();
+        sf.extend_from_slice(&f0);
+        sf.extend_from_slice(&f1);
+        sf.extend_from_slice(&f2);
+        // 3 frames (count-1 = 2), 2-byte little-endian sizes (mag = 1): 0xc0 | (1 << 3) | 2 = 0xca.
+        let marker = 0xc0 | (1 << 3) | 2;
+        sf.push(marker);
+        for sz in [f0.len() as u16, f1.len() as u16, f2.len() as u16] {
+            sf.extend_from_slice(&sz.to_le_bytes());
+        }
+        sf.push(marker);
+        let parts = split_vp9_superframe(&sf);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], f0.as_slice());
+        assert_eq!(parts[1], f1.as_slice());
+        assert_eq!(parts[2], f2.as_slice());
+
+        // Plain non-superframe passes through intact.
+        assert_eq!(split_vp9_superframe(&f0), vec![f0.as_slice()]);
+    }
+
+    #[test]
+    fn vp9_l3t3_svc_encoder_produces_three_spatial_and_three_temporal_layers() {
+        if !is_available() {
+            return;
+        }
+        let (w, h) = (640u32, 360u32);
+        let mut enc = VpxSvcEncoder::new_l3t3(w, h, 30, 1_200_000).expect("VP9 L3T3 encoder");
+        let y_len = (w * h) as usize;
+        let uv_len = ((w / 2) * (h / 2)) as usize;
+        let mut y = vec![0u8; y_len];
+        let u = vec![128u8; uv_len];
+        let v = vec![128u8; uv_len];
+
+        let mut spatial_seen = [false; 3];
+        let mut temporal_seen = [false; 3];
+        let expected_tids = [0u8, 2, 1, 2, 0, 2, 1, 2];
+        for (idx, &expected_tid) in expected_tids.iter().enumerate() {
+            for (row, chunk) in y.chunks_mut(w as usize).enumerate() {
+                let val = ((row + idx * 17) % 256) as u8;
+                chunk.fill(val);
+            }
+            let pic = I420 {
+                width: w,
+                height: h,
+                y: &y,
+                u: &u,
+                v: &v,
+                y_stride: w as usize,
+                uv_stride: (w / 2) as usize,
+            };
+            let frames = enc.encode_l3t3(&pic, idx == 0).expect("encode L3T3");
+            assert_eq!(
+                frames.len(),
+                3,
+                "picture {idx} should emit 3 spatial layers"
+            );
+            for (sl, f) in frames.iter().enumerate() {
+                assert_eq!(f.spatial_id, sl as u8);
+                assert_eq!(f.temporal_id, expected_tid);
+                assert!(!f.data.is_empty(), "empty frame at pic={idx} s={sl}");
+                assert_eq!(f.keyframe, idx == 0 && sl == 0);
+                spatial_seen[sl] = true;
+                temporal_seen[usize::from(f.temporal_id)] = true;
+            }
+        }
+        assert_eq!(spatial_seen, [true; 3]);
+        assert_eq!(temporal_seen, [true; 3]);
     }
 }

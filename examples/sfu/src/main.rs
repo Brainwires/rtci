@@ -11,8 +11,9 @@
 //! * WHEP playback at `/whep` (the page, `cargo run -p rtci-whip --example whep-client`, or any
 //!   WHEP player).
 //! * `POST /layer/<session>?rid=<rid>` pins a subscriber to a layer, `?rid=` (empty) hands it
-//!   back to its bandwidth estimate; `GET /layers` lists the publisher's layers and what each
-//!   subscriber gets.
+//!   back to its bandwidth estimate; `POST /svc/<session>?sid=<u8>&tid=<u8>` pins a subscriber's
+//!   SVC target (omit both to hand it back to its estimate); `GET /layers` lists the publisher's
+//!   layers and what each subscriber gets.
 //!
 //! `--udp` must be an address the clients can reach: it is the one host candidate of every
 //! answer.
@@ -91,6 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/whep", any(signal))
         .route("/whep/session/{id}", any(signal))
         .route("/layer/{id}", post(layer))
+        .route("/svc/{id}", post(svc))
         .route("/layers", get(layers))
         .with_state(app);
     let listener = tokio::net::TcpListener::bind(cli.http).await?;
@@ -135,6 +137,37 @@ async fn layer(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .set_manual_layer(now, &id, rid);
+    if found {
+        http::StatusCode::NO_CONTENT
+    } else {
+        http::StatusCode::NOT_FOUND
+    }
+}
+
+#[derive(Deserialize)]
+struct SvcQuery {
+    sid: Option<u8>,
+    tid: Option<u8>,
+}
+
+/// The SVC knob: pins a subscriber to spatial layer `sid` and temporal layers up to `tid`,
+/// or (omitting both) hands it back to its estimate.
+async fn svc(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Query(query): Query<SvcQuery>,
+) -> impl IntoResponse {
+    let layers = match (query.sid, query.tid) {
+        (Some(sid), Some(tid)) => Some((sid, tid)),
+        (None, None) => None,
+        _ => return http::StatusCode::BAD_REQUEST,
+    };
+    let now = app.runtime.now();
+    let found = app
+        .sfu
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .set_manual_svc(now, &id, layers);
     if found {
         http::StatusCode::NO_CONTENT
     } else {
