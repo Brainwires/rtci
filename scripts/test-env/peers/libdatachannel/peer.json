@@ -1,0 +1,57 @@
+{
+  "name": "libdatachannel",
+  "stack": "libdatachannel (C++17): its own SDP, WebSocket, and RTP/RTCP media handlers; ICE from libjuice; DTLS through OpenSSL; SCTP from usrsctp; SRTP from libsrtp2",
+  "version": "libdatachannel v0.25.0 (commit af4d275e, libjuice 9924b454, usrsctp 6a768c46, libsrtp d33b8ffb, plog 94899e0b), linked statically against OpenSSL",
+  "licence": "MPL-2.0 (libdatachannel; libjuice MPL-2.0, usrsctp BSD-3-Clause, libsrtp BSD-3-Clause)",
+  "upstream": "https://github.com/paullouisageneau/libdatachannel",
+  "lacks": {
+    "nackSender": {
+      "reason": "libdatachannel has RtcpNackResponder for sender-side retransmission and RTX wrapping, but no receiver-side NACK generator to request retransmissions on packet loss",
+      "cite": "libdatachannel v0.25.0 src/rtcpreceivingsession.cpp (RtcpReceivingSession implements pushRR, pushREMB, pushPLI, pushFIR only; RtcpNack is parsed only by RtcpNackResponder::incoming in src/rtcpnackresponder.cpp)"
+    },
+    "iceRestart": {
+      "reason": "libdatachannel's ICE agent (libjuice) does not support ICE restart",
+      "cite": "libdatachannel v0.25.0 deps/libjuice/src/agent.c agent_set_remote_description (\"ICE restart is not supported\", returns JUICE_ERR_FAILED) and agent_set_local_ice_attributes (refuses once gathering started)"
+    },
+    "turnUdp": {
+      "reason": "libdatachannel's TransportPolicy::Relay only filters non-relay candidates from onLocalCandidate and is never passed to libjuice, which still gathers host candidates and nominates a direct host/host pair whenever the remote peer offers a reachable host candidate",
+      "cite": "libdatachannel v0.25.0 src/impl/peerconnection.cpp:1119 (only reference to iceTransportPolicy in src/) and src/impl/icetransport.cpp (libjuice has no relay-only mode)"
+    },
+    "turnTcp": {
+      "reason": "libjuice supports TURN relays over UDP only, not TURN over TCP",
+      "cite": "libdatachannel v0.25.0 src/impl/icetransport.cpp IceTransport::addIceServer (if server.relayType != TurnUdp: \"TURN transports TCP and TLS are not supported with libjuice\")"
+    },
+    "turnTls": {
+      "reason": "libjuice supports TURN relays over UDP only, not TURN over TLS",
+      "cite": "libdatachannel v0.25.0 src/impl/icetransport.cpp IceTransport::addIceServer (if server.relayType != TurnUdp: \"TURN transports TCP and TLS are not supported with libjuice\")"
+    },
+    "iceTcpActive": {
+      "reason": "libjuice's ICE-TCP write path drops/fails connections on EAGAIN under bulk DataChannel bursts and cannot report selected passive remote TCP candidates",
+      "cite": "libdatachannel v0.25.0 deps/libjuice/src/tcp.c:77 (tcp_ice_write returns -1 instead of -sockerrno), deps/libjuice/src/conn_poll.c:347,628 (calls conn_poll_change_tcp_fail on -SEAGAIN and checks positive SEAGAIN), and deps/libjuice/src/ice.c:369 (ice_generate_candidate_sdp rejects ICE_CANDIDATE_TRANSPORT_TCP_TYPE_PASSIVE with \"Unknown candidate transport\")"
+    },
+    "iceTcp": {
+      "reason": "libjuice's ICE-TCP write path drops/fails connections on EAGAIN under bulk DataChannel bursts and cannot report selected passive remote TCP candidates",
+      "cite": "libdatachannel v0.25.0 deps/libjuice/src/tcp.c:77 (tcp_ice_write returns -1 instead of -sockerrno), deps/libjuice/src/conn_poll.c:347,628 (calls conn_poll_change_tcp_fail on -SEAGAIN and checks positive SEAGAIN), and deps/libjuice/src/ice.c:369 (ice_generate_candidate_sdp rejects ICE_CANDIDATE_TRANSPORT_TCP_TYPE_PASSIVE with \"Unknown candidate transport\")"
+    },
+    "simulcastWithoutRid": {
+      "reason": "libdatachannel strips all a=ssrc: lines from SDP whenever a=rid: is present on a media section, so simulcast layers cannot be declared by a=ssrc without RID",
+      "cite": "libdatachannel v0.25.0 src/description.cpp:837 (if (mRids.size() != 0 && match_prefix(attr, \"ssrc:\")) continue;)"
+    },
+    "mdns": {
+      "reason": "libdatachannel / libjuice gathers host candidates with interface IP addresses directly and does not hide them behind .local mDNS names",
+      "cite": "libdatachannel v0.25.0 deps/libjuice/src/agent.c (no mDNS host candidate obfuscation)"
+    },
+    "dtls13": {
+      "reason": "libdatachannel's OpenSSL DTLS transport uses DTLS_method(), which negotiates DTLS 1.2 at most",
+      "cite": "libdatachannel v0.25.0 src/impl/dtlstransport.cpp DtlsTransport::DtlsTransport (SSL_CTX_new(DTLS_method()); OpenSSL 3.0 DTLS goes to 1.2)"
+    },
+    "unbundled": {
+      "reason": "libdatachannel runs one ICE transport and one DTLS transport per PeerConnection and always bundles every media section under a single a=group:BUNDLE",
+      "cite": "libdatachannel v0.25.0 src/impl/peerconnection.cpp (single mIceTransport / mDtlsTransport) and src/description.cpp Description::generateSdp (writes a=group:BUNDLE for all media entries)"
+    },
+    "answerUnbundled": {
+      "reason": "libdatachannel runs one ICE transport and one DTLS transport per PeerConnection and always writes a single a=group:BUNDLE in answers",
+      "cite": "libdatachannel v0.25.0 src/impl/peerconnection.cpp (single mIceTransport / mDtlsTransport) and src/description.cpp Description::generateSdp"
+    }
+  }
+}

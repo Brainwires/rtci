@@ -78,6 +78,7 @@ EXCLUDED_PATHS: list[tuple[str, str]] = [
     # The rename's own tooling and description name the old crates on purpose.
     ("benchmarks/compare/webrtc-rs/**", "the webrtc-rs comparison driver: it uses upstream's crates under their own names"),
     ("benchmarks/compare/libdatachannel/**", "the libdatachannel comparison driver: it uses libdatachannel's own C API (rtc/rtc.h)"),
+    ("scripts/test-env/peers/libdatachannel/**", "the libdatachannel interop peer: it uses libdatachannel's own C++ API (rtc/rtc.hpp, rtc::)"),
     ("scripts/rename-to-rtci.py", "the rename script"),
     ("scripts/test_rename_to_rtci.py", "the rename script's tests"),
     ("docs/rename.md", "the rename's description"),
