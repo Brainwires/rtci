@@ -97,6 +97,7 @@ executable, deterministic, WASM-compatible test in `rtci-audio/src/neteq/neteq_t
 | `neteq_unittest.cc` (`OpusFec`) | Opus in-band LBRR FEC lookahead recovers 5% and 10% packet loss (`PlayoutDecision::Fec`), tracks `in_band_fec_packets_received`, `in_band_fec_bytes_received`, `fec_packets_discarded` | `opus_inband_fec_recovers_5pct_and_10pct_loss`, `opus_100ms_jitter_and_5pct_loss_with_fec_reduces_concealment`, `opus::tests::inband_fec_and_plc_recover_lost_frames` |
 | G.711 narrowband pipeline | 8 kHz PCMU (`PT 0`) and PCMA (`PT 8`) 10 ms / 20 ms playout with PLC + `Merge` | `g711_pcmu_and_pcma_8khz_pipeline` |
 | W3C `RTCInboundRtpStreamStats` wiring | All 16 NetEQ W3C fields populated in `AudioReceiverStatsUpdate` and `NetEqAudioReceiver` | `jitter_100ms_and_5pct_loss_trace_bounded_delay_and_concealment`, `engine_neteq_audio_receiver_and_rtp_packet_push` |
+| Browser interop cell (5% loss + 100 ms jitter) | Real browser Opus stream over `tc netem delay 60ms 50ms loss 5%` (`open-a` `1:5`) decoded through `NetEq<OpusNetEqDecoder>`, W3C stats fed to `RTCPeerConnection`, concealment & delay annotated | `scripts/test-env/interop/scenarios.spec.mjs` (`audio NetEQ: Opus at 5% loss and 100 ms jitter with concealment measured`) |
 
 ---
 

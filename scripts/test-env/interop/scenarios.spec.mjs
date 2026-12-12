@@ -9,7 +9,8 @@
 import { test, expect } from "@playwright/test";
 import { naBrowser, naEnv } from "./na.mjs";
 import {
-  WS, TURN, setupPage, rustUdpPort, impair, netemDrops, impairFromRust, netemDropsFromRust, unlessOffFormat,
+  WS, TURN, setupPage, rustUdpPort, impair, netemDrops, impairJitter, netemJitterDrops,
+  impairFromRust, netemDropsFromRust, unlessOffFormat,
 } from "./common.mjs";
 
 setupPage();
@@ -1968,4 +1969,87 @@ test("SCTP: a gap filled through a closed receive window, with_sctp_zero_window_
       `the browser's bufferedAmount ${r.bufferedAmount}; net/dcsctp/tx/outstanding_data.cc @ a222406d (NackItem, NackAll)`,
   );
   expect(r.received, `messages delivered: ${JSON.stringify(r)}`).toBe(r.count);
+});
+
+// ---- Audio NetEQ: browser Opus under 5% loss and 100 ms jitter ----
+//
+// Sends the browser's 440 Hz AudioContext Opus stream through open-a's netem band 1:5
+// (run.sh: handle 50:, "delay 60ms 50ms loss 5%" = ~100 ms jitter spread + 5% packet loss)
+// into interop-peer-video's `audio-neteq` scenario (`rtci_audio::neteq::NetEq<OpusNetEqDecoder>`).
+// Verifies continuous decoded PCM output, bounded concealment ratio and jitter buffer delay,
+// W3C `RTCInboundRtpStreamStats` population, and records the measured metrics as an annotation.
+test("audio NetEQ: Opus at 5% loss and 100 ms jitter with concealment measured", async ({ page }) => {
+  await page.evaluate(async (ws) => {
+    const s = await Interop.open(ws, { media: "audio-neteq" });
+    window.S = s;
+    const tr = s.pc.addTransceiver(Interop.audioStream().getAudioTracks()[0], { direction: "sendonly" });
+    Interop.prefer(tr, "audio", "audio/opus");
+    await s.negotiate();
+    await s.connected();
+  }, WS);
+  const answer = await page.evaluate(() => S.pc.remoteDescription.sdp);
+  const dropsBefore = netemJitterDrops();
+  const restore = impairJitter(rustUdpPort(answer));
+  let r;
+  try {
+    r = await page.evaluate(async () => {
+      // Wait for at least one packet to arrive before measuring, then stream 10 s under netem.
+      await Interop.until(async () => {
+        const rep = await S.report();
+        return rep.audioNetEq && rep.audioNetEq.packetsPushed > 5;
+      }, 15000, "initial Opus packets into audio-neteq");
+      await Interop.sleep(10000);
+      return { report: await S.report() };
+    });
+  } finally {
+    restore();
+  }
+  const drops = netemJitterDrops() - dropsBefore;
+  await page.evaluate(() => S.close());
+
+  expect(r.report.errors).toEqual([]);
+  expect(drops, "netem 1:5 (5% loss, 100 ms jitter) dropped nothing: the filter did not apply").toBeGreaterThan(0);
+
+  const a = r.report.audioNetEq;
+  expect(a, `missing audioNetEq report: ${JSON.stringify(r.report)}`).toBeTruthy();
+
+  const meanDelayMs = a.jitterBufferEmittedCount > 0
+    ? (a.jitterBufferDelay / a.jitterBufferEmittedCount) * 1000.0
+    : 0;
+  const concealmentRatio = a.totalSamplesReceived > 0
+    ? a.concealedSamples / a.totalSamplesReceived
+    : 1;
+
+  const summary = {
+    totalSamplesReceived: a.totalSamplesReceived,
+    concealedSamples: a.concealedSamples,
+    silentConcealedSamples: a.silentConcealedSamples,
+    concealmentEvents: a.concealmentEvents,
+    concealmentRatio: Number(concealmentRatio.toFixed(4)),
+    meanJitterBufferDelayMs: Number(meanDelayMs.toFixed(1)),
+    targetDelayMs: Number((a.targetDelayMs || 0).toFixed(1)),
+    inBandFecPacketsReceived: a.inBandFecPacketsReceived,
+    fecPacketsRecovered: a.fecPacketsRecovered,
+    insertedSamplesForDeceleration: a.insertedSamplesForDeceleration,
+    removedSamplesForAcceleration: a.removedSamplesForAcceleration,
+    rms: Number((a.rms || 0).toFixed(4)),
+    netemDrops: drops,
+  };
+  test.info().annotations.push({ type: "audio-neteq", description: JSON.stringify(summary) });
+  console.log(`[${test.info().project.name}] audio-neteq: ${JSON.stringify(summary)}`);
+
+  // 10 s at 48 kHz = ~480,000 samples; allow margin for headless scheduling.
+  expect(a.totalSamplesReceived, JSON.stringify(summary)).toBeGreaterThan(240_000);
+  expect(a.jitterBufferEmittedCount, JSON.stringify(summary)).toBeGreaterThan(200_000);
+  expect(a.rms, `decoded PCM was silent: ${JSON.stringify(summary)}`).toBeGreaterThan(0.01);
+  expect(concealmentRatio, `concealment ratio too high: ${JSON.stringify(summary)}`).toBeLessThan(0.25);
+  expect(meanDelayMs, `jitter buffer delay not measured: ${JSON.stringify(summary)}`).toBeGreaterThan(0);
+  expect(meanDelayMs, `jitter buffer delay exceeded bound: ${JSON.stringify(summary)}`).toBeLessThan(400);
+
+  // Confirm NetEQ stats were pushed into rtci's W3C getStats() accumulator.
+  const inbound = (r.report.stats?.inbound || []).find((i) => i.ssrc === a.ssrc)?.w3c;
+  expect(inbound, `missing W3C inbound-rtp stats for ssrc ${a.ssrc}`).toBeTruthy();
+  expect(inbound.totalSamplesReceived, JSON.stringify(inbound)).toBeGreaterThan(240_000);
+  expect(inbound.jitterBufferEmittedCount, JSON.stringify(inbound)).toBeGreaterThan(200_000);
+  expect(inbound.concealedSamples, JSON.stringify(inbound)).toBe(a.concealedSamples);
 });

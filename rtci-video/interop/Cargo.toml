@@ -14,7 +14,7 @@ publish = false
 # feature nothing is built (the binary requires it), so the workspace's ordinary builds and
 # tests compile no codec.
 [features]
-pipeline = ["dep:rtci-video", "rtci-video/vp8", "rtci-video/av1"]
+pipeline = ["dep:rtci-video", "rtci-video/vp8", "rtci-video/av1", "dep:rtci-audio"]
 
 [[bin]]
 name = "interop-peer-video"
@@ -27,6 +27,7 @@ bench = false
 # `ecdsa-rfc6979`: the interop peer runs the `StrictRfc` profile (deterministic ECDSA).
 rtci = { path = "../..", features = ["ecdsa-rfc6979"] }
 rtci-video = { path = "..", optional = true }
+rtci-audio = { path = "../../rtci-audio", features = ["engine", "opus"], optional = true }
 anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true
