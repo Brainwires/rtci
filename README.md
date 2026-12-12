@@ -1314,6 +1314,7 @@ Which sections of each are implemented, and which are not, is in [docs/conforman
 - [Sans-I/O Pattern](https://sans-io.readthedocs.io/) - The sans-I/O design
 - [FORK.md](FORK.md) - What this code base carries over upstream, and why
 - [CHANGELOG.md](CHANGELOG.md) - Every change, by release
+- [API stability, MSRV, and path to 1.0](docs/stability.md) - Crate stability tiers, MSRV policy, deprecation rules, and the pre-1.0 stabilisation checklist ([docs/semver.md](docs/semver.md) for the `#[non_exhaustive]` enum inventory)
 - [docs/releasing.md](docs/releasing.md) - How a release is published
 
 ## Building and Testing
@@ -1369,6 +1370,10 @@ Pre-release versions are published with the following suffixes, in order of incr
 - **`-rc.N`**: Release candidate. No further API changes are expected unless critical issues are found.
 
 For example: `1.0.0-alpha.1`, then `1.0.0-beta.1`, `1.0.0-rc.1` and `1.0.0`.
+
+See [docs/stability.md](docs/stability.md) for workspace crate stability tiers, the MSRV policy,
+deprecation and extensibility rules, and the pre-1.0 stabilisation checklist (and
+[docs/semver.md](docs/semver.md) for the `#[non_exhaustive]` enum policy and inventory).
 
 ## Contributing
 
