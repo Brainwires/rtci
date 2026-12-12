@@ -122,4 +122,49 @@ RUN set -eu; \
     /opt/peers/aiortc/venv/bin/python -I -c 'from aiortc.sdp import ExtmapDescription'; \
     chmod -R a+rX /opt/peers/aiortc
 
+# GStreamer Python GI bindings and libnice ICE transport for the GStreamer webrtcbin peer
+# (peers/gstreamer). The GStreamer core and plugin packages are already installed above; on
+# Ubuntu 24.04 (GStreamer 1.24.2), gir1.2-gst-plugins-base-1.0 provides GstSdp/GstRtp and
+# gir1.2-gst-plugins-bad-1.0 provides GstWebRTC. nlohmann-json3-dev provides the header-only
+# JSON library used by peers/libdatachannel offline at run time.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 \
+        gir1.2-gst-plugins-bad-1.0 gstreamer1.0-nice nlohmann-json3-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -c 'import gi; gi.require_version("Gst","1.0"); gi.require_version("GstWebRTC","1.0"); gi.require_version("GstSdp","1.0"); gi.require_version("GstRtp","1.0"); from gi.repository import Gst, GstWebRTC, GstSdp, GstRtp, GLib; Gst.init(None); assert Gst.ElementFactory.make("webrtcbin", None) is not None'
+
+# libdatachannel (MPL-2.0) built from its pinned v0.25.0 commit with its pinned git submodules
+# (libjuice 9924b454, usrsctp 6a768c46, libsrtp d33b8ffb, plog 94899e0b) and installed statically
+# into /usr/local so peers/libdatachannel builds offline at run time.
+ARG LIBDATACHANNEL_VERSION=v0.25.0
+ARG LIBDATACHANNEL_COMMIT=af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc
+RUN set -eu; \
+    git clone --depth 1 --branch "${LIBDATACHANNEL_VERSION}" \
+      https://github.com/paullouisageneau/libdatachannel.git /tmp/libdatachannel; \
+    cd /tmp/libdatachannel; \
+    test "$(git rev-parse HEAD)" = "${LIBDATACHANNEL_COMMIT}"; \
+    git submodule update --init --recursive --depth 1 \
+      deps/libjuice deps/libsrtp deps/plog deps/usrsctp; \
+    cmake -S . -B build \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DCMAKE_INSTALL_LIBDIR=lib \
+      -DBUILD_SHARED_LIBS=OFF \
+      -DUSE_SYSTEM_SRTP=0 \
+      -DNO_WEBSOCKET=0 \
+      -DNO_MEDIA=0 \
+      -DNO_EXAMPLES=1 \
+      -DNO_TESTS=1; \
+    cmake --build build -j"$(nproc)"; \
+    cmake --install build; \
+    cd /; rm -rf /tmp/libdatachannel; \
+    printf '%s\n' \
+      '#include <rtc/rtc.hpp>' \
+      '#include <nlohmann/json.hpp>' \
+      'int main() { rtcPreload(); nlohmann::json j = {{"ok", true}}; return j["ok"].get<bool>() ? 0 : 1; }' \
+      | g++ -std=c++17 -DRTC_STATIC -x c++ - -o /tmp/ldc-check \
+        -I/usr/local/include -L/usr/local/lib \
+        -ldatachannel -ljuice -lusrsctp -lsrtp2 -lssl -lcrypto -lpthread; \
+    /tmp/ldc-check; rm -f /tmp/ldc-check
+
 WORKDIR /src

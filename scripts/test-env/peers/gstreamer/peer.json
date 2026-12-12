@@ -1,0 +1,33 @@
+{
+  "name": "gstreamer",
+  "stack": "GStreamer webrtcbin (C/GLib via Python GI): GStreamer rtpbin/SDP/SCTP (usrsctp)/SRTP (libsrtp2), ICE from libnice, DTLS through OpenSSL, codecs via GStreamer (Opus, VP8, VP9, x264)",
+  "version": "GStreamer 1.24.2 (gstreamer1.0-plugins-bad 1.24.2-1ubuntu4, gstreamer1.0-nice 0.1.21-2build3, python3-gi 3.48.2-1) on Ubuntu 24.04",
+  "licence": "LGPL-2.1-or-later (GStreamer/libnice; x264enc in gstreamer1.0-plugins-ugly is GPL-2.0-or-later; test image only)",
+  "upstream": "https://gitlab.freedesktop.org/gstreamer/gstreamer",
+  "lacks": {
+    "dtls13": {
+      "reason": "GStreamer's dtls plugin uses OpenSSL's DTLS_method(), which negotiates DTLS 1.2 at most",
+      "cite": "GStreamer 1.24.2 subprojects/gst-plugins-bad/ext/dtls/gstdtlsconnection.c (SSL_CTX_new(DTLS_method()); OpenSSL 3.0 DTLS goes to 1.2)"
+    },
+    "mdns": {
+      "reason": "libnice 0.1.21 / GStreamer webrtcbin 1.24.2 gathers host candidates with interface IP addresses directly and does not hide them behind .local mDNS names",
+      "cite": "GStreamer 1.24.2 subprojects/gst-plugins-bad/ext/webrtc/gstwebrtcice.c and libnice 0.1.21 (no mDNS host candidate obfuscation)"
+    },
+    "iceRestart": {
+      "reason": "GStreamer webrtcbin 1.24.2 does not implement ICE restart and reuses the existing libnice credentials on both local and remote restart offers",
+      "cite": "GStreamer 1.24.2 subprojects/gst-plugins-bad/ext/webrtc/gstwebrtcbin.c (no ice-restart option handling; observed identical a=ice-ufrag across both local and remote restart negotiations)"
+    },
+    "rollback": {
+      "reason": "GStreamer webrtcbin 1.24.2 does not implement SDP rollback in set-local-description",
+      "cite": "GStreamer 1.24.2 subprojects/gst-plugins-bad/ext/webrtc/gstwebrtcbin.c (\"rollbacks are completely untested\")"
+    },
+    "simulcastSend": {
+      "reason": "GStreamer webrtcbin 1.24.2 has no public API to configure outbound simulcast RID layers on a transceiver",
+      "cite": "GStreamer 1.24.2 subprojects/gst-plugins-bad/gst-libs/gst/webrtc/rtptransceiver.h (no sendEncodings / RID configuration on GstWebRTCRTPTransceiver)"
+    },
+    "simulcastWithoutRid": {
+      "reason": "GStreamer webrtcbin 1.24.2 has no public API to configure outbound simulcast layers on a transceiver",
+      "cite": "GStreamer 1.24.2 subprojects/gst-plugins-bad/gst-libs/gst/webrtc/rtptransceiver.h"
+    }
+  }
+}
