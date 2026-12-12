@@ -11,7 +11,8 @@ the released sections below stay byte for byte what their tags have
 definitions at the end of the file belong to the upstream entries under "Upstream changes
 merged"; the first definition of a label is the one that counts. -->
 
-[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.8.3...HEAD
+[0.8.3]: https://github.com/Brainwires/rtci/compare/v0.8.0...v0.8.3
 [0.8.0]: https://github.com/Brainwires/rtci/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/Brainwires/rtci/compare/v0.6.13...v0.7.0
 [0.6.13]: https://github.com/Brainwires/rtci/compare/v0.6.12...v0.6.13
@@ -49,6 +50,35 @@ merged"; the first definition of a label is the one that counts. -->
 [0.21.1+brainwires.1]: https://github.com/Brainwires/rtci/releases/tag/v0.21.1+brainwires.1
 
 ## [Unreleased]
+
+## [0.8.3] - 2026-12-12
+
+Non-breaking additive & bug-fix workspace release unifying all 26 published crates at `0.8.3` (following the targeted `rtci`/`rtci-dtls` `0.8.1` and `rtci-video` `0.8.1`–`0.8.2` point releases on crates.io).
+
+### Added
+
+- **NetEQ-class Audio Jitter Buffer (`rtci-audio::neteq`, `#104`):**
+  - Pure-Rust `#![forbid(unsafe_code)]`, sans-I/O, WASM-safe adaptive audio jitter buffer (`NetEq`, `PacketBuffer`, `DelayManager`, WSOLA `time_stretch`, RFC 3389 `ComfortNoiseGenerator`, `AudioDecoder` + `OpusNetEqDecoder` with in-band Opus FEC/PLC/DTX recovery, and all 16 W3C `AudioReceiverStatsUpdate` counters).
+  - Verified in real browser interop (Chromium, Firefox, WebKit) over 5% packet loss + 100 ms jitter (`docs/audio-neteq.md`).
+- **C11 / C++17 Sans-I/O FFI Bindings (`rtci-c`, `#112`):**
+  - Added publishable `rtci-c` crate (`cdylib`, `staticlib`, `rlib`) with opaque-handle C11 API (`rtci-c/include/rtci.h`), `cbindgen` drift gate (`scripts/check-c-header.sh`), CMake `rtci::rtci` package & `pkg-config` (`rtci.pc.in`), C11 & C++17 loopback examples, and real Chromium/Firefox/WebKit DataChannel interop (`c_browser_peer.c`).
+- **VP9 L3T3 SVC Encoder, `stream-file` & SFU/WHIP Interop (`rtci-video 0.8.3`, `rtci-whip`, `examples/sfu`, `#103`, `#107`):**
+  - Added `VpxSvcEncoder` L3T3 spatial/temporal SVC encoding in `rtci-video/src/codec/libvpx.rs`.
+  - Added `examples/stream-file`, `rtci-whip/examples/whip-client` (single + 3-layer simulcast), `POST /svc/{id}` in `examples/sfu`, and Chromium/Firefox/WebKit SFU/WHIP/SVC/video-pipeline interop cells.
+- **RFC 8867 Congestion Control Evaluation (`rtci-interceptor`, `#102`):**
+  - Added deterministic RFC 8867 §5.1–§5.8 virtual-time test suite (`rtci-interceptor/tests/rfc8867_scenarios.rs`) and real-network Chromium (libwebrtc GoogCC) vs `rtci` harness (`scripts/test-env/cc-eval/`, `.github/workflows/cc-eval.yml`), with measured head-to-head results published in `docs/congestion-control.md`.
+- **External Interop Peers (`libdatachannel v0.25.0`, GStreamer `1.24.2` `webrtcbin`, `#108`):**
+  - Added both peers under `scripts/test-env/peers/` (198 pass, 0 fail across all 5 non-browser peers in CI) and documented findings in `docs/interop.md`.
+- **Platform CI, Benchmarks & Stability Policy (`#100`, `#109`, `#110`):**
+  - Added `aarch64-unknown-linux-gnu` workspace test execution and `wasm32-wasip1` (`wasmtime`, 2,098 unit tests) to `.github/workflows/platforms.yml`.
+  - Published full 6-stack (`rtci`, `str0m`, `webrtc-rs`, `rustrtc`, `pion`, `libdatachannel`, 5 runs/cell) comparative benchmarks in `BENCHMARK.md` and `docs/performance.md`.
+  - Added `docs/stability.md` (SemVer, Tier 1/2/3 stability tiers, MSRV `1.89` policy, pre-1.0 checklist) and synced `docs/semver.md`.
+
+### Fixed
+
+- **`rtci-dtls` (`rustls 0.23.49` PQ compatibility):** Added `HybridKeyShareSelector` (`ClientConfig::kx_selector`) so TURN-over-TLS (`rustls_provider`) negotiates hybrid post-quantum key shares cleanly on `rustls 0.23.49`.
+- **TURN server Phase 3 (`examples/turn-server`, `rtci-turn`, `#117`):** Fixed TLS multi-record read loop, RFC 6062 `ConnectionBind` over TLS, per-direction `max-bps` TCP/TLS relay pacing, client backpressure abort + `client_closed`, outbound TCP relay-IP bind, and `DONT-FRAGMENT`; added soak tests (`rtci-turn/tests/server_soak.rs`) and browser TURN-UDP/TCP/TLS interop.
+- **Key erasure evidence (`aws-lc-rs 1.20.0` / `aws-lc-sys 0.48.0`):** Updated `scripts/check-provider-versions.py`, `docs/key-erasure.md`, and `rtci-srtp/tests/key_residue.rs` (`RTCI_EXPECT_PORTABLE_CRYPTO` guard for upstream `aws-lc-rs 1.20.0`'s HMAC-SHA1 heap-wipe improvement).
 
 ### Fixed (`rtci-video` 0.8.2)
 
