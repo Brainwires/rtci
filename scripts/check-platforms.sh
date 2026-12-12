@@ -26,7 +26,7 @@ cd "$(dirname "$0")/.."
 
 # The library crates (rtci-video is added where it builds: without default features it compiles no C).
 LIBS=(
-    -p rtci -p rtci-audio -p rtci-capture -p rtci-crypto -p rtci-datachannel -p rtci-dtls -p rtci-ice -p rtci-interceptor
+    -p rtci -p rtci-audio -p rtci-c -p rtci-capture -p rtci-crypto -p rtci-datachannel -p rtci-dtls -p rtci-ice -p rtci-interceptor
     -p rtci-interceptor-derive -p rtci-mdns -p rtci-media -p rtci-rtcp -p rtci-rtp -p rtci-sctp
     -p rtci-sdp -p rtci-sframe -p rtci-sfu -p rtci-shared -p rtci-simnet -p rtci-srtp -p rtci-stun -p rtci-turn -p rtci-whip
 )
