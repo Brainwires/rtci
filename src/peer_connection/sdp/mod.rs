@@ -4070,7 +4070,7 @@ pub const RTCP_FB_XR: &str = "xr";
 pub(crate) const RRTR_FROM_RTCP_XR: &str = "rcvr-rtt";
 
 /// Whether an `xr-format` is `rcvr-rtt` (with its mode and maximum size).
-fn is_rcvr_rtt(format: &str) -> bool {
+pub(crate) fn is_rcvr_rtt(format: &str) -> bool {
     format.split(['=', ':']).next() == Some(XR_FORMAT_RCVR_RTT)
 }
 
