@@ -4,7 +4,7 @@
 //! per-subscriber track subscriptions, active-speaker detection, and multi-track BWE
 //! allocation. Pure sans-I/O state machine with zero runtime or I/O dependencies.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use rtci::rtp;
@@ -126,6 +126,9 @@ struct TrackState {
     meta: PublishedTrack,
     rates: LayerRates,
     announced_layers: Option<Vec<Layer>>,
+    /// Room-level per-RID last PLI timestamp for coalescing keyframe requests across all
+    /// subscribers of this track.
+    last_pli: HashMap<String, Instant>,
 }
 
 struct Subscription {
@@ -257,6 +260,7 @@ impl Room {
                 meta: track,
                 rates: LayerRates::default(),
                 announced_layers: None,
+                last_pli: HashMap::new(),
             },
         );
         self.events.push(RoomEvent::TrackPublished {
@@ -462,9 +466,38 @@ impl Room {
         }
     }
 
+    /// Coalesced room-level PLI request for `(track_id, rid)`: emits a [`KeyframeRequest`] at
+    /// most once per [`LayerPolicy::keyframe_interval`](crate::layers::LayerPolicy::keyframe_interval)
+    /// across all subscribers in the room.
+    pub fn request_keyframe(
+        &mut self,
+        now: Instant,
+        track_id: &str,
+        rid: &str,
+    ) -> Option<KeyframeRequest> {
+        let interval = self.config.layer_policy.keyframe_interval;
+        let track = self.tracks.get_mut(track_id)?;
+        if track.meta.muted {
+            return None;
+        }
+        if track
+            .last_pli
+            .get(rid)
+            .is_some_and(|at| now.saturating_duration_since(*at) < interval)
+        {
+            return None;
+        }
+        track.last_pli.insert(rid.to_owned(), now);
+        Some(KeyframeRequest {
+            publisher_id: track.meta.publisher_id.clone(),
+            track_id: track_id.to_owned(),
+            rid: rid.to_owned(),
+        })
+    }
+
     /// Routes an inbound RTP packet from `track_id` (`rid` is `""` for non-simulcast) to all
-    /// subscribed participants, returning rewritten [`ForwardedPacket`]s and any deduplicated
-    /// [`KeyframeRequest`]s.
+    /// subscribed participants, returning rewritten [`ForwardedPacket`]s and any room-level
+    /// coalesced [`KeyframeRequest`]s.
     pub fn ingest_rtp(
         &mut self,
         now: Instant,
@@ -482,10 +515,21 @@ impl Room {
         let kind = track.meta.kind;
         let publisher_id = track.meta.publisher_id.clone();
         track.rates.record(now, rid, packet.payload.len());
-        let layers = track_layers(track, now, self.config.layer_policy.window);
+
+        let needs_layers = kind == RtpCodecKind::Video
+            && self.participants.values().any(|p| {
+                p.subscriptions.get(track_id).is_some_and(|s| {
+                    !s.paused_by_user && !s.paused_by_bwe && s.layers.target().is_none()
+                })
+            });
+        let layers = if needs_layers {
+            track_layers(track, now, self.config.layer_policy.window)
+        } else {
+            Vec::new()
+        };
 
         let mut forwarded = Vec::new();
-        let mut wanted_rids: HashSet<String> = HashSet::new();
+        let mut wanted_rids: BTreeSet<String> = BTreeSet::new();
         for (sub_id, participant) in &mut self.participants {
             let Some(sub) = participant.subscriptions.get_mut(track_id) else {
                 continue;
@@ -544,14 +588,25 @@ impl Room {
             }
         }
 
-        let plis = wanted_rids
-            .into_iter()
-            .map(|r| KeyframeRequest {
-                publisher_id: publisher_id.clone(),
-                track_id: track_id.to_owned(),
-                rid: r,
-            })
-            .collect();
+        let interval = self.config.layer_policy.keyframe_interval;
+        let mut plis = Vec::new();
+        if let Some(track) = self.tracks.get_mut(track_id) {
+            for r in wanted_rids {
+                if track
+                    .last_pli
+                    .get(&r)
+                    .is_some_and(|at| now.saturating_duration_since(*at) < interval)
+                {
+                    continue;
+                }
+                track.last_pli.insert(r.clone(), now);
+                plis.push(KeyframeRequest {
+                    publisher_id: publisher_id.clone(),
+                    track_id: track_id.to_owned(),
+                    rid: r,
+                });
+            }
+        }
         (forwarded, plis)
     }
 
@@ -695,5 +750,132 @@ mod tests {
         // Bob's paused video is not forwarded to Carol.
         let (fwd_bob, _) = room.ingest_rtp(t0, "bob-vid", "q", true, &pkt);
         assert!(fwd_bob.is_empty());
+    }
+
+    #[test]
+    fn room_coalesces_plis_per_track_and_rid_across_join_storm() {
+        use std::time::Duration;
+
+        let t0 = Instant::now();
+        let mut cfg = RoomConfig::default();
+        cfg.layer_policy.keyframe_interval = Duration::from_millis(500);
+        let mut room = Room::new("webinar", cfg);
+
+        room.publish_track(PublishedTrack {
+            track_id: "stage-vid".into(),
+            publisher_id: "host".into(),
+            kind: RtpCodecKind::Video,
+            clock_rate: 90_000,
+            codec_rewriter: CodecRewriter::None,
+            muted: false,
+        });
+        room.publish_track(PublishedTrack {
+            track_id: "slides-vid".into(),
+            publisher_id: "host".into(),
+            kind: RtpCodecKind::Video,
+            clock_rate: 90_000,
+            codec_rewriter: CodecRewriter::None,
+            muted: false,
+        });
+        let layers = vec![
+            Layer {
+                rid: "q".into(),
+                bitrate_bps: 150_000.0,
+            },
+            Layer {
+                rid: "f".into(),
+                bitrate_bps: 1_500_000.0,
+            },
+        ];
+        room.set_track_layers("stage-vid", layers.clone());
+        room.set_track_layers("slides-vid", layers);
+
+        let make_pkt = |seq: u16| rtp::Packet {
+            header: rtp::header::Header {
+                ssrc: 4242,
+                sequence_number: seq,
+                timestamp: u32::from(seq) * 3000,
+                ..Default::default()
+            },
+            payload: Bytes::from_static(&[1, 2, 3, 4]),
+        };
+
+        // Join storm: 100 viewers join staggered 4 ms apart (400 ms < 500 ms keyframe_interval).
+        // Only ONE PLI should be emitted for ("stage-vid", "q") across the entire burst.
+        let mut total_plis = 0usize;
+        for i in 0..100u16 {
+            let viewer = format!("viewer-{i}");
+            room.join(viewer.clone());
+            assert!(room.subscribe(&viewer, "stage-vid", TrackPriority::Normal));
+            let now = t0 + Duration::from_millis(u64::from(i) * 4);
+            let (_, plis) = room.ingest_rtp(now, "stage-vid", "q", false, &make_pkt(i + 1));
+            total_plis += plis.len();
+        }
+        assert_eq!(
+            total_plis, 1,
+            "100 staggered viewers within keyframe_interval must coalesce to 1 PLI"
+        );
+
+        // A different RID ("f") on the same track gets its own independent cooldown.
+        room.join("hd-viewer");
+        assert!(room.subscribe("hd-viewer", "stage-vid", TrackPriority::Normal));
+        assert!(room.set_subscription_layer("hd-viewer", "stage-vid", Some("f".into())));
+        let (_, plis_f) = room.ingest_rtp(
+            t0 + Duration::from_millis(200),
+            "stage-vid",
+            "q",
+            false,
+            &make_pkt(200),
+        );
+        assert_eq!(
+            plis_f,
+            vec![KeyframeRequest {
+                publisher_id: "host".into(),
+                track_id: "stage-vid".into(),
+                rid: "f".into(),
+            }]
+        );
+
+        // A different track ("slides-vid", "q") gets its own independent cooldown.
+        room.join("slides-viewer");
+        assert!(room.subscribe("slides-viewer", "slides-vid", TrackPriority::Normal));
+        let (_, plis_slides) = room.ingest_rtp(
+            t0 + Duration::from_millis(200),
+            "slides-vid",
+            "q",
+            false,
+            &make_pkt(201),
+        );
+        assert_eq!(
+            plis_slides,
+            vec![KeyframeRequest {
+                publisher_id: "host".into(),
+                track_id: "slides-vid".into(),
+                rid: "q".into(),
+            }]
+        );
+
+        // Explicit room.request_keyframe respects the same per-(track_id, rid) cooldown.
+        assert!(
+            room.request_keyframe(t0 + Duration::from_millis(450), "stage-vid", "q")
+                .is_none()
+        );
+
+        // Once keyframe_interval (500 ms) has elapsed, another PLI is allowed.
+        let (_, plis_after) = room.ingest_rtp(
+            t0 + Duration::from_millis(500),
+            "stage-vid",
+            "q",
+            false,
+            &make_pkt(300),
+        );
+        assert_eq!(
+            plis_after,
+            vec![KeyframeRequest {
+                publisher_id: "host".into(),
+                track_id: "stage-vid".into(),
+                rid: "q".into(),
+            }]
+        );
     }
 }
