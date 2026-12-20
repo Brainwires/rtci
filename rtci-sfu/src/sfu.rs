@@ -16,14 +16,20 @@
 //! each leg by the engine: the publisher leg's receiver asks the publisher for what it lost,
 //! a subscriber leg's sender answers from its own history (RTX when negotiated).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use rtci::interceptor::Registry;
+use rtci::ice::mdns::MulticastDnsMode;
+use rtci::interceptor::{
+    DelayEstimator, LossBasedEstimator, PacerBuilder, PacerQueueOverflow, PerRtpSession, Registry,
+    Slot,
+};
 use rtci::media_stream::{MediaStreamTrack, MediaStreamTrackId};
-use rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors;
+use rtci::peer_connection::configuration::interceptor_registry::{
+    DefaultInterceptorOptions, register_default_interceptors_with_options,
+};
 use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::event::{RTCPeerConnectionEvent, RTCTrackEvent};
@@ -74,6 +80,9 @@ const VIDEO_EXTENSIONS: [&str; 4] = [
     VIDEO_LAYERS_ALLOCATION_URI,
 ];
 
+/// Default bounded pacer queue duration for low-latency SFU forwarding.
+pub const DEFAULT_PACER_QUEUE_TIME_LIMIT: Duration = Duration::from_millis(400);
+
 /// How the SFU is set up.
 #[derive(Debug, Clone)]
 pub struct SfuConfig {
@@ -94,6 +103,22 @@ impl SfuConfig {
             policy: LayerPolicy::default(),
             layer_interval: Duration::from_millis(200),
         }
+    }
+
+    /// Low-latency SFU [`DefaultInterceptorOptions`]: modern Chrome GCC (`Trendline`,
+    /// `LossBasedBweV2`, at most one decrease per RTT, recovery probing),
+    /// [`PacerQueueOverflow::Drop`], and Safari-compatible SDP (no forced RED/ULPFEC or
+    /// FlexFEC).
+    pub fn low_latency_interceptor_options() -> DefaultInterceptorOptions {
+        let mut options = DefaultInterceptorOptions::default();
+        options.gcc_delay_estimator = DelayEstimator::Trendline;
+        options.gcc_loss_based_estimator = LossBasedEstimator::LossBasedBweV2;
+        options.gcc_one_decrease_per_round_trip = true;
+        options.recovery_probing = true;
+        options.pacer_queue_overflow = PacerQueueOverflow::Drop;
+        options.video_red_ulpfec = false;
+        options.video_flexfec = false;
+        options
     }
 }
 
@@ -273,6 +298,18 @@ impl Leg {
     }
 }
 
+/// State transition from inspecting a subscriber video sender's target bitrate for
+/// `PacerPause` (`0` bps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PacerPauseTransition {
+    /// No pause/resume transition occurred.
+    Unchanged,
+    /// Pacer signalled `0` bps: video forwarding paused.
+    Paused,
+    /// BWE recovered (`> 0` bps) after a pause: video forwarding resumed and needs a recovery PLI.
+    Resumed,
+}
+
 struct Subscriber {
     video: Option<Leg>,
     audio: Option<Leg>,
@@ -280,12 +317,147 @@ struct Subscriber {
     /// SVC (one stream with the dependency descriptor): which frames this subscriber gets.
     svc: Option<DecodeTargetSelector>,
     manual_svc: Option<(u8, u8)>,
+    /// `true` while the video sender's pacer signals pause (`target_bitrates()` sums to `0`).
+    pacer_paused: bool,
+}
+
+impl Subscriber {
+    /// Updates pacer-pause state from the video sender's target bitrate (`Some(0.0)` means
+    /// `PacerPause`; `Some(bps > 0.0)` means BWE recovered).
+    fn update_pacer_pause(&mut self, estimate_bps: Option<f64>) -> PacerPauseTransition {
+        match estimate_bps {
+            Some(bps) if bps <= 0.0 => {
+                if !self.pacer_paused {
+                    self.pacer_paused = true;
+                    PacerPauseTransition::Paused
+                } else {
+                    PacerPauseTransition::Unchanged
+                }
+            }
+            Some(_) => {
+                if self.pacer_paused {
+                    self.pacer_paused = false;
+                    self.layers.reset();
+                    self.svc = None;
+                    if let Some(leg) = &mut self.video {
+                        leg.rewriter.reset_source();
+                    }
+                    PacerPauseTransition::Resumed
+                } else {
+                    PacerPauseTransition::Unchanged
+                }
+            }
+            None => PacerPauseTransition::Unchanged,
+        }
+    }
+    /// Decides whether to forward `packet` (whose publisher extensions have already been
+    /// stripped) for this subscriber and rewrites it only when forwarding.
+    ///
+    /// Returns `None` without cloning `packet` when the subscriber is paused by the pacer,
+    /// when layer selection returns [`Decision::Drop`], or when SVC drops the frame.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_video_packet(
+        &mut self,
+        id: &str,
+        now: Instant,
+        rid: &str,
+        keyframe: bool,
+        packet: &rtp::Packet,
+        descriptor: Option<&DependencyDescriptor>,
+        dd_reader: &DependencyDescriptorReader,
+    ) -> Option<rtp::Packet> {
+        if self.pacer_paused {
+            return None;
+        }
+        let leg = self.video.as_mut()?;
+        // Check Decision::Drop BEFORE cloning packet buffers/extensions.
+        let decision = self.layers.on_packet(rid, keyframe);
+        if decision == Decision::Drop {
+            return None;
+        }
+        // SVC: the selector sees every descriptor of the active stream in order and says
+        // which frames this subscriber gets; it exists once the subscriber's leg negotiated
+        // the descriptor.
+        let mut svc_forward = true;
+        if let Some(descriptor) = descriptor {
+            if self.svc.is_none() && leg.dd_id.is_some() {
+                self.svc = Some(DecodeTargetSelector::new(u8::MAX, u8::MAX));
+            }
+            if let Some(selector) = &mut self.svc {
+                svc_forward = selector.forward(descriptor, dd_reader);
+            }
+        }
+        match decision {
+            Decision::Switch => {
+                log::info!("[{id}] now forwarding layer {rid:?}");
+                let mut out = packet.clone();
+                leg.rewriter.switch(now, &mut out);
+                Some(out)
+            }
+            Decision::Forward if svc_forward => {
+                let mut out = packet.clone();
+                leg.rewriter.rewrite(now, &mut out).then_some(out)
+            }
+            Decision::Forward => {
+                leg.rewriter.skip(packet);
+                None
+            }
+            Decision::Drop => unreachable!(),
+        }
+    }
+}
+
+/// Round-robin queue of peer IDs that may have outbound datagrams ready in `poll_write()`.
+///
+/// Deduplicates IDs so flushing `N` ready peers is `O(N)` instead of rescanning from index 0
+/// on every outbound packet (`O(N^2)`).
+#[derive(Debug, Default)]
+struct ReadyPeers {
+    queue: VecDeque<String>,
+    queued: HashSet<String>,
+}
+
+impl ReadyPeers {
+    fn mark_ready(&mut self, id: &str) {
+        if self.queued.insert(id.to_owned()) {
+            self.queue.push_back(id.to_owned());
+        }
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.queued.remove(id);
+    }
+
+    fn pop_next(&mut self) -> Option<String> {
+        while let Some(id) = self.queue.pop_front() {
+            if self.queued.remove(&id) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn requeue(&mut self, id: String) {
+        if self.queued.insert(id.clone()) {
+            self.queue.push_back(id);
+        }
+    }
+}
+
+fn video_target_bitrate(pc: &mut RTCPeerConnection, sender: RTCRtpSenderId) -> Option<f64> {
+    let sender = pc.rtp_sender(sender)?;
+    let targets = sender.target_bitrates();
+    (!targets.is_empty()).then(|| targets.iter().map(|(_, bps)| bps).sum::<f64>())
 }
 
 /// The SFU (module documentation).
 pub struct Sfu {
     config: SfuConfig,
+    interceptor_options: DefaultInterceptorOptions,
+    pacer_queue_time_limit: Option<Duration>,
+    mdns_mode: MulticastDnsMode,
     peers: HashMap<String, Peer>,
+    tx_ready: ReadyPeers,
     mux: UfragMux<String>,
     /// Remote addresses a session sent to before any check from them routed them (the
     /// answer to its own check can come first).
@@ -331,11 +503,17 @@ pub fn is_keyframe_start(mime: &str, payload: &Bytes) -> bool {
 }
 
 impl Sfu {
-    /// An SFU whose sessions share the UDP port at `config.local`.
+    /// An SFU whose sessions share the UDP port at `config.local`, using low-latency server
+    /// defaults (Chrome GCC `Trendline` + `LossBasedBweV2` + `recovery_probing`, a 400 ms
+    /// `Drop` pacer queue, Safari-compatible SDP, and [`MulticastDnsMode::Disabled`]).
     pub fn new(config: SfuConfig) -> Self {
         Self {
             config,
+            interceptor_options: SfuConfig::low_latency_interceptor_options(),
+            pacer_queue_time_limit: Some(DEFAULT_PACER_QUEUE_TIME_LIMIT),
+            mdns_mode: MulticastDnsMode::Disabled,
             peers: HashMap::new(),
+            tx_ready: ReadyPeers::default(),
             mux: UfragMux::new(),
             sent_to: HashMap::new(),
             publisher: None,
@@ -344,6 +522,40 @@ impl Sfu {
             next_id: 1,
             next_layer_check: None,
         }
+    }
+
+    /// Override the [`DefaultInterceptorOptions`] used for newly created peer connections.
+    pub fn with_interceptor_options(mut self, options: DefaultInterceptorOptions) -> Self {
+        self.interceptor_options = options;
+        self
+    }
+
+    /// Override the maximum time a packet may wait in a peer connection's pacer queue before
+    /// `pacer_queue_overflow` triggers (`None` leaves the engine's default 2 s bound).
+    pub fn with_pacer_queue_time_limit(mut self, limit: Option<Duration>) -> Self {
+        self.pacer_queue_time_limit = limit;
+        self
+    }
+
+    /// Override the [`MulticastDnsMode`] used for server peer connections.
+    pub fn with_mdns_mode(mut self, mode: MulticastDnsMode) -> Self {
+        self.mdns_mode = mode;
+        self
+    }
+
+    /// Interceptor options used for newly created peer connections.
+    pub fn interceptor_options(&self) -> &DefaultInterceptorOptions {
+        &self.interceptor_options
+    }
+
+    /// Maximum pacer queue duration configured for newly created peer connections.
+    pub fn pacer_queue_time_limit(&self) -> Option<Duration> {
+        self.pacer_queue_time_limit
+    }
+
+    /// mDNS mode configured for server peer connections.
+    pub fn mdns_mode(&self) -> MulticastDnsMode {
+        self.mdns_mode
     }
 
     /// The shared port's address.
@@ -385,6 +597,11 @@ impl Sfu {
                 s.layers.target().map(str::to_owned),
             )
         })
+    }
+
+    /// Whether subscriber `id`'s video forwarding is currently paused due to `PacerPause`.
+    pub fn subscriber_pacer_paused(&self, id: &str) -> Option<bool> {
+        self.subscribers.get(id).map(|s| s.pacer_paused)
     }
 
     /// Every subscriber with its (current, target) layer, by session id.
@@ -445,12 +662,40 @@ impl Sfu {
             RtpCodecKind::Audio,
             None,
         )?;
-        let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
+        let options = self.interceptor_options.clone();
+        let (mut registry, _handles) = register_default_interceptors_with_options(
+            Registry::new(),
+            &mut media_engine,
+            &options,
+        )?;
+        if let Some(limit) = self.pacer_queue_time_limit {
+            let initial_target = options.congestion_start_bitrate;
+            let immediate_release = options.pacer_immediate_release;
+            let queue_overflow = options.pacer_queue_overflow;
+            let backlog = options.pacer_backlog;
+            let audio_in_share = options.pacer_audio_in_share;
+            registry = registry.with_per_rtp_session_lazy(Slot::Pacer, true, move || {
+                PerRtpSession::lazy(move || {
+                    PacerBuilder::new()
+                        .with_target_bitrate(initial_target)
+                        .with_immediate_release(immediate_release)
+                        .with_queue_time_limit(Some(limit))
+                        .with_queue_overflow(queue_overflow)
+                        .with_backlog(backlog)
+                        .with_audio_in_share(audio_in_share)
+                        .build()
+                })
+                .with_idle_until_called(true)
+            });
+        }
         Ok(RTCPeerConnectionBuilder::new()
             .with_setting_engine(
                 SettingEngineBuilder::new()
                     // The server is the DTLS server, as WHIP's example answer has it.
                     .dtls(|s| s.with_answering_role(RTCDtlsRole::Server))
+                    // Server peer connections disable mDNS querying by default so `.local`
+                    // candidates do not cause a 10 s resolution stall.
+                    .mdns(|s| s.with_mode(self.mdns_mode))
                     // Browsers do not signal the end of their candidates.
                     .ice(|s| {
                         s.with_failed_without_end_of_candidates(true)
@@ -524,6 +769,7 @@ impl Sfu {
                 etag: etag.clone(),
             },
         );
+        self.tx_ready.mark_ready(&id);
         Ok(Created { id, answer, etag })
     }
 
@@ -612,6 +858,7 @@ impl Sfu {
             layers: SubscriberLayers::default(),
             svc: None,
             manual_svc: None,
+            pacer_paused: false,
         };
         for (kind, leg) in legs {
             match kind {
@@ -646,6 +893,7 @@ impl Sfu {
         if ended {
             let _ = peer.pc.add_remote_candidate(RTCIceCandidateInit::default());
         }
+        self.tx_ready.mark_ready(id);
         self.process(now);
         true
     }
@@ -655,6 +903,7 @@ impl Sfu {
         let Some(mut peer) = self.peers.remove(id) else {
             return false;
         };
+        self.tx_ready.remove(id);
         let _ = peer.pc.close();
         while let Some(m) = peer.pc.poll_write() {
             self.outbox.push_back((m.transport.peer_addr, m.message));
@@ -696,18 +945,29 @@ impl Sfu {
         if let Err(e) = read {
             log::debug!("[{id}] {e}");
         }
+        self.tx_ready.mark_ready(&id);
         self.process(now);
+        if self.subscribers.contains_key(&id) {
+            self.sync_subscriber_pacer(now, &id);
+        }
     }
 
     /// The next datagram to send from the shared port: (destination, bytes).
+    ///
+    /// Drains ready peers in round-robin order so flushing `N` peers is `O(N)` rather than
+    /// rescanning from index 0 (`O(N^2)`).
     pub fn poll_transmit(&mut self) -> Option<(SocketAddr, BytesMut)> {
         if let Some(t) = self.outbox.pop_front() {
             return Some(t);
         }
-        for (id, peer) in &mut self.peers {
+        while let Some(id) = self.tx_ready.pop_next() {
+            let Some(peer) = self.peers.get_mut(&id) else {
+                continue;
+            };
             if let Some(m) = peer.pc.poll_write() {
                 let to = m.transport.peer_addr;
                 self.sent_to.entry(to).or_insert_with(|| id.clone());
+                self.tx_ready.requeue(id);
                 return Some((to, m.message));
             }
         }
@@ -725,19 +985,88 @@ impl Sfu {
 
     /// The clock reached `now`.
     pub fn handle_timeout(&mut self, now: Instant) {
+        let mut timed_out_subscribers = Vec::new();
         for (id, peer) in &mut self.peers {
-            if peer.pc.poll_timeout().is_some_and(|t| t <= now)
-                && let Err(e) = peer.pc.handle_timeout(now)
-            {
-                log::debug!("[{id}] {e}");
+            if peer.pc.poll_timeout().is_some_and(|t| t <= now) {
+                if let Err(e) = peer.pc.handle_timeout(now) {
+                    log::debug!("[{id}] {e}");
+                }
+                self.tx_ready.mark_ready(id);
+                if self.subscribers.contains_key(id) {
+                    timed_out_subscribers.push(id.clone());
+                }
             }
         }
-        if self.next_layer_check.is_some_and(|t| t <= now) {
+        let ran_layer_check = if self.next_layer_check.is_some_and(|t| t <= now) {
             self.check_layers(now);
             self.next_layer_check =
                 (!self.subscribers.is_empty()).then(|| now + self.config.layer_interval);
+            true
+        } else {
+            false
+        };
+        if !ran_layer_check {
+            for id in timed_out_subscribers {
+                self.sync_subscriber_pacer(now, &id);
+            }
         }
         self.process(now);
+    }
+
+    /// Synchronizes one subscriber's `PacerPause` state from its video sender's
+    /// `target_bitrates()`, requesting a recovery PLI when BWE recovers from `0`.
+    fn sync_subscriber_pacer(&mut self, now: Instant, id: &str) {
+        let estimate = {
+            let Some(s) = self.subscribers.get(id) else {
+                return;
+            };
+            let Some(leg) = s.video.as_ref() else {
+                return;
+            };
+            let Some(peer) = self.peers.get_mut(id) else {
+                return;
+            };
+            video_target_bitrate(&mut peer.pc, leg.sender)
+        };
+        self.apply_subscriber_pacer_estimate(now, id, estimate);
+    }
+
+    /// Applies an observed video target bitrate to subscriber `id`, handling `PacerPause`
+    /// transitions and requesting a recovery PLI on resume.
+    fn apply_subscriber_pacer_estimate(&mut self, now: Instant, id: &str, estimate: Option<f64>) {
+        let Some(s) = self.subscribers.get_mut(id) else {
+            return;
+        };
+        match s.update_pacer_pause(estimate) {
+            PacerPauseTransition::Unchanged => {}
+            PacerPauseTransition::Paused => {
+                log::info!("[{id}] pausing video forwarding (pacer pause)");
+            }
+            PacerPauseTransition::Resumed => {
+                log::info!(
+                    "[{id}] resuming video forwarding after pacer pause (estimate {:?} bit/s)",
+                    estimate.map(|e| e.round())
+                );
+                let policy = self.config.policy;
+                let ssrc = if let Some(publisher) = self.publisher.as_mut() {
+                    let layers = publisher.layers(now, policy.window);
+                    if !layers.is_empty() {
+                        s.layers.update(now, &layers, estimate, &policy);
+                    }
+                    let rid = s
+                        .layers
+                        .keyframe_wanted(now, &policy)
+                        .or_else(|| s.layers.target().map(str::to_owned))
+                        .unwrap_or_default();
+                    publisher.rid_ssrc.get(&rid).copied()
+                } else {
+                    None
+                };
+                if let Some(ssrc) = ssrc {
+                    self.request_keyframe(now, ssrc);
+                }
+            }
+        }
     }
 
     /// Decides every subscriber's layer again and asks the publisher for the key frames the
@@ -753,11 +1082,25 @@ impl Sfu {
             let Some(peer) = self.peers.get_mut(id) else {
                 continue;
             };
-            let estimate = s.video.as_ref().and_then(|leg| {
-                let sender = peer.pc.rtp_sender(leg.sender)?;
-                let targets = sender.target_bitrates();
-                (!targets.is_empty()).then(|| targets.iter().map(|(_, bps)| bps).sum::<f64>())
-            });
+            let estimate = s
+                .video
+                .as_ref()
+                .and_then(|leg| video_target_bitrate(&mut peer.pc, leg.sender));
+            match s.update_pacer_pause(estimate) {
+                PacerPauseTransition::Paused => {
+                    log::info!("[{id}] pausing video forwarding (pacer pause)");
+                }
+                PacerPauseTransition::Resumed => {
+                    log::info!(
+                        "[{id}] resuming video forwarding after pacer pause (estimate {:?} bit/s)",
+                        estimate.map(|e| e.round())
+                    );
+                }
+                PacerPauseTransition::Unchanged => {}
+            }
+            if s.pacer_paused {
+                continue;
+            }
             if s.layers.update(now, &layers, estimate, &policy) {
                 log::info!(
                     "[{id}] target layer {:?} (estimate {:?} bit/s)",
@@ -789,24 +1132,26 @@ impl Sfu {
     }
 
     /// A PLI to the publisher for the stream `ssrc`, at most one per key frame interval.
-    fn request_keyframe(&mut self, now: Instant, ssrc: u32) {
+    /// Returns `true` if a PLI was emitted (not suppressed by cooldown or missing publisher).
+    fn request_keyframe(&mut self, now: Instant, ssrc: u32) -> bool {
         let interval = self.config.policy.keyframe_interval;
         let Some(publisher) = self.publisher.as_mut() else {
-            return;
+            return false;
         };
         if publisher
             .last_pli
             .get(&ssrc)
             .is_some_and(|at| now.saturating_duration_since(*at) < interval)
         {
-            return;
+            return false;
         }
         let Some(receiver) = publisher.video.as_ref().map(|m| m.receiver) else {
-            return;
+            return false;
         };
+        let publisher_id = publisher.id.clone();
         publisher.last_pli.insert(ssrc, now);
-        let Some(peer) = self.peers.get_mut(&publisher.id) else {
-            return;
+        let Some(peer) = self.peers.get_mut(&publisher_id) else {
+            return false;
         };
         if let Some(mut r) = peer.pc.rtp_receiver(receiver) {
             log::debug!("PLI for ssrc {ssrc}");
@@ -817,6 +1162,59 @@ impl Sfu {
                     media_ssrc: ssrc,
                 })],
             );
+            self.tx_ready.mark_ready(&publisher_id);
+            return true;
+        }
+        false
+    }
+
+    fn handle_subscriber_event(
+        id: &str,
+        event: RTCPeerConnectionEvent,
+        subscriber: Option<&Subscriber>,
+        keyframes: &mut Vec<String>,
+        closed: &mut Vec<String>,
+    ) {
+        match event {
+            RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => {
+                log::info!("[{id}] {state}");
+                if matches!(
+                    state,
+                    RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+                ) {
+                    closed.push(id.to_owned());
+                }
+            }
+            RTCPeerConnectionEvent::OnKeyFrameRequest { .. } => {
+                // A subscriber lost a key frame: ask the publisher for one of the
+                // layer this subscriber gets.
+                if let Some(s) = subscriber
+                    && let Some(rid) = s.layers.current().or_else(|| s.layers.target())
+                {
+                    keyframes.push(rid.to_owned());
+                }
+            }
+            RTCPeerConnectionEvent::OnPacerDiscard {
+                sender,
+                rid,
+                frames,
+                packets,
+                octets,
+                target_bitrate,
+            } => {
+                // Subscriber pacer discarded frames: trigger a rate-limited recovery PLI to
+                // the publisher rather than silently dropping the event.
+                log::debug!(
+                    "[{id}] pacer discarded {frames} frame(s) ({packets} pkts, {octets} B) \
+                     on sender {sender:?} (rid {rid:?}, target {target_bitrate:.0} bit/s)"
+                );
+                if let Some(s) = subscriber
+                    && let Some(layer_rid) = s.layers.current().or_else(|| s.layers.target())
+                {
+                    keyframes.push(layer_rid.to_owned());
+                }
+            }
+            _ => {}
         }
     }
 
@@ -829,15 +1227,6 @@ impl Sfu {
         for (id, peer) in &mut self.peers {
             while let Some(event) = peer.pc.poll_event() {
                 match event {
-                    RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => {
-                        log::info!("[{id}] {state}");
-                        if matches!(
-                            state,
-                            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
-                        ) {
-                            closed.push(id.clone());
-                        }
-                    }
                     RTCPeerConnectionEvent::OnTrack(RTCTrackEvent::OnOpen(init)) => {
                         if let Some(publisher) = self.publisher.as_mut()
                             && publisher.id == *id
@@ -853,16 +1242,13 @@ impl Sfu {
                                 .insert(init.track_id, (init.receiver_id, kind));
                         }
                     }
-                    RTCPeerConnectionEvent::OnKeyFrameRequest { .. } => {
-                        // A subscriber lost a key frame: ask the publisher for one of the
-                        // layer this subscriber gets.
-                        if let Some(s) = self.subscribers.get(id)
-                            && let Some(current) = s.layers.current()
-                        {
-                            keyframes.push(current.to_owned());
-                        }
-                    }
-                    _ => {}
+                    other => Self::handle_subscriber_event(
+                        id,
+                        other,
+                        self.subscribers.get(id),
+                        &mut keyframes,
+                        &mut closed,
+                    ),
                 }
             }
             while let Some(read) = peer.pc.poll_read() {
@@ -888,7 +1274,7 @@ impl Sfu {
     }
 
     /// One packet of the publisher to every subscriber.
-    fn forward(&mut self, now: Instant, track: &MediaStreamTrackId, packet: rtp::Packet) {
+    fn forward(&mut self, now: Instant, track: &MediaStreamTrackId, mut packet: rtp::Packet) {
         let Some(publisher) = self.publisher.as_mut() else {
             return;
         };
@@ -934,6 +1320,10 @@ impl Sfu {
 
         if kind == RtpCodecKind::Audio {
             publisher.audio.get_or_insert(Media { receiver, codec });
+            // Strip publisher header extensions once so subscriber clones don't allocate them.
+            packet.header.extension = false;
+            packet.header.extensions.clear();
+            packet.header.extensions_padding = 0;
             for (id, s) in &mut self.subscribers {
                 let (Some(leg), Some(peer)) = (s.audio.as_mut(), self.peers.get_mut(id)) else {
                     continue;
@@ -945,6 +1335,7 @@ impl Sfu {
                     continue;
                 }
                 leg.write(&mut peer.pc, now, out, None);
+                self.tx_ready.mark_ready(id);
             }
             return;
         }
@@ -978,38 +1369,50 @@ impl Sfu {
             .and_then(|raw| publisher.dd_reader.read(raw).ok().flatten());
         let keyframe = is_keyframe_start(&mime, &packet.payload);
 
+        // Strip publisher header extensions once after reading VLA/DD so clones for forwarded
+        // subscribers never copy the publisher's `Vec<Extension>`.
+        packet.header.extension = false;
+        packet.header.extensions.clear();
+        packet.header.extensions_padding = 0;
+
+        let mut keyframes = Vec::new();
+        let mut closed = Vec::new();
         for (id, s) in &mut self.subscribers {
-            let (Some(leg), Some(peer)) = (s.video.as_mut(), self.peers.get_mut(id)) else {
+            let Some(peer) = self.peers.get_mut(id) else {
                 continue;
             };
-            // SVC: the selector sees every descriptor in order and says which frames this
-            // subscriber gets; it exists once the subscriber's leg negotiated the descriptor.
-            let mut svc_forward = true;
-            if let Some(descriptor) = &descriptor {
-                if s.svc.is_none() && leg.dd_id.is_some() {
-                    s.svc = Some(DecodeTargetSelector::new(u8::MAX, u8::MAX));
-                }
-                if let Some(selector) = &mut s.svc {
-                    svc_forward = selector.forward(descriptor, &publisher.dd_reader);
-                }
-            }
-            let mut out = packet.clone();
-            let forwarded = match s.layers.on_packet(&rid, keyframe) {
-                Decision::Switch => {
-                    log::info!("[{id}] now forwarding layer {rid:?}");
-                    leg.rewriter.switch(now, &mut out);
-                    true
-                }
-                Decision::Forward if svc_forward => leg.rewriter.rewrite(now, &mut out),
-                Decision::Forward => {
-                    leg.rewriter.skip(&packet);
-                    false
-                }
-                Decision::Drop => false,
+            let Some(out) = s.prepare_video_packet(
+                id,
+                now,
+                &rid,
+                keyframe,
+                &packet,
+                descriptor.as_ref(),
+                &publisher.dd_reader,
+            ) else {
+                continue;
             };
-            if forwarded {
+            if let Some(leg) = s.video.as_mut() {
                 leg.write(&mut peer.pc, now, out, dd_raw.clone());
+                self.tx_ready.mark_ready(id);
+                if let Some(est) = video_target_bitrate(&mut peer.pc, leg.sender)
+                    && s.update_pacer_pause(Some(est)) == PacerPauseTransition::Paused
+                {
+                    log::info!("[{id}] pausing video forwarding (pacer pause)");
+                }
             }
+            while let Some(event) = peer.pc.poll_event() {
+                Self::handle_subscriber_event(id, event, Some(s), &mut keyframes, &mut closed);
+            }
+        }
+        for rid in keyframes {
+            if let Some(ssrc) = self.publisher.as_ref().and_then(|p| p.rid_ssrc.get(&rid)) {
+                let ssrc = *ssrc;
+                self.request_keyframe(now, ssrc);
+            }
+        }
+        for id in closed {
+            self.delete(now, &id);
         }
     }
 }
@@ -1092,5 +1495,370 @@ mod tests {
         assert_eq!(svc_target(Some(&vla), Some(10_000.0), 0.9), Some((0, 0)));
         assert_eq!(svc_target(None, Some(1.0), 0.9), None);
         assert_eq!(svc_target(Some(&vla), None, 0.9), None);
+    }
+
+    fn vp8_codec() -> RTCRtpCodec {
+        RTCRtpCodec {
+            mime_type: "video/VP8".to_owned(),
+            clock_rate: 90_000,
+            ..Default::default()
+        }
+    }
+
+    fn test_subscriber(target_rid: Option<&str>) -> Subscriber {
+        let mut layers = SubscriberLayers::default();
+        if let Some(rid) = target_rid {
+            layers.set_manual(Some(rid.to_owned()));
+            layers.update(
+                Instant::now(),
+                &[
+                    Layer {
+                        rid: "q".to_owned(),
+                        bitrate_bps: 150_000.0,
+                    },
+                    Layer {
+                        rid: "h".to_owned(),
+                        bitrate_bps: 500_000.0,
+                    },
+                ],
+                Some(1_000_000.0),
+                &LayerPolicy::default(),
+            );
+        }
+        Subscriber {
+            video: Some(Leg::new(RTCRtpSenderId::from(0), 0xBEEF, vp8_codec())),
+            audio: None,
+            layers,
+            svc: None,
+            manual_svc: None,
+            pacer_paused: false,
+        }
+    }
+
+    fn test_video_packet(ssrc: u32, seq: u16, ts: u32, keyframe: bool) -> rtp::Packet {
+        let payload = if keyframe {
+            Bytes::from_static(&[0x10, 0x00, 0xAA, 0xBB])
+        } else {
+            Bytes::from_static(&[0x10, 0x01, 0xCC, 0xDD])
+        };
+        rtp::Packet {
+            header: rtp::header::Header {
+                ssrc,
+                sequence_number: seq,
+                timestamp: ts,
+                ..Default::default()
+            },
+            payload,
+        }
+    }
+
+    #[test]
+    fn sfu_config_low_latency_defaults_match_chrome_gcc_and_safari_sdp() {
+        let local: SocketAddr = "192.0.2.1:5000".parse().unwrap();
+        let cfg = SfuConfig::new(local);
+        let sfu = Sfu::new(cfg);
+        assert_eq!(sfu.mdns_mode(), MulticastDnsMode::Disabled);
+        assert_eq!(
+            sfu.pacer_queue_time_limit(),
+            Some(Duration::from_millis(400))
+        );
+        let opts = sfu.interceptor_options();
+        assert_eq!(opts.gcc_delay_estimator, DelayEstimator::Trendline);
+        assert_eq!(
+            opts.gcc_loss_based_estimator,
+            LossBasedEstimator::LossBasedBweV2
+        );
+        assert!(opts.gcc_one_decrease_per_round_trip);
+        assert!(opts.recovery_probing);
+        assert_eq!(opts.pacer_queue_overflow, PacerQueueOverflow::Drop);
+        // Safari SDP compatibility: do not force RED/ULPFEC or FlexFEC by default.
+        assert!(!opts.video_red_ulpfec);
+        assert!(!opts.video_flexfec);
+
+        // Building a server PC with these defaults must succeed cleanly.
+        let _pc = sfu.new_pc(Instant::now()).expect("new_pc builds");
+    }
+
+    #[test]
+    fn decision_drop_exits_early_without_forwarding() {
+        let t0 = Instant::now();
+        let dd_reader = DependencyDescriptorReader::new();
+        let mut sub = test_subscriber(Some("h"));
+
+        // Non-keyframe on target layer "h" before first keyframe -> Decision::Drop.
+        let drop_delta = test_video_packet(200, 1, 3000, false);
+        assert!(
+            sub.prepare_video_packet("s1", t0, "h", false, &drop_delta, None, &dd_reader)
+                .is_none()
+        );
+        assert_eq!(sub.video.as_ref().unwrap().rewriter.source(), None);
+        assert_eq!(sub.layers.current(), None);
+
+        // Keyframe on non-target layer "q" -> Decision::Drop.
+        let drop_other_layer = test_video_packet(100, 1, 3000, true);
+        assert!(
+            sub.prepare_video_packet("s1", t0, "q", true, &drop_other_layer, None, &dd_reader)
+                .is_none()
+        );
+        assert_eq!(sub.video.as_ref().unwrap().rewriter.source(), None);
+
+        // Keyframe on target layer "h" -> Decision::Switch and forwards.
+        let key_h = test_video_packet(200, 2, 6000, true);
+        let forwarded = sub
+            .prepare_video_packet("s1", t0, "h", true, &key_h, None, &dd_reader)
+            .expect("keyframe on target switches and forwards");
+        assert_eq!(forwarded.header.sequence_number, 2);
+        assert_eq!(sub.layers.current(), Some("h"));
+        assert_eq!(sub.video.as_ref().unwrap().rewriter.source(), Some(200));
+
+        // Subsequent packet on non-current layer "q" -> Decision::Drop, rewriter unchanged.
+        let drop_q = test_video_packet(100, 2, 6000, false);
+        assert!(
+            sub.prepare_video_packet("s1", t0, "q", false, &drop_q, None, &dd_reader)
+                .is_none()
+        );
+        assert_eq!(
+            sub.video.as_ref().unwrap().rewriter.last_sequence_number(),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn pacer_pause_halts_video_and_requests_recovery_pli_on_resume() {
+        let t0 = Instant::now();
+        let local: SocketAddr = "192.0.2.1:5000".parse().unwrap();
+        let mut sfu = Sfu::new(SfuConfig::new(local));
+        let dd_reader = DependencyDescriptorReader::new();
+
+        // Install a real publisher PC with a video receiver so request_keyframe can emit PLIs.
+        let mut pub_pc = sfu.new_pc(t0).unwrap();
+        let pub_rx = pub_pc
+            .add_transceiver_from_kind(
+                RtpCodecKind::Video,
+                Some(rtci::rtp_transceiver::RTCRtpTransceiverInit::recvonly()),
+            )
+            .unwrap();
+        let pub_receiver_id = rtci::rtp_transceiver::RTCRtpReceiverId::from(pub_rx);
+        let pub_id = "p1".to_owned();
+        sfu.peers.insert(
+            pub_id.clone(),
+            Peer {
+                pc: pub_pc,
+                role: Role::Publisher,
+                remote_ufrag: "u".into(),
+                remote_pwd: "p".into(),
+                etag: EntityTag::new("p1-1").unwrap(),
+            },
+        );
+        let mut publisher = Publisher::new(pub_id.clone());
+        publisher.video = Some(Media {
+            receiver: pub_receiver_id,
+            codec: vp8_codec(),
+        });
+        publisher.rid_ssrc.insert("h".to_owned(), 200);
+        publisher.rates.record(t0, "h", 50_000);
+        sfu.publisher = Some(publisher);
+
+        let mut sub = test_subscriber(Some("h"));
+        // Establish active video forwarding on layer "h".
+        let key = test_video_packet(200, 10, 9000, true);
+        assert!(
+            sub.prepare_video_packet("s1", t0, "h", true, &key, None, &dd_reader)
+                .is_some()
+        );
+        sfu.subscribers.insert("s1".to_owned(), sub);
+
+        // GCC / pacer signals 0 bps (PacerPause): video forwarding pauses immediately.
+        sfu.apply_subscriber_pacer_estimate(t0, "s1", Some(0.0));
+        assert_eq!(sfu.subscriber_pacer_paused("s1"), Some(true));
+
+        let delta = test_video_packet(200, 11, 12000, false);
+        assert!(
+            sfu.subscribers
+                .get_mut("s1")
+                .unwrap()
+                .prepare_video_packet("s1", t0, "h", false, &delta, None, &dd_reader)
+                .is_none(),
+            "video packets must be dropped while pacer_paused"
+        );
+        assert!(
+            sfu.publisher.as_ref().unwrap().last_pli.is_empty(),
+            "pausing must not send a PLI"
+        );
+
+        // BWE recovers (> 0 bps): subscriber unpauses, resets to await a keyframe, and
+        // requests a recovery PLI to the publisher.
+        let t1 = t0 + Duration::from_millis(100);
+        sfu.apply_subscriber_pacer_estimate(t1, "s1", Some(800_000.0));
+        assert_eq!(sfu.subscriber_pacer_paused("s1"), Some(false));
+        assert_eq!(
+            sfu.publisher.as_ref().unwrap().last_pli.get(&200),
+            Some(&t1),
+            "resuming from PacerPause must send a recovery PLI for the target layer SSRC"
+        );
+        assert_eq!(
+            sfu.subscriber_layers("s1"),
+            Some((None, Some("h".to_owned()))),
+            "after resume, current is reset until recovery keyframe arrives"
+        );
+
+        // Delta frame before recovery keyframe is dropped; recovery keyframe resumes smoothly.
+        let pre_key_delta = test_video_packet(200, 12, 15000, false);
+        assert!(
+            sfu.subscribers
+                .get_mut("s1")
+                .unwrap()
+                .prepare_video_packet("s1", t1, "h", false, &pre_key_delta, None, &dd_reader)
+                .is_none()
+        );
+        let recovery_key = test_video_packet(200, 13, 18000, true);
+        let resumed = sfu
+            .subscribers
+            .get_mut("s1")
+            .unwrap()
+            .prepare_video_packet("s1", t1, "h", true, &recovery_key, None, &dd_reader)
+            .expect("recovery keyframe resumes video forwarding");
+        // Sequence number continues monotonically from last sent packet (10 -> 11).
+        assert_eq!(resumed.header.sequence_number, 11);
+    }
+
+    #[test]
+    fn on_pacer_discard_triggers_rate_limited_recovery_pli() {
+        let t0 = Instant::now();
+        let local: SocketAddr = "192.0.2.1:5000".parse().unwrap();
+        let mut cfg = SfuConfig::new(local);
+        cfg.policy.keyframe_interval = Duration::from_millis(500);
+        let mut sfu = Sfu::new(cfg);
+
+        let mut pub_pc = sfu.new_pc(t0).unwrap();
+        let pub_rx = pub_pc
+            .add_transceiver_from_kind(
+                RtpCodecKind::Video,
+                Some(rtci::rtp_transceiver::RTCRtpTransceiverInit::recvonly()),
+            )
+            .unwrap();
+        let pub_receiver_id = rtci::rtp_transceiver::RTCRtpReceiverId::from(pub_rx);
+        sfu.peers.insert(
+            "p1".to_owned(),
+            Peer {
+                pc: pub_pc,
+                role: Role::Publisher,
+                remote_ufrag: "u".into(),
+                remote_pwd: "p".into(),
+                etag: EntityTag::new("p1-1").unwrap(),
+            },
+        );
+        let mut publisher = Publisher::new("p1".to_owned());
+        publisher.video = Some(Media {
+            receiver: pub_receiver_id,
+            codec: vp8_codec(),
+        });
+        publisher.rid_ssrc.insert("h".to_owned(), 777);
+        sfu.publisher = Some(publisher);
+
+        let mut sub = test_subscriber(Some("h"));
+        let _ = sub.layers.on_packet("h", true);
+        sfu.subscribers.insert("s1".to_owned(), sub);
+
+        let discard_event = RTCPeerConnectionEvent::OnPacerDiscard {
+            sender: RTCRtpSenderId::from(0),
+            rid: None,
+            frames: 2,
+            packets: 6,
+            octets: 6000,
+            target_bitrate: 250_000.0,
+        };
+        let mut keyframes = Vec::new();
+        let mut closed = Vec::new();
+        Sfu::handle_subscriber_event(
+            "s1",
+            discard_event,
+            sfu.subscribers.get("s1"),
+            &mut keyframes,
+            &mut closed,
+        );
+        assert_eq!(keyframes, vec!["h".to_owned()]);
+        assert!(closed.is_empty());
+
+        let ssrc = *sfu
+            .publisher
+            .as_ref()
+            .unwrap()
+            .rid_ssrc
+            .get(&keyframes[0])
+            .unwrap();
+        assert!(
+            sfu.request_keyframe(t0, ssrc),
+            "first OnPacerDiscard must emit a recovery PLI"
+        );
+        assert!(
+            !sfu.request_keyframe(t0 + Duration::from_millis(200), ssrc),
+            "repeat OnPacerDiscard inside keyframe_interval must be rate-limited"
+        );
+        assert!(
+            sfu.request_keyframe(t0 + Duration::from_millis(500), ssrc),
+            "OnPacerDiscard after keyframe_interval may emit another recovery PLI"
+        );
+    }
+
+    #[test]
+    fn poll_transmit_ready_queue_is_round_robin_and_linear_not_quadratic() {
+        const N: usize = 100;
+        let mut ready = ReadyPeers::default();
+        let mut peer_packets: HashMap<String, VecDeque<usize>> = HashMap::new();
+        for i in 0..N {
+            let id = format!("s{i}");
+            ready.mark_ready(&id);
+            // Duplicate mark_ready must be deduplicated.
+            ready.mark_ready(&id);
+            let mut q = VecDeque::new();
+            q.push_back(i);
+            peer_packets.insert(id, q);
+        }
+
+        // Simulate poll_transmit draining all N peers (1 packet each) and count poll attempts.
+        let mut poll_checks = 0usize;
+        let mut drained = Vec::new();
+        loop {
+            let mut sent = None;
+            while let Some(id) = ready.pop_next() {
+                poll_checks += 1;
+                if let Some(pkt) = peer_packets.get_mut(&id).and_then(VecDeque::pop_front) {
+                    ready.requeue(id);
+                    sent = Some(pkt);
+                    break;
+                }
+            }
+            match sent {
+                Some(pkt) => drained.push(pkt),
+                None => break,
+            }
+        }
+        assert_eq!(drained, (0..N).collect::<Vec<_>>());
+        // Exactly 2*N checks (1 hit + 1 empty check per peer), O(N) vs N*(N+1)/2 = 5050.
+        assert_eq!(poll_checks, 2 * N);
+        // Idle poll takes 0 checks (O(1)).
+        assert_eq!(ready.pop_next(), None);
+
+        // Multi-packet peers interleave in round-robin order, and removed peers are skipped.
+        let mut multi = ReadyPeers::default();
+        let mut multi_pkts: HashMap<String, VecDeque<&str>> = HashMap::from([
+            ("a".into(), VecDeque::from(["a1", "a2"])),
+            ("b".into(), VecDeque::from(["b1", "b2"])),
+            ("removed".into(), VecDeque::from(["x1"])),
+        ]);
+        multi.mark_ready("a");
+        multi.mark_ready("removed");
+        multi.mark_ready("b");
+        multi.remove("removed");
+
+        let mut order = Vec::new();
+        while let Some(id) = multi.pop_next() {
+            if let Some(pkt) = multi_pkts.get_mut(&id).and_then(VecDeque::pop_front) {
+                order.push(pkt);
+                multi.requeue(id);
+            }
+        }
+        assert_eq!(order, vec!["a1", "b1", "a2", "b2"]);
     }
 }
