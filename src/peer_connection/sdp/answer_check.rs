@@ -143,7 +143,20 @@ pub(crate) fn feedback_not_offered(
     if answered.is_empty() {
         return extra;
     }
-    let offered = feedback_lines(offer);
+    let mut offered = feedback_lines(offer);
+    // RFC 3611 section 5.1: `a=rtcp-xr:rcvr-rtt=<mode>` offers receiver reference times
+    // for the whole media section — equivalent to libwebrtc's `a=rtcp-fb:<pt> rrtr` on
+    // every format (including RED/RTX/ULPFEC/FlexFEC codecs registered after
+    // `configure_receiver_reference_time`). Accept `a=rtcp-fb:<pt> rrtr` in an answer
+    // whenever the offer carried `a=rtcp-xr` with `rcvr-rtt`.
+    if super::media_rtcp_xr(offer)
+        .is_some_and(|formats| formats.iter().any(|f| super::is_rcvr_rtt(f)))
+    {
+        offered.push(Feedback {
+            payload_type: None,
+            value: interceptor::RTCP_FB_RRTR.to_owned(),
+        });
+    }
     // The mechanism a line names, where an answer may state other parameters for it: the
     // number of `trr-int`, the `config` / `nowait` of `ccm pause` (RFC 7728 section 9.1: the
     // answerer "MAY change the "config" pause attribute value"), the declarative `smaxpr` of
@@ -518,5 +531,34 @@ a=rtpmap:100 H264/90000\r\na=rtcp-fb:100 nack\r\n"
             bundle_groups(&parse(&offer)),
             vec![vec!["a", "b"], vec!["c"]]
         );
+    }
+
+    /// RFC 3611 section 5.1: an offer carrying `a=rtcp-xr:rcvr-rtt=all` offers receiver
+    /// reference times for the whole media section, so an answer (e.g. Safari/libwebrtc
+    /// answering an offer with RED/RTX/ULPFEC) that writes `a=rtcp-fb:<pt> rrtr` on every
+    /// accepted payload type must not be refused under RFC 9429 section 5.11.
+    #[test]
+    fn rtcp_xr_rcvr_rtt_in_offer_permits_per_pt_rrtr_in_answer() {
+        let offer = format!(
+            "{HEAD}m=video 9 UDP/TLS/RTP/SAVPF 103 116 117 43\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\n\
+a=rtpmap:103 H264/90000\r\na=rtpmap:116 red/90000\r\na=rtpmap:117 rtx/90000\r\n\
+a=rtpmap:43 ulpfec/90000\r\na=rtcp-fb:103 rrtr\r\na=rtcp-xr:rcvr-rtt=all\r\n"
+        );
+        let answer = format!(
+            "{HEAD}m=video 9 UDP/TLS/RTP/SAVPF 103 116 117 43\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\n\
+a=rtpmap:103 H264/90000\r\na=rtpmap:116 red/90000\r\na=rtpmap:117 rtx/90000\r\n\
+a=rtpmap:43 ulpfec/90000\r\na=rtcp-fb:103 rrtr\r\na=rtcp-fb:116 rrtr\r\n\
+a=rtcp-fb:117 rrtr\r\na=rtcp-fb:43 rrtr\r\n"
+        );
+        assert!(extra(&offer, &answer).is_empty());
+        assert!(check_answer_against_offer(&parse(&offer), &parse(&answer), true).is_ok());
+
+        // Without `a=rtcp-xr:rcvr-rtt=...`, unoffered per-PT `rrtr` is still rejected.
+        let without_xr = offer.replace("a=rtcp-xr:rcvr-rtt=all\r\n", "");
+        assert_eq!(
+            extra(&without_xr, &answer),
+            vec!["116 rrtr", "117 rrtr", "43 rrtr"]
+        );
+        assert!(check_answer_against_offer(&parse(&without_xr), &parse(&answer), true).is_err());
     }
 }
