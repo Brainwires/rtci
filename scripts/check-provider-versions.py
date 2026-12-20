@@ -38,8 +38,8 @@ CITED = {
     # decapsulation key erases itself.
     "ml-kem": "0.3.8",
     "module-lattice": "0.2.7",
-    "openssl-sys": "0.9.118",
-    "openssl-src": "300.6.1+3.6.3",
+    "openssl-sys": "0.9.119",
+    "openssl-src": "400.1.0+4.1.0",
 }
 
 
