@@ -123,6 +123,7 @@ jobs:
       #     cargo publish -p rtci-mdns --token ${{ secrets.CRATES_IO_TOKEN }}
       #     cargo publish -p rtci-rtcp --token ${{ secrets.CRATES_IO_TOKEN }}
       #     cargo publish -p rtci-rtp --token ${{ secrets.CRATES_IO_TOKEN }}
+      #     cargo publish -p rtci-moq --token ${{ secrets.CRATES_IO_TOKEN }}
       #     cargo publish -p rtci-sdp --token ${{ secrets.CRATES_IO_TOKEN }}
       #     cargo publish -p rtci-dtls --token ${{ secrets.CRATES_IO_TOKEN }}
       #     cargo publish -p rtci-ingest --token ${{ secrets.CRATES_IO_TOKEN }}

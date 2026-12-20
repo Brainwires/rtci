@@ -11,7 +11,8 @@ the released sections below stay byte for byte what their tags have
 definitions at the end of the file belong to the upstream entries under "Upstream changes
 merged"; the first definition of a label is the one that counts. -->
 
-[Unreleased]: https://github.com/Brainwires/rtci/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/Brainwires/rtci/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/Brainwires/rtci/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/Brainwires/rtci/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Brainwires/rtci/compare/v0.9.0...v1.0.0
 [0.9.0]: https://github.com/Brainwires/rtci/compare/v0.8.3...v0.9.0
@@ -53,6 +54,25 @@ merged"; the first definition of a label is the one that counts. -->
 [0.21.1+brainwires.1]: https://github.com/Brainwires/rtci/releases/tag/v0.21.1+brainwires.1
 
 ## [Unreleased]
+
+## [1.2.0] - 2026-12-20
+
+Additive minor release across all 30 published crates under Semantic Versioning 2.0.0 (fully backwards compatible with `1.1.x` and `1.0.x`).
+
+### Added
+- **`rtci-moq` (new crate):** Pure-Rust sans-I/O IETF Media over QUIC Transport (MoQT) wire codec, group cache, pub/sub relay, and WebRTC RTP bridge (#187).
+- **Formal verification expansion (`formal/`):** Expanded Lean 4 protocol verification to 11 modules / 125 machine-checked theorems with 111k+ randomized differential oracle operations and end-to-end trace monitoring (#187, #188).
+- **`rtci-turn-ebpf` & `benchmarks/hw-video`:** Added multi-core eBPF TURN offload benchmark suite (#187) and zero-root cross-platform GPU & video-engine utilization telemetry (macOS IOKit, NVIDIA NVENC/NVDEC, Linux DRM) (#192).
+- **`rtci-sfu` low-latency server builders & defaults:** Added `SfuConfig::low_latency_interceptor_options()`, `DEFAULT_PACER_QUEUE_TIME_LIMIT` (400 ms), `Sfu::with_interceptor_options()`, `Sfu::with_pacer_queue_time_limit()`, `Sfu::with_mdns_mode()`, `Sfu::subscriber_pacer_paused()`, and `Room::request_keyframe()` (#195).
+
+### Changed
+- **`rtci-sfu` efficiency & latency:** Enabled Chrome GCC (`Trendline` + `LossBasedBweV2` + `gcc_one_decrease_per_round_trip` + `recovery_probing`), 400 ms `PacerQueueOverflow::Drop` pacer, Safari-compatible SDP, and `MulticastDnsMode::Disabled` by default on `Sfu`; honored `PacerPause` (`target_bitrates() == 0`) and `OnPacerDiscard` with rate-limited recovery PLIs; avoided packet cloning before `Decision::Drop`; replaced $O(N^2)$ `poll_transmit` peer scanning with an $O(N)$ round-robin `ReadyPeers` queue; and coalesced room PLIs per `(track_id, rid)` across subscribers (#195).
+- **`rtci-stream-driver`:** Disabled default `rtci` features and sized `RecvSlab` to socket batch (#190).
+- **Key erasure verification:** Re-verified OpenSSL 4.1.0 (`openssl-sys 0.9.119` / `openssl-src 400.1.0+4.1.0`) release points and updated `docs/key-erasure.md` + `scripts/check-provider-versions.py` (#193).
+
+### Fixed
+- **SDP / Safari interop (`rtci`):** Permitted per-PT `a=rtcp-fb:<pt> rrtr` lines in answers when the offer carries `a=rtcp-xr:rcvr-rtt=...` (RFC 3611 §5.1 / RFC 9429 §5.11), fixing `BehaviourProfile::Chrome` negotiation with Safari (#191).
+- **Test stability & CI:** Scoped `test_rtp_transceiver_set_codec_preferences_payload_type` codec checks to `VP9/90000` / `test_codec/90000` so random base64 CNAME strings cannot trigger false failures; enabled `cargo-nextest` on macOS CI (#194, #195).
 
 ## [1.1.0] - 2026-12-16
 
