@@ -93,35 +93,15 @@ pub struct SfuConfig {
     pub policy: LayerPolicy,
     /// How often each subscriber's layer is decided again.
     pub layer_interval: Duration,
-    /// Interceptor options for server peer connections. When `None`, `rtci`'s
-    /// [`DefaultInterceptorOptions::default`] is used.
-    pub interceptor_options: Option<DefaultInterceptorOptions>,
-    /// Maximum time a packet may wait in a peer connection's pacer queue before
-    /// `pacer_queue_overflow` triggers (`None` leaves the engine's default 2 s bound).
-    pub pacer_queue_time_limit: Option<Duration>,
-    /// mDNS mode for server peer connections (defaults to [`MulticastDnsMode::Disabled`] so
-    /// server peer connections do not stall waiting on `.local` candidate resolution).
-    pub mdns_mode: MulticastDnsMode,
 }
 
 impl SfuConfig {
-    /// The low-latency SFU defaults on `local`: modern Chrome GCC (`Trendline` +
-    /// `LossBasedBweV2`, `gcc_one_decrease_per_round_trip`, `recovery_probing`), a bounded
-    /// 400 ms pacer queue with [`PacerQueueOverflow::Drop`], Safari-compatible SDP (no
-    /// forced RED/ULPFEC), and [`MulticastDnsMode::Disabled`].
+    /// The defaults on `local`.
     pub fn new(local: SocketAddr) -> Self {
-        Self::low_latency(local)
-    }
-
-    /// Low-latency SFU configuration on `local`.
-    pub fn low_latency(local: SocketAddr) -> Self {
         Self {
             local,
             policy: LayerPolicy::default(),
             layer_interval: Duration::from_millis(200),
-            interceptor_options: Some(Self::low_latency_interceptor_options()),
-            pacer_queue_time_limit: Some(DEFAULT_PACER_QUEUE_TIME_LIMIT),
-            mdns_mode: MulticastDnsMode::Disabled,
         }
     }
 
@@ -473,6 +453,9 @@ fn video_target_bitrate(pc: &mut RTCPeerConnection, sender: RTCRtpSenderId) -> O
 /// The SFU (module documentation).
 pub struct Sfu {
     config: SfuConfig,
+    interceptor_options: DefaultInterceptorOptions,
+    pacer_queue_time_limit: Option<Duration>,
+    mdns_mode: MulticastDnsMode,
     peers: HashMap<String, Peer>,
     tx_ready: ReadyPeers,
     mux: UfragMux<String>,
@@ -520,10 +503,15 @@ pub fn is_keyframe_start(mime: &str, payload: &Bytes) -> bool {
 }
 
 impl Sfu {
-    /// An SFU whose sessions share the UDP port at `config.local`.
+    /// An SFU whose sessions share the UDP port at `config.local`, using low-latency server
+    /// defaults (Chrome GCC `Trendline` + `LossBasedBweV2` + `recovery_probing`, a 400 ms
+    /// `Drop` pacer queue, Safari-compatible SDP, and [`MulticastDnsMode::Disabled`]).
     pub fn new(config: SfuConfig) -> Self {
         Self {
             config,
+            interceptor_options: SfuConfig::low_latency_interceptor_options(),
+            pacer_queue_time_limit: Some(DEFAULT_PACER_QUEUE_TIME_LIMIT),
+            mdns_mode: MulticastDnsMode::Disabled,
             peers: HashMap::new(),
             tx_ready: ReadyPeers::default(),
             mux: UfragMux::new(),
@@ -534,6 +522,40 @@ impl Sfu {
             next_id: 1,
             next_layer_check: None,
         }
+    }
+
+    /// Override the [`DefaultInterceptorOptions`] used for newly created peer connections.
+    pub fn with_interceptor_options(mut self, options: DefaultInterceptorOptions) -> Self {
+        self.interceptor_options = options;
+        self
+    }
+
+    /// Override the maximum time a packet may wait in a peer connection's pacer queue before
+    /// `pacer_queue_overflow` triggers (`None` leaves the engine's default 2 s bound).
+    pub fn with_pacer_queue_time_limit(mut self, limit: Option<Duration>) -> Self {
+        self.pacer_queue_time_limit = limit;
+        self
+    }
+
+    /// Override the [`MulticastDnsMode`] used for server peer connections.
+    pub fn with_mdns_mode(mut self, mode: MulticastDnsMode) -> Self {
+        self.mdns_mode = mode;
+        self
+    }
+
+    /// Interceptor options used for newly created peer connections.
+    pub fn interceptor_options(&self) -> &DefaultInterceptorOptions {
+        &self.interceptor_options
+    }
+
+    /// Maximum pacer queue duration configured for newly created peer connections.
+    pub fn pacer_queue_time_limit(&self) -> Option<Duration> {
+        self.pacer_queue_time_limit
+    }
+
+    /// mDNS mode configured for server peer connections.
+    pub fn mdns_mode(&self) -> MulticastDnsMode {
+        self.mdns_mode
     }
 
     /// The shared port's address.
@@ -640,13 +662,13 @@ impl Sfu {
             RtpCodecKind::Audio,
             None,
         )?;
-        let options = self.config.interceptor_options.clone().unwrap_or_default();
+        let options = self.interceptor_options.clone();
         let (mut registry, _handles) = register_default_interceptors_with_options(
             Registry::new(),
             &mut media_engine,
             &options,
         )?;
-        if let Some(limit) = self.config.pacer_queue_time_limit {
+        if let Some(limit) = self.pacer_queue_time_limit {
             let initial_target = options.congestion_start_bitrate;
             let immediate_release = options.pacer_immediate_release;
             let queue_overflow = options.pacer_queue_overflow;
@@ -673,7 +695,7 @@ impl Sfu {
                     .dtls(|s| s.with_answering_role(RTCDtlsRole::Server))
                     // Server peer connections disable mDNS querying by default so `.local`
                     // candidates do not cause a 10 s resolution stall.
-                    .mdns(|s| s.with_mode(self.config.mdns_mode))
+                    .mdns(|s| s.with_mode(self.mdns_mode))
                     // Browsers do not signal the end of their candidates.
                     .ice(|s| {
                         s.with_failed_without_end_of_candidates(true)
@@ -1534,12 +1556,13 @@ mod tests {
     fn sfu_config_low_latency_defaults_match_chrome_gcc_and_safari_sdp() {
         let local: SocketAddr = "192.0.2.1:5000".parse().unwrap();
         let cfg = SfuConfig::new(local);
-        assert_eq!(cfg.mdns_mode, MulticastDnsMode::Disabled);
-        assert_eq!(cfg.pacer_queue_time_limit, Some(Duration::from_millis(400)));
-        let opts = cfg
-            .interceptor_options
-            .as_ref()
-            .expect("low-latency interceptor options enabled by default");
+        let sfu = Sfu::new(cfg);
+        assert_eq!(sfu.mdns_mode(), MulticastDnsMode::Disabled);
+        assert_eq!(
+            sfu.pacer_queue_time_limit(),
+            Some(Duration::from_millis(400))
+        );
+        let opts = sfu.interceptor_options();
         assert_eq!(opts.gcc_delay_estimator, DelayEstimator::Trendline);
         assert_eq!(
             opts.gcc_loss_based_estimator,
@@ -1553,7 +1576,6 @@ mod tests {
         assert!(!opts.video_flexfec);
 
         // Building a server PC with these defaults must succeed cleanly.
-        let sfu = Sfu::new(cfg);
         let _pc = sfu.new_pc(Instant::now()).expect("new_pc builds");
     }
 
