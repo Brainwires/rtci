@@ -357,7 +357,7 @@ fn generate_camera_frames(width: u32, height: u32, count: usize) -> Vec<I420Buff
                 for (x, px) in row.iter_mut().enumerate().take(bx1).skip(bx) {
                     let lx = x - bx;
                     // Checker + diagonal texture inside the moving subject
-                    let checker = if ((lx / 12) + (ly / 12)) % 2 == 0 {
+                    let checker = if ((lx / 12) + (ly / 12)).is_multiple_of(2) {
                         22u8
                     } else {
                         0u8

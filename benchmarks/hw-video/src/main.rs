@@ -1,7 +1,7 @@
 //! Hardware vs. Software Video Codec Matrix Benchmark for `rtci-video`.
 //!
 //! Generates deterministic synthetic I420 test content (`screen` high-contrast terminal/UI glyphs
-//! + scrolling viewport + cursor, and `camera` smooth gradients + moving textured blocks) with
+//! with scrolling viewport + cursor, and `camera` smooth gradients + moving textured blocks) with
 //! zero external video files, and benchmarks all compiled & host-available hardware and software
 //! codecs across configurable resolutions, framerates, and target bitrates.
 //!
@@ -18,7 +18,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use bytes::Bytes;
-use metrics::{SummaryStats, process_usage, y_psnr, y_ssim};
+use metrics::{
+    GpuSampler, SummaryStats, detect_gpu_telemetry_source, process_usage, y_psnr, y_ssim,
+};
 use patterns::{ContentPattern, generate_frames};
 use rtci_video::Codec;
 use rtci_video::codec::hw::{HwBackend, HwCodec, open_hardware_encoder, probe_hardware_backends};
@@ -256,6 +258,11 @@ struct MatrixRow {
     decode_ms: Option<SummaryStats>,
     achieved_bitrate_kbps: Option<f64>,
     cpu_pct: Option<f64>,
+    gpu_util_pct: Option<f64>,
+    gpu_peak_pct: Option<f64>,
+    gpu_enc_pct: Option<f64>,
+    gpu_dec_pct: Option<f64>,
+    gpu_mem_mib: Option<f64>,
     peak_rss_mib: Option<f64>,
     y_psnr_db: Option<f64>,
     y_ssim: Option<f64>,
@@ -268,6 +275,7 @@ struct HwVideoReport {
     os: String,
     arch: String,
     open_hardware_h264: String,
+    gpu_telemetry_source: Option<String>,
     hardware_probes: Vec<HwProbeEntry>,
     results: Vec<MatrixRow>,
 }
@@ -671,6 +679,7 @@ fn make_encoded_frame(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn na_row(
     meta: &BackendMeta,
     content: &str,
@@ -707,6 +716,11 @@ fn na_row(
         decode_ms: None,
         achieved_bitrate_kbps: None,
         cpu_pct: None,
+        gpu_util_pct: None,
+        gpu_peak_pct: None,
+        gpu_enc_pct: None,
+        gpu_dec_pct: None,
+        gpu_mem_mib: None,
         peak_rss_mib: None,
         y_psnr_db: None,
         y_ssim: None,
@@ -743,6 +757,7 @@ fn frame_count_for(backend_id: &str, res: ResSpec, cli: &Cli) -> Option<usize> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_cell(
     meta: &BackendMeta,
     pattern: ContentPattern,
@@ -752,7 +767,9 @@ fn run_cell(
     mut encoder: Box<dyn VideoEncoder>,
     mut decoder: Option<Box<dyn VideoDecoder>>,
     is_hardware: Option<bool>,
+    gpu_source: Option<&'static str>,
 ) -> MatrixRow {
+    let gpu_sampler = GpuSampler::start(gpu_source);
     let u0 = process_usage();
     let total_start = Instant::now();
 
@@ -865,6 +882,7 @@ fn run_cell(
 
     let total_wall = total_start.elapsed().as_secs_f64().max(1e-9);
     let u1 = process_usage();
+    let gpu = gpu_sampler.finish();
     let cpu_pct = (u1.cpu.saturating_sub(u0.cpu).as_secs_f64() / total_wall) * 100.0;
     let peak_rss_mib = u1.max_rss_bytes as f64 / (1024.0 * 1024.0);
 
@@ -896,6 +914,11 @@ fn run_cell(
         decode_ms,
         achieved_bitrate_kbps: Some(achieved_bitrate_kbps),
         cpu_pct: Some(cpu_pct),
+        gpu_util_pct: gpu.as_ref().and_then(|g| g.gpu_util_pct),
+        gpu_peak_pct: gpu.as_ref().and_then(|g| g.gpu_peak_pct),
+        gpu_enc_pct: gpu.as_ref().and_then(|g| g.enc_util_pct),
+        gpu_dec_pct: gpu.as_ref().and_then(|g| g.dec_util_pct),
+        gpu_mem_mib: gpu.as_ref().and_then(|g| g.mem_used_mib),
         peak_rss_mib: Some(peak_rss_mib),
         y_psnr_db: y_psnr_avg,
         y_ssim: y_ssim_avg,
@@ -910,8 +933,15 @@ fn render_markdown(report: &HwVideoReport) -> String {
     );
     let _ = writeln!(
         md,
-        "- **Profile**: `{}` | **Host**: `{}/{}` | **`open_hardware_encoder(H264)`**: `{}`\n",
-        report.profile, report.os, report.arch, report.open_hardware_h264
+        "- **Profile**: `{}` | **Host**: `{}/{}` | **`open_hardware_encoder(H264)`**: `{}` | **GPU Telemetry**: `{}`\n",
+        report.profile,
+        report.os,
+        report.arch,
+        report.open_hardware_h264,
+        report
+            .gpu_telemetry_source
+            .as_deref()
+            .unwrap_or("unavailable")
     );
 
     let _ = writeln!(md, "### Hardware Backend Probe\n");
@@ -955,18 +985,18 @@ fn render_markdown(report: &HwVideoReport) -> String {
     let _ = writeln!(md, "### Benchmark Matrix\n");
     let _ = writeln!(
         md,
-        "| Content | Resolution | Target (kbps) | Backend | HW | Enc FPS | RT× | Enc p50 / p95 / p99 (ms) | Dec p50 / p99 (ms) | Actual (kbps) | Y-PSNR (dB) | Y-SSIM | CPU% | RSS (MiB) |"
+        "| Content | Resolution | Target (kbps) | Backend | HW | Enc FPS | RT× | Enc p50 / p95 / p99 (ms) | Dec p50 / p99 (ms) | Actual (kbps) | Y-PSNR (dB) | Y-SSIM | CPU% | GPU% | RSS (MiB) |"
     );
     let _ = writeln!(
         md,
-        "|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        "|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
     );
 
     for r in report.results.iter().filter(|r| r.resolution != "*") {
         if r.status != "ok" {
             let _ = writeln!(
                 md,
-                "| {} | {} | {} | {} | {} | *{}* ({}) | — | — | — | — | — | — | — | — |",
+                "| {} | {} | {} | {} | {} | *{}* ({}) | — | — | — | — | — | — | — | — | — |",
                 r.content,
                 r.resolution,
                 r.target_bitrate_kbps,
@@ -1009,6 +1039,12 @@ fn render_markdown(report: &HwVideoReport) -> String {
             .cpu_pct
             .map(|v| format!("{v:.0}%"))
             .unwrap_or_else(|| "—".to_owned());
+        let gpu = match (r.gpu_util_pct, r.gpu_enc_pct) {
+            (Some(g), Some(enc)) => format!("{g:.0}% (enc {enc:.0}%)"),
+            (Some(g), None) => format!("{g:.0}%"),
+            (None, Some(enc)) => format!("enc {enc:.0}%"),
+            (None, None) => "—".to_owned(),
+        };
         let rss = r
             .peak_rss_mib
             .map(|v| format!("{v:.1}"))
@@ -1016,7 +1052,7 @@ fn render_markdown(report: &HwVideoReport) -> String {
 
         let _ = writeln!(
             md,
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             r.content,
             r.resolution,
             r.target_bitrate_kbps,
@@ -1030,6 +1066,7 @@ fn render_markdown(report: &HwVideoReport) -> String {
             psnr,
             ssim,
             cpu,
+            gpu,
             rss,
         );
     }
@@ -1067,6 +1104,7 @@ fn main() {
         Ok((b, _)) => format!("available ({})", hw_backend_name(b)),
         Err(e) => format!("na ({e})"),
     };
+    let gpu_source = detect_gpu_telemetry_source();
 
     // Pre-probe each requested backend at 1280x720@30 so globally unavailable backends (e.g.
     // VA-API / NVENC / MediaFoundation on macOS, or VideoToolbox on Linux) emit one clean
@@ -1148,6 +1186,7 @@ fn main() {
                             encoder,
                             decoder,
                             is_hardware,
+                            gpu_source,
                         ),
                         OpenOutcome::Unavailable(reason) => na_row(
                             &meta,
@@ -1176,6 +1215,7 @@ fn main() {
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
         open_hardware_h264: open_hw_status,
+        gpu_telemetry_source: gpu_source.map(ToOwned::to_owned),
         hardware_probes: probes,
         results,
     };

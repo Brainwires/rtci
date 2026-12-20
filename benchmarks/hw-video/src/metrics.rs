@@ -1,6 +1,9 @@
 //! Objective luma quality metrics (Y-PSNR and 8×8 windowed Y-SSIM), summary percentiles,
 //! and process CPU/RSS measurement helpers.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rtci_video::picture::I420;
@@ -191,6 +194,234 @@ pub fn process_usage() -> ProcUsage {
     }
 }
 
+/// One instantaneous GPU / hardware-video engine utilization sample.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuSample {
+    /// Overall GPU / accelerator utilization (0–100%).
+    pub gpu_util_pct: Option<f64>,
+    /// Dedicated hardware video encoder engine utilization (0–100%, e.g. NVENC).
+    pub enc_util_pct: Option<f64>,
+    /// Dedicated hardware video decoder engine utilization (0–100%, e.g. NVDEC).
+    pub dec_util_pct: Option<f64>,
+    /// GPU memory currently in use (MiB).
+    pub mem_used_mib: Option<f64>,
+}
+
+/// Aggregated GPU / accelerator utilization across one benchmark cell.
+#[derive(Debug, Clone, Serialize)]
+pub struct GpuSummary {
+    /// Telemetry source (`"macos-iokit"`, `"nvidia-smi"`, `"linux-drm"`).
+    pub source: &'static str,
+    pub samples: usize,
+    pub gpu_util_pct: Option<f64>,
+    pub gpu_peak_pct: Option<f64>,
+    pub enc_util_pct: Option<f64>,
+    pub dec_util_pct: Option<f64>,
+    pub mem_used_mib: Option<f64>,
+}
+
+/// Probe which zero-root GPU telemetry source is available on this host.
+pub fn detect_gpu_telemetry_source() -> Option<&'static str> {
+    sample_gpu_once().map(|(src, _)| src)
+}
+
+/// Background sampler polling host GPU / video-engine counters while a cell runs.
+///
+/// Uses zero-root OS interfaces (`ioreg -c IOAccelerator` on macOS, `nvidia-smi`
+/// or `/sys/class/drm/card*/device/gpu_busy_percent` on Linux). Child processes
+/// do not affect `getrusage(RUSAGE_SELF)` process CPU accounting.
+pub struct GpuSampler {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<(&'static str, Vec<GpuSample>)>>,
+}
+
+impl GpuSampler {
+    /// Start background sampling if a supported GPU telemetry source is present.
+    pub fn start(source: Option<&'static str>) -> Self {
+        let Some(src) = source else {
+            return Self {
+                stop: Arc::new(AtomicBool::new(true)),
+                handle: None,
+            };
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let handle = thread::Builder::new()
+            .name("hw-video-gpu-sampler".into())
+            .spawn(move || {
+                let mut samples = Vec::new();
+                loop {
+                    if let Some(sample) = sample_gpu_from(src) {
+                        samples.push(sample);
+                    }
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                (src, samples)
+            })
+            .ok();
+        Self { stop, handle }
+    }
+
+    /// Stop background sampling and summarize collected GPU samples.
+    pub fn finish(mut self) -> Option<GpuSummary> {
+        self.stop.store(true, Ordering::Relaxed);
+        let (source, samples) = self.handle.take()?.join().ok()?;
+        summarize_gpu_samples(source, &samples)
+    }
+}
+
+pub fn summarize_gpu_samples(source: &'static str, samples: &[GpuSample]) -> Option<GpuSummary> {
+    if samples.is_empty() {
+        return None;
+    }
+    let avg = |f: fn(&GpuSample) -> Option<f64>| -> Option<f64> {
+        let (sum, n) = samples
+            .iter()
+            .filter_map(f)
+            .fold((0.0_f64, 0usize), |(s, c), v| (s + v, c + 1));
+        (n > 0).then_some(sum / n as f64)
+    };
+    let gpu_peak_pct = samples
+        .iter()
+        .filter_map(|s| s.gpu_util_pct)
+        .reduce(f64::max);
+    Some(GpuSummary {
+        source,
+        samples: samples.len(),
+        gpu_util_pct: avg(|s| s.gpu_util_pct),
+        gpu_peak_pct,
+        enc_util_pct: avg(|s| s.enc_util_pct),
+        dec_util_pct: avg(|s| s.dec_util_pct),
+        mem_used_mib: avg(|s| s.mem_used_mib),
+    })
+}
+
+fn sample_gpu_once() -> Option<(&'static str, GpuSample)> {
+    #[cfg(target_os = "macos")]
+    if let Some(s) = sample_macos_iokit() {
+        return Some(("macos-iokit", s));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(s) = sample_nvidia_smi() {
+            return Some(("nvidia-smi", s));
+        }
+        if let Some(s) = sample_linux_drm() {
+            return Some(("linux-drm", s));
+        }
+    }
+    None
+}
+
+fn sample_gpu_from(source: &'static str) -> Option<GpuSample> {
+    match source {
+        #[cfg(target_os = "macos")]
+        "macos-iokit" => sample_macos_iokit(),
+        #[cfg(target_os = "linux")]
+        "nvidia-smi" => sample_nvidia_smi(),
+        #[cfg(target_os = "linux")]
+        "linux-drm" => sample_linux_drm(),
+        _ => None,
+    }
+}
+
+/// Parse `"Device Utilization %"=N` and `"In use system memory"=B` from macOS
+/// `ioreg -r -d 1 -c IOAccelerator` output.
+#[allow(dead_code)]
+pub fn parse_macos_ioreg_gpu(output: &str) -> Option<GpuSample> {
+    let extract_u64 = |key: &str| -> Option<u64> {
+        let needle = format!("\"{key}\"=");
+        let idx = output.find(&needle)?;
+        let rest = &output[idx + needle.len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u64>().ok()
+    };
+    let gpu_util_pct = extract_u64("Device Utilization %").map(|v| v as f64);
+    let mem_used_mib = extract_u64("In use system memory").map(|b| b as f64 / (1024.0 * 1024.0));
+    if gpu_util_pct.is_none() && mem_used_mib.is_none() {
+        return None;
+    }
+    Some(GpuSample {
+        gpu_util_pct,
+        enc_util_pct: None,
+        dec_util_pct: None,
+        mem_used_mib,
+    })
+}
+
+/// Parse one line of `nvidia-smi --query-gpu=utilization.gpu,utilization.encoder,utilization.decoder,memory.used --format=csv,noheader,nounits`.
+#[allow(dead_code)]
+pub fn parse_nvidia_smi_csv(output: &str) -> Option<GpuSample> {
+    let line = output.lines().find(|l| !l.trim().is_empty())?;
+    let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+    if cols.len() < 4 {
+        return None;
+    }
+    let parse_opt = |s: &str| s.parse::<f64>().ok().filter(|v| v.is_finite());
+    let sample = GpuSample {
+        gpu_util_pct: parse_opt(cols[0]),
+        enc_util_pct: parse_opt(cols[1]),
+        dec_util_pct: parse_opt(cols[2]),
+        mem_used_mib: parse_opt(cols[3]),
+    };
+    (sample.gpu_util_pct.is_some()
+        || sample.enc_util_pct.is_some()
+        || sample.dec_util_pct.is_some()
+        || sample.mem_used_mib.is_some())
+    .then_some(sample)
+}
+
+#[cfg(target_os = "macos")]
+fn sample_macos_iokit() -> Option<GpuSample> {
+    let out = std::process::Command::new("ioreg")
+        .args(["-r", "-d", "1", "-c", "IOAccelerator"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_macos_ioreg_gpu(&text)
+}
+
+#[cfg(target_os = "linux")]
+fn sample_nvidia_smi() -> Option<GpuSample> {
+    let out = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=utilization.gpu,utilization.encoder,utilization.decoder,memory.used",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_nvidia_smi_csv(&text)
+}
+
+#[cfg(target_os = "linux")]
+fn sample_linux_drm() -> Option<GpuSample> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    for entry in entries.flatten() {
+        let busy = entry.path().join("device/gpu_busy_percent");
+        if let Ok(raw) = std::fs::read_to_string(busy)
+            && let Ok(pct) = raw.trim().parse::<f64>()
+        {
+            return Some(GpuSample {
+                gpu_util_pct: Some(pct),
+                enc_util_pct: None,
+                dec_util_pct: None,
+                mem_used_mib: None,
+            });
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +481,25 @@ mod tests {
         let b = I420Buffer::new(32, 32);
         assert_eq!(y_psnr(&a.view(), &b.view()), None);
         assert_eq!(y_ssim(&a.view(), &b.view()), None);
+    }
+
+    #[test]
+    fn parses_macos_ioreg_and_nvidia_smi_gpu_telemetry() {
+        let ioreg = r#""PerformanceStatistics" = {"Tiler Utilization %"=4,"Renderer Utilization %"=11,"Device Utilization %"=18,"In use system memory"=524288000}"#;
+        let mac = parse_macos_ioreg_gpu(ioreg).expect("mac sample");
+        assert_eq!(mac.gpu_util_pct, Some(18.0));
+        assert!((mac.mem_used_mib.unwrap() - 500.0).abs() < 1e-6);
+
+        let nv = parse_nvidia_smi_csv("14, 52, 21, 768\n").expect("nvidia sample");
+        assert_eq!(nv.gpu_util_pct, Some(14.0));
+        assert_eq!(nv.enc_util_pct, Some(52.0));
+        assert_eq!(nv.dec_util_pct, Some(21.0));
+        assert_eq!(nv.mem_used_mib, Some(768.0));
+
+        let summary = summarize_gpu_samples("nvidia-smi", &[mac, nv]).expect("summary");
+        assert_eq!(summary.samples, 2);
+        assert_eq!(summary.gpu_util_pct, Some(16.0));
+        assert_eq!(summary.gpu_peak_pct, Some(18.0));
+        assert_eq!(summary.enc_util_pct, Some(52.0));
     }
 }
