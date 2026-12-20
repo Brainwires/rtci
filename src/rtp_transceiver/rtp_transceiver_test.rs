@@ -199,11 +199,12 @@ fn test_rtp_transceiver_set_codec_preferences_payload_type() -> Result<()> {
     assert!(!answer.sdp.contains("a=rtpmap:51 "), "{}", answer.sdp);
 
     // The preferences filter the answer: codecs the offerer has but the preferences omit are
-    // left out.
-    assert!(!answer.sdp.contains("VP9"), "{}", answer.sdp);
+    // left out. Scope the check to rtpmap encoding/clock-rate tokens so random ICE credentials
+    // or base64 CNAME strings cannot trigger false failures.
+    assert!(!answer.sdp.contains("VP9/90000"), "{}", answer.sdp);
 
     // test_codec is ignored since offerer doesn't support
-    assert!(!answer.sdp.contains("test_codec"));
+    assert!(!answer.sdp.contains("test_codec/90000"), "{}", answer.sdp);
 
     offer_pc.close()?;
     answer_pc.close()
