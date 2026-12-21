@@ -28,6 +28,7 @@ use rtci::rtcp::payload_feedbacks::reference_picture_selection_indication::Refer
 use rtci::rtp::codec::dependency_descriptor::{
     DEPENDENCY_DESCRIPTOR_URI, DependencyDescriptorReader,
 };
+use rtci::rtp::extension::abs_capture_time_extension::AbsCaptureTimeExtension;
 use rtci::rtp::extension::video_orientation_extension::VideoOrientationExtension;
 use rtci::rtp_transceiver::RTCRtpReceiverId;
 use rtci::rtp_transceiver::rtp_sender::RTCRtpCodecParameters;
@@ -40,6 +41,7 @@ use crate::receive::{
     DecodeOutcome, DecodeRequest, DecodedPicture, ReceiveConfig, ReceivePipeline,
 };
 use crate::stats::ReceiveStats;
+use crate::sync::CaptureTimestamp;
 
 pub use crate::engine_send::{DEFAULT_RTP_MTU, RtpStart, VideoSender};
 
@@ -94,6 +96,7 @@ pub struct VideoReceiver {
     dd_id: Option<u8>,
     playout_delay_id: Option<u8>,
     video_orientation_id: Option<u8>,
+    abs_capture_time_id: Option<u8>,
     streams: HashMap<u32, Stream>,
     plis_sent: u32,
     rpsis_sent: u32,
@@ -143,6 +146,7 @@ impl VideoReceiver {
             dd_id: ext(DEPENDENCY_DESCRIPTOR_URI),
             playout_delay_id: ext(PLAYOUT_DELAY_URI),
             video_orientation_id: ext(rtci::rtp::extension::VIDEO_ORIENTATION_URI),
+            abs_capture_time_id: ext(rtci::rtp::extension::ABS_CAPTURE_TIME_URI),
             streams: HashMap::new(),
             config,
             plis_sent: 0,
@@ -217,6 +221,17 @@ impl VideoReceiver {
                 stream.orientations.push_back((h.timestamp, orientation));
             }
         }
+        if let Some(cap) = self
+            .abs_capture_time_id
+            .and_then(|id| h.get_extension(id))
+            .and_then(|b| AbsCaptureTimeExtension::unmarshal(&mut b.as_ref()).ok())
+        {
+            stream.pipeline.record_capture_time(
+                h.timestamp,
+                cap.timestamp,
+                cap.estimated_capture_clock_offset,
+            );
+        }
         let mut dependency_descriptor = None;
         if let Some(id) = self.dd_id
             && let Some(bytes) = h.get_extension(id)
@@ -274,6 +289,27 @@ impl VideoReceiver {
             .rev()
             .find(|(ts, _)| *ts == rtp_timestamp)
             .map(|(_, orientation)| *orientation)
+    }
+
+    /// Returns the correlated `abs-capture-time` metadata for `frame` on `ssrc`, when the
+    /// receiver negotiated `http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time`.
+    #[must_use]
+    pub fn frame_capture_time(
+        &self,
+        ssrc: u32,
+        frame: &crate::frame::EncodedFrame,
+    ) -> Option<CaptureTimestamp> {
+        self.streams.get(&ssrc)?.pipeline.frame_capture_time(frame)
+    }
+
+    /// Returns the correlated 64-bit NTP `abs-capture-time` for `frame` on `ssrc`, if known.
+    #[must_use]
+    pub fn frame_capture_ntp_time(
+        &self,
+        ssrc: u32,
+        frame: &crate::frame::EncodedFrame,
+    ) -> Option<u64> {
+        self.frame_capture_time(ssrc, frame).map(|c| c.ntp_time)
     }
 
     /// The NACK horizon last given to the engine for `ssrc` (see [`poll`](Self::poll)).

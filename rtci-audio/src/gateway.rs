@@ -19,7 +19,7 @@
 //!   AI TTS sample rates (`16_000`, `24_000`, `48_000` Hz, etc.), resamples to 48 kHz, and
 //!   frames exact 20 ms (`960`-sample) chunks via [`VoiceAgentPipeline::poll_outbound_frame`],
 //!   [`VoiceAgentPipeline::poll_outbound_audio_frame`], or (with feature `opus`)
-//!   [`VoiceAgentPipeline::poll_outbound_rtp`].
+//!   `VoiceAgentPipeline::poll_outbound_rtp`.
 //! - **Multimodal Control Protocol**: [`AgentControlMessage`] encodes and decodes RFC 8259 JSON
 //!   messages for WebRTC DataChannels (`transcript`, `barge_in`, `tool_call`, `tool_result`,
 //!   and `agent_state`) with zero extra dependencies.
@@ -36,6 +36,41 @@ use crate::{AudioFrame, FRAME_20MS, SAMPLE_RATE};
 
 /// Frame duration in milliseconds corresponding to [`FRAME_20MS`] at [`SAMPLE_RATE`].
 const FRAME_DURATION_MS: u64 = 20;
+
+/// Converts a millisecond duration into 64-bit RFC 3550 NTP 32.32 fixed-point ticks (rounded to
+/// the nearest tick).
+#[must_use]
+pub const fn ms_to_ntp64(ms: u64) -> u64 {
+    ((((ms as u128) << 32) + 500) / 1_000) as u64
+}
+
+/// Computes the signed millisecond difference `(a - b)` between two 64-bit RFC 3550 NTP
+/// timestamps (wrapping-safe within ±68 years, rounded to the nearest millisecond).
+#[must_use]
+pub fn ntp64_diff_ms(a: u64, b: u64) -> i64 {
+    let diff = a.wrapping_sub(b) as i64;
+    let scaled = i128::from(diff) * 1_000;
+    let half = 1i128 << 31;
+    let rounded = if scaled >= 0 {
+        scaled + half
+    } else {
+        scaled - half
+    };
+    (rounded / (1i128 << 32)) as i64
+}
+
+/// Parses the 8-byte or 16-byte WebRTC `abs-capture-time` RTP header extension payload
+/// (`http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time`).
+fn parse_abs_capture_time(raw: &[u8]) -> Option<(u64, Option<i64>)> {
+    match raw.len() {
+        8 => Some((u64::from_be_bytes(raw[0..8].try_into().ok()?), None)),
+        16 => Some((
+            u64::from_be_bytes(raw[0..8].try_into().ok()?),
+            Some(i64::from_be_bytes(raw[8..16].try_into().ok()?)),
+        )),
+        _ => None,
+    }
+}
 
 /// Default RTP payload type for Opus (RFC 7587 dynamic range).
 pub const DEFAULT_OPUS_PAYLOAD_TYPE: u8 = 111;
@@ -264,6 +299,32 @@ pub enum AgentAudioEvent {
     },
 }
 
+/// An [`AgentAudioEvent`] annotated with correlated 64-bit NTP `abs-capture-time` metadata
+/// (`http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time`) for cross-modal A/V
+/// lip-sync and liveness verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedAgentAudioEvent {
+    /// Underlying voice pipeline event (`SpeechStart`, `AudioChunk`, `SpeechEnd`, or `BargeIn`).
+    pub event: AgentAudioEvent,
+    /// Correlated 64-bit unsigned 32.32 fixed-point NTP capture timestamp (since 1900),
+    /// extracted from `abs-capture-time` or extrapolated across contiguous 20 ms frames.
+    pub capture_ntp_time: Option<u64>,
+    /// Optional signed 32.32 fixed-point estimated capture clock offset from the sender clock.
+    pub estimated_capture_clock_offset: Option<i64>,
+}
+
+impl TimedAgentAudioEvent {
+    /// Returns the capture timestamp adjusted by `estimated_capture_clock_offset` when present.
+    #[must_use]
+    pub fn effective_capture_ntp_time(&self) -> Option<u64> {
+        let ntp = self.capture_ntp_time?;
+        Some(match self.estimated_capture_clock_offset {
+            Some(offset) => ntp.wrapping_add(offset as u64),
+            None => ntp,
+        })
+    }
+}
+
 /// Internal endpointing state of [`VoiceAgentPipeline`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndpointState {
@@ -277,6 +338,8 @@ enum EndpointState {
 /// Buffered pre-roll chunk collected while debouncing speech onset (`min_speech_frames > 1`).
 struct PendingChunk {
     timestamp_ms: u64,
+    capture_ntp_time: Option<u64>,
+    estimated_capture_clock_offset: Option<i64>,
     pcm: Vec<i16>,
 }
 
@@ -289,6 +352,11 @@ pub struct VoiceAgentPipeline {
     config: VoiceAgentConfig,
     vad: AudioLevelMeter,
     last_audio_level: Option<AudioLevelExtension>,
+    abs_capture_time_ext_id: Option<u8>,
+    last_capture_ntp_time: Option<u64>,
+    last_capture_clock_offset: Option<i64>,
+    inbound_next_capture_ntp: Option<u64>,
+    inbound_next_capture_offset: Option<i64>,
     endpoint_state: EndpointState,
     onset_buffer: Vec<PendingChunk>,
     inbound_resampler: Resampler,
@@ -332,6 +400,11 @@ impl VoiceAgentPipeline {
             config,
             vad,
             last_audio_level: None,
+            abs_capture_time_ext_id: None,
+            last_capture_ntp_time: None,
+            last_capture_clock_offset: None,
+            inbound_next_capture_ntp: None,
+            inbound_next_capture_offset: None,
             endpoint_state: EndpointState::Idle,
             onset_buffer: Vec::new(),
             inbound_resampler,
@@ -371,6 +444,32 @@ impl VoiceAgentPipeline {
         self.last_audio_level
     }
 
+    /// Configures the negotiated RTP header extension ID for `abs-capture-time`
+    /// (`http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time`) so inbound RTP packets
+    /// automatically populate correlated 64-bit NTP capture timestamps.
+    pub fn set_abs_capture_time_ext_id(&mut self, ext_id: Option<u8>) {
+        self.abs_capture_time_ext_id = ext_id;
+    }
+
+    /// Returns the configured RTP header extension ID for `abs-capture-time`, if any.
+    #[must_use]
+    pub fn abs_capture_time_ext_id(&self) -> Option<u8> {
+        self.abs_capture_time_ext_id
+    }
+
+    /// Returns the most recent correlated 64-bit NTP `abs-capture-time` observed on inbound audio.
+    #[must_use]
+    pub fn last_capture_ntp_time(&self) -> Option<u64> {
+        self.last_capture_ntp_time
+    }
+
+    /// Returns the most recent signed 32.32 fixed-point estimated capture clock offset observed
+    /// on inbound audio, if the sender included it in `abs-capture-time`.
+    #[must_use]
+    pub fn last_capture_clock_offset(&self) -> Option<i64> {
+        self.last_capture_clock_offset
+    }
+
     /// Returns the number of 48 kHz mono outbound TTS samples currently queued.
     #[must_use]
     pub fn queued_tts_samples(&self) -> usize {
@@ -393,6 +492,10 @@ impl VoiceAgentPipeline {
     pub fn reset(&mut self) {
         self.vad = AudioLevelMeter::new(self.config.vad_threshold_dbov, 0);
         self.last_audio_level = None;
+        self.last_capture_ntp_time = None;
+        self.last_capture_clock_offset = None;
+        self.inbound_next_capture_ntp = None;
+        self.inbound_next_capture_offset = None;
         self.endpoint_state = EndpointState::Idle;
         self.onset_buffer.clear();
         self.inbound_resampler.reset();
@@ -411,11 +514,45 @@ impl VoiceAgentPipeline {
         pcm_48khz: &[i16],
         timestamp_ms: u64,
     ) -> Vec<AgentAudioEvent> {
+        self.push_inbound_pcm_with_capture_time(pcm_48khz, timestamp_ms, None, None)
+            .into_iter()
+            .map(|e| e.event)
+            .collect()
+    }
+
+    /// Feeds inbound 48 kHz mono signed 16-bit PCM samples starting at `timestamp_ms` along with
+    /// an optional 64-bit NTP `abs-capture-time` anchor and clock offset, returning
+    /// [`TimedAgentAudioEvent`]s with correlated per-chunk capture timestamps.
+    ///
+    /// When `capture_ntp_time` is `None` for a subsequent packet while an earlier anchor is known,
+    /// the pipeline extrapolates the capture timestamp monotonically by 20 ms per frame so
+    /// downstream phoneme–viseme lip-sync stays continuous across packets that omit the header
+    /// extension.
+    pub fn push_inbound_pcm_with_capture_time(
+        &mut self,
+        pcm_48khz: &[i16],
+        timestamp_ms: u64,
+        capture_ntp_time: Option<u64>,
+        estimated_capture_clock_offset: Option<i64>,
+    ) -> Vec<TimedAgentAudioEvent> {
         if pcm_48khz.is_empty() {
             return Vec::new();
         }
         if self.inbound_48k_buf.is_empty() || self.inbound_next_ts_ms.is_none() {
             self.inbound_next_ts_ms = Some(timestamp_ms);
+        }
+        if let Some(ntp) = capture_ntp_time {
+            // Anchor the next complete 20 ms frame's capture time, accounting for any partial
+            // buffered samples already waiting in `inbound_48k_buf`.
+            let buffered_ms = samples_to_ms(self.inbound_48k_buf.len(), self.config.clock_rate);
+            self.inbound_next_capture_ntp = Some(ntp.wrapping_sub(ms_to_ntp64(buffered_ms)));
+            self.inbound_next_capture_offset = estimated_capture_clock_offset;
+        } else if self.inbound_next_capture_ntp.is_none()
+            && let Some(last_ntp) = self.last_capture_ntp_time
+        {
+            self.inbound_next_capture_ntp =
+                Some(last_ntp.wrapping_add(ms_to_ntp64(FRAME_DURATION_MS)));
+            self.inbound_next_capture_offset = self.last_capture_clock_offset;
         }
         self.inbound_48k_buf.extend(pcm_48khz.iter().copied());
 
@@ -429,10 +566,25 @@ impl VoiceAgentPipeline {
             }
             let frame_ts = self.inbound_next_ts_ms.unwrap_or(timestamp_ms);
             self.inbound_next_ts_ms = Some(frame_ts.saturating_add(FRAME_DURATION_MS));
-            self.process_inbound_20ms_frame(&frame, frame_ts, &mut events);
+            let frame_capture_ntp = self.inbound_next_capture_ntp;
+            let frame_capture_offset = self.inbound_next_capture_offset;
+            if let Some(ntp) = frame_capture_ntp {
+                self.last_capture_ntp_time = Some(ntp);
+                self.last_capture_clock_offset = frame_capture_offset;
+                self.inbound_next_capture_ntp =
+                    Some(ntp.wrapping_add(ms_to_ntp64(FRAME_DURATION_MS)));
+            }
+            self.process_inbound_20ms_frame(
+                &frame,
+                frame_ts,
+                frame_capture_ntp,
+                frame_capture_offset,
+                &mut events,
+            );
         }
         if self.inbound_48k_buf.is_empty() {
             self.inbound_next_ts_ms = None;
+            self.inbound_next_capture_ntp = None;
         }
         events
     }
@@ -448,6 +600,26 @@ impl VoiceAgentPipeline {
         frame: &AudioFrame,
         timestamp_ms: u64,
     ) -> Result<Vec<AgentAudioEvent>, GatewayError> {
+        Ok(self
+            .push_inbound_frame_with_capture_time(frame, timestamp_ms, None, None)?
+            .into_iter()
+            .map(|e| e.event)
+            .collect())
+    }
+
+    /// Feeds an inbound 48 kHz [`AudioFrame`] along with optional 64-bit NTP `abs-capture-time`
+    /// metadata, returning correlated [`TimedAgentAudioEvent`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GatewayError::SampleRateMismatch`] if `frame.sample_rate != self.config.clock_rate`.
+    pub fn push_inbound_frame_with_capture_time(
+        &mut self,
+        frame: &AudioFrame,
+        timestamp_ms: u64,
+        capture_ntp_time: Option<u64>,
+        estimated_capture_clock_offset: Option<i64>,
+    ) -> Result<Vec<TimedAgentAudioEvent>, GatewayError> {
         if frame.sample_rate != self.config.clock_rate {
             return Err(GatewayError::SampleRateMismatch {
                 expected: self.config.clock_rate,
@@ -457,7 +629,12 @@ impl VoiceAgentPipeline {
         let mut mono = Vec::with_capacity(frame.frames());
         frame.downmix_into(&mut mono);
         let pcm: Vec<i16> = mono.iter().map(|&s| f32_to_i16(s)).collect();
-        Ok(self.push_inbound_pcm(&pcm, timestamp_ms))
+        Ok(self.push_inbound_pcm_with_capture_time(
+            &pcm,
+            timestamp_ms,
+            capture_ntp_time,
+            estimated_capture_clock_offset,
+        ))
     }
 
     /// Decodes an inbound Opus payload (48 kHz mono) and feeds it into the voice pipeline.
@@ -482,6 +659,9 @@ impl VoiceAgentPipeline {
     /// Decodes an inbound WebRTC Opus [`rtci_rtp::Packet`] and feeds it into the voice
     /// pipeline.
     ///
+    /// When [`Self::set_abs_capture_time_ext_id`] is configured, this also extracts the
+    /// `abs-capture-time` header extension and updates [`Self::last_capture_ntp_time`].
+    ///
     /// # Errors
     ///
     /// Returns [`GatewayError::Codec`] if Opus decoding fails.
@@ -491,14 +671,53 @@ impl VoiceAgentPipeline {
         packet: &rtci_rtp::Packet,
         timestamp_ms: u64,
     ) -> Result<Vec<AgentAudioEvent>, GatewayError> {
-        self.push_inbound_opus(&packet.payload, timestamp_ms)
+        Ok(self
+            .push_inbound_rtp_timed(packet, timestamp_ms)?
+            .into_iter()
+            .map(|e| e.event)
+            .collect())
+    }
+
+    /// Decodes an inbound WebRTC Opus [`rtci_rtp::Packet`], extracts any negotiated
+    /// `abs-capture-time` RTP header extension, and returns [`TimedAgentAudioEvent`]s carrying
+    /// correlated 64-bit NTP capture timestamps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GatewayError::Codec`] if Opus decoding fails.
+    #[cfg(feature = "opus")]
+    pub fn push_inbound_rtp_timed(
+        &mut self,
+        packet: &rtci_rtp::Packet,
+        timestamp_ms: u64,
+    ) -> Result<Vec<TimedAgentAudioEvent>, GatewayError> {
+        let (capture_ntp, capture_offset) = self
+            .abs_capture_time_ext_id
+            .and_then(|id| packet.header.get_extension(id))
+            .and_then(|raw| parse_abs_capture_time(&raw))
+            .map_or((None, None), |(ntp, off)| (Some(ntp), off));
+        let decoded = self
+            .opus_decoder
+            .decode(&packet.payload)
+            .map_err(|e| GatewayError::Codec(e.to_string()))?;
+        let pcm: Vec<i16> = decoded.iter().map(|&s| f32_to_i16(s)).collect();
+        Ok(
+            self.push_inbound_pcm_with_capture_time(
+                &pcm,
+                timestamp_ms,
+                capture_ntp,
+                capture_offset,
+            ),
+        )
     }
 
     fn process_inbound_20ms_frame(
         &mut self,
         frame_48k: &[i16; FRAME_20MS],
         timestamp_ms: u64,
-        events: &mut Vec<AgentAudioEvent>,
+        capture_ntp_time: Option<u64>,
+        estimated_capture_clock_offset: Option<i64>,
+        events: &mut Vec<TimedAgentAudioEvent>,
     ) {
         self.inbound_f32_scratch.clear();
         self.inbound_f32_scratch
@@ -514,30 +733,48 @@ impl VoiceAgentPipeline {
                     let resampled = self.resample_inbound_scratch();
                     self.onset_buffer.push(PendingChunk {
                         timestamp_ms,
+                        capture_ntp_time,
+                        estimated_capture_clock_offset,
                         pcm: resampled,
                     });
                     if self.onset_buffer.len() as u32 >= self.config.min_speech_frames {
                         let start_timestamp_ms = self.onset_buffer[0].timestamp_ms;
+                        let start_capture_ntp = self.onset_buffer[0].capture_ntp_time;
+                        let start_capture_offset =
+                            self.onset_buffer[0].estimated_capture_clock_offset;
                         self.endpoint_state = EndpointState::Active {
                             start_timestamp_ms,
                             silence_frames: 0,
                         };
                         if self.config.barge_in_enabled && !self.tts_outbound_samples.is_empty() {
                             let flushed_tts_ms = self.interrupt_tts();
-                            events.push(AgentAudioEvent::BargeIn {
-                                timestamp_ms,
-                                flushed_tts_ms,
+                            events.push(TimedAgentAudioEvent {
+                                event: AgentAudioEvent::BargeIn {
+                                    timestamp_ms,
+                                    flushed_tts_ms,
+                                },
+                                capture_ntp_time,
+                                estimated_capture_clock_offset,
                             });
                         }
-                        events.push(AgentAudioEvent::SpeechStart {
-                            timestamp_ms: start_timestamp_ms,
+                        events.push(TimedAgentAudioEvent {
+                            event: AgentAudioEvent::SpeechStart {
+                                timestamp_ms: start_timestamp_ms,
+                            },
+                            capture_ntp_time: start_capture_ntp,
+                            estimated_capture_clock_offset: start_capture_offset,
                         });
                         let ai_rate = self.config.ai_sample_rate;
                         for chunk in self.onset_buffer.drain(..) {
-                            events.push(AgentAudioEvent::AudioChunk {
-                                sample_rate: ai_rate,
-                                pcm: chunk.pcm,
-                                timestamp_ms: chunk.timestamp_ms,
+                            events.push(TimedAgentAudioEvent {
+                                event: AgentAudioEvent::AudioChunk {
+                                    sample_rate: ai_rate,
+                                    pcm: chunk.pcm,
+                                    timestamp_ms: chunk.timestamp_ms,
+                                },
+                                capture_ntp_time: chunk.capture_ntp_time,
+                                estimated_capture_clock_offset: chunk
+                                    .estimated_capture_clock_offset,
                             });
                         }
                     }
@@ -552,10 +789,14 @@ impl VoiceAgentPipeline {
                 mut silence_frames,
             } => {
                 let resampled = self.resample_inbound_scratch();
-                events.push(AgentAudioEvent::AudioChunk {
-                    sample_rate: self.config.ai_sample_rate,
-                    pcm: resampled,
-                    timestamp_ms,
+                events.push(TimedAgentAudioEvent {
+                    event: AgentAudioEvent::AudioChunk {
+                        sample_rate: self.config.ai_sample_rate,
+                        pcm: resampled,
+                        timestamp_ms,
+                    },
+                    capture_ntp_time,
+                    estimated_capture_clock_offset,
                 });
                 if is_speech {
                     self.endpoint_state = EndpointState::Active {
@@ -567,9 +808,14 @@ impl VoiceAgentPipeline {
                     if silence_frames >= self.config.silence_hangover_frames {
                         let end_ts = timestamp_ms.saturating_add(FRAME_DURATION_MS);
                         let duration_ms = end_ts.saturating_sub(start_timestamp_ms);
-                        events.push(AgentAudioEvent::SpeechEnd {
-                            timestamp_ms: end_ts,
-                            duration_ms,
+                        events.push(TimedAgentAudioEvent {
+                            event: AgentAudioEvent::SpeechEnd {
+                                timestamp_ms: end_ts,
+                                duration_ms,
+                            },
+                            capture_ntp_time: capture_ntp_time
+                                .map(|ntp| ntp.wrapping_add(ms_to_ntp64(FRAME_DURATION_MS))),
+                            estimated_capture_clock_offset,
                         });
                         self.endpoint_state = EndpointState::Idle;
                         self.inbound_resampler.reset();
@@ -1856,5 +2102,108 @@ mod tests {
         }
         assert!(saw_start, "expected SpeechStart from decoded Opus RTP");
         assert!(chunks >= 3, "expected 16 kHz chunks, got {chunks}");
+    }
+
+    #[test]
+    fn abs_capture_time_propagates_across_onset_and_extrapolation() {
+        let config = VoiceAgentConfig {
+            ai_sample_rate: 16_000,
+            min_speech_frames: 2,
+            silence_hangover_frames: 2,
+            ..VoiceAgentConfig::default()
+        };
+        let mut gateway = VoiceAgentPipeline::new(config).unwrap();
+        let tone = sine_pcm16(48_000, 300.0, 0.5, FRAME_20MS);
+        let ntp0: u64 = 3_900_000_000u64 << 32;
+        let offset = Some(ms_to_ntp64(5) as i64);
+
+        // Frame 0 buffered during onset debouncing.
+        let ev0 = gateway.push_inbound_pcm_with_capture_time(&tone, 0, Some(ntp0), offset);
+        assert!(ev0.is_empty());
+
+        // Frame 1 confirms onset: SpeechStart + 2 AudioChunks carry exact timestamps.
+        let ntp1 = ntp0.wrapping_add(ms_to_ntp64(20));
+        let ev1 = gateway.push_inbound_pcm_with_capture_time(&tone, 20, Some(ntp1), offset);
+        assert_eq!(ev1.len(), 3);
+        assert!(matches!(
+            ev1[0].event,
+            AgentAudioEvent::SpeechStart { timestamp_ms: 0 }
+        ));
+        assert_eq!(ev1[0].capture_ntp_time, Some(ntp0));
+        assert_eq!(ev1[0].estimated_capture_clock_offset, offset);
+        assert_eq!(
+            ev1[0].effective_capture_ntp_time(),
+            Some(ntp0.wrapping_add(ms_to_ntp64(5)))
+        );
+        assert!(matches!(
+            ev1[1].event,
+            AgentAudioEvent::AudioChunk {
+                timestamp_ms: 0,
+                ..
+            }
+        ));
+        assert_eq!(ev1[1].capture_ntp_time, Some(ntp0));
+        assert!(matches!(
+            ev1[2].event,
+            AgentAudioEvent::AudioChunk {
+                timestamp_ms: 20,
+                ..
+            }
+        ));
+        assert_eq!(ev1[2].capture_ntp_time, Some(ntp1));
+
+        // Frame 2 omits explicit abs-capture-time: extrapolates +20 ms cleanly.
+        let ev2 = gateway.push_inbound_pcm_with_capture_time(&tone, 40, None, None);
+        assert_eq!(ev2.len(), 1);
+        let extrapolated = ev2[0].capture_ntp_time.unwrap();
+        assert_eq!(ntp64_diff_ms(extrapolated, ntp1), 20);
+        assert_eq!(gateway.last_capture_ntp_time(), Some(extrapolated));
+        assert_eq!(gateway.last_capture_clock_offset(), offset);
+    }
+
+    #[cfg(feature = "opus")]
+    #[test]
+    fn abs_capture_time_extracted_from_opus_rtp_header_extension() {
+        let config = VoiceAgentConfig {
+            ai_sample_rate: 16_000,
+            min_speech_frames: 1,
+            silence_hangover_frames: 2,
+            ..VoiceAgentConfig::default()
+        };
+        let mut gateway = VoiceAgentPipeline::new(config).unwrap();
+        gateway.set_abs_capture_time_ext_id(Some(9));
+        assert_eq!(gateway.abs_capture_time_ext_id(), Some(9));
+
+        let tts = sine_pcm16(48_000, 440.0, 0.5, FRAME_20MS * 3);
+        gateway.push_tts_pcm(48_000, &tts).unwrap();
+        let mut pkt0 = gateway.poll_outbound_rtp().unwrap().unwrap();
+        let pkt1 = gateway.poll_outbound_rtp().unwrap().unwrap();
+        let _ = gateway.interrupt_tts();
+
+        let ntp0: u64 = 3_950_000_000u64 << 32;
+        let offset: i64 = -(ms_to_ntp64(3) as i64);
+        let mut ext_payload = Vec::with_capacity(16);
+        ext_payload.extend_from_slice(&ntp0.to_be_bytes());
+        ext_payload.extend_from_slice(&offset.to_be_bytes());
+        pkt0.header
+            .set_extension(9, ext_payload.into())
+            .expect("set abs-capture-time");
+
+        // pkt1 omits extension; pipeline extrapolates +20 ms from pkt0.
+        let ev0 = gateway.push_inbound_rtp_timed(&pkt0, 0).unwrap();
+        let chunk0 = ev0
+            .iter()
+            .find(|e| matches!(e.event, AgentAudioEvent::AudioChunk { .. }))
+            .expect("chunk 0");
+        assert_eq!(chunk0.capture_ntp_time, Some(ntp0));
+        assert_eq!(chunk0.estimated_capture_clock_offset, Some(offset));
+
+        let ev1 = gateway.push_inbound_rtp_timed(&pkt1, 20).unwrap();
+        let chunk1 = ev1
+            .iter()
+            .find(|e| matches!(e.event, AgentAudioEvent::AudioChunk { .. }))
+            .expect("chunk 1");
+        assert_eq!(ntp64_diff_ms(chunk1.capture_ntp_time.unwrap(), ntp0), 20);
+        assert_eq!(pkt1.header.get_extension(9), None);
     }
 }

@@ -23,7 +23,11 @@ use crate::payload::read_position;
 use crate::reference::ReferenceFinder;
 use crate::render::{CHROME_MIN_FREEZE_SAMPLES, RenderStats};
 use crate::stats::ReceiveStats;
+use crate::sync::{CaptureTimestamp, video_rtp_delta_to_ntp64};
 use crate::timing::{MAX_VIDEO_DELAY, Timing};
+
+/// Maximum number of recent per-frame `abs-capture-time` entries retained by [`ReceivePipeline`].
+const MAX_CAPTURE_TIMES: usize = 512;
 
 /// libwebrtc `kMaxAllowedFrameDelay`.
 pub const MAX_ALLOWED_FRAME_DELAY: Duration = Duration::from_millis(5);
@@ -203,6 +207,8 @@ pub struct ReceivePipeline {
     /// The payload type of the last H.265 picture decoded without a request for a key frame,
     /// until the decoder gives its PicOrderCntVal.
     hevc_awaiting_order: Option<u8>,
+    /// Recent per-frame `abs-capture-time` timestamps keyed by RTP timestamp (oldest first).
+    capture_times: VecDeque<(u32, CaptureTimestamp)>,
 }
 
 impl ReceivePipeline {
@@ -228,6 +234,7 @@ impl ReceivePipeline {
             rtt: None,
             last_decoded_picture: None,
             hevc_awaiting_order: None,
+            capture_times: VecDeque::new(),
             codec,
             config,
         }
@@ -325,6 +332,75 @@ impl ReceivePipeline {
     /// A Dependency Descriptor could not be read: its structure was never received.
     pub fn on_missing_structure(&mut self, now: Instant) {
         self.keyframes.on_missing_structure(now);
+    }
+
+    /// Records the 64-bit NTP `abs-capture-time` header extension observed for `rtp_timestamp`.
+    pub fn record_capture_time(
+        &mut self,
+        rtp_timestamp: u32,
+        ntp_time: u64,
+        estimated_clock_offset: Option<i64>,
+    ) {
+        let entry = CaptureTimestamp {
+            ntp_time,
+            estimated_clock_offset,
+            extrapolated: false,
+        };
+        if let Some(pos) = self
+            .capture_times
+            .iter()
+            .rposition(|(ts, _)| *ts == rtp_timestamp)
+        {
+            self.capture_times[pos].1 = entry;
+            return;
+        }
+        if self.capture_times.len() >= MAX_CAPTURE_TIMES {
+            self.capture_times.pop_front();
+        }
+        self.capture_times.push_back((rtp_timestamp, entry));
+    }
+
+    /// Takes a packet along with an optional 64-bit NTP `abs-capture-time` timestamp.
+    pub fn insert_packet_with_capture_time(
+        &mut self,
+        packet: VideoPacket,
+        capture_ntp_time: Option<u64>,
+        estimated_clock_offset: Option<i64>,
+    ) {
+        if let Some(ntp) = capture_ntp_time {
+            self.record_capture_time(packet.timestamp, ntp, estimated_clock_offset);
+        }
+        self.insert_packet(packet);
+    }
+
+    /// Returns the correlated `abs-capture-time` metadata for `frame`, extrapolating via the
+    /// 90 kHz video clock from the closest observed anchor if `frame`'s packets omitted the
+    /// header extension.
+    #[must_use]
+    pub fn frame_capture_time(&self, frame: &EncodedFrame) -> Option<CaptureTimestamp> {
+        let rtp_ts = frame.frame.rtp_timestamp;
+        if let Some((_, exact)) = self
+            .capture_times
+            .iter()
+            .rev()
+            .find(|(ts, _)| *ts == rtp_ts)
+        {
+            return Some(*exact);
+        }
+        let (anchor_ts, anchor) = self.capture_times.back()?;
+        let delta_ticks = rtp_ts.wrapping_sub(*anchor_ts) as i32;
+        let ntp_delta = video_rtp_delta_to_ntp64(delta_ticks);
+        Some(CaptureTimestamp {
+            ntp_time: anchor.ntp_time.wrapping_add(ntp_delta as u64),
+            estimated_clock_offset: anchor.estimated_clock_offset,
+            extrapolated: true,
+        })
+    }
+
+    /// Returns the correlated 64-bit NTP `abs-capture-time` for `frame`, if available.
+    #[must_use]
+    pub fn frame_capture_ntp_time(&self, frame: &EncodedFrame) -> Option<u64> {
+        self.frame_capture_time(frame).map(|c| c.ntp_time)
     }
 
     /// Takes a packet.
