@@ -11,7 +11,8 @@ the released sections below stay byte for byte what their tags have
 definitions at the end of the file belong to the upstream entries under "Upstream changes
 merged"; the first definition of a label is the one that counts. -->
 
-[Unreleased]: https://github.com/Brainwires/rtci/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/Brainwires/rtci/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/Brainwires/rtci/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/Brainwires/rtci/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/Brainwires/rtci/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Brainwires/rtci/compare/v0.9.0...v1.0.0
@@ -54,6 +55,19 @@ merged"; the first definition of a label is the one that counts. -->
 [0.21.1+brainwires.1]: https://github.com/Brainwires/rtci/releases/tag/v0.21.1+brainwires.1
 
 ## [Unreleased]
+
+## [1.3.0] - 2026-12-21
+
+Additive minor release across all 31 published crates under Semantic Versioning 2.0.0 (fully backwards compatible with `1.2.x`, `1.1.x`, and `1.0.x`).
+
+### Added
+- **RFC 9266 DTLS `tls-exporter` channel binding (`rtci`, `#197`, `#203`):** Exposed `RTCPeerConnection::channel_binding() -> Option<[u8; 32]>` exporting `EXPORTER-Channel-Binding` immediately prior to RFC 8446 App. E.1.4 exporter-secret zeroization, rotating on DTLS restarts, and clearing on close with zero inline footprint overhead on idle peer connections.
+- **`rtci-terminal` (new crate #31, `#198`, `#202`, `#203`, `#206`):** Pure-Rust sans-I/O (`#![forbid(unsafe_code)]`, deterministic `Instant`, zero crypto dependencies) multi-terminal distributed fabric crate with versioned DataChannel wire envelopes, declarative theme-agnostic Semantic UI + minimal `UiPatch` diff engine, `TerminalFormFactor` (`Phone`, `WallPanel`, `Tv`, `Desktop`, `SpatialXr`, `HudGlasses`), `SurfaceManager` (`Move`/`Mirror` live screen handoff), `MultiRoomMicArbiter`, RFC 9266 DTLS-bound `TrustGate`, unified `TerminalHub`, and optional `rtci-moq` (`feature = "moq"`) hierarchical multi-building pub/sub fanout (`MoqTerminalFanout`).
+- **RFC 6763 DNS-SD LAN discovery (`rtci-mdns`, `#199`, `#204`):** Added sans-I/O `rtci_mdns::dns_sd` (`DnsSdAgent`, PTR/SRV/TXT/A/AAAA record codec and announcement/browsing state machine) for zero-config `_rtci-terminal._udp.local` LAN discovery.
+- **Cross-modal A/V `abs-capture-time` sync & multi-room playout (`rtci-audio`, `rtci-video`, `rtci-sfu`, `#200`, `#201`, `#205`):** Exposed SemVer-safe 64-bit NTP `abs-capture-time` correlation across `rtci-audio::gateway` and `rtci-video::{sync,receive,engine}`, plus sans-I/O multi-room synchronized playout alignment and smooth floor ducking (`rtci-audio::playout::MultiRoomPlayoutAligner`, `rtci-sfu::multiroom::MultiRoomAudioRouter`).
+- **Native TURN-over-TLS (`rtci-turn`, feature `tls`, `#207`):** Added pure-Rust `tokio-rustls` TURN-over-TLS (`turns:`, RFC 8656 / RFC 7350) support in `rtci_turn::server::tls` (`TlsServerConfig`, multi-port `TurnTlsListeners` for `5349` + `443`, wait-free `ArcSwap` `ReloadableCertResolver` with PEM mtime polling & Unix `SIGHUP` zero-downtime hot-reload, ALPN `stun.turn`, and reusable generic `AsyncRead + AsyncWrite` `drive_turn_stream` / `spawn_turn_stream` framing) while keeping default `rtci-turn` builds 100% sans-I/O.
+- **Lean 4 formal verification expansion (`formal/lean/`, `#202`, `#206`):** Added `RtciFormal.Terminal` with 16 constructive machine-checked theorems (raising the suite to 12 modules / 141 audited headline theorems, 0 `sorry`, 0 custom axioms) proving `TrustGate` non-bypassability / single-use anti-replay / channel-binding rotation invalidation and `SurfaceManager` handoff consistency / disconnect survival, cross-checked against Rust over 20,000+ randomized & boundary differential oracle operations.
+- **Community STUN documentation (`#207`):** Documented free public community STUN servers powered by `rtci-turn` (`stun:turn-us.reachmy.dev:3478` and `stun:turn-eu.reachmy.dev:3478`, operated by `reachmy.dev`).
 
 ## [1.2.0] - 2026-12-20
 

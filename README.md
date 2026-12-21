@@ -23,7 +23,7 @@ it. Nothing in it waits or reads a clock, so a whole session replays determinist
 reference socket driver, [`rtci-stream-driver`](examples/stream-driver/README.md), runs it on tokio,
 smol or a runtime of your own when you would rather not write the loop.
 
-**Status:** **`1.2.0`** (Semantic Versioning 2.0.0 API stability across 30 workspace crates;
+**Status:** **`1.3.0`** (Semantic Versioning 2.0.0 API stability across 31 workspace crates;
 [docs/stability.md](docs/stability.md)), one maintainer, independent external security audit
 tracked post-1.0 ([#114](https://github.com/Brainwires/rtci/issues/114)). In use in three Brainwires
 applications ([Built with rtci](#built-with-rtci)).
@@ -56,7 +56,7 @@ applications ([Built with rtci](#built-with-rtci)).
 
 ## Highlights
 
-Capabilities shipped in `rtci` and its companion crates (`1.2.0`):
+Capabilities shipped in `rtci` and its companion crates (`1.3.0`):
 
 - **Post-quantum hybrid key exchange & CNSA 2.0 / FIPS 140-3 readiness:** `X25519MLKEM768` and
   `SecP384r1MLKEM1024` (RFC 10024) in DTLS 1.3 & TURN over TLS (default between `rtci` peers and
@@ -74,7 +74,7 @@ Capabilities shipped in `rtci` and its companion crates (`1.2.0`):
   **L4S Prague ECN-CE** (RFC 9330 / 9331 / 9332), RFC 8888 and TWCC feedback, pacing, **FlexFEC**
   (RFC 8627 and `flexfec-03`), ULPFEC, RTX, and Simulcast / AV1 & VP9 SVC (Dependency Descriptor,
   `VideoLayersAllocation`).
-- **Complete, batteries-optional ecosystem (30 workspace crates, at `1.2.0`):**
+- **Complete, batteries-optional ecosystem (31 workspace crates, at `1.3.0`):**
   - **Server, kernel offload & streaming building blocks:** sans-I/O `rtci-sfu` (multi-room, RID + SVC
     layer routing, VP8/VP9/AV1 Descriptor rewriting, RFC 6464 active speaker, priority-weighted BWE
     allocation, `DirectApi` cascading & multi-region federation), single-port multi-core `ShardPool` /
@@ -88,9 +88,9 @@ Capabilities shipped in `rtci` and its companion crates (`1.2.0`):
     G.711/DTMF), `rtci-capture` (camera, cross-platform screen capture, SIMD scaling and colorspace
     conversion), and `rtci-c` (C11 / C++17 opaque-handle FFI with CMake & `pkg-config`).
 - **Formal verification, deterministic simulation & #1 measured performance across all 7 WebRTC stacks:**
-  Zero ambient clocks (`rtci-simnet`), 8,600+ tests, 170 fuzz targets, **11 machine-checked Lean 4
-  verification modules** ([`formal/lean/`](formal/lean/README.md) — **125 headline theorems**, `0 sorry`,
-  `0` custom axioms, 111,000+ randomized differential oracle ops across 10 crates + end-to-end
+  Zero ambient clocks (`rtci-simnet`), 8,900+ tests, 170 fuzz targets, **12 machine-checked Lean 4
+  verification modules** ([`formal/lean/`](formal/lean/README.md) — **141 headline theorems**, `0 sorry`,
+  `0` custom axioms, 131,000+ randomized differential oracle ops across 11 crates + end-to-end
   `RTCPeerConnection` session trace conformance), 17 Kani harnesses, 6-browser cross-platform real
   browser interop ([docs/interop.md](docs/interop.md)), clause-by-clause audit against 114 specifications,
   and reproducible CI benchmarks ([BENCHMARK.md](BENCHMARK.md) — **4.78 Gbit/s** 64 KiB
@@ -222,10 +222,10 @@ To use the same code in a crate of your own:
 
 ```toml
 [dependencies]
-rtci = "1.2"
+rtci = "1.3"
 # The socket driver the quick start uses (optional: the engine runs without it). Its default
 # features, `peer` and `runtime-tokio`, are the ones the quick start needs.
-rtci-stream-driver = "1.2"
+rtci-stream-driver = "1.3"
 # What the quick start itself uses: the tokio main function, and base64 for copy and paste.
 tokio = { version = "1", features = ["macros", "rt"] }
 base64 = "0.22"
@@ -516,7 +516,7 @@ What can be checked in this repository:
   | [GHSA-xrh4-9crw-x4p9](https://github.com/Brainwires/rtci/security/advisories/GHSA-xrh4-9crw-x4p9): DTLS 1.2, a forged ChangeCipherSpec ends an established association without keys | `rtci-dtls`, `rtci` 0.1.0 to 0.4.0 | 0.4.1 |
   | [GHSA-qj4c-qcw2-j445](https://github.com/Brainwires/rtci/security/advisories/GHSA-qj4c-qcw2-j445): DTLS 1.3, forged unprotected handshake, alert and ACK records end or stall the handshake without keys | `rtci-dtls`, `rtci` 0.1.0 to 0.6.8 | 0.6.9 |
 
-- **Supported versions.** `1.2.x` (plus `1.1.x` and `1.0.x` during transition) receive fixes; older
+- **Supported versions.** `1.3.x` (plus `1.2.x`, `1.1.x`, and `1.0.x` during transition) receive fixes; older
   releases do not ([SECURITY.md](SECURITY.md#supported-versions)).
 - **Not done.** There has been no external security audit; the checks above are the project's own.
   [docs/security-review-brief.md](docs/security-review-brief.md) and
@@ -545,14 +545,14 @@ Cargo features are **additive**: enabling both builds, and `ring` is preferred w
 ```toml
 # Default: the ring provider. Like ring, it compiles C and assembly with the `cc` crate, so the
 # build needs a C compiler (cc, clang or MSVC); no CMake and no system library.
-rtci = "1.2"
+rtci = "1.3"
 
 # aws-lc-rs instead: aws-lc-sys builds AWS-LC (C), with a C compiler and, on some targets,
 # CMake (and NASM on Windows); see aws-lc-rs's platform requirements.
-rtci = { version = "1.2", default-features = false, features = ["crypto-aws-lc-rs"] }
+rtci = { version = "1.3", default-features = false, features = ["crypto-aws-lc-rs"] }
 
 # FIPS 140-3 mode via aws-lc-fips-sys (requires CMake, Go, Perl, and Ninja/Make; see docs/cnsa-2.0.md).
-rtci = { version = "1.2", default-features = false, features = ["crypto-aws-lc-fips"] }
+rtci = { version = "1.3", default-features = false, features = ["crypto-aws-lc-fips"] }
 ```
 
 The default graph carries two copies of ring's code. rtci's own cryptography uses
