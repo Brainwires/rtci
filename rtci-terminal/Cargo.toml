@@ -1,0 +1,20 @@
+[package]
+name = "rtci-terminal"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust sans-I/O multi-terminal fabric for rtci: declarative skinnable Semantic UI, live screen handoff, multi-room mic arbitration, and DTLS-bound step-up trust gating"
+license.workspace = true
+repository.workspace = true
+keywords = ["webrtc", "sans-io", "terminal", "xr", "smart-home"]
+categories = ["network-programming", "multimedia", "gui"]
+readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -67,6 +67,7 @@ crate without unsafe code does not forbid it, or when the table below is out of 
 | `rtci-simnet` | 0 | 0 | `forbid(unsafe_code)` |
 | `rtci-srtp` | 0 | 45 | `forbid(unsafe_code)` |
 | `rtci-stun` | 0 | 0 | `forbid(unsafe_code)` |
+| `rtci-terminal` | 0 | 0 | `forbid(unsafe_code)` |
 | `rtci-turn` | 0 | 0 | `forbid(unsafe_code)` |
 | `rtci-turn-ebpf` | 6 | 18 | `deny(unsafe_op_in_unsafe_fn)` |
 | `rtci-video` | 231 | 0 | `deny(unsafe_op_in_unsafe_fn)` |
