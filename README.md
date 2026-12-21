@@ -646,11 +646,19 @@ use bytes::BytesMut;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Build the peer connection. `build` takes the instant the session starts.
+    //    Public community STUN servers powered by `rtci-turn` (https://reachmy.dev):
+    //      - stun:turn-us.reachmy.dev:3478 (Kansas City, USA)
+    //      - stun:turn-eu.reachmy.dev:3478 (Helsinki, Finland)
+    //    (STUN Binding is open & free for everyone; TURN relay on those hosts is
+    //    HMAC-authenticated for reachmy.dev subscribers.)
     let mut pc = RTCPeerConnectionBuilder::new()
         .with_configuration(
             RTCConfigurationBuilder::new()
                 .with_ice_servers(vec![RTCIceServer {
-                    urls: vec!["stun:stun.l.google.com:19302".to_string()],
+                    urls: vec![
+                        "stun:turn-us.reachmy.dev:3478".to_string(),
+                        "stun:turn-eu.reachmy.dev:3478".to_string(),
+                    ],
                     ..Default::default()
                 }])
                 .build(),
