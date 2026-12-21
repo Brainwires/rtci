@@ -40,6 +40,7 @@ pub mod http;
 pub mod layers;
 #[cfg(test)]
 mod lean_oracle_test;
+pub mod multiroom;
 pub mod rewrite;
 pub mod room;
 #[cfg(feature = "whip")]
@@ -55,4 +56,7 @@ pub use federation::{
     FederatedTrackId, FederationAction, FederationConfig, FederationRouter, FederationStats,
     FederationTopology, HealthConfig, HopPath, LinkHealth, LinkMetricsSample, RegionHealthState,
     RegionId, RegionLink, RouteEntry,
+};
+pub use multiroom::{
+    FloorDuckingConfig, MultiRoomAudioDirective, MultiRoomAudioRouter, RoomAudioEndpoint,
 };

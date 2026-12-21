@@ -22,6 +22,7 @@ pub mod jitter;
 pub mod neteq;
 #[cfg(feature = "opus")]
 pub mod opus;
+pub mod playout;
 pub mod processing;
 pub mod resample;
 pub mod selftest;
@@ -31,11 +32,14 @@ pub mod vad;
 pub use error::MediaError;
 pub use frame::AudioFrame;
 pub use gateway::{
-    AgentAudioEvent, AgentControlMessage, AgentTurnState, GatewayError, TranscriptRole,
-    VoiceAgentConfig, VoiceAgentPipeline,
+    AgentAudioEvent, AgentControlMessage, AgentTurnState, GatewayError, TimedAgentAudioEvent,
+    TranscriptRole, VoiceAgentConfig, VoiceAgentPipeline, ms_to_ntp64, ntp64_diff_ms,
 };
 pub use jitter::AudioJitterBuffer;
 pub use neteq::{NetEq, NetEqConfig, NetEqStats, PlayoutDecision};
+pub use playout::{
+    MultiRoomPlayoutAligner, PlayoutSyncConfig, RoomDuckState, RoomPlayoutSchedule, db_to_linear,
+};
 pub use processing::{AudioProcessor, Passthrough, ProcessingConfig};
 pub use source::{AudioSink, AudioSource, DeviceInfo};
 
