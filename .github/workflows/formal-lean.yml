@@ -15,6 +15,7 @@ on:
       - 'rtci-record/**'
       - 'rtci-sfu/**'
       - 'rtci-moq/**'
+      - 'rtci-terminal/**'
       - 'src/**'
       - 'tests/lean_trace_conformance_rtc2rtc.rs'
       - 'fuzz/fuzz_targets/lean_oracle_diff.rs'
@@ -32,6 +33,7 @@ on:
       - 'rtci-record/**'
       - 'rtci-sfu/**'
       - 'rtci-moq/**'
+      - 'rtci-terminal/**'
       - 'src/**'
       - 'tests/lean_trace_conformance_rtc2rtc.rs'
       - 'fuzz/fuzz_targets/lean_oracle_diff.rs'
@@ -76,6 +78,6 @@ jobs:
         run: |
           test -x "$RTCI_LEAN_ORACLE"
           cargo test -p rtci-sframe -p rtci-srtp -p rtci-dtls -p rtci-sctp -p rtci-ice \
-            -p rtci-turn-ebpf -p rtci-record -p rtci-sfu -p rtci-moq --lib lean_oracle -- --nocapture
+            -p rtci-turn-ebpf -p rtci-record -p rtci-sfu -p rtci-moq -p rtci-terminal --lib lean_oracle -- --nocapture
           cargo test -p rtci --lib peer_connection::state::lean_oracle -- --nocapture
           cargo test -p rtci --test lean_trace_conformance_rtc2rtc -- --nocapture

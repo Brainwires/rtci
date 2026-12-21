@@ -25,6 +25,7 @@ open RtciFormal.RtpSync
 open RtciFormal.Jsep
 open RtciFormal.SfuFederation
 open RtciFormal.Moq
+open RtciFormal.Terminal
 open RtciFormal.TraceMonitor
 
 private def hexDigit (n : Nat) : Char :=
@@ -145,6 +146,31 @@ private def parseDirectedLink (s : String) : Option DirectedLink :=
           some { target, state, rttCost, lossPenalty, loadPenalty, hopPenalty, degradedPenalty }
       | _, _, _, _, _, _, _ => none
   | _ => none
+
+private def parseTrustTier (s : String) : Option TrustTier :=
+  match s with
+  | "0" => some .ambient
+  | "1" => some .continuousPresence
+  | "2" => some .hardwareStepUp
+  | _   => none
+
+private def parseOptNat (s : String) : Option (Option Nat) :=
+  if s == "-" then some none
+  else s.toNat?.map some
+
+private def parseHandoffMode (s : String) : Option HandoffMode :=
+  match s with
+  | "move"   => some .move
+  | "mirror" => some .mirror
+  | _        => none
+
+private def insertSorted (x : Nat) : List Nat → List Nat
+  | [] => [x]
+  | y :: ys => if x ≤ y then x :: y :: ys else y :: insertSorted x ys
+
+private def sortNats : List Nat → List Nat
+  | [] => []
+  | x :: xs => insertSorted x (sortNats xs)
 
 private def handleCommand (tokens : List String) : String :=
   match tokens with
@@ -409,6 +435,96 @@ private def handleCommand (tokens : List String) : String :=
                   if gids.isEmpty then s!"ok {c.groupsEvicted}"
                   else s!"ok {c.groupsEvicted} {String.intercalate "," gids}"
       | _, _, _ => "ERROR bad args"
+  | "terminal-trust-trace" :: idleS :: ttlS :: maxPS :: ops =>
+      match idleS.toNat?, ttlS.toNat?, maxPS.toNat? with
+      | some idle, some ttl, some maxP =>
+          let init := TrustGateState.empty idle ttl maxP
+          let (_, out) := ops.foldl (fun (acc : TrustGateState × List String) op =>
+            let (st, res) := acc
+            match op.splitOn ":" with
+            | ["reg", nowS, tidS, cbS, tierS] =>
+                match nowS.toNat?, tidS.toNat?, parseOptNat cbS, parseTrustTier tierS with
+                | some nowMs, some tid, some cb, some tier =>
+                    (st.registerSession nowMs tid cb tier, res ++ ["ok"])
+                | _, _, _, _ => (st, res ++ ["?"])
+            | ["cb", tidS, cbS] =>
+                match tidS.toNat?, parseOptNat cbS with
+                | some tid, some cb =>
+                    (st.updateChannelBinding tid cb, res ++ ["ok"])
+                | _, _ => (st, res ++ ["?"])
+            | ["auth", nowS, tidS, reqS, cidS, nonceS, digS] =>
+                match nowS.toNat?, tidS.toNat?, parseTrustTier reqS, cidS.toNat?,
+                      nonceS.toNat?, digS.toNat? with
+                | some nowMs, some tid, some req, some cid, some nonce, some dig =>
+                    let (st', dec) := st.authorizeOrChallenge nowMs tid req cid nonce dig
+                    let tag := match dec with
+                      | .authorized => "auth"
+                      | .requiresStepUp _ _ _ => "stepup"
+                      | .deniedInsufficientTrust => "denied"
+                      | .rejectedMissingBinding => "nobind"
+                      | .rejectedUnknownTerminal => "unknown"
+                      | .rejectedTooManyChallenges => "limit"
+                    (st', res ++ [tag])
+                | _, _, _, _, _, _ => (st, res ++ ["?"])
+            | ["ver", nowS, tidS, cidS, uvS, sigOkS] =>
+                match nowS.toNat?, tidS.toNat?, cidS.toNat?, uvS.toNat?, sigOkS.toNat? with
+                | some nowMs, some tid, some cid, some uv, some sigOk =>
+                    let (st', dec) := st.verifyStepUp nowMs tid cid (uv != 0) (fun _ _ _ => sigOk != 0)
+                    let tag := match dec with
+                      | some d => s!"ok:{d}"
+                      | none => "err"
+                    (st', res ++ [tag])
+                | _, _, _, _, _ => (st, res ++ ["?"])
+            | _ => (st, res ++ ["?"])) (init, [])
+          String.intercalate " " out
+      | _, _, _ => "ERROR bad args"
+  | "terminal-surface-trace" :: ops =>
+      let (_, out) := ops.foldl (fun (acc : SurfaceManagerState × List String) op =>
+        let (st, res) := acc
+        match op.splitOn ":" with
+        | ["reg", sidS] =>
+            match sidS.toNat? with
+            | some sid => (st.register sid, res ++ ["ok"])
+            | none => (st, res ++ ["?"])
+        | ["mount", sidS, tidS] =>
+            match sidS.toNat?, tidS.toNat? with
+            | some sid, some tid =>
+                match st.mount sid tid with
+                | some st' => (st', res ++ ["ok"])
+                | none => (st, res ++ ["err"])
+            | _, _ => (st, res ++ ["?"])
+        | ["unmount", sidS, tidS] =>
+            match sidS.toNat?, tidS.toNat? with
+            | some sid, some tid =>
+                match st.unmount sid tid with
+                | some st' => (st', res ++ ["ok"])
+                | none => (st, res ++ ["err"])
+            | _, _ => (st, res ++ ["?"])
+        | ["handoff", sidS, fromS, toS, modeS] =>
+            match sidS.toNat?, parseOptNat fromS, toS.toNat?, parseHandoffMode modeS with
+            | some sid, some fromTid, some toTid, some mode =>
+                match st.handoff sid fromTid toTid mode with
+                | some st' =>
+                    let sorted := sortNats (st'.mountedTerminals sid)
+                    let mStr := if sorted.isEmpty then "-"
+                      else String.intercalate "," (sorted.map toString)
+                    (st', res ++ [s!"ok:{mStr}"])
+                | none => (st, res ++ ["err"])
+            | _, _, _, _ => (st, res ++ ["?"])
+        | ["rmterm", tidS] =>
+            match tidS.toNat? with
+            | some tid => (st.removeTerminal tid, res ++ ["ok"])
+            | none => (st, res ++ ["?"])
+        | ["query", sidS] =>
+            match sidS.toNat? with
+            | some sid =>
+                let sorted := sortNats (st.mountedTerminals sid)
+                let mStr := if sorted.isEmpty then "-"
+                  else String.intercalate "," (sorted.map toString)
+                (st, res ++ [s!"{boolBit (st.hasSurface sid)}:{mStr}"])
+            | none => (st, res ++ ["?"])
+        | _ => (st, res ++ ["?"])) (SurfaceManagerState.empty, [])
+      String.intercalate " " out
   | _ => "ERROR unknown command"
 
 private partial def readAllLines (stdin : IO.FS.Stream) (acc : List String) : IO (List String) := do

@@ -14,6 +14,10 @@
 pub mod arbiter;
 pub mod error;
 pub mod hub;
+#[cfg(test)]
+mod lean_oracle_test;
+#[cfg(feature = "moq")]
+pub mod moq_fanout;
 pub mod protocol;
 pub mod surface_manager;
 pub mod trust;
@@ -22,6 +26,13 @@ pub mod ui;
 pub use arbiter::{ArbiterConfig, AudioLevelObservation, FloorDecision, MultiRoomMicArbiter};
 pub use error::TerminalError;
 pub use hub::{HubConfig, HubOutput, TerminalHub, TerminalSession};
+#[cfg(feature = "moq")]
+pub use moq_fanout::{
+    MOQ_CONTROL_PRIORITY, MOQ_CONTROL_TRACK_NAME, MOQ_NAMESPACE_ROOT, MOQ_UI_KEYFRAME_PRIORITY,
+    MOQ_UI_PATCH_PRIORITY, MOQ_UI_TRACK_NAME, MoqFanoutConfig, MoqFanoutError, MoqTerminalFanout,
+    SubscriberInfo, decode_control_object, decode_ui_object, room_control_track, room_namespace,
+    surface_namespace, surface_ui_track,
+};
 pub use protocol::{
     AssistantState, CONTROL_CHANNEL_LABEL, ChallengeId, ControlMessage, DpadKey, Envelope,
     HandoffMode, INPUT_CHANNEL_LABEL, InputCapability, InputMessage, MAX_MESSAGE_BYTES, NodeId,

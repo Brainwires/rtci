@@ -145,6 +145,24 @@ only standard Lean 4 core axioms (`propext`, `Quot.sound`, `Classical.choice`,
 #print axioms RtciFormal.Moq.groupCache_insert_preserves_sorted
 #print axioms RtciFormal.Moq.groupCache_insert_retains_inserted
 
+-- Terminal Fabric TrustGate & SurfaceManager (`rtci-terminal`)
+#print axioms RtciFormal.Terminal.TrustGateState.wf_empty
+#print axioms RtciFormal.Terminal.TrustGateState.wf_registerSession
+#print axioms RtciFormal.Terminal.TrustGateState.wf_updateChannelBinding
+#print axioms RtciFormal.Terminal.TrustGateState.updateChannelBinding_invalidates_old_challenges
+#print axioms RtciFormal.Terminal.authorizeOrChallenge_stepUp_never_direct_authorized
+#print axioms RtciFormal.Terminal.authorizeOrChallenge_stepUp_requires_channelBinding
+#print axioms RtciFormal.Terminal.TrustGateState.verifyStepUp_non_bypassable
+#print axioms RtciFormal.Terminal.TrustGateState.verifyStepUp_single_use_no_replay
+#print axioms RtciFormal.Terminal.TrustGateState.verifyStepUp_rejects_unverified_user
+#print axioms RtciFormal.Terminal.SurfaceManagerState.wf_empty
+#print axioms RtciFormal.Terminal.SurfaceManagerState.wf_register
+#print axioms RtciFormal.Terminal.SurfaceManagerState.wf_mount
+#print axioms RtciFormal.Terminal.SurfaceManagerState.wf_handoff
+#print axioms RtciFormal.Terminal.SurfaceManagerState.handoff_move_transfers_ownership
+#print axioms RtciFormal.Terminal.SurfaceManagerState.handoff_move_sole_owner_exact
+#print axioms RtciFormal.Terminal.SurfaceManagerState.removeTerminal_preserves_surfaces
+
 -- Composed End-to-End WebRTC Session Trace Conformance Monitor
 #print axioms RtciFormal.TraceMonitor.MonitorState.inv_init
 #print axioms RtciFormal.TraceMonitor.stepMonitor_preserves_inv
