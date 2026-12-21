@@ -747,6 +747,7 @@ impl<'a>
             let mut dtls_version_for_stats = None;
             let mut dtls_group_for_stats = None;
             let mut application_protocol = None;
+            let mut channel_binding: Option<[u8; 32]> = None;
 
             // The server's handshake begins with the first datagram it reads for the
             // association (the client's begins with its first flight, `connect_client`).
@@ -836,6 +837,18 @@ impl<'a>
                                             state.application_protocol(),
                                         ),
                                     );
+                                    // RFC 9266 section 3: `tls-exporter` channel binding
+                                    // (`TLS-Exporter("EXPORTER-Channel-Binding", "", 32)`),
+                                    // exported immediately before the DTLS exporter secret is
+                                    // erased below (RFC 8446 appendix E.1.4).
+                                    if let Ok(exported) = state.export_keying_material(
+                                        "EXPORTER-Channel-Binding",
+                                        &[],
+                                        32,
+                                    ) && let Ok(arr) = <[u8; 32]>::try_from(exported.as_ref())
+                                    {
+                                        channel_binding = Some(arr);
+                                    }
 
                                     handshake_complete = Some(srtp_contexts);
                                 }
@@ -850,9 +863,9 @@ impl<'a>
                             );
                         }
                         // RFC 8446 appendix E.1.4: the exporter secret "SHOULD be erased as
-                        // soon as possible". The DTLS-SRTP keys, above, are the one export
-                        // this engine makes of an association (RFC 5764 section 4.2; a
-                        // re-keying is a new association), so it goes now.
+                        // soon as possible". Both exports this engine makes of an association
+                        // (DTLS-SRTP keys per RFC 5764 section 4.2 and the RFC 9266
+                        // `tls-exporter` channel binding) are done above, so it goes now.
                         dtls_endpoint.forget_exporter_secret(msg.transport.peer_addr);
                     }
                     EndpointEvent::ApplicationData(message) => {
@@ -911,6 +924,7 @@ impl<'a>
                 self.ctx
                     .dtls_transport
                     .set_srtp_rekeying_deferred_until(None);
+                self.ctx.dtls_transport.set_channel_binding(channel_binding);
                 self.ctx
                     .dtls_transport
                     .state_change(RTCDtlsTransportState::Connected);

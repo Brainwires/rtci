@@ -24,6 +24,7 @@ members = [
     "rtci-simnet",
     "rtci-srtp",
     "rtci-stun",
+    "rtci-terminal",
     "rtci-turn",
     "rtci-turn-ebpf",
     "rtci-video",

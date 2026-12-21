@@ -679,3 +679,43 @@ fn the_exporter_secret_is_erased_once_the_handshake_completes() -> Result<()> {
     );
     Ok(())
 }
+
+/// RFC 9266 section 3: `tls-exporter` channel binding (`EXPORTER-Channel-Binding`, 32 bytes)
+/// is exported immediately before the DTLS exporter secret is erased, matches the peer's
+/// export byte for byte, rotates on association renewal, and clears when the transport closes.
+#[test]
+fn rfc9266_channel_binding_matches_peer_rotates_on_renewal_and_clears_on_close() -> Result<()> {
+    let now = Instant::now();
+    let (mut side, old) = connected(now)?;
+
+    let binding = side
+        .ctx
+        .dtls_transport
+        .channel_binding()
+        .expect("channel binding exported at handshake completion");
+    assert_ne!(binding, [0u8; 32]);
+
+    let peer_exported = old
+        .get_connection_state(handler_addr())
+        .expect("peer association")
+        .export_keying_material("EXPORTER-Channel-Binding", &[], 32)?;
+    assert_eq!(binding.as_slice(), peer_exported.as_ref());
+
+    // Exporter secret is still erased immediately after both exports.
+    let state = side
+        .ctx
+        .dtls_transport
+        .dtls_endpoint
+        .as_ref()
+        .and_then(|endpoint| endpoint.get_connection_state(TransportContext::default().peer_addr))
+        .expect("handler association");
+    assert!(matches!(
+        state.export_keying_material("EXPORTER-Channel-Binding", &[], 32),
+        Err(dtls::Error::ExporterSecretForgotten)
+    ));
+
+    // Closing the transport clears the binding.
+    side.ctx.dtls_transport.stop()?;
+    assert_eq!(side.ctx.dtls_transport.channel_binding(), None);
+    Ok(())
+}

@@ -193,6 +193,9 @@ pub(crate) struct DtlsTransportCold {
     pub(crate) dtls_cipher_suites: Vec<CipherSuiteId>,
     /// Empty means "use `rtci-dtls`'s default signature schemes filtered by the provider".
     pub(crate) dtls_signature_schemes: Vec<::dtls::signature_hash_algorithm::SignatureScheme>,
+    /// RFC 9266 `tls-exporter` channel binding (`EXPORTER-Channel-Binding`, 32 bytes) exported
+    /// at handshake completion immediately before the DTLS exporter secret is erased.
+    pub(crate) channel_binding: Option<[u8; 32]>,
 }
 
 impl DtlsTransportCold {
@@ -209,6 +212,7 @@ impl DtlsTransportCold {
             && self.srtp_protection_profiles.is_empty()
             && self.dtls_cipher_suites.is_empty()
             && self.dtls_signature_schemes.is_empty()
+            && self.channel_binding.is_none()
     }
 }
 
@@ -414,6 +418,26 @@ impl DtlsTransport {
     /// ALPN, which RFC 8833 section 2 has taken as `webrtc`.
     pub(crate) fn application_protocol(&self) -> Option<&str> {
         self.application_protocol.as_deref()
+    }
+
+    /// RFC 9266 `tls-exporter` channel binding (`EXPORTER-Channel-Binding`, 32 bytes) exported
+    /// from the active DTLS association before its exporter secret was erased.
+    pub(crate) fn channel_binding(&self) -> Option<[u8; 32]> {
+        self.cold.as_deref().and_then(|c| c.channel_binding)
+    }
+
+    pub(crate) fn set_channel_binding(&mut self, binding: Option<[u8; 32]>) {
+        match binding {
+            Some(bytes) => {
+                self.cold_mut().channel_binding = Some(bytes);
+            }
+            None => {
+                if let Some(c) = self.cold.as_deref_mut() {
+                    c.channel_binding = None;
+                    self.maybe_drop_cold();
+                }
+            }
+        }
     }
 
     pub(crate) fn cold_mut(&mut self) -> &mut DtlsTransportCold {
@@ -715,10 +739,12 @@ impl DtlsTransport {
         if matches!(
             state,
             RTCDtlsTransportState::Failed | RTCDtlsTransportState::Closed
-        ) && let Some(group) = self.session_group()
-        {
-            // The transports waiting for this one's session start (RFC 5764 section 3).
-            group.ended(&self.resumption_token, None);
+        ) {
+            self.set_channel_binding(None);
+            if let Some(group) = self.session_group() {
+                // The transports waiting for this one's session start (RFC 5764 section 3).
+                group.ended(&self.resumption_token, None);
+            }
         }
         self.state = state;
     }
