@@ -178,6 +178,9 @@ jobs:
         run: |
           cargo test --package rtci-audio --features engine,opus,aec3 --verbose
           cargo test --package rtci-capture --features synthetic,convert,scale --verbose
+      # Native TURN-over-TLS (`rtci-turn`, opt-in `tls` feature so default builds stay sans-I/O).
+      - name: TURN over TLS (tokio-rustls)
+        run: cargo test --package rtci-turn --features tls --test turn_tls --verbose
       # Bring your own runtime: examples/custom-runtime implements `Runtime` over async-executor
       # and async-io and depends on the driver with `default-features = false`. Its tree must
       # hold no tokio (nor smol), and two peer connections on it must connect and exchange a
