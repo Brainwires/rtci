@@ -23,7 +23,22 @@ gather relayed candidates over UDP, TCP, TLS and DTLS, so most applications only
 `turn:` / `turns:` URL on the peer connection.
 
 `server::Server` is the other side: the repository's `examples/turn-server` runs it on tokio
-sockets.
+sockets. Enabling the optional **`tls`** feature adds [`server::tls`] (`TurnTlsListeners`,
+`TurnTlsAcceptor`, `ReloadableCertResolver`, `drive_turn_stream` / `spawn_turn_stream`): a native
+pure-Rust `tokio-rustls` TURN-over-TLS (`turns:`, RFC 8656 / RFC 7350) listener supporting multiple
+TLS ports (e.g. `5349` and `443`), zero-downtime certificate hot-reload via PEM mtime polling
+and/or Unix `SIGHUP`, and reusable async stream framing over any `AsyncRead + AsyncWrite`.
+
+## Public Community STUN Servers
+
+Two free public STUN servers powered by `rtci-turn` are operated by
+[reachmy.dev](https://reachmy.dev) for the WebRTC community:
+
+- `stun:turn-us.reachmy.dev:3478` — Kansas City, USA
+- `stun:turn-eu.reachmy.dev:3478` — Helsinki, Finland
+
+STUN Binding on port `3478` is open and free for everyone; TURN relaying on those hosts remains
+HMAC-authenticated for [reachmy.dev](https://reachmy.dev) subscribers.
 
 ## Sans-I/O
 

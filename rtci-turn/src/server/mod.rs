@@ -90,11 +90,21 @@ mod server_test;
 
 mod framing;
 mod policy;
+#[cfg(feature = "tls")]
+pub mod tls;
 
 pub use framing::stream_frame_len;
 pub use policy::{DEFAULT_DENIED_IPV4, DEFAULT_DENIED_IPV6, IpRange, PeerPolicy, embedded_ipv4};
 pub use shared::TransportProtocol;
 pub use stun::Error as StreamError;
+#[cfg(feature = "tls")]
+pub use tls::{
+    DEFAULT_CERT_RELOAD_INTERVAL, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_OUTBOUND_QUEUE_CAPACITY,
+    DEFAULT_STREAM_IDLE_TIMEOUT, DEFAULT_TLS_PORT, ReloadableCertResolver, TURN_TLS_ALPN, TlsError,
+    TlsServerConfig, TurnStreamEvent, TurnTlsAcceptor, TurnTlsHandle, TurnTlsListeners,
+    default_rustls_crypto_provider, drive_turn_stream, read_turn_frame, spawn_cert_reloader,
+    spawn_turn_stream,
+};
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;

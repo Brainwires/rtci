@@ -8,10 +8,28 @@ rtci ships a TURN server (RFC 8656, RFC 6062) in two parts:
   `PASSWORD-ALGORITHMS`, `USERHASH`, and coturn-compatible REST credentials), `DONT-FRAGMENT` and
   ICMP forwarding, quotas, a bandwidth limit and a peer address policy. It opens no socket and
   reads no clock.
+- **`rtci_turn::server::tls`** (crate `rtci-turn`, optional feature `tls`): pure-Rust
+  `tokio-rustls` native TURN-over-TLS (`turns:`, RFC 8656 / RFC 7350) listener set
+  (`TurnTlsListeners`, `TurnTlsAcceptor`), zero-downtime PEM certificate hot-reload
+  (`ReloadableCertResolver` backed by `ArcSwap`, reloading on mtime changes and/or Unix `SIGHUP`
+  without dropping active allocations), multi-port binding (e.g., `5349` and `443` together), and
+  reusable generic `AsyncRead + AsyncWrite` TURN stream framing (`drive_turn_stream` /
+  `spawn_turn_stream`) shared across TCP and TLS connections.
 - **`examples/turn-server`**: a tokio driver and binary around it, with UDP, TCP and TLS
   listeners, UDP and RFC 6062 TCP relay sockets in a port range, rate-limited TCP/TLS data
   relaying, `DONT-FRAGMENT` socket wiring and coturn-style configuration
   ([README](../examples/turn-server/README.md)).
+
+### Free Public Community STUN Servers
+
+Two free public STUN servers powered by `rtci-turn` are operated by
+[reachmy.dev](https://reachmy.dev):
+
+- `stun:turn-us.reachmy.dev:3478` (Kansas City, USA)
+- `stun:turn-eu.reachmy.dev:3478` (Helsinki, Finland)
+
+STUN Binding is open and free for everyone; TURN relaying on those hosts stays HMAC-authenticated
+for [reachmy.dev](https://reachmy.dev) subscribers.
 
 It is meant to replace coturn for applications built on rtci (ReachMyDevice, ParolNet's
 self-hosting guide). This page is the deployment and hardening reference; the crate

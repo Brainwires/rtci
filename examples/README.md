@@ -115,6 +115,10 @@ package is named).
   numbers, timestamps and VP8 PictureIDs rewritten into one stream (`cargo run -p rtci-sfu-example`; docs/sfu.md).
 - ✅ [STUN Server](stun-server): A STUN Binding server on UDP and TCP (IPv4 and IPv6) with a per-source rate limit,
   built on `rtci_stun::server` (`cargo run --example stun-server`): the `stun:` server for your clients' `iceServers`.
+  For quick testing without running your own host, two free public community STUN servers powered by `rtci-turn` are
+  operated by [reachmy.dev](https://reachmy.dev): `stun:turn-us.reachmy.dev:3478` (Kansas City, USA) and
+  `stun:turn-eu.reachmy.dev:3478` (Helsinki, Finland) — STUN Binding is open and free for everyone; TURN relay on
+  those hosts remains HMAC-authenticated for reachmy.dev subscribers.
 - ✅ [Custom Runtime](custom-runtime): Bring your own async runtime: the driver built without tokio or smol, on a
   `Runtime` this program implements over `async-executor` and `async-io` (`cargo run -p rtci-custom-runtime-example`).
   CI checks that its dependency tree holds no built-in runtime.
