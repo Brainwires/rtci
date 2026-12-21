@@ -4880,6 +4880,19 @@ impl RTCPeerConnection {
         self.dtls_transport().application_protocol()
     }
 
+    /// The RFC 9266 `tls-exporter` channel binding (`EXPORTER-Channel-Binding`, 32 bytes)
+    /// exported from the active DTLS association immediately before its exporter secret was
+    /// erased (RFC 8446 appendix E.1.4).
+    ///
+    /// Returns `None` before the DTLS handshake completes or after the transport closes or
+    /// fails, and rotates automatically on DTLS restart / association renewal. Both endpoints
+    /// of an established DTLS 1.3 (or DTLS 1.2 with Extended Master Secret) association observe
+    /// the same 32-byte value, allowing higher-level authentication protocols (such as WebAuthn
+    /// step-up challenges or device pairing) to cryptographically bind to the transport.
+    pub fn channel_binding(&self) -> Option<[u8; 32]> {
+        self.dtls_transport().channel_binding()
+    }
+
     /// The RTCP canonical name (CNAME) of this connection: the one name every SSRC it sends
     /// from is described with in RTCP (RFC 3550 6.5.1), so that a receiver can tell which
     /// streams come from one endpoint and synchronise them.
