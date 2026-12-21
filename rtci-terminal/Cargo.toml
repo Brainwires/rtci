@@ -14,7 +14,14 @@ readme = "README.md"
 [package.metadata.docs.rs]
 all-features = true
 
+[features]
+default = []
+# Optional IETF MoQ Transport (`rtci-moq`) pub/sub multi-building fanout adapter.
+moq = ["dep:rtci-moq", "dep:bytes"]
+
 [dependencies]
+bytes = { workspace = true, optional = true }
+rtci-moq = { version = "1.2.0", path = "../rtci-moq", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

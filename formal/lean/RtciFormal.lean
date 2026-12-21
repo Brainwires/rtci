@@ -8,12 +8,13 @@ import RtciFormal.RtpSync
 import RtciFormal.Jsep
 import RtciFormal.SfuFederation
 import RtciFormal.Moq
+import RtciFormal.Terminal
 import RtciFormal.TraceMonitor
 
 /-!
 # `RtciFormal`: Lean 4 Formal Verification Suite for `rtci`
 
-Root module importing all eleven machine-checked RFC & protocol verification modules:
+Root module importing all twelve machine-checked RFC & protocol verification modules:
 - `RtciFormal.Srtp`          — RFC 3711 / RFC 7714 (`rtci-srtp`)
 - `RtciFormal.Sframe`        — RFC 9605 (`rtci-sframe`)
 - `RtciFormal.Dtls`          — RFC 9147 / RFC 5764 (`rtci-dtls`)
@@ -24,5 +25,6 @@ Root module importing all eleven machine-checked RFC & protocol verification mod
 - `RtciFormal.Jsep`          — RFC 9429 / RFC 3264 signaling state machine (`rtci`)
 - `RtciFormal.SfuFederation` — split-horizon cycle-free routing (`rtci-sfu`)
 - `RtciFormal.Moq`           — RFC 9000 §16 varint & group cache (`rtci-moq`)
+- `RtciFormal.Terminal`      — `TrustGate` non-bypassability & `SurfaceManager` handoff (`rtci-terminal`)
 - `RtciFormal.TraceMonitor`  — composed end-to-end WebRTC session trace monitor (`rtci`)
 -/

@@ -2,7 +2,7 @@
 
 Machine-checked **Lean 4** proofs (zero `sorry`, zero custom axioms, zero Mathlib dependency) of the security-critical RFC state machines, wire codecs, kernel-offload checksum arithmetic, federation routing invariants, and end-to-end WebRTC session trace monitor in `rtci`, coupled with an executable differential oracle (`rtci-oracle`) tested against 10 Rust crates (111,000+ randomized & boundary operations) plus end-to-end `RTCPeerConnection` session traces in CI.
 
-## Proved Modules & Theorems (125 Headline Theorems)
+## Proved Modules & Theorems (141 Headline Theorems)
 
 | Crate | Lean Module | RFCs | Key Machine-Checked Invariants |
 |---|---|---|---|
@@ -16,6 +16,7 @@ Machine-checked **Lean 4** proofs (zero `sorry`, zero custom axioms, zero Mathli
 | `rtci` | [`RtciFormal/Jsep.lean`](RtciFormal/Jsep.lean) | RFC 9429 §5.6–5.7; RFC 3264 | Exact equivalence between `nextSignalingState` and `checkNextSignalingState`; `closed_is_absorbing`; local & remote offer/answer round-trips; `answer_always_lands_stable`; `rollback_always_lands_stable` & `rollback_only_from_pending_offer`; `glare_remote_answer_rejected_in_stable`; `no_sdp_trace_reaches_closed`; `transition_deterministic` |
 | `rtci-sfu` | [`RtciFormal/SfuFederation.lean`](RtciFormal/SfuFederation.lean) | Multi-region SFU federation | `hopPath_new_nodup`, `hopPath_extend_preserves_nodup`, `hopPath_extend_rejects_cycle`, `hopPath_trace_nodup` (zero routing loops across arbitrary topologies), `hopPath_bounded_by_universe` (finite termination bound); `down_link_never_routed`, `relaxDistance_monotonic`, `selectBestLink_optimal`, `selectNextHop_loop_free_and_up` |
 | `rtci-moq` | [`RtciFormal/Moq.lean`](RtciFormal/Moq.lean) | RFC 9000 §16; `draft-ietf-moq-transport` | `encodedLen_valid_values` (`1, 2, 4, 8`), `encodedLen_none_iff_overflow` (`> 2^62 - 1`), `decodeVarint_encodeVarint` exact round-trip, `decodeVarint_prefix_independent` (trailing bytes ignored), `decodeVarint_value_le_max`; `groupCache_insert_respects_cap`, `groupCache_insert_preserves_sorted`, `groupCache_insert_retains_inserted` |
+| `rtci-terminal` | [`RtciFormal/Terminal.lean`](RtciFormal/Terminal.lean) | RFC 9266 DTLS channel binding; Brainwires Terminal Fabric | `TrustGateState.{wf_registerSession,wf_updateChannelBinding,updateChannelBinding_invalidates_old_challenges,verifyStepUp_non_bypassable,verifyStepUp_single_use_no_replay,verifyStepUp_rejects_unverified_user}`, `authorizeOrChallenge_stepUp_never_direct_authorized`, `authorizeOrChallenge_stepUp_requires_channelBinding`; `SurfaceManagerState.{wf_register,wf_mount,wf_handoff,handoff_move_transfers_ownership,handoff_move_sole_owner_exact,removeTerminal_preserves_surfaces}` |
 | `rtci` (end-to-end) | [`RtciFormal/TraceMonitor.lean`](RtciFormal/TraceMonitor.lean) | RFC 9429 + 8445 + 7675 + 9147 + 3711 + 9605 | Composed session trace conformance monitor (`validateTrace` / `rtci-oracle trace-check`): `validateTrace_preserves_inv`, `validateTrace_dtls_epoch_monotonic`, `validateTrace_closed_absorbing`, `validateTrace_no_media_before_dtls`, `validateTrace_no_srtp_nonce_reuse`, `validateTrace_no_dtls_replay`, `validateTrace_no_sframe_replay` |
 
 ## Running Locally
