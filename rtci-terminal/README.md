@@ -1,6 +1,6 @@
 # rtci-terminal
 
-Pure-Rust, sans-I/O multi-terminal protocol and state machines for the **Brainwires Terminal Fabric** built on [`rtci`](https://github.com/Brainwires/rtci).
+Pure-Rust, sans-I/O multi-terminal protocol and state machines for the **Brainwires Terminal Fabric** built on [`rtci`](https://github.com/rtci-dev/rtci).
 
 ## What it provides
 

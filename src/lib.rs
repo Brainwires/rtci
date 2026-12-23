@@ -5,7 +5,7 @@
 //! over networking, threading and the async runtime.
 //!
 //! **New here? Start with the [quick start: a data channel with a
-//! browser](https://github.com/Brainwires/rtci#quick-start-a-data-channel-with-a-browser).** It is
+//! browser](https://github.com/rtci-dev/rtci#quick-start-a-data-channel-with-a-browser).** It is
 //! one program (`examples/stream-driver/examples/browser-data-channel.rs`, run from a clone with
 //! `cargo run -p rtci-stream-driver --example browser-data-channel`) that connects to a browser
 //! tab by copy and paste, with step-by-step instructions and the output to expect. It runs the

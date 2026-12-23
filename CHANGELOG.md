@@ -11,48 +11,48 @@ the released sections below stay byte for byte what their tags have
 definitions at the end of the file belong to the upstream entries under "Upstream changes
 merged"; the first definition of a label is the one that counts. -->
 
-[Unreleased]: https://github.com/Brainwires/rtci/compare/v1.3.0...HEAD
-[1.3.0]: https://github.com/Brainwires/rtci/compare/v1.2.0...v1.3.0
-[1.2.0]: https://github.com/Brainwires/rtci/compare/v1.1.0...v1.2.0
-[1.1.0]: https://github.com/Brainwires/rtci/compare/v1.0.0...v1.1.0
-[1.0.0]: https://github.com/Brainwires/rtci/compare/v0.9.0...v1.0.0
-[0.9.0]: https://github.com/Brainwires/rtci/compare/v0.8.3...v0.9.0
-[0.8.3]: https://github.com/Brainwires/rtci/compare/v0.8.0...v0.8.3
-[0.8.0]: https://github.com/Brainwires/rtci/compare/v0.7.0...v0.8.0
-[0.7.0]: https://github.com/Brainwires/rtci/compare/v0.6.13...v0.7.0
-[0.6.13]: https://github.com/Brainwires/rtci/compare/v0.6.12...v0.6.13
-[0.6.12]: https://github.com/Brainwires/rtci/compare/v0.6.11...v0.6.12
-[0.6.11]: https://github.com/Brainwires/rtci/compare/v0.6.10...v0.6.11
-[0.6.10]: https://github.com/Brainwires/rtci/compare/v0.6.9...v0.6.10
-[0.6.9]: https://github.com/Brainwires/rtci/compare/v0.6.8...v0.6.9
-[0.6.8]: https://github.com/Brainwires/rtci/compare/v0.6.7...v0.6.8
-[0.6.7]: https://github.com/Brainwires/rtci/compare/v0.6.6...v0.6.7
-[0.6.6]: https://github.com/Brainwires/rtci/compare/v0.6.5...v0.6.6
-[0.6.5]: https://github.com/Brainwires/rtci/compare/v0.6.4...v0.6.5
-[0.6.4]: https://github.com/Brainwires/rtci/compare/v0.6.3...v0.6.4
-[0.6.3]: https://github.com/Brainwires/rtci/compare/v0.6.2...v0.6.3
-[0.6.2]: https://github.com/Brainwires/rtci/compare/v0.6.1...v0.6.2
-[0.6.1]: https://github.com/Brainwires/rtci/compare/v0.6.0...v0.6.1
-[0.6.0]: https://github.com/Brainwires/rtci/compare/v0.5.0...v0.6.0
-[0.5.0]: https://github.com/Brainwires/rtci/compare/v0.4.1...v0.5.0
-[0.4.1]: https://github.com/Brainwires/rtci/compare/v0.4.0...v0.4.1
-[0.4.0]: https://github.com/Brainwires/rtci/compare/v0.3.0...v0.4.0
-[0.3.0]: https://github.com/Brainwires/rtci/compare/v0.2.1...v0.3.0
-[0.2.1]: https://github.com/Brainwires/rtci/compare/v0.2.0...v0.2.1
-[0.2.0]: https://github.com/Brainwires/rtci/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/Brainwires/rtci/releases/tag/v0.1.0
-[0.22.0+brainwires.6]: https://github.com/Brainwires/rtci/compare/v0.22.0+brainwires.5...v0.22.0+brainwires.6
-[0.22.0+brainwires.5]: https://github.com/Brainwires/rtci/compare/v0.22.0+brainwires.4...v0.22.0+brainwires.5
-[0.22.0+brainwires.4]: https://github.com/Brainwires/rtci/compare/v0.22.0+brainwires.3...v0.22.0+brainwires.4
-[0.22.0+brainwires.3]: https://github.com/Brainwires/rtci/compare/v0.22.0+brainwires.2...v0.22.0+brainwires.3
-[0.22.0+brainwires.2]: https://github.com/Brainwires/rtci/compare/v0.22.0+brainwires.1...v0.22.0+brainwires.2
-[0.22.0+brainwires.1]: https://github.com/Brainwires/rtci/compare/v0.21.1+brainwires.6...v0.22.0+brainwires.1
-[0.21.1+brainwires.6]: https://github.com/Brainwires/rtci/compare/v0.21.1+brainwires.5...v0.21.1+brainwires.6
-[0.21.1+brainwires.5]: https://github.com/Brainwires/rtci/compare/v0.21.1+brainwires.4...v0.21.1+brainwires.5
-[0.21.1+brainwires.4]: https://github.com/Brainwires/rtci/compare/v0.21.1+brainwires.3...v0.21.1+brainwires.4
-[0.21.1+brainwires.3]: https://github.com/Brainwires/rtci/compare/v0.21.1+brainwires.2...v0.21.1+brainwires.3
-[0.21.1+brainwires.2]: https://github.com/Brainwires/rtci/compare/v0.21.1+brainwires.1...v0.21.1+brainwires.2
-[0.21.1+brainwires.1]: https://github.com/Brainwires/rtci/releases/tag/v0.21.1+brainwires.1
+[Unreleased]: https://github.com/rtci-dev/rtci/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/rtci-dev/rtci/compare/v1.2.0...v1.3.0
+[1.2.0]: https://github.com/rtci-dev/rtci/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/rtci-dev/rtci/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/rtci-dev/rtci/compare/v0.9.0...v1.0.0
+[0.9.0]: https://github.com/rtci-dev/rtci/compare/v0.8.3...v0.9.0
+[0.8.3]: https://github.com/rtci-dev/rtci/compare/v0.8.0...v0.8.3
+[0.8.0]: https://github.com/rtci-dev/rtci/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/rtci-dev/rtci/compare/v0.6.13...v0.7.0
+[0.6.13]: https://github.com/rtci-dev/rtci/compare/v0.6.12...v0.6.13
+[0.6.12]: https://github.com/rtci-dev/rtci/compare/v0.6.11...v0.6.12
+[0.6.11]: https://github.com/rtci-dev/rtci/compare/v0.6.10...v0.6.11
+[0.6.10]: https://github.com/rtci-dev/rtci/compare/v0.6.9...v0.6.10
+[0.6.9]: https://github.com/rtci-dev/rtci/compare/v0.6.8...v0.6.9
+[0.6.8]: https://github.com/rtci-dev/rtci/compare/v0.6.7...v0.6.8
+[0.6.7]: https://github.com/rtci-dev/rtci/compare/v0.6.6...v0.6.7
+[0.6.6]: https://github.com/rtci-dev/rtci/compare/v0.6.5...v0.6.6
+[0.6.5]: https://github.com/rtci-dev/rtci/compare/v0.6.4...v0.6.5
+[0.6.4]: https://github.com/rtci-dev/rtci/compare/v0.6.3...v0.6.4
+[0.6.3]: https://github.com/rtci-dev/rtci/compare/v0.6.2...v0.6.3
+[0.6.2]: https://github.com/rtci-dev/rtci/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/rtci-dev/rtci/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/rtci-dev/rtci/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/rtci-dev/rtci/compare/v0.4.1...v0.5.0
+[0.4.1]: https://github.com/rtci-dev/rtci/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/rtci-dev/rtci/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/rtci-dev/rtci/compare/v0.2.1...v0.3.0
+[0.2.1]: https://github.com/rtci-dev/rtci/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/rtci-dev/rtci/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/rtci-dev/rtci/releases/tag/v0.1.0
+[0.22.0+brainwires.6]: https://github.com/rtci-dev/rtci/compare/v0.22.0+brainwires.5...v0.22.0+brainwires.6
+[0.22.0+brainwires.5]: https://github.com/rtci-dev/rtci/compare/v0.22.0+brainwires.4...v0.22.0+brainwires.5
+[0.22.0+brainwires.4]: https://github.com/rtci-dev/rtci/compare/v0.22.0+brainwires.3...v0.22.0+brainwires.4
+[0.22.0+brainwires.3]: https://github.com/rtci-dev/rtci/compare/v0.22.0+brainwires.2...v0.22.0+brainwires.3
+[0.22.0+brainwires.2]: https://github.com/rtci-dev/rtci/compare/v0.22.0+brainwires.1...v0.22.0+brainwires.2
+[0.22.0+brainwires.1]: https://github.com/rtci-dev/rtci/compare/v0.21.1+brainwires.6...v0.22.0+brainwires.1
+[0.21.1+brainwires.6]: https://github.com/rtci-dev/rtci/compare/v0.21.1+brainwires.5...v0.21.1+brainwires.6
+[0.21.1+brainwires.5]: https://github.com/rtci-dev/rtci/compare/v0.21.1+brainwires.4...v0.21.1+brainwires.5
+[0.21.1+brainwires.4]: https://github.com/rtci-dev/rtci/compare/v0.21.1+brainwires.3...v0.21.1+brainwires.4
+[0.21.1+brainwires.3]: https://github.com/rtci-dev/rtci/compare/v0.21.1+brainwires.2...v0.21.1+brainwires.3
+[0.21.1+brainwires.2]: https://github.com/rtci-dev/rtci/compare/v0.21.1+brainwires.1...v0.21.1+brainwires.2
+[0.21.1+brainwires.1]: https://github.com/rtci-dev/rtci/releases/tag/v0.21.1+brainwires.1
 
 ## [Unreleased]
 
@@ -783,9 +783,9 @@ Zero breaking changes relative to `0.7.0` (100% additive public API, verified by
 ### Security
 
 - Published GitHub security advisories for the fixes in 0.4.1 and 0.6.9:
-  [GHSA-xrh4-9crw-x4p9](https://github.com/Brainwires/rtci/security/advisories/GHSA-xrh4-9crw-x4p9)
+  [GHSA-xrh4-9crw-x4p9](https://github.com/rtci-dev/rtci/security/advisories/GHSA-xrh4-9crw-x4p9)
   (DTLS 1.2 forged ChangeCipherSpec, `rtci-dtls` / `rtci` < 0.4.1) and
-  [GHSA-qj4c-qcw2-j445](https://github.com/Brainwires/rtci/security/advisories/GHSA-qj4c-qcw2-j445)
+  [GHSA-qj4c-qcw2-j445](https://github.com/rtci-dev/rtci/security/advisories/GHSA-qj4c-qcw2-j445)
   (DTLS 1.3 forged unprotected records, < 0.6.9), and submitted both to RustSec. SECURITY.md
   lists the published advisories, and its supported-versions table now reads 0.6.x from 0.6.9.
 
@@ -837,7 +837,7 @@ Zero breaking changes relative to `0.7.0` (100% additive public API, verified by
   so both share a port), with the per-source rate limit, a TCP connection cap and an idle
   timeout (`cargo run --example stun-server`). A TURN server is still to come (#117).
 - Application starter template (`templates/app`): `cargo generate --git
-  https://github.com/Brainwires/rtci templates/app` gives an axum signaling server (rooms, trickle
+  https://github.com/rtci-dev/rtci templates/app` gives an axum signaling server (rooms, trickle
   ICE relay, STUN and coturn REST TURN credentials), a native peer on `rtci` and
   `rtci-stream-driver` (data channel echo, ICE restart and rejoin, clean shutdown), a plain
   browser page and a hardened coturn `docker-compose.yml`; `template.yml` generates, checks and
@@ -4526,7 +4526,7 @@ none violated.
 - **The ring provider's RSA signing keys are erased when dropped** (`conf/must-4-key-erasure-scope`).
   ring 0.17.14 frees an RSA key pair's private primes, CRT exponents and `qInv` (and the
   intermediates of a private-key operation) without overwriting them. The workspace now uses
-  `rtci-ring` 0.17.14 (https://github.com/Brainwires/rtci-ring), rtci's fork of ring 0.17.14 whose
+  `rtci-ring` 0.17.14 (https://github.com/rtci-dev/rtci-ring), rtci's fork of ring 0.17.14 whose
   only code change is a `Drop` for those allocations (library name still `ring`; own `links` key
   and C symbol prefix, so it links beside upstream ring, which rustls and rcgen keep using). New
   test `ring_key_object_erasure.rs::ring_rsa_signing_key_limbs_are_erased_when_dropped`.

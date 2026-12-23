@@ -12,6 +12,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-RUN git clone --depth 1 https://github.com/Brainwires/rtci rtci
+RUN git clone --depth 1 https://github.com/rtci-dev/rtci rtci
 WORKDIR $SRC/rtci
 COPY build.sh $SRC/

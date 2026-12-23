@@ -54,7 +54,7 @@ RFC text.
 ## Matrix
 
 The matrix of the 0.9.0 / #105 6-browser cross-platform gate run: test-env run
-[49103154304](https://github.com/Brainwires/rtci/actions/runs/49103154304) on `475d3764`
+[49103154304](https://github.com/rtci-dev/rtci/actions/runs/49103154304) on `475d3764`
 (2026-12-13, merged as `788db97c`), as its `interop gate` job wrote it
 (`scripts/test-env/interop/matrix.mjs`, the `test-env-gate-2` artifact's `interop-matrix.md`),
 unedited.
@@ -314,7 +314,7 @@ RTP codec/packet flow, and DataChannel payload delivery end-to-end across the SF
 
 What the 6 browser targets of the test environment (`scripts/test-env/interop/browser-matrix.spec.mjs`
 and `webrtc.spec.mjs`) negotiate with rtci in its default configuration, from test-env run
-[49103154304](https://github.com/Brainwires/rtci/actions/runs/49103154304). The version and suites
+[49103154304](https://github.com/rtci-dev/rtci/actions/runs/49103154304). The version and suites
 are each browser's own transport stats and rtci's; the key exchange group is rtci's
 `RTCStatsReport::tls_group`, which the browsers' stats do not report.
 

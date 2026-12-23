@@ -421,7 +421,7 @@ a random value).
    digest parameters (`rtci-crypto/src/rsa_pkcs1.rs`, public values only).
 9. **TURN client** handling of unsigned error responses (FORK.md:372-398): acceptable as
    written?
-10. **Supply chain.** The `rtci-ring` fork (https://github.com/Brainwires/rtci-ring, tag
+10. **Supply chain.** The `rtci-ring` fork (https://github.com/rtci-dev/rtci-ring, tag
     `v0.17.14-rtci.1`) and the dependency policy in `deny.toml`.
 
 ## Practical setup

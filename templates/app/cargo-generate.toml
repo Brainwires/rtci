@@ -1,4 +1,4 @@
-# `cargo generate --git https://github.com/Brainwires/rtci templates/app`
+# `cargo generate --git https://github.com/rtci-dev/rtci templates/app`
 [template]
 cargo_generate_version = ">=0.23.0"
 # Only these files have placeholders; everything else is copied as it is (the page's script and

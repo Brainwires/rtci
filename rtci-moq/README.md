@@ -1,6 +1,6 @@
 # `rtci-moq`
 
-Pure-Rust, sans-I/O **IETF Media over QUIC Transport (`draft-ietf-moq-transport`)** companion crate for [`rtci`](https://github.com/Brainwires/rtci).
+Pure-Rust, sans-I/O **IETF Media over QUIC Transport (`draft-ietf-moq-transport`)** companion crate for [`rtci`](https://github.com/rtci-dev/rtci).
 
 `rtci-moq` provides the wire codec, bounded GOP-aware object cache, pub/sub fan-out relay engine, and WebRTC RTP <-> MoQ Object bridge with **zero async runtime lock-in**, **zero ambient clock reads**, and `#![forbid(unsafe_code)]`.
 

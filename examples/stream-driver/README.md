@@ -6,7 +6,7 @@ this crate does it for you on tokio, smol or a runtime of your own.
 **Most applications want `peer::PeerDriver`:** give it an `RTCPeerConnection` and it binds the
 UDP and TCP sockets, gathers the local candidates, carries STUN, TURN and mDNS, and steps the
 connection, so the application only signals and reads events. The repository's
-[quick start](https://github.com/Brainwires/rtci#quick-start-a-data-channel-with-a-browser)
+[quick start](https://github.com/rtci-dev/rtci#quick-start-a-data-channel-with-a-browser)
 (`examples/browser-data-channel.rs`) is a complete `PeerDriver` program that talks to a browser:
 
 ```text

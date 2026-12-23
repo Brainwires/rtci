@@ -644,7 +644,7 @@ shims: `CryptoPrivateKeyKind`, `KeyingMaterialExporter`, `extract_session_keys_f
 ## How to sync with upstream
 
 ```sh
-git clone https://github.com/Brainwires/rtci.git && cd rtci
+git clone https://github.com/rtci-dev/rtci.git && cd rtci
 git remote add upstream https://github.com/webrtc-rs/rtc.git
 git fetch upstream
 git switch -c sync/upstream-<version> master

@@ -38,7 +38,7 @@ documentation of `rtci_turn::server` has the API.
 
 ## Status
 
-Phases 1–3 of [#117](https://github.com/Brainwires/rtci/issues/117) are implemented:
+Phases 1–3 of [#117](https://github.com/rtci-dev/rtci/issues/117) are implemented:
 
 - **Transport & listeners:** UDP, TCP and TLS (`rustls` with BCP 195 + PQ hybrid key exchange,
   ALPN `stun.turn`) client listeners.
