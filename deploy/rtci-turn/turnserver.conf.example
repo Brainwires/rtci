@@ -1,0 +1,34 @@
+# Drop-in coturn-compatible configuration for `rtci-turn`.
+#
+# Copy to `turnserver.conf`, replace `realm` and `external-ip` (if behind 1:1 NAT),
+# and pass your shared HMAC secret via `RTCI_TURN_STATIC_AUTH_SECRET` or
+# `static-auth-secret-file`.
+
+listening-ip=0.0.0.0
+listening-port=3478
+
+# Optional: uncomment to enable TURN over TLS (`turns:`, ALPN `stun.turn`).
+# tls-listening-port=5349
+# cert=/etc/letsencrypt/live/turn.example.org/fullchain.pem
+# pkey=/etc/letsencrypt/live/turn.example.org/privkey.pem
+
+# UDP / RFC 6062 TCP relay port range (open these inbound in your firewall).
+min-port=49152
+max-port=65535
+
+# Behind a 1:1 NAT (AWS/GCP/Azure/Oracle Cloud), advertise your public IP:
+# external-ip=203.0.113.10/10.0.0.5
+
+# Authentication realm and coturn-compatible REST credentials (`use-auth-secret`).
+# Supply the secret via `RTCI_TURN_STATIC_AUTH_SECRET` env var or `static-auth-secret-file`.
+realm=turn.example.org
+use-auth-secret
+# static-auth-secret-file=/etc/rtci-turn/secret
+
+# Hardening & resource limits (private/loopback/link-local/CGNAT/NAT64/6to4 peers are
+# denied by default — no manual `denied-peer-ip` list required).
+user-quota=64
+total-quota=4096
+max-bps=0
+stale-nonce=600
+metrics-interval=60
