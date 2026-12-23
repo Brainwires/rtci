@@ -1,0 +1,29 @@
+# Drop-in `coturn` replacement with `rtci-turn` (`ghcr.io/rtci-dev/rtci-turn`).
+#
+# Quick start:
+#   cp turnserver.conf.example turnserver.conf
+#   export RTCI_TURN_STATIC_AUTH_SECRET="$(openssl rand -hex 32)"
+#   docker compose up -d
+
+services:
+  rtci-turn:
+    image: ghcr.io/rtci-dev/rtci-turn:latest
+    container_name: rtci-turn
+    restart: unless-stopped
+    # Host networking avoids Docker conntrack overhead across the 49152-65535 relay range.
+    network_mode: host
+    environment:
+      RUST_LOG: info
+      RTCI_TURN_STATIC_AUTH_SECRET: ${RTCI_TURN_STATIC_AUTH_SECRET:?set RTCI_TURN_STATIC_AUTH_SECRET}
+    volumes:
+      - ./turnserver.conf:/etc/rtci-turn/turnserver.conf:ro
+      # Optional: mount Let's Encrypt certs when `cert=` / `pkey=` are enabled in turnserver.conf.
+      # - /etc/letsencrypt:/etc/letsencrypt:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Needed only if binding privileged ports like 443:
+    # cap_add:
+    #   - NET_BIND_SERVICE

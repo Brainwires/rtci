@@ -1,0 +1,206 @@
+name: Publish rtci-turn Container & Binaries
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish and attach binaries to (e.g. v1.3.0; leave empty for image-only latest)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  docker-build:
+    name: Build container (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image by digest
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: deploy/rtci-turn/Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=ghcr.io/rtci-dev/rtci-turn,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=rtci-turn-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=rtci-turn-${{ matrix.arch }}
+
+      - name: Export image digest
+        shell: bash
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p /tmp/digests
+          printf '%s\n' "$DIGEST" > "/tmp/digests/${ARCH}.digest"
+
+      - name: Upload image digest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/${{ matrix.arch }}.digest
+          retention-days: 1
+
+  docker-merge:
+    name: Publish multi-arch manifest
+    needs: docker-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download image digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ghcr.io/rtci-dev/rtci-turn
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') || inputs.tag != '' }}
+            type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
+
+      - name: Create and push multi-arch manifest list
+        shell: bash
+        env:
+          RAW_TAGS: ${{ steps.meta.outputs.tags }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/rtci-dev/rtci-turn"
+          TAG_LIST=$(
+            {
+              printf '%s\n' "$RAW_TAGS"
+              if [[ -n "$INPUT_TAG" ]]; then
+                VER="${INPUT_TAG#v}"
+                printf '%s:%s\n' "$IMAGE" "$VER"
+                if [[ "$VER" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+                  printf '%s:%s\n' "$IMAGE" "${BASH_REMATCH[1]}"
+                fi
+              fi
+            } | sed '/^$/d' | sort -u
+          )
+
+          TAG_ARGS=()
+          FIRST_TAG=""
+          while IFS= read -r t; do
+            TAG_ARGS+=(-t "$t")
+            [[ -z "$FIRST_TAG" ]] && FIRST_TAG="$t"
+          done <<< "$TAG_LIST"
+
+          SOURCES=()
+          for f in /tmp/digests/*.digest; do
+            d="$(tr -d '[:space:]' < "$f")"
+            SOURCES+=("${IMAGE}@${d}")
+          done
+
+          echo "Publishing tags:"
+          printf '  %s\n' $TAG_LIST
+          echo "From digests:"
+          printf '  %s\n' "${SOURCES[@]}"
+
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${SOURCES[@]}"
+          docker buildx imagetools inspect "$FIRST_TAG"
+
+  binaries:
+    name: Build Linux binaries (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Build stripped rtci-turn binary
+        shell: bash
+        run: |
+          cargo build --release --example turn-server
+          strip target/release/examples/turn-server
+          cp target/release/examples/turn-server rtci-turn
+          OUT="$(./rtci-turn --help 2>&1 || true)"
+          printf '%s\n' "$OUT"
+          grep -q "usage: turn-server" <<< "$OUT"
+
+      - name: Package tarball and SHA256
+        id: pkg
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          ARCHIVE="rtci-turn-${TAG}-linux-${ARCH}.tar.gz"
+          tar -czf "$ARCHIVE" rtci-turn deploy/rtci-turn/turnserver.conf.example deploy/rtci-turn/README.md LICENSE-MIT LICENSE-APACHE
+          sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "archive=${ARCHIVE}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload to GitHub Release (when tagged)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+          ARCHIVE: ${{ steps.pkg.outputs.archive }}
+        run: |
+          gh release upload "$TAG" "$ARCHIVE" "${ARCHIVE}.sha256" --clobber
