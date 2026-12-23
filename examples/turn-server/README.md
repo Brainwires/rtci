@@ -9,7 +9,7 @@ the mapping from coturn's options.
 
 ## Run it
 
-For a prebuilt Docker image (`ghcr.io/brainwires/rtci-turn:latest`), `docker-compose.yml`, or
+For a prebuilt Docker image (`ghcr.io/rtci-dev/rtci-turn:latest`), `docker-compose.yml`, or
 prebuilt Linux release binaries, see [deploy/rtci-turn/README.md](../../deploy/rtci-turn/README.md).
 
 With REST credentials (coturn's `use-auth-secret`), the secret read from a file:

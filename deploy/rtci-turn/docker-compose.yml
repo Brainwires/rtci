@@ -1,4 +1,4 @@
-# Drop-in `coturn` replacement with `rtci-turn` (`ghcr.io/brainwires/rtci-turn`).
+# Drop-in `coturn` replacement with `rtci-turn` (`ghcr.io/rtci-dev/rtci-turn`).
 #
 # Quick start:
 #   cp turnserver.conf.example turnserver.conf
@@ -7,7 +7,7 @@
 
 services:
   rtci-turn:
-    image: ghcr.io/brainwires/rtci-turn:latest
+    image: ghcr.io/rtci-dev/rtci-turn:latest
     container_name: rtci-turn
     restart: unless-stopped
     # Host networking avoids Docker conntrack overhead across the 49152-65535 relay range.

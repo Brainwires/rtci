@@ -26,8 +26,8 @@ COPY deploy/rtci-turn/turnserver.conf.example /etc/rtci-turn/turnserver.conf.exa
 
 LABEL org.opencontainers.image.title="rtci-turn" \
       org.opencontainers.image.description="Pure-Rust RFC 8656 / RFC 6062 TURN & STUN server (drop-in coturn replacement)" \
-      org.opencontainers.image.url="https://github.com/Brainwires/rtci" \
-      org.opencontainers.image.source="https://github.com/Brainwires/rtci" \
+      org.opencontainers.image.url="https://github.com/rtci-dev/rtci" \
+      org.opencontainers.image.source="https://github.com/rtci-dev/rtci" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
 
 USER rtci:rtci

@@ -22,8 +22,8 @@ switch without changing client code or credential minting.
 
 ```sh
 mkdir -p rtci-turn && cd rtci-turn
-curl -fsSLO https://raw.githubusercontent.com/Brainwires/rtci/master/deploy/rtci-turn/docker-compose.yml
-curl -fsSLO https://raw.githubusercontent.com/Brainwires/rtci/master/deploy/rtci-turn/turnserver.conf.example
+curl -fsSLO https://raw.githubusercontent.com/rtci-dev/rtci/master/deploy/rtci-turn/docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/rtci-dev/rtci/master/deploy/rtci-turn/turnserver.conf.example
 cp turnserver.conf.example turnserver.conf
 # Edit `realm=` (and `external-ip=` if behind 1:1 NAT, or `cert=`/`pkey=` for TLS).
 export RTCI_TURN_STATIC_AUTH_SECRET="$(openssl rand -hex 32)"
@@ -38,12 +38,12 @@ Open inbound firewall ports:
 ## Option 2: Prebuilt Linux Binary (Bare Metal / systemd / eBPF)
 
 Download the release tarball for your architecture from
-[GitHub Releases](https://github.com/Brainwires/rtci/releases):
+[GitHub Releases](https://github.com/rtci-dev/rtci/releases):
 
 ```sh
 VERSION=v1.3.0
 ARCH=x86_64 # or aarch64
-curl -fsSLO "https://github.com/Brainwires/rtci/releases/download/${VERSION}/rtci-turn-${VERSION}-linux-${ARCH}.tar.gz"
+curl -fsSLO "https://github.com/rtci-dev/rtci/releases/download/${VERSION}/rtci-turn-${VERSION}-linux-${ARCH}.tar.gz"
 tar -xzf "rtci-turn-${VERSION}-linux-${ARCH}.tar.gz"
 sudo install -m 0755 rtci-turn /usr/local/bin/rtci-turn
 ```

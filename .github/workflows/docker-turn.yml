@@ -54,7 +54,7 @@ jobs:
           context: .
           file: deploy/rtci-turn/Dockerfile
           platforms: ${{ matrix.platform }}
-          outputs: type=image,name=ghcr.io/brainwires/rtci-turn,push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=ghcr.io/rtci-dev/rtci-turn,push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=rtci-turn-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=rtci-turn-${{ matrix.arch }}
 
@@ -101,7 +101,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
-          images: ghcr.io/brainwires/rtci-turn
+          images: ghcr.io/rtci-dev/rtci-turn
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -115,7 +115,7 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          IMAGE="ghcr.io/brainwires/rtci-turn"
+          IMAGE="ghcr.io/rtci-dev/rtci-turn"
           TAG_LIST=$(
             {
               printf '%s\n' "$RAW_TAGS"
