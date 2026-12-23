@@ -8,7 +8,7 @@ lands.
 
 For the broader stability commitment — Semantic Versioning for `0.x` vs `1.0`, workspace crate
 tiers, MSRV policy, deprecation window, and the pre-1.0 stabilisation checklist (roadmap issue
-[#110](https://github.com/Brainwires/rtci/issues/110)) — see
+[#110](https://github.com/rtci-dev/rtci/issues/110)) — see
 [docs/stability.md](stability.md).
 
 This repository holds the sans-I/O engine and its companion crates (the async wrapper that once

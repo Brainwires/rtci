@@ -3,8 +3,8 @@
 The same scenarios, on the same machine, over the same loopback, for rtci and five other
 stacks, each pinned to a release: data-channel throughput and round trips, SRTP media cost,
 forwarding and fan-out, connection setup, and memory and CPU per idle connection (issues
-[#100](https://github.com/Brainwires/rtci/issues/100) and
-[#101](https://github.com/Brainwires/rtci/issues/101)). The method, and the table its results
+[#100](https://github.com/rtci-dev/rtci/issues/100) and
+[#101](https://github.com/rtci-dev/rtci/issues/101)). The method, and the table its results
 go into, are in [`docs/performance.md`](../../docs/performance.md#comparison-with-other-stacks).
 
 ```console

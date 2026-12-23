@@ -49,5 +49,5 @@ repository.
   breaker; rtci's default comes from a measurement. Setting:
   `DefaultInterceptorOptions::circuit_breaker_packet_size` (the `LastFrames` form).
 
-Known issues are tracked in the repository's [issues](https://github.com/Brainwires/rtci/issues),
+Known issues are tracked in the repository's [issues](https://github.com/rtci-dev/rtci/issues),
 security problems as [SECURITY.md](../SECURITY.md) describes.

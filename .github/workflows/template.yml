@@ -1,7 +1,7 @@
 name: template
 
 # The application starter template (templates/app, `cargo generate --git
-# https://github.com/Brainwires/rtci templates/app`): generates a project from it with a pinned
+# https://github.com/rtci-dev/rtci templates/app`): generates a project from it with a pinned
 # cargo-generate, builds it against this repository's crates (a `[patch.crates-io]` in the
 # generated project's .cargo/config.toml, written here only: the template itself depends on
 # crates.io's `rtci` 0.6), runs fmt, clippy -D warnings and its unit tests, and a smoke test on

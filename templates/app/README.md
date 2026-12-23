@@ -1,6 +1,6 @@
 # {{project-name}}
 
-A WebRTC application on [rtci](https://github.com/Brainwires/rtci): a signaling server, a native
+A WebRTC application on [rtci](https://github.com/rtci-dev/rtci): a signaling server, a native
 peer and a browser page that connect over a data channel.
 
 ```text
@@ -104,7 +104,7 @@ which carry HTTPS only.
 
 ## Where to go next
 
-* rtci's [examples](https://github.com/Brainwires/rtci/tree/master/examples): media tracks,
+* rtci's [examples](https://github.com/rtci-dev/rtci/tree/master/examples): media tracks,
   simulcast, ICE-TCP, perfect negotiation, statistics.
 * The engine is sans-I/O: `PeerDriver` is one way to drive it; the rtci README shows how to drive
   it yourself on another runtime or in a simulator.

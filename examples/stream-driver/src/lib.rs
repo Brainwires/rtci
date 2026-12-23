@@ -4,7 +4,7 @@
 //! **Most applications want [`peer::PeerDriver`]:** give it an `RTCPeerConnection` and it binds
 //! the sockets, gathers the local candidates, carries STUN, TURN and mDNS and steps the
 //! connection, so the application only signals and reads events. The repository's [quick
-//! start](https://github.com/Brainwires/rtci#quick-start-a-data-channel-with-a-browser)
+//! start](https://github.com/rtci-dev/rtci#quick-start-a-data-channel-with-a-browser)
 //! (`examples/browser-data-channel.rs` in this crate) is a complete `PeerDriver` program that
 //! talks to a browser.
 //!

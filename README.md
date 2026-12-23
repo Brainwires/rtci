@@ -7,7 +7,7 @@
 <p align="center">
  <a href="https://crates.io/crates/rtci"><img alt="crates.io" src="https://img.shields.io/crates/v/rtci.svg"></a>
  <a href="https://docs.rs/rtci"><img alt="docs.rs" src="https://docs.rs/rtci/badge.svg"></a>
- <a href="https://github.com/Brainwires/rtci/actions/workflows/cargo.yml"><img alt="CI" src="https://github.com/Brainwires/rtci/actions/workflows/cargo.yml/badge.svg"></a>
+ <a href="https://github.com/rtci-dev/rtci/actions/workflows/cargo.yml"><img alt="CI" src="https://github.com/rtci-dev/rtci/actions/workflows/cargo.yml/badge.svg"></a>
  <a href="#license"><img alt="licence: MIT OR Apache-2.0" src="https://img.shields.io/crates/l/rtci.svg"></a>
  <img alt="MSRV 1.89" src="https://img.shields.io/badge/MSRV-1.89-blue.svg">
 </p>
@@ -25,7 +25,7 @@ smol or a runtime of your own when you would rather not write the loop.
 
 **Status:** **`1.3.0`** (Semantic Versioning 2.0.0 API stability across 31 workspace crates;
 [docs/stability.md](docs/stability.md)), one maintainer, independent external security audit
-tracked post-1.0 ([#114](https://github.com/Brainwires/rtci/issues/114)). In use in three Brainwires
+tracked post-1.0 ([#114](https://github.com/rtci-dev/rtci/issues/114)). In use in three Brainwires
 applications ([Built with rtci](#built-with-rtci)).
 
 - [Highlights](#highlights)
@@ -157,7 +157,7 @@ reproducible A/B results are tracked in [BENCHMARK.md](BENCHMARK.md).
   Authentication is classical (ECDSA certificates) with browsers; FIPS 204 `ML-DSA-87` DTLS 1.3
   authentication is supported between `rtci` peers ([docs/cnsa-2.0.md](docs/cnsa-2.0.md)).
 - **External security audit.** No independent third-party audit has been completed yet (tracked in
-  [#114](https://github.com/Brainwires/rtci/issues/114); scope in
+  [#114](https://github.com/rtci-dev/rtci/issues/114); scope in
   [docs/security-audit-scope.md](docs/security-audit-scope.md)).
 
 ## Built with rtci
@@ -170,11 +170,11 @@ Three Brainwires applications run their calls, remote desktop, and live streamin
   client core) make their calls and connections with rtci and `rtci-stream-driver`, and talk to
   browsers running its web app; calls between its native clients negotiate DTLS 1.3 with the
   X25519MLKEM768 hybrid key exchange.
-- **[ReachMyDevice / rtci-access](https://reachmy.dev)** ([source](https://github.com/Brainwires/rtci-access)):
+- **[ReachMyDevice / rtci-access](https://reachmy.dev)** ([source](https://github.com/rtci-dev/rtci-access)):
   remote desktop. The host, on rtci, sends the screen as an H.264/AV1 video track and exchanges
   control and input on a data channel, peer to peer, with TURN only when a direct path fails;
   viewers connect from a native app (also rtci) or from a browser.
-- **[rtci-live](https://github.com/Brainwires/rtci-live)**:
+- **[rtci-live](https://github.com/rtci-dev/rtci-live)**:
   low-latency live broadcast platform combining WHIP/WHEP, RTMP/SRT ingest (`rtci-ingest`),
   live WebM/fMP4 DVR recording (`rtci-record`), moderated DataChannel chat, and browser-to-browser
   P2P WebRTC swarm chunk offloading (`RTCDataChannel` + Ed25519 verification).
@@ -206,7 +206,7 @@ copyright notice (WebRTC.rs).
   rtci is the client side of both, and ships both servers as examples:
   [`examples/stun-server`](examples/stun-server/README.md) and
   [`examples/turn-server`](examples/turn-server/README.md) (on `rtci_turn::server`; not yet
-  production-proven, [#117](https://github.com/Brainwires/rtci/issues/117)). Any standard server
+  production-proven, [#117](https://github.com/rtci-dev/rtci/issues/117)). Any standard server
   works too, for example [coturn](https://github.com/coturn/coturn) for STUN and TURN.
 
 ### Dependencies
@@ -214,7 +214,7 @@ copyright notice (WebRTC.rs).
 To try the quick start, clone the repository and run it there:
 
 ```bash
-git clone https://github.com/Brainwires/rtci && cd rtci
+git clone https://github.com/rtci-dev/rtci && cd rtci
 cargo run -p rtci-stream-driver --example browser-data-channel
 ```
 
@@ -513,8 +513,8 @@ What can be checked in this repository:
 
   | Advisory | Affected | Fixed in |
   | --- | --- | --- |
-  | [GHSA-xrh4-9crw-x4p9](https://github.com/Brainwires/rtci/security/advisories/GHSA-xrh4-9crw-x4p9): DTLS 1.2, a forged ChangeCipherSpec ends an established association without keys | `rtci-dtls`, `rtci` 0.1.0 to 0.4.0 | 0.4.1 |
-  | [GHSA-qj4c-qcw2-j445](https://github.com/Brainwires/rtci/security/advisories/GHSA-qj4c-qcw2-j445): DTLS 1.3, forged unprotected handshake, alert and ACK records end or stall the handshake without keys | `rtci-dtls`, `rtci` 0.1.0 to 0.6.8 | 0.6.9 |
+  | [GHSA-xrh4-9crw-x4p9](https://github.com/rtci-dev/rtci/security/advisories/GHSA-xrh4-9crw-x4p9): DTLS 1.2, a forged ChangeCipherSpec ends an established association without keys | `rtci-dtls`, `rtci` 0.1.0 to 0.4.0 | 0.4.1 |
+  | [GHSA-qj4c-qcw2-j445](https://github.com/rtci-dev/rtci/security/advisories/GHSA-qj4c-qcw2-j445): DTLS 1.3, forged unprotected handshake, alert and ACK records end or stall the handshake without keys | `rtci-dtls`, `rtci` 0.1.0 to 0.6.8 | 0.6.9 |
 
 - **Supported versions.** `1.3.x` (plus `1.2.x`, `1.1.x`, and `1.0.x` during transition) receive fixes; older
   releases do not ([SECURITY.md](SECURITY.md#supported-versions)).
@@ -524,7 +524,7 @@ What can be checked in this repository:
   cryptographic inventory and known limits for one.
 
 **Reporting a vulnerability:** privately, through GitHub's
-[private vulnerability reporting](https://github.com/Brainwires/rtci/security/advisories/new), not
+[private vulnerability reporting](https://github.com/rtci-dev/rtci/security/advisories/new), not
 in a public issue. [SECURITY.md](SECURITY.md) says what to include and what to expect.
 
 ## Why sans-I/O
@@ -556,7 +556,7 @@ rtci = { version = "1.3", default-features = false, features = ["crypto-aws-lc-f
 ```
 
 The default graph carries two copies of ring's code. rtci's own cryptography uses
-[`rtci-ring`](https://github.com/Brainwires/rtci-ring) 0.17.14, rtci's fork of ring 0.17.14 that
+[`rtci-ring`](https://github.com/rtci-dev/rtci-ring) 0.17.14, rtci's fork of ring 0.17.14 that
 overwrites an RSA key pair's heap limbs before freeing them (its `RTCI-FORK.md` lists the change;
 [docs/key-erasure.md](docs/key-erasure.md) the reason). Upstream `ring` 0.17.14 comes in through
 rustls, rustls-webpki and rcgen (TURN over TLS, certificate verification and certificate
@@ -1100,7 +1100,7 @@ engine cannot express.
 
 The repository has examples for the common cases (they are not part of the published crate):
 
-- [templates/app](templates/app/) - A starter application in one command (`cargo generate --git https://github.com/Brainwires/rtci templates/app`): signaling server, native peer, browser page, coturn
+- [templates/app](templates/app/) - A starter application in one command (`cargo generate --git https://github.com/rtci-dev/rtci templates/app`): signaling server, native peer, browser page, coturn
 - [data-channels-offer-answer](examples/data-channels-offer-answer/) -
   Complete data channel setup with signaling
 - [data-channels-flow-control](examples/data-channels-flow-control/) -

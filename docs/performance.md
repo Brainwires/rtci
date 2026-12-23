@@ -274,7 +274,7 @@ runs the same script and attaches `results.json` and `results.md`.
   throughput, round trips, message rate and media cost, or that a ledger row above say why not;
   a fix found by profiling a losing cell is a ledger row like any other.
 
-**Results.** Published from the full 6-stack 5-run `bench-compare` run ([Run `48961295535`](https://github.com/Brainwires/rtci/actions/runs/48961295535); see [`BENCHMARK.md`](../BENCHMARK.md) for all 6-stack cells with min–max ranges, the interleaved `0.8.0` / `0.7.0` A/B release-gate scoreboards, and protocol-parity notes on the `BehaviourProfile::Rfc` 5 ms RTCP floor):
+**Results.** Published from the full 6-stack 5-run `bench-compare` run ([Run `48961295535`](https://github.com/rtci-dev/rtci/actions/runs/48961295535); see [`BENCHMARK.md`](../BENCHMARK.md) for all 6-stack cells with min–max ranges, the interleaved `0.8.0` / `0.7.0` A/B release-gate scoreboards, and protocol-parity notes on the `BehaviourProfile::Rfc` 5 ms RTCP floor):
 
 | scenario | figure | `rtci` | `str0m` | `webrtc-rs` | `rustrtc` | `pion` | `libdatachannel` |
 |---|---|---:|---:|---:|---:|---:|---:|

@@ -3,7 +3,7 @@
 This document defines the stability guarantees, workspace crate tiers, Minimum Supported Rust Version
 (MSRV) policy, public API extensibility rules, and pre-1.0 stabilisation checklist for `rtci` and
 its companion workspace crates (roadmap issue
-[#110](https://github.com/Brainwires/rtci/issues/110)).
+[#110](https://github.com/rtci-dev/rtci/issues/110)).
 
 For the per-enum `#[non_exhaustive]` decision rule and workspace inventory, see
 [docs/semver.md](semver.md). For release mechanics and publication order, see
@@ -49,9 +49,9 @@ breaking API changes** across all 26 published workspace crates (verified by
 `cargo-semver-checks`, the full 6-browser interop matrix, 169 fuzz targets, key-erasure &
 capacity-compare gates, and full clean-sweep benchmark verification in [BENCHMARK.md](../BENCHMARK.md)).
 The earlier policy draft proposed three additional `0.x` minor releases and a `-rc.1` suffix; we
-chose to cut `1.0.0` directly once every technical stabilisation item in [#110](https://github.com/Brainwires/rtci/issues/110)
+chose to cut `1.0.0` directly once every technical stabilisation item in [#110](https://github.com/rtci-dev/rtci/issues/110)
 and every performance/conformance gate completed green, while continuing to track the independent
-external security audit ([#114](https://github.com/Brainwires/rtci/issues/114)) transparently
+external security audit ([#114](https://github.com/rtci-dev/rtci/issues/114)) transparently
 post-1.0.
 
 ## Workspace Crate Stability Tiers
@@ -201,7 +201,7 @@ apply to every new public item today and govern the pre-1.0 API audit:
 ## Pre-1.0 Stabilisation Checklist
 
 The remaining breaking API work tracked under roadmap issue
-[#110](https://github.com/Brainwires/rtci/issues/110) (targeted for `0.9.0` / `1.0.0-rc`, before
+[#110](https://github.com/rtci-dev/rtci/issues/110) (targeted for `0.9.0` / `1.0.0-rc`, before
 starting the final semver-clean minor sequence into `1.0.0`):
 
 ### 1. Replace `rtci-shared::Error` & `Other*(String)` Catch-Alls with Typed Per-Crate Errors
@@ -276,5 +276,5 @@ Completed in `0.9.0`:
       full clean-sweep benchmark suites (`BENCHMARK.md`), and cut `1.0.0` directly with zero
       breaking API changes relative to `0.9.0`.
 - [ ] Independent external security audit (tracked post-1.0 in
-      [#114](https://github.com/Brainwires/rtci/issues/114); scope in
+      [#114](https://github.com/rtci-dev/rtci/issues/114); scope in
       [docs/security-audit-scope.md](security-audit-scope.md)).

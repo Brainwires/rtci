@@ -95,4 +95,4 @@ logged.
 
 DTLS listener (`turns:...?transport=udp`), `EVEN-PORT` and `RESERVATION-TOKEN` (answered 420),
 database back ends, coturn CLI, and RFC 5780. Tracked in
-[#117](https://github.com/Brainwires/rtci/issues/117).
+[#117](https://github.com/rtci-dev/rtci/issues/117).

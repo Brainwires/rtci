@@ -5,7 +5,7 @@
 Please report security problems **privately**, not in a public issue or pull request.
 
 Use GitHub's private vulnerability reporting: open the repository's **Security** tab and choose
-**Report a vulnerability** (https://github.com/Brainwires/rtci/security/advisories/new).
+**Report a vulnerability** (https://github.com/rtci-dev/rtci/security/advisories/new).
 The report is visible only to the maintainers.
 
 Include what you can of:
@@ -52,11 +52,11 @@ under the earlier crate names; move to the current release line to receive fixes
 
 | Advisory | Affected | Patched | Severity |
 | -------- | -------- | ------- | -------- |
-| [GHSA-xrh4-9crw-x4p9](https://github.com/Brainwires/rtci/security/advisories/GHSA-xrh4-9crw-x4p9): DTLS 1.2, a forged ChangeCipherSpec ends an established association without keys | `rtci-dtls`, `rtci` 0.1.0 to 0.4.0 | 0.4.1 | Medium (CVSS 3.1: 5.9) |
-| [GHSA-qj4c-qcw2-j445](https://github.com/Brainwires/rtci/security/advisories/GHSA-qj4c-qcw2-j445): DTLS 1.3, forged unprotected handshake, alert and ACK records end or stall the handshake without keys | `rtci-dtls`, `rtci` 0.1.0 to 0.6.8 | 0.6.9 | Medium (CVSS 3.1: 5.9) |
+| [GHSA-xrh4-9crw-x4p9](https://github.com/rtci-dev/rtci/security/advisories/GHSA-xrh4-9crw-x4p9): DTLS 1.2, a forged ChangeCipherSpec ends an established association without keys | `rtci-dtls`, `rtci` 0.1.0 to 0.4.0 | 0.4.1 | Medium (CVSS 3.1: 5.9) |
+| [GHSA-qj4c-qcw2-j445](https://github.com/rtci-dev/rtci/security/advisories/GHSA-qj4c-qcw2-j445): DTLS 1.3, forged unprotected handshake, alert and ACK records end or stall the handshake without keys | `rtci-dtls`, `rtci` 0.1.0 to 0.6.8 | 0.6.9 | Medium (CVSS 3.1: 5.9) |
 
 All advisories are listed on the repository's
-[Security advisories](https://github.com/Brainwires/rtci/security/advisories) page. Each one is
+[Security advisories](https://github.com/rtci-dev/rtci/security/advisories) page. Each one is
 also submitted to the [RustSec advisory database](https://github.com/rustsec/advisory-db), so
 that `cargo audit` and `cargo deny` report the affected versions once it is merged there.
 

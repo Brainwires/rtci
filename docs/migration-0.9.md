@@ -1,7 +1,7 @@
 # Migrating from `rtci` 0.8 to 0.9
 
 `rtci` `0.9.0` completes the pre-1.0 API stabilisation tracked in roadmap issue
-[#110](https://github.com/Brainwires/rtci/issues/110) and [docs/stability.md](stability.md).
+[#110](https://github.com/rtci-dev/rtci/issues/110) and [docs/stability.md](stability.md).
 The goal of `0.9.0` is to land all remaining intentional breaking cleanups in one coordinated
 release so the crate family can enter its final semver-clean release sequence toward `1.0.0`.
 

@@ -1,6 +1,6 @@
 # rtci-ingest
 
-Pure-Rust, zero-`unsafe`, sans-I/O media ingest protocols for [`rtci`](https://github.com/Brainwires/rtci).
+Pure-Rust, zero-`unsafe`, sans-I/O media ingest protocols for [`rtci`](https://github.com/rtci-dev/rtci).
 
 `rtci-ingest` bridges legacy and broadcast ingest protocols directly into WebRTC `rtp::packet::Packet`s without transcoding:
 
