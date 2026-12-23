@@ -176,8 +176,9 @@ jobs:
         run: |
           cargo build --release --example turn-server
           strip target/release/examples/turn-server
-          cp target/release/examples/turn-server rtci-turn
-          OUT="$(./rtci-turn --help 2>&1 || true)"
+          mkdir -p /tmp/rtci-turn-pkg
+          cp target/release/examples/turn-server /tmp/rtci-turn-pkg/rtci-turn
+          OUT="$(/tmp/rtci-turn-pkg/rtci-turn --help 2>&1 || true)"
           printf '%s\n' "$OUT"
           grep -q "usage: turn-server" <<< "$OUT"
 
@@ -191,7 +192,8 @@ jobs:
         run: |
           TAG="${INPUT_TAG:-$REF_NAME}"
           ARCHIVE="rtci-turn-${TAG}-linux-${ARCH}.tar.gz"
-          tar -czf "$ARCHIVE" rtci-turn deploy/rtci-turn/turnserver.conf.example deploy/rtci-turn/README.md LICENSE-MIT LICENSE-APACHE
+          cp deploy/rtci-turn/turnserver.conf.example deploy/rtci-turn/README.md LICENSE-MIT LICENSE-APACHE /tmp/rtci-turn-pkg/
+          tar -czf "$ARCHIVE" -C /tmp/rtci-turn-pkg rtci-turn turnserver.conf.example README.md LICENSE-MIT LICENSE-APACHE
           sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "archive=${ARCHIVE}" >> "$GITHUB_OUTPUT"
