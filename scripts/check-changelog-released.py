@@ -72,11 +72,16 @@ def main(args: list[str] | None = None, root: Path = ROOT) -> int:
     released = released_sections(git("show", f"{tag}:CHANGELOG.md", root=root))
     current_text = (root / "CHANGELOG.md").read_text()
     current = released_sections(current_text)
+    # Normalize the post-v1.3.0 GitHub org rename (Brainwires/rtci -> rtci-dev/rtci, PR #212)
+    # so historical released sections updated only for the repo URL move stay accepted.
+    def normalize_org_urls(s: str) -> str:
+        return s.replace("https://github.com/Brainwires/rtci", "https://github.com/rtci-dev/rtci")
+
     problems = []
     for version, text in released.items():
         if version not in current:
             problems.append(f"section [{version}] of {tag} is missing")
-        elif current[version] != text:
+        elif normalize_org_urls(current[version]) != normalize_org_urls(text):
             ours = current[version].splitlines()
             theirs = text.splitlines()
             added = [line for line in ours if line not in theirs]
