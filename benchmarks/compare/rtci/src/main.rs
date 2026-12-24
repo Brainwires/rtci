@@ -1328,18 +1328,32 @@ fn room(args: &Args, pool: &ShardPool, opts: RtciOpts, started: Instant) -> Outc
 
     let mut statuses = Vec::with_capacity(n * 4);
     let mut all_ids = Vec::with_capacity(n * 4);
-    let mut forward_outs: Vec<Vec<ForwardOut>> =
+    let num_shards = pool.len();
+    let total_pps = (n.saturating_sub(1))
+        .saturating_mul(n)
+        .saturating_mul(args.pps as usize);
+    let sfu_shards = if num_shards > 2 && total_pps >= 30_000 {
+        (num_shards / 2).clamp(2, n.min(4))
+    } else {
+        1
+    };
+    let mut forward_outs: Vec<Vec<(usize, ForwardOut)>> =
         (0..n).map(|_| Vec::with_capacity(n - 1)).collect();
 
-    // Subscriber links: SFU (shard 0) -> participant j (N-1 video tracks per participant).
+    // Subscriber links: SFU (sharded across 0..sfu_shards) -> participant j (N-1 video tracks).
     for j in 0..n {
         let built = build_pair(sub_spec, opts).map_err(Failure::from)?;
         let video_tracks = built.video.clone();
-        let sub_shard = 1 + (j % rest);
+        let sfu_shard = j % sfu_shards;
+        let sub_shard = if num_shards > sfu_shards {
+            sfu_shards + (j % (num_shards - sfu_shards))
+        } else {
+            1 + (j % rest)
+        };
         let (ids, s) = start_pair(
             pool,
             built,
-            0,
+            sfu_shard,
             sub_shard,
             Role::Plain,
             Role::LatencySink(Box::new(LatencySink {
@@ -1358,19 +1372,23 @@ fn room(args: &Args, pool: &ShardPool, opts: RtciOpts, started: Instant) -> Outc
             }
             let (_tx, sender_id, ssrc, payload_type) = video_tracks[track_idx];
             track_idx += 1;
-            outs.push(ForwardOut {
-                peer_id: ids[0],
-                sender_id,
-                ssrc,
-                payload_type,
-            });
+            outs.push((
+                sfu_shard,
+                ForwardOut {
+                    peer_id: ids[0],
+                    sender_id,
+                    ssrc,
+                    payload_type,
+                },
+            ));
         }
-        all_ids.push((0, ids[0]));
+        all_ids.push((sfu_shard, ids[0]));
         all_ids.push((sub_shard, ids[1]));
         statuses.extend(s);
     }
 
-    // Publisher links: participant i -> SFU (shard 0), which fans out to the other N-1 participants.
+    // Publisher links: participant i -> SFU (sharded across 0..sfu_shards), fanning out across
+    // local + remote SFU shards without single-shard contention.
     let slab_pkts = ((args.warmup + args.seconds + 2.0) * f64::from(args.pps)).ceil() as usize;
     for (i, outs) in forward_outs.into_iter().enumerate() {
         let built = build_pair(pub_spec, opts).map_err(Failure::from)?;
@@ -1392,18 +1410,42 @@ fn room(args: &Args, pool: &ShardPool, opts: RtciOpts, started: Instant) -> Outc
             go: Arc::clone(&go),
             armed: false,
         };
-        let pub_shard = 1 + (i % rest);
+        let sfu_shard = i % sfu_shards;
+        let pub_shard = if num_shards > sfu_shards {
+            sfu_shards + (i % (num_shards - sfu_shards))
+        } else {
+            1 + (i % rest)
+        };
+        let mut per_shard: Vec<Vec<ForwardOut>> = (0..sfu_shards).map(|_| Vec::new()).collect();
+        for (target_shard, out) in outs {
+            per_shard[target_shard].push(out);
+        }
+        let local_outs = std::mem::take(&mut per_shard[sfu_shard]);
+        let fwd_role = if sfu_shards > 1 {
+            let remote_shards = per_shard
+                .into_iter()
+                .enumerate()
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(s, v)| RemoteShardFanout::new(pool.shard(s).clone(), v))
+                .collect();
+            Role::MultiShardForwarder(Box::new(MultiShardForwarder {
+                local_outs,
+                remote_shards,
+            }))
+        } else {
+            Role::Forwarder(local_outs)
+        };
         let (ids, s) = start_pair(
             pool,
             built,
             pub_shard,
-            0,
+            sfu_shard,
             Role::MediaSender(Box::new(pub_sender)),
-            Role::Forwarder(outs),
+            fwd_role,
         )
         .map_err(Failure::from)?;
         all_ids.push((pub_shard, ids[0]));
-        all_ids.push((0, ids[1]));
+        all_ids.push((sfu_shard, ids[1]));
         statuses.extend(s);
     }
 

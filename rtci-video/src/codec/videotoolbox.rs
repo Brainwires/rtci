@@ -49,6 +49,25 @@ pub enum VideoToolboxH264Profile {
     High,
 }
 
+/// HEVC / H.265 profile level requested from [`VideoToolboxEncoder`].
+///
+/// Only applies when [`VideoToolboxEncoderConfig::codec`] is [`VideoToolboxCodec::Hevc`];
+/// ignored for H.264 sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum VideoToolboxHevcProfile {
+    /// HEVC Main Profile (8-bit 4:2:0, `AutoLevel`) — widest browser and hardware decode
+    /// compatibility (default, matching [`VideoToolboxEncoder::new`]).
+    #[default]
+    Main,
+    /// HEVC Main10 Profile (10-bit 4:2:0 HDR, `AutoLevel`), falling back to `Main` on older
+    /// macOS releases that do not expose `kVTProfileLevel_HEVC_Main10_AutoLevel`.
+    Main10,
+    /// HEVC Main 4:2:2 10-bit Profile (`AutoLevel`, Apple Silicon Pro/Max/Ultra media engines),
+    /// falling back to `Main10` → `Main` when unavailable.
+    Main42210,
+}
+
 /// Configuration for [`VideoToolboxEncoder::with_config`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -67,6 +86,8 @@ pub struct VideoToolboxEncoderConfig {
     pub input_format: VideoToolboxInputFormat,
     /// H.264 profile level (ignored for HEVC).
     pub h264_profile: VideoToolboxH264Profile,
+    /// HEVC profile level (ignored for H.264).
+    pub hevc_profile: VideoToolboxHevcProfile,
     /// Optional maximum allowed encoded frame QP (`1..=51`, lower = higher quality floor),
     /// mapped to `kVTCompressionPropertyKey_MaxAllowedFrameQP` (macOS 12+).
     pub max_frame_qp: Option<u32>,
@@ -99,6 +120,7 @@ impl VideoToolboxEncoderConfig {
             bitrate_bps,
             input_format: VideoToolboxInputFormat::I420,
             h264_profile: VideoToolboxH264Profile::ConstrainedBaseline,
+            hevc_profile: VideoToolboxHevcProfile::Main,
             max_frame_qp: None,
             quality: None,
             prioritize_encoding_speed_over_quality: None,
@@ -116,6 +138,13 @@ impl VideoToolboxEncoderConfig {
     #[must_use]
     pub fn with_h264_profile(mut self, profile: VideoToolboxH264Profile) -> Self {
         self.h264_profile = profile;
+        self
+    }
+
+    /// Sets the HEVC profile level (ignored for H.264).
+    #[must_use]
+    pub fn with_hevc_profile(mut self, profile: VideoToolboxHevcProfile) -> Self {
+        self.hevc_profile = profile;
         self
     }
 
@@ -153,7 +182,7 @@ mod mac {
 
     use super::{
         VideoToolboxCodec, VideoToolboxEncoderConfig, VideoToolboxH264Profile,
-        VideoToolboxInputFormat,
+        VideoToolboxHevcProfile, VideoToolboxInputFormat,
     };
     use crate::decoder::{DecodeError, DecodedPicture, VideoDecoder};
     use crate::encoder::{EncodeError, EncodedPicture, VideoEncoder};
@@ -470,6 +499,8 @@ mod mac {
         kVTProfileLevel_H264_Main_AutoLevel: Option<CFStringRef>,
         kVTProfileLevel_H264_High_AutoLevel: Option<CFStringRef>,
         kVTProfileLevel_HEVC_Main_AutoLevel: Option<CFStringRef>,
+        kVTProfileLevel_HEVC_Main10_AutoLevel: Option<CFStringRef>,
+        kVTProfileLevel_HEVC_Main42210_AutoLevel: Option<CFStringRef>,
         kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef,
         kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: CFStringRef,
         kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder: CFStringRef,
@@ -716,6 +747,14 @@ mod mac {
                     kVTProfileLevel_HEVC_Main_AutoLevel: cf_const_opt(
                         &vt,
                         b"kVTProfileLevel_HEVC_Main_AutoLevel\0",
+                    ),
+                    kVTProfileLevel_HEVC_Main10_AutoLevel: cf_const_opt(
+                        &vt,
+                        b"kVTProfileLevel_HEVC_Main10_AutoLevel\0",
+                    ),
+                    kVTProfileLevel_HEVC_Main42210_AutoLevel: cf_const_opt(
+                        &vt,
+                        b"kVTProfileLevel_HEVC_Main42210_AutoLevel\0",
                     ),
                     kVTEncodeFrameOptionKey_ForceKeyFrame: cf_const(
                         &vt,
@@ -1190,9 +1229,20 @@ mod mac {
                             .or(api.kVTProfileLevel_H264_Main_AutoLevel)
                             .unwrap_or(api.kVTProfileLevel_H264_Baseline_AutoLevel),
                     },
-                    VideoToolboxCodec::Hevc => api
-                        .kVTProfileLevel_HEVC_Main_AutoLevel
-                        .unwrap_or(api.kVTProfileLevel_H264_Baseline_AutoLevel),
+                    VideoToolboxCodec::Hevc => match cfg.hevc_profile {
+                        VideoToolboxHevcProfile::Main => api
+                            .kVTProfileLevel_HEVC_Main_AutoLevel
+                            .unwrap_or(api.kVTProfileLevel_H264_Baseline_AutoLevel),
+                        VideoToolboxHevcProfile::Main10 => api
+                            .kVTProfileLevel_HEVC_Main10_AutoLevel
+                            .or(api.kVTProfileLevel_HEVC_Main_AutoLevel)
+                            .unwrap_or(api.kVTProfileLevel_H264_Baseline_AutoLevel),
+                        VideoToolboxHevcProfile::Main42210 => api
+                            .kVTProfileLevel_HEVC_Main42210_AutoLevel
+                            .or(api.kVTProfileLevel_HEVC_Main10_AutoLevel)
+                            .or(api.kVTProfileLevel_HEVC_Main_AutoLevel)
+                            .unwrap_or(api.kVTProfileLevel_H264_Baseline_AutoLevel),
+                    },
                 };
                 let _ = (api.VTSessionSetProperty)(
                     session,

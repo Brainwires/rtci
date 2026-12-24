@@ -31,6 +31,9 @@ pub enum HwCodec {
     H264,
     /// H.265 / HEVC (Annex-B).
     Hevc,
+    /// AV1 (OBU stream; hardware decode/encode where supported by the GPU driver, cleanly
+    /// returning `InvalidConfig` / `Corrupt` so callers fall back to `dav1d` / `rav1e`).
+    Av1,
 }
 
 /// Result of runtime probing for a hardware video codec library.
@@ -98,49 +101,55 @@ pub fn open_hardware_encoder(
 
     #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
     {
-        let vt_codec = match codec {
-            HwCodec::H264 => super::videotoolbox::VideoToolboxCodec::H264,
-            HwCodec::Hevc => super::videotoolbox::VideoToolboxCodec::Hevc,
-        };
-        match super::videotoolbox::VideoToolboxEncoder::new(
-            vt_codec,
-            width,
-            height,
-            fps,
-            bitrate_bps,
-        ) {
-            Ok(enc) => return Ok((HwBackend::VideoToolbox, Box::new(enc))),
-            Err(e) => errors.push(format!("videotoolbox: {e}")),
+        if let Some(vt_codec) = match codec {
+            HwCodec::H264 => Some(super::videotoolbox::VideoToolboxCodec::H264),
+            HwCodec::Hevc => Some(super::videotoolbox::VideoToolboxCodec::Hevc),
+            HwCodec::Av1 => None,
+        } {
+            match super::videotoolbox::VideoToolboxEncoder::new(
+                vt_codec,
+                width,
+                height,
+                fps,
+                bitrate_bps,
+            ) {
+                Ok(enc) => return Ok((HwBackend::VideoToolbox, Box::new(enc))),
+                Err(e) => errors.push(format!("videotoolbox: {e}")),
+            }
         }
     }
 
     #[cfg(all(target_os = "windows", feature = "mediafoundation"))]
     {
-        let mf_codec = match codec {
-            HwCodec::H264 => super::mediafoundation::MediaFoundationCodec::H264,
-            HwCodec::Hevc => super::mediafoundation::MediaFoundationCodec::Hevc,
-        };
-        match super::mediafoundation::MediaFoundationEncoder::new(
-            mf_codec,
-            width,
-            height,
-            fps,
-            bitrate_bps,
-        ) {
-            Ok(enc) => return Ok((HwBackend::MediaFoundation, Box::new(enc))),
-            Err(e) => errors.push(format!("mediafoundation: {e}")),
+        if let Some(mf_codec) = match codec {
+            HwCodec::H264 => Some(super::mediafoundation::MediaFoundationCodec::H264),
+            HwCodec::Hevc => Some(super::mediafoundation::MediaFoundationCodec::Hevc),
+            HwCodec::Av1 => None,
+        } {
+            match super::mediafoundation::MediaFoundationEncoder::new(
+                mf_codec,
+                width,
+                height,
+                fps,
+                bitrate_bps,
+            ) {
+                Ok(enc) => return Ok((HwBackend::MediaFoundation, Box::new(enc))),
+                Err(e) => errors.push(format!("mediafoundation: {e}")),
+            }
         }
     }
 
     #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "nvcodec"))]
     {
-        let nv_codec = match codec {
-            HwCodec::H264 => super::nvcodec::NvEncCodec::H264,
-            HwCodec::Hevc => super::nvcodec::NvEncCodec::Hevc,
-        };
-        match super::nvcodec::NvEncEncoder::new(nv_codec, width, height, fps, bitrate_bps) {
-            Ok(enc) => return Ok((HwBackend::NvCodec, Box::new(enc))),
-            Err(e) => errors.push(format!("nvcodec: {e}")),
+        if let Some(nv_codec) = match codec {
+            HwCodec::H264 => Some(super::nvcodec::NvEncCodec::H264),
+            HwCodec::Hevc => Some(super::nvcodec::NvEncCodec::Hevc),
+            HwCodec::Av1 => None,
+        } {
+            match super::nvcodec::NvEncEncoder::new(nv_codec, width, height, fps, bitrate_bps) {
+                Ok(enc) => return Ok((HwBackend::NvCodec, Box::new(enc))),
+                Err(e) => errors.push(format!("nvcodec: {e}")),
+            }
         }
     }
 
@@ -188,25 +197,29 @@ pub fn open_hardware_decoder(
 
     #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
     {
-        let vt_codec = match codec {
-            HwCodec::H264 => super::videotoolbox::VideoToolboxCodec::H264,
-            HwCodec::Hevc => super::videotoolbox::VideoToolboxCodec::Hevc,
-        };
-        match super::videotoolbox::VideoToolboxDecoder::new(vt_codec) {
-            Ok(dec) => return Ok((HwBackend::VideoToolbox, Box::new(dec))),
-            Err(e) => errors.push(format!("videotoolbox: {e}")),
+        if let Some(vt_codec) = match codec {
+            HwCodec::H264 => Some(super::videotoolbox::VideoToolboxCodec::H264),
+            HwCodec::Hevc => Some(super::videotoolbox::VideoToolboxCodec::Hevc),
+            HwCodec::Av1 => None,
+        } {
+            match super::videotoolbox::VideoToolboxDecoder::new(vt_codec) {
+                Ok(dec) => return Ok((HwBackend::VideoToolbox, Box::new(dec))),
+                Err(e) => errors.push(format!("videotoolbox: {e}")),
+            }
         }
     }
 
     #[cfg(all(target_os = "windows", feature = "mediafoundation"))]
     {
-        let mf_codec = match codec {
-            HwCodec::H264 => super::mediafoundation::MediaFoundationCodec::H264,
-            HwCodec::Hevc => super::mediafoundation::MediaFoundationCodec::Hevc,
-        };
-        match super::mediafoundation::MediaFoundationDecoder::new(mf_codec) {
-            Ok(dec) => return Ok((HwBackend::MediaFoundation, Box::new(dec))),
-            Err(e) => errors.push(format!("mediafoundation: {e}")),
+        if let Some(mf_codec) = match codec {
+            HwCodec::H264 => Some(super::mediafoundation::MediaFoundationCodec::H264),
+            HwCodec::Hevc => Some(super::mediafoundation::MediaFoundationCodec::Hevc),
+            HwCodec::Av1 => None,
+        } {
+            match super::mediafoundation::MediaFoundationDecoder::new(mf_codec) {
+                Ok(dec) => return Ok((HwBackend::MediaFoundation, Box::new(dec))),
+                Err(e) => errors.push(format!("mediafoundation: {e}")),
+            }
         }
     }
 
