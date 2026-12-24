@@ -1,7 +1,7 @@
 //! The client side of the long-term credential mechanism (RFC 8489 section 9.2), as data and
 //! rules without I/O.
 //!
-//! [`LongTermCredentials`](crate::long_term::LongTermCredentials) holds what a client keeps for one server: the user name and
+//! [`LongTermCredentials`] holds what a client keeps for one server: the user name and
 //! password, and, once the server has challenged a request, the realm, the nonce, the password
 //! algorithm and whether the user name is sent hashed. It does three things:
 //!

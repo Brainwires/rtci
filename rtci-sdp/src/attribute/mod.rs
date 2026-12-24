@@ -1,6 +1,6 @@
 //! Typed, validated access to the attributes the WebRTC specifications use.
 //!
-//! [`SessionDescription::unmarshal`] keeps every `a=`
+//! [`SessionDescription::unmarshal`](crate::description::session::SessionDescription::unmarshal) keeps every `a=`
 //! line as a name and a value: RFC 8866 section 5.13 has an attribute that is not understood
 //! ignored, and the parser cannot know which ones its caller understands. This module is
 //! where a value gets its grammar. Each type parses the value of one attribute against the
@@ -8,43 +8,43 @@
 //!
 //! There are three ways in:
 //!
-//! * The accessors on [`SessionDescription`] and
-//!   [`MediaDescription`]: `mid()`, `rtpmaps()`, `candidates()`,
+//! * The accessors on [`SessionDescription`](crate::description::session::SessionDescription) and
+//!   [`MediaDescription`](crate::description::media::MediaDescription): `mid()`, `rtpmaps()`, `candidates()`,
 //!   `fingerprints()`, `simulcast()` and so on. Each returns `Err` when the attribute is
 //!   present and malformed, so a caller can tell "absent" from "broken".
-//! * The generic `typed::<T>()` / `typed_all::<T>()` for any [`TypedAttribute`](crate::attribute::TypedAttribute).
-//! * [`SessionDescription::validate`], which checks every
+//! * The generic `typed::<T>()` / `typed_all::<T>()` for any [`TypedAttribute`].
+//! * [`SessionDescription::validate`](crate::description::session::SessionDescription::validate), which checks every
 //!   known attribute of a description at once, together with the level each may appear at.
 //!
 //! | Attribute | Type | Defined in |
 //! |---|---|---|
-//! | `group` | [`Group`](crate::attribute::Group) | RFC 5888, RFC 9143 |
-//! | `mid` | [`Mid`](crate::attribute::Mid) | RFC 5888 |
-//! | `msid`, `msid-semantic` | [`Msid`](crate::attribute::Msid), [`MsidSemantic`](crate::attribute::MsidSemantic) | RFC 8830 |
-//! | `ssrc`, `ssrc-group` | [`Ssrc`](crate::attribute::Ssrc), [`SsrcGroup`](crate::attribute::SsrcGroup) | RFC 5576 |
-//! | `rid` | [`Rid`](crate::attribute::Rid) | RFC 8851 |
-//! | `simulcast` | [`Simulcast`](crate::attribute::Simulcast) | RFC 8853 |
+//! | `group` | [`Group`] | RFC 5888, RFC 9143 |
+//! | `mid` | [`Mid`] | RFC 5888 |
+//! | `msid`, `msid-semantic` | [`Msid`], [`MsidSemantic`] | RFC 8830 |
+//! | `ssrc`, `ssrc-group` | [`Ssrc`], [`SsrcGroup`] | RFC 5576 |
+//! | `rid` | [`Rid`] | RFC 8851 |
+//! | `simulcast` | [`Simulcast`] | RFC 8853 |
 //! | `extmap` | [`ExtMap`](crate::extmap::ExtMap) | RFC 8285 |
-//! | `rtcp`, `rtcp-fb`, `rtcp-xr` | [`Rtcp`](crate::attribute::Rtcp), [`RtcpFb`](crate::attribute::RtcpFb), [`RtcpXr`](crate::attribute::RtcpXr) | RFC 3605, RFC 4585 / 5104, RFC 3611 |
-//! | `rtpmap`, `fmtp` | [`RtpMap`](crate::attribute::RtpMap), [`Fmtp`](crate::attribute::Fmtp) | RFC 8866 |
-//! | `ptime`, `maxptime`, `framerate` | [`Ptime`](crate::attribute::Ptime), [`MaxPtime`](crate::attribute::MaxPtime), [`FrameRate`](crate::attribute::FrameRate) | RFC 8866 |
-//! | `imageattr` | [`ImageAttr`](crate::attribute::ImageAttr) | RFC 6236 |
-//! | `content` | [`Content`](crate::attribute::Content) | RFC 4796 |
-//! | `candidate`, `remote-candidates` | [`Candidate`](crate::attribute::Candidate), [`RemoteCandidates`](crate::attribute::RemoteCandidates) | RFC 8839 |
-//! | `ice-ufrag`, `ice-pwd`, `ice-options`, `ice-pacing` | [`IceUfrag`](crate::attribute::IceUfrag), [`IcePwd`](crate::attribute::IcePwd), [`IceOptions`](crate::attribute::IceOptions), [`IcePacing`](crate::attribute::IcePacing) | RFC 8839 |
-//! | `fingerprint` | [`Fingerprint`](crate::attribute::Fingerprint) | RFC 8122 |
-//! | `setup` | [`Setup`](crate::attribute::Setup) | RFC 4145, RFC 8842 |
-//! | `tls-id` | [`TlsId`](crate::attribute::TlsId) | RFC 8842 |
-//! | `identity` | [`Identity`](crate::attribute::Identity) | RFC 8827 |
-//! | `tool`, `type`, `orient`, `quality` | [`Tool`](crate::attribute::Tool), [`ConferenceType`](crate::attribute::ConferenceType), [`Orient`](crate::attribute::Orient), [`Quality`](crate::attribute::Quality) | RFC 8866 |
-//! | `sctp-port`, `max-message-size`, `sctpmap` | [`SctpPort`](crate::attribute::SctpPort), [`MaxMessageSize`](crate::attribute::MaxMessageSize), [`SctpMap`](crate::attribute::SctpMap) | RFC 8841 |
+//! | `rtcp`, `rtcp-fb`, `rtcp-xr` | [`Rtcp`], [`RtcpFb`], [`RtcpXr`] | RFC 3605, RFC 4585 / 5104, RFC 3611 |
+//! | `rtpmap`, `fmtp` | [`RtpMap`], [`Fmtp`] | RFC 8866 |
+//! | `ptime`, `maxptime`, `framerate` | [`Ptime`], [`MaxPtime`], [`FrameRate`] | RFC 8866 |
+//! | `imageattr` | [`ImageAttr`] | RFC 6236 |
+//! | `content` | [`Content`] | RFC 4796 |
+//! | `candidate`, `remote-candidates` | [`Candidate`], [`RemoteCandidates`] | RFC 8839 |
+//! | `ice-ufrag`, `ice-pwd`, `ice-options`, `ice-pacing` | [`IceUfrag`], [`IcePwd`], [`IceOptions`], [`IcePacing`] | RFC 8839 |
+//! | `fingerprint` | [`Fingerprint`] | RFC 8122 |
+//! | `setup` | [`Setup`] | RFC 4145, RFC 8842 |
+//! | `tls-id` | [`TlsId`] | RFC 8842 |
+//! | `identity` | [`Identity`] | RFC 8827 |
+//! | `tool`, `type`, `orient`, `quality` | [`Tool`], [`ConferenceType`], [`Orient`], [`Quality`] | RFC 8866 |
+//! | `sctp-port`, `max-message-size`, `sctpmap` | [`SctpPort`], [`MaxMessageSize`], [`SctpMap`] | RFC 8841 |
 //!
 //! Attributes without a value (`rtcp-mux`, `rtcp-mux-only`, `rtcp-rsize`, `ice-lite`,
 //! `end-of-candidates`, `bundle-only`, `extmap-allow-mixed`, `cryptex` and the four
 //! directions) are read with `flag()` or their named accessor, which refuses one that
 //! carries a value.
 //!
-//! [`mux`](crate::attribute::mux) holds the RFC 8859 multiplexing category of every attribute.
+//! [`mux`] holds the RFC 8859 multiplexing category of every attribute.
 
 use std::fmt;
 

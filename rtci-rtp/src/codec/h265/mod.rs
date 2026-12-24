@@ -5,7 +5,7 @@
 //! content information ahead of the NAL unit.
 //!
 //! This module provides the three packet shapes the RFC defines — single NAL unit,
-//! aggregation, and fragmentation unit — plus [`HevcPayloader`](crate::codec::h265::HevcPayloader), which picks between them
+//! aggregation, and fragmentation unit — plus [`HevcPayloader`], which picks between them
 //! based on the MTU, and the depacketizer that reverses the choice.
 //!
 //! [RFC 7798]: https://datatracker.ietf.org/doc/html/rfc7798

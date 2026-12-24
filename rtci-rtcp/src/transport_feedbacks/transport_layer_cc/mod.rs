@@ -4,7 +4,7 @@
 //! one the `TransportCcExtension` RTP header extension stamps on every packet
 //! regardless of stream, which is why one report can cover audio and video together.
 //!
-//! Status is run-length or bit-vector encoded ([`StatusChunkTypeTcc`](crate::transport_feedbacks::transport_layer_cc::StatusChunkTypeTcc)) so a report covering
+//! Status is run-length or bit-vector encoded ([`StatusChunkTypeTcc`]) so a report covering
 //! hundreds of packets stays small.
 #[cfg(test)]
 mod chunk_limits_test;

@@ -8,7 +8,7 @@
 //! * over a reliable transport it is sent once and fails Ti after it started (section 6.2.2);
 //! * the RTO starts at a configured value and then follows the server's round-trip times as
 //!   RFC 6298 computes it, kept per server and dropped after ten minutes without a
-//!   transaction ([`RtoEstimator`](crate::timer::RtoEstimator)).
+//!   transaction ([`RtoEstimator`]).
 
 use std::time::{Duration, Instant};
 
