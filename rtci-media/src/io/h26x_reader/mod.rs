@@ -2,9 +2,9 @@
 //!
 //! Annex B delimits NAL units with start codes (`00 00 01` or `00 00 00 01`). This module walks
 //! those boundaries and parses each unit's header, which differs between the codecs: H.264 uses
-//! one byte ([`H264NAL`](crate::io::h26x_reader::H264NAL)), H.265 two ([`H265NAL`](crate::io::h26x_reader::H265NAL)).
+//! one byte ([`H264NAL`]), H.265 two ([`H265NAL`]).
 //!
-//! Use [`sample_reader`](crate::io::h26x_reader::sample_reader) instead when you want whole access units — the NAL units making up one
+//! Use [`sample_reader`] instead when you want whole access units — the NAL units making up one
 //! frame — rather than individual units.
 #[cfg(test)]
 mod h264_reader_port_test;

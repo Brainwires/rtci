@@ -1,11 +1,13 @@
-//! Hardware-accelerated H.264 and HEVC (H.265) encoding and decoding via **Windows Media
-//! Foundation** (`mfplat.dll` + `ole32.dll`, feature `mediafoundation`), loaded dynamically at
-//! run time via `libloading`.
+//! Hardware-accelerated H.264, HEVC (H.265 Main / Main10 / Main 4:2:2 10-bit), and AV1
+//! encoding and decoding via **Windows Media Foundation** (`mfplat.dll` + `ole32.dll`,
+//! feature `mediafoundation`), loaded dynamically at run time via `libloading`.
 //!
 //! Building with `--features mediafoundation` requires zero C compiler and zero Windows SDK
 //! headers, compiles on all platforms (MSRV `1.89`), and on Windows automatically selects
 //! vendor hardware MFTs (Intel Quick Sync, AMD AMF, NVIDIA NVENC, Qualcomm) via `MFTEnumEx`
 //! with automatic fallback to Windows' built-in Media Foundation MFTs.
+
+use super::hw::{HevcProfile, HwCodec};
 
 /// Video codec supported by [`MediaFoundationEncoder`] and [`MediaFoundationDecoder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -13,8 +15,89 @@
 pub enum MediaFoundationCodec {
     /// H.264 / AVC (Annex-B wire format).
     H264,
-    /// H.265 / HEVC (Annex-B wire format).
+    /// H.265 / HEVC (Main, Main10, or Main 4:2:2 10-bit, Annex-B wire format).
     Hevc,
+    /// AV1 (OBU stream; uses installed hardware or Microsoft AV1 Video Extension MFTs,
+    /// cleanly returning `InvalidConfig` / `Corrupt` when no AV1 MFT is installed).
+    Av1,
+}
+
+/// Configuration for [`MediaFoundationEncoder::with_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MediaFoundationEncoderConfig {
+    /// Target codec (`H264`, `Hevc`, or `Av1`).
+    pub codec: MediaFoundationCodec,
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Expected frame rate in frames per second.
+    pub fps: u32,
+    /// Target average bitrate in bits per second.
+    pub bitrate_bps: u32,
+    /// Requested HEVC profile level (ignored for H.264 and AV1).
+    ///
+    /// Falls back gracefully along [`HevcProfile::fallback_chain`] (`Main42210` → `Main10` →
+    /// `Main`) when the active MFT or GPU driver rejects higher-tier profiles.
+    pub hevc_profile: HevcProfile,
+}
+
+impl MediaFoundationEncoderConfig {
+    /// Creates a Media Foundation encoder configuration with default [`HevcProfile::Main`].
+    #[must_use]
+    pub const fn new(
+        codec: MediaFoundationCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+    ) -> Self {
+        Self {
+            codec,
+            width,
+            height,
+            fps,
+            bitrate_bps,
+            hevc_profile: HevcProfile::Main,
+        }
+    }
+
+    /// Sets the requested HEVC profile level (ignored for H.264 and AV1).
+    #[must_use]
+    pub const fn with_hevc_profile(mut self, profile: HevcProfile) -> Self {
+        self.hevc_profile = profile;
+        self
+    }
+}
+
+/// `eAVEncH265VProfile_Main_420_8` (`codecapi.h`).
+#[allow(dead_code)]
+const E_AV_ENC_H265_VPROFILE_MAIN_420_8: u32 = 1;
+/// `eAVEncH265VProfile_Main_420_10` (`codecapi.h`).
+#[allow(dead_code)]
+const E_AV_ENC_H265_VPROFILE_MAIN_420_10: u32 = 2;
+/// `eAVEncH265VProfile_Main_422_10` (`codecapi.h`).
+#[allow(dead_code)]
+const E_AV_ENC_H265_VPROFILE_MAIN_422_10: u32 = 4;
+
+/// Maps an [`HevcProfile`] onto Windows Media Foundation's `eAVEncH265VProfile` value for
+/// `MF_MT_MPEG2_PROFILE` (`codecapi.h`).
+#[must_use]
+#[allow(dead_code)]
+pub(crate) const fn mf_hevc_profile_id(profile: HevcProfile) -> u32 {
+    match profile {
+        HevcProfile::Main => E_AV_ENC_H265_VPROFILE_MAIN_420_8,
+        HevcProfile::Main10 => E_AV_ENC_H265_VPROFILE_MAIN_420_10,
+        HevcProfile::Main42210 => E_AV_ENC_H265_VPROFILE_MAIN_422_10,
+    }
+}
+
+/// Returns `true` when `profile` prefers 10-bit `MFVideoFormat_P010` input surfaces on Windows.
+#[must_use]
+#[allow(dead_code)]
+pub(crate) const fn mf_prefers_p010(profile: HevcProfile) -> bool {
+    profile.bit_depth() >= 10
 }
 
 #[cfg(target_os = "windows")]
@@ -26,12 +109,17 @@ mod win {
 
     use libloading::Library;
 
-    use super::MediaFoundationCodec;
+    use super::{
+        HevcProfile, HwCodec, MediaFoundationCodec, MediaFoundationEncoderConfig,
+        mf_hevc_profile_id, mf_prefers_p010,
+    };
+    use crate::codec::hw::{pack_i420_to_p010, unpack_p010_to_i420};
     use crate::decoder::{DecodeError, DecodedPicture, VideoDecoder};
     use crate::encoder::{EncodeError, EncodedPicture, VideoEncoder};
     use crate::frame::EncodedFrame;
     use crate::picture::{I420, I420Buffer};
 
+    #[allow(clippy::upper_case_acronyms)]
     type HRESULT = i32;
 
     const S_OK: HRESULT = 0;
@@ -184,6 +272,12 @@ mod win {
         0x0010,
         [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
     );
+    const MF_VIDEO_FORMAT_P010: Guid = guid(
+        0x3031_3050,
+        0x0000,
+        0x0010,
+        [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+    );
     const MF_VIDEO_FORMAT_H264: Guid = guid(
         0x3436_3248,
         0x0000,
@@ -192,6 +286,12 @@ mod win {
     );
     const MF_VIDEO_FORMAT_HEVC: Guid = guid(
         0x4356_4548,
+        0x0000,
+        0x0010,
+        [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+    );
+    const MF_VIDEO_FORMAT_AV1: Guid = guid(
+        0x3130_5641,
         0x0000,
         0x0010,
         [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
@@ -966,10 +1066,13 @@ mod win {
         }
     }
 
-    /// Hardware-accelerated Windows Media Foundation encoder (H.264 / HEVC, Annex-B output).
+    /// Hardware-accelerated Windows Media Foundation encoder (H.264 / HEVC Main & 10-bit HDR /
+    /// AV1).
     pub struct MediaFoundationEncoder {
         api: &'static MfApi,
         codec: MediaFoundationCodec,
+        active_hevc_profile: Option<HevcProfile>,
+        input_is_p010: bool,
         mft: ComPtr,
         codec_api: Option<ComPtr>,
         evgen: Option<ComPtr>,
@@ -1000,47 +1103,90 @@ mod win {
             fps: u32,
             bitrate_bps: u32,
         ) -> Result<Self, EncodeError> {
-            if width == 0 || height == 0 {
+            Self::with_config(MediaFoundationEncoderConfig::new(
+                codec,
+                width,
+                height,
+                fps,
+                bitrate_bps,
+            ))
+        }
+
+        /// Creates a low-latency Windows Media Foundation encoder from a full
+        /// [`MediaFoundationEncoderConfig`], supporting [`HevcProfile::Main`],
+        /// [`HevcProfile::Main10`], and [`HevcProfile::Main42210`] with graceful fallback along
+        /// [`HevcProfile::fallback_chain`], plus hardware/extension AV1 MFTs.
+        ///
+        /// # Errors
+        ///
+        /// [`EncodeError::InvalidConfig`] when Media Foundation or no matching MFT accepts the
+        /// configuration.
+        pub fn with_config(cfg: MediaFoundationEncoderConfig) -> Result<Self, EncodeError> {
+            if cfg.width == 0 || cfg.height == 0 {
                 return Err(EncodeError::InvalidConfig("zero dimensions".into()));
             }
             let api = load_api().map_err(EncodeError::InvalidConfig)?;
-            let out_sub = match codec {
+            let out_sub = match cfg.codec {
                 MediaFoundationCodec::H264 => MF_VIDEO_FORMAT_H264,
                 MediaFoundationCodec::Hevc => MF_VIDEO_FORMAT_HEVC,
+                MediaFoundationCodec::Av1 => MF_VIDEO_FORMAT_AV1,
             };
             let out_info = MftRegisterTypeInfo {
                 major_type: MF_MEDIA_TYPE_VIDEO,
                 subtype: out_sub,
             };
+            let profiles: &[Option<HevcProfile>] = match cfg.codec {
+                MediaFoundationCodec::Hevc => match cfg.hevc_profile {
+                    HevcProfile::Main => &[Some(HevcProfile::Main)],
+                    HevcProfile::Main10 => &[Some(HevcProfile::Main10), Some(HevcProfile::Main)],
+                    HevcProfile::Main42210 => &[
+                        Some(HevcProfile::Main42210),
+                        Some(HevcProfile::Main10),
+                        Some(HevcProfile::Main),
+                    ],
+                },
+                MediaFoundationCodec::H264 | MediaFoundationCodec::Av1 => &[None],
+            };
 
             // SAFETY: Enumerates and configures Windows Media Foundation encoder MFTs.
             unsafe {
-                let candidates =
-                    enumerate_mfts(api, MFT_CATEGORY_VIDEO_ENCODER, None, Some(out_info));
-                if candidates.is_empty() {
-                    return Err(EncodeError::InvalidConfig(
-                        "no matching Windows Media Foundation encoder MFT found".into(),
-                    ));
-                }
                 let mut errors = Vec::new();
-                for (mft, is_hw) in candidates {
-                    match Self::init_mft(
-                        api,
-                        codec,
-                        mft,
-                        is_hw,
-                        out_sub,
-                        width,
-                        height,
-                        fps,
-                        bitrate_bps,
-                    ) {
-                        Ok(enc) => return Ok(enc),
-                        Err(e) => errors.push(format!("hw={is_hw}: {e}")),
+                for &hevc_profile in profiles {
+                    let candidates =
+                        enumerate_mfts(api, MFT_CATEGORY_VIDEO_ENCODER, None, Some(out_info));
+                    if candidates.is_empty() {
+                        return Err(EncodeError::InvalidConfig(
+                            "no matching Windows Media Foundation encoder MFT found".into(),
+                        ));
+                    }
+                    for (mft, is_hw) in candidates {
+                        match Self::init_mft(
+                            api,
+                            cfg.codec,
+                            hevc_profile,
+                            mft,
+                            is_hw,
+                            out_sub,
+                            cfg.width,
+                            cfg.height,
+                            cfg.fps,
+                            cfg.bitrate_bps,
+                        ) {
+                            Ok(enc) => return Ok(enc),
+                            Err(e) => {
+                                errors.push(format!("hw={is_hw} profile={hevc_profile:?}: {e}"))
+                            }
+                        }
                     }
                 }
                 Err(EncodeError::InvalidConfig(errors.join("; ")))
             }
+        }
+
+        /// Active HEVC profile accepted by the Media Foundation MFT (or `None` for non-HEVC).
+        #[must_use]
+        pub fn active_hevc_profile(&self) -> Option<HevcProfile> {
+            self.active_hevc_profile
         }
 
         /// # Safety
@@ -1049,6 +1195,7 @@ mod win {
         unsafe fn init_mft(
             api: &'static MfApi,
             codec: MediaFoundationCodec,
+            hevc_profile: Option<HevcProfile>,
             mft: ComPtr,
             is_hw: bool,
             out_sub: Guid,
@@ -1058,7 +1205,7 @@ mod win {
             bitrate_bps: u32,
         ) -> Result<Self, String> {
             // SAFETY: Unlocks async MFT if needed, sets low-latency CodecAPI properties,
-            // negotiates H.264/HEVC output and NV12 input media types, and starts streaming.
+            // negotiates H.264/HEVC/AV1 output and NV12/P010 input media types, and starts streaming.
             unsafe {
                 let mut evgen = None;
                 if let Some(attrs) = mft_get_attributes(mft.as_ptr()) {
@@ -1121,65 +1268,95 @@ mod win {
                 let _ = attr_set_u64(out_mt.as_ptr(), &MF_MT_FRAME_SIZE, pack_u64(width, height));
                 let _ = attr_set_u64(out_mt.as_ptr(), &MF_MT_FRAME_RATE, pack_u64(fps.max(1), 1));
                 let _ = attr_set_u64(out_mt.as_ptr(), &MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1));
-                if codec == MediaFoundationCodec::H264 {
-                    let _ = attr_set_u32(
-                        out_mt.as_ptr(),
-                        &MF_MT_MPEG2_PROFILE,
-                        E_AV_ENC_H264_VPROFILE_BASE,
-                    );
+                match codec {
+                    MediaFoundationCodec::H264 => {
+                        let _ = attr_set_u32(
+                            out_mt.as_ptr(),
+                            &MF_MT_MPEG2_PROFILE,
+                            E_AV_ENC_H264_VPROFILE_BASE,
+                        );
+                    }
+                    MediaFoundationCodec::Hevc => {
+                        if let Some(profile) = hevc_profile {
+                            let _ = attr_set_u32(
+                                out_mt.as_ptr(),
+                                &MF_MT_MPEG2_PROFILE,
+                                mf_hevc_profile_id(profile),
+                            );
+                        }
+                    }
+                    MediaFoundationCodec::Av1 => {}
                 }
                 let hr = mft_set_output_type(mft.as_ptr(), out_mt.as_ptr());
                 if hr < 0 {
                     return Err(format!("SetOutputType failed: 0x{:08X}", hr as u32));
                 }
 
-                // Configure NV12 input media type (try MFT-advertised NV12 template first,
-                // then fresh NV12 media type with full video attributes).
-                let nv12_size = width * height * 3 / 2;
-                let configure_in_mt = |mt: *mut c_void| {
+                // Configure input media type: prefer P010 for 10-bit HEVC profiles, with NV12
+                // fallback (and NV12 first for 8-bit H.264 / HEVC Main / AV1).
+                let want_p010 = hevc_profile.is_some_and(mf_prefers_p010);
+                let input_formats: &[(Guid, bool)] = if want_p010 {
+                    &[(MF_VIDEO_FORMAT_P010, true), (MF_VIDEO_FORMAT_NV12, false)]
+                } else {
+                    &[(MF_VIDEO_FORMAT_NV12, false)]
+                };
+
+                let configure_in_mt = |mt: *mut c_void, sub: &Guid, is_p010: bool| {
+                    let stride = if is_p010 { width * 2 } else { width };
+                    let sample_size = if is_p010 {
+                        width * height * 3
+                    } else {
+                        width * height * 3 / 2
+                    };
                     let _ = attr_set_guid(mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
-                    let _ = attr_set_guid(mt, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_NV12);
+                    let _ = attr_set_guid(mt, &MF_MT_SUBTYPE, sub);
                     let _ = attr_set_u32(mt, &MF_MT_INTERLACE_MODE, MF_VIDEO_INTERLACE_PROGRESSIVE);
                     let _ = attr_set_u64(mt, &MF_MT_FRAME_SIZE, pack_u64(width, height));
                     let _ = attr_set_u64(mt, &MF_MT_FRAME_RATE, pack_u64(fps.max(1), 1));
                     let _ = attr_set_u64(mt, &MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1));
-                    let _ = attr_set_u32(mt, &MF_MT_DEFAULT_STRIDE, width);
+                    let _ = attr_set_u32(mt, &MF_MT_DEFAULT_STRIDE, stride);
                     let _ = attr_set_u32(mt, &MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
                     let _ = attr_set_u32(mt, &MF_MT_FIXED_SIZE_SAMPLES, 1);
-                    let _ = attr_set_u32(mt, &MF_MT_SAMPLE_SIZE, nv12_size);
+                    let _ = attr_set_u32(mt, &MF_MT_SAMPLE_SIZE, sample_size);
                 };
 
-                let mut input_set = false;
+                let mut input_set = None;
                 let mut avail_subtypes = Vec::new();
-                let mut idx = 0u32;
-                while let Ok(avail) = mft_get_input_available_type(mft.as_ptr(), idx) {
-                    if let Some(sub) = attr_get_guid(avail.as_ptr(), &MF_MT_SUBTYPE) {
-                        avail_subtypes.push(format!("{:08X}", sub.data1));
-                        if sub == MF_VIDEO_FORMAT_NV12 {
-                            configure_in_mt(avail.as_ptr());
-                            if mft_set_input_type(mft.as_ptr(), avail.as_ptr()) >= 0 {
-                                input_set = true;
-                                break;
+                for &(target_sub, is_p010) in input_formats {
+                    let mut idx = 0u32;
+                    while let Ok(avail) = mft_get_input_available_type(mft.as_ptr(), idx) {
+                        if let Some(sub) = attr_get_guid(avail.as_ptr(), &MF_MT_SUBTYPE) {
+                            if avail_subtypes.len() < 16 {
+                                avail_subtypes.push(format!("{:08X}", sub.data1));
+                            }
+                            if sub == target_sub {
+                                configure_in_mt(avail.as_ptr(), &target_sub, is_p010);
+                                if mft_set_input_type(mft.as_ptr(), avail.as_ptr()) >= 0 {
+                                    input_set = Some(is_p010);
+                                    break;
+                                }
                             }
                         }
+                        idx += 1;
                     }
-                    idx += 1;
-                }
-                if !input_set {
+                    if input_set.is_some() {
+                        break;
+                    }
                     let mut in_mt_ptr: *mut c_void = null_mut();
                     let hr = (api.MFCreateMediaType)(&mut in_mt_ptr);
-                    let in_mt = ComPtr::new(in_mt_ptr)
-                        .filter(|_| hr >= 0)
-                        .ok_or_else(|| "MFCreateMediaType failed".to_string())?;
-                    configure_in_mt(in_mt.as_ptr());
-                    let hr = mft_set_input_type(mft.as_ptr(), in_mt.as_ptr());
-                    if hr < 0 {
-                        return Err(format!(
-                            "SetInputType(NV12) failed: 0x{:08X} (avail={:?})",
-                            hr as u32, avail_subtypes
-                        ));
+                    if let Some(in_mt) = ComPtr::new(in_mt_ptr).filter(|_| hr >= 0) {
+                        configure_in_mt(in_mt.as_ptr(), &target_sub, is_p010);
+                        if mft_set_input_type(mft.as_ptr(), in_mt.as_ptr()) >= 0 {
+                            input_set = Some(is_p010);
+                            break;
+                        }
                     }
                 }
+                let Some(input_is_p010) = input_set else {
+                    return Err(format!(
+                        "SetInputType(P010/NV12) failed (avail={avail_subtypes:?})"
+                    ));
+                };
 
                 if let Some(ref ca) = codec_api {
                     apply_codec_api(ca.as_ptr());
@@ -1200,9 +1377,16 @@ mod win {
 
                 let cw = width.div_ceil(2) as usize;
                 let ch = height.div_ceil(2) as usize;
+                let scratch_len = if input_is_p010 {
+                    ((width as usize) * (height as usize) + 2 * cw * ch) * 2
+                } else {
+                    (width as usize) * (height as usize) + 2 * cw * ch
+                };
                 Ok(Self {
                     api,
                     codec,
+                    active_hevc_profile: hevc_profile,
+                    input_is_p010,
                     mft,
                     codec_api,
                     evgen,
@@ -1215,7 +1399,7 @@ mod win {
                     frames_out: 0,
                     pending_need_input: 0,
                     pending_outputs: VecDeque::new(),
-                    nv12_scratch: vec![0u8; (width as usize) * (height as usize) + 2 * cw * ch],
+                    nv12_scratch: vec![0u8; scratch_len],
                     is_hw,
                 })
             }
@@ -1331,20 +1515,30 @@ mod win {
             let h = self.height as usize;
             let cw = picture.chroma_width() as usize;
             let ch = picture.chroma_height() as usize;
-            let y_len = w * h;
-            self.nv12_scratch.resize(y_len + 2 * cw * ch, 0);
-            let (y_dst, uv_dst) = self.nv12_scratch.split_at_mut(y_len);
-            for r in 0..h {
-                y_dst[r * w..(r + 1) * w]
-                    .copy_from_slice(&picture.y[r * picture.y_stride..r * picture.y_stride + w]);
-            }
-            for r in 0..ch {
-                let u_row = &picture.u[r * picture.uv_stride..r * picture.uv_stride + cw];
-                let v_row = &picture.v[r * picture.uv_stride..r * picture.uv_stride + cw];
-                let dst_row = &mut uv_dst[r * cw * 2..(r + 1) * cw * 2];
-                for c in 0..cw {
-                    dst_row[c * 2] = u_row[c];
-                    dst_row[c * 2 + 1] = v_row[c];
+            if self.input_is_p010 {
+                let y_pitch = w * 2;
+                let uv_pitch = cw * 4;
+                let y_len = y_pitch * h;
+                self.nv12_scratch.resize(y_len + uv_pitch * ch, 0);
+                let (y_dst, uv_dst) = self.nv12_scratch.split_at_mut(y_len);
+                pack_i420_to_p010(picture, y_dst, y_pitch, uv_dst, uv_pitch);
+            } else {
+                let y_len = w * h;
+                self.nv12_scratch.resize(y_len + 2 * cw * ch, 0);
+                let (y_dst, uv_dst) = self.nv12_scratch.split_at_mut(y_len);
+                for r in 0..h {
+                    y_dst[r * w..(r + 1) * w].copy_from_slice(
+                        &picture.y[r * picture.y_stride..r * picture.y_stride + w],
+                    );
+                }
+                for r in 0..ch {
+                    let u_row = &picture.u[r * picture.uv_stride..r * picture.uv_stride + cw];
+                    let v_row = &picture.v[r * picture.uv_stride..r * picture.uv_stride + cw];
+                    let dst_row = &mut uv_dst[r * cw * 2..(r + 1) * cw * 2];
+                    for c in 0..cw {
+                        dst_row[c * 2] = u_row[c];
+                        dst_row[c * 2 + 1] = v_row[c];
+                    }
                 }
             }
 
@@ -1452,11 +1646,19 @@ mod win {
         }
 
         fn implementation_name(&self) -> &str {
-            match (self.codec, self.is_hw) {
-                (MediaFoundationCodec::H264, true) => "MediaFoundation H.264 (hardware)",
-                (MediaFoundationCodec::H264, false) => "MediaFoundation H.264 (software)",
-                (MediaFoundationCodec::Hevc, true) => "MediaFoundation HEVC (hardware)",
-                (MediaFoundationCodec::Hevc, false) => "MediaFoundation HEVC (software)",
+            match (self.codec, self.active_hevc_profile, self.is_hw) {
+                (MediaFoundationCodec::H264, _, true) => "MediaFoundation H.264 (hardware)",
+                (MediaFoundationCodec::H264, _, false) => "MediaFoundation H.264 (software)",
+                (MediaFoundationCodec::Hevc, Some(HevcProfile::Main10), true) => {
+                    "MediaFoundation HEVC Main10 (hardware)"
+                }
+                (MediaFoundationCodec::Hevc, Some(HevcProfile::Main42210), true) => {
+                    "MediaFoundation HEVC Main42210 (hardware)"
+                }
+                (MediaFoundationCodec::Hevc, _, true) => "MediaFoundation HEVC (hardware)",
+                (MediaFoundationCodec::Hevc, _, false) => "MediaFoundation HEVC (software)",
+                (MediaFoundationCodec::Av1, _, true) => "MediaFoundation AV1 (hardware)",
+                (MediaFoundationCodec::Av1, _, false) => "MediaFoundation AV1 (software)",
             }
         }
     }
@@ -1471,10 +1673,11 @@ mod win {
         }
     }
 
-    /// Hardware-accelerated Windows Media Foundation decoder (H.264 / HEVC Annex-B → I420).
+    /// Hardware-accelerated Windows Media Foundation decoder (H.264 / HEVC / AV1 → I420).
     pub struct MediaFoundationDecoder {
         api: &'static MfApi,
         codec: MediaFoundationCodec,
+        output_is_p010: bool,
         mft: ComPtr,
         evgen: Option<ComPtr>,
         provides_samples: bool,
@@ -1501,6 +1704,7 @@ mod win {
             let in_sub = match codec {
                 MediaFoundationCodec::H264 => MF_VIDEO_FORMAT_H264,
                 MediaFoundationCodec::Hevc => MF_VIDEO_FORMAT_HEVC,
+                MediaFoundationCodec::Av1 => MF_VIDEO_FORMAT_AV1,
             };
             let in_info = MftRegisterTypeInfo {
                 major_type: MF_MEDIA_TYPE_VIDEO,
@@ -1545,6 +1749,7 @@ mod win {
                 let mut dec = Self {
                     api,
                     codec,
+                    output_is_p010: false,
                     mft,
                     evgen,
                     provides_samples: false,
@@ -1573,34 +1778,38 @@ mod win {
         }
 
         fn negotiate_nv12_output(&mut self) -> Result<(), DecodeError> {
-            // SAFETY: Iterates decoder output available types until NV12 is accepted.
+            // SAFETY: Iterates decoder output available types until NV12 (or P010 for 10-bit
+            // HDR streams) is accepted.
             unsafe {
-                let mut idx = 0u32;
-                loop {
-                    match mft_get_output_available_type(self.mft.as_ptr(), idx) {
-                        Ok(mt) => {
-                            if attr_get_guid(mt.as_ptr(), &MF_MT_SUBTYPE)
-                                == Some(MF_VIDEO_FORMAT_NV12)
-                                && mft_set_output_type(self.mft.as_ptr(), mt.as_ptr()) >= 0
-                            {
-                                self.refresh_output_geometry();
-                                return Ok(());
+                for &(target_sub, is_p010) in
+                    &[(MF_VIDEO_FORMAT_NV12, false), (MF_VIDEO_FORMAT_P010, true)]
+                {
+                    let mut idx = 0u32;
+                    loop {
+                        match mft_get_output_available_type(self.mft.as_ptr(), idx) {
+                            Ok(mt) => {
+                                if attr_get_guid(mt.as_ptr(), &MF_MT_SUBTYPE) == Some(target_sub)
+                                    && mft_set_output_type(self.mft.as_ptr(), mt.as_ptr()) >= 0
+                                {
+                                    self.output_is_p010 = is_p010;
+                                    self.refresh_output_geometry();
+                                    return Ok(());
+                                }
+                                idx += 1;
                             }
-                            idx += 1;
-                        }
-                        Err(hr) if hr == MF_E_NO_MORE_TYPES => {
-                            return Err(DecodeError::Corrupt(
-                                "decoder has no NV12 output type".into(),
-                            ));
-                        }
-                        Err(hr) => {
-                            return Err(DecodeError::Corrupt(format!(
-                                "GetOutputAvailableType: 0x{:08X}",
-                                hr as u32
-                            )));
+                            Err(hr) if hr == MF_E_NO_MORE_TYPES => break,
+                            Err(hr) => {
+                                return Err(DecodeError::Corrupt(format!(
+                                    "GetOutputAvailableType: 0x{:08X}",
+                                    hr as u32
+                                )));
+                            }
                         }
                     }
                 }
+                Err(DecodeError::Corrupt(
+                    "decoder has no NV12 or P010 output type".into(),
+                ))
             }
         }
 
@@ -1625,10 +1834,15 @@ mod win {
                         self.width = coded_w;
                         self.height = coded_h;
                     }
+                    let min_stride = if self.output_is_p010 {
+                        (coded_w as usize) * 2
+                    } else {
+                        coded_w as usize
+                    };
                     let default_stride = attr_get_u32(mt.as_ptr(), &MF_MT_DEFAULT_STRIDE)
                         .map(|s| (s as i32).unsigned_abs() as usize)
-                        .unwrap_or(coded_w as usize);
-                    self.stride = default_stride.max(coded_w as usize);
+                        .unwrap_or(min_stride);
+                    self.stride = default_stride.max(min_stride);
                 }
                 if let Ok(info) = mft_get_output_stream_info(self.mft.as_ptr()) {
                     self.provides_samples = (info.flags
@@ -1699,27 +1913,41 @@ mod win {
                     let w = self.width as usize;
                     let h = self.height as usize;
                     let coded_h = (self.coded_height as usize).max(h);
-                    let stride = self.stride.max(w);
+                    let min_stride = if self.output_is_p010 { w * 2 } else { w };
+                    let stride = self.stride.max(min_stride);
                     let cw = w.div_ceil(2);
                     let ch = h.div_ceil(2);
                     if w > 0 && h > 0 && raw.len() >= stride * coded_h + stride * ch {
                         self.last.width = self.width;
                         self.last.height = self.height;
-                        self.last.data.resize(w * h + 2 * cw * ch, 0);
-                        let (y_dst, rest) = self.last.data.split_at_mut(w * h);
-                        let (u_dst, v_dst) = rest.split_at_mut(cw * ch);
-                        for r in 0..h {
-                            y_dst[r * w..(r + 1) * w]
-                                .copy_from_slice(&raw[r * stride..r * stride + w]);
-                        }
                         let uv_base = stride * coded_h;
-                        for r in 0..ch {
-                            let src_row = &raw[uv_base + r * stride..uv_base + r * stride + cw * 2];
-                            let u_row = &mut u_dst[r * cw..(r + 1) * cw];
-                            let v_row = &mut v_dst[r * cw..(r + 1) * cw];
-                            for c in 0..cw {
-                                u_row[c] = src_row[c * 2];
-                                v_row[c] = src_row[c * 2 + 1];
+                        if self.output_is_p010 {
+                            unpack_p010_to_i420(
+                                &raw[..uv_base],
+                                stride,
+                                &raw[uv_base..],
+                                stride,
+                                w,
+                                h,
+                                &mut self.last.data,
+                            );
+                        } else {
+                            self.last.data.resize(w * h + 2 * cw * ch, 0);
+                            let (y_dst, rest) = self.last.data.split_at_mut(w * h);
+                            let (u_dst, v_dst) = rest.split_at_mut(cw * ch);
+                            for r in 0..h {
+                                y_dst[r * w..(r + 1) * w]
+                                    .copy_from_slice(&raw[r * stride..r * stride + w]);
+                            }
+                            for r in 0..ch {
+                                let src_row =
+                                    &raw[uv_base + r * stride..uv_base + r * stride + cw * 2];
+                                let u_row = &mut u_dst[r * cw..(r + 1) * cw];
+                                let v_row = &mut v_dst[r * cw..(r + 1) * cw];
+                                for c in 0..cw {
+                                    u_row[c] = src_row[c * 2];
+                                    v_row[c] = src_row[c * 2 + 1];
+                                }
                             }
                         }
                         self.has_picture = true;
@@ -1824,6 +2052,8 @@ mod win {
                 (MediaFoundationCodec::H264, false) => "MediaFoundation H.264 (software)",
                 (MediaFoundationCodec::Hevc, true) => "MediaFoundation HEVC (hardware)",
                 (MediaFoundationCodec::Hevc, false) => "MediaFoundation HEVC (software)",
+                (MediaFoundationCodec::Av1, true) => "MediaFoundation AV1 (hardware)",
+                (MediaFoundationCodec::Av1, false) => "MediaFoundation AV1 (software)",
             }
         }
 
@@ -1841,11 +2071,46 @@ mod win {
             }
         }
     }
+
+    pub(crate) fn probe_capabilities() -> (Vec<HwCodec>, Vec<HwCodec>, Vec<HevcProfile>) {
+        let Ok(api) = load_api() else {
+            return (Vec::new(), Vec::new(), Vec::new());
+        };
+        let mut enc = Vec::new();
+        let mut dec = Vec::new();
+        let mut hevc_profiles = Vec::new();
+        let specs = [
+            (HwCodec::H264, MF_VIDEO_FORMAT_H264),
+            (HwCodec::Hevc, MF_VIDEO_FORMAT_HEVC),
+            (HwCodec::Av1, MF_VIDEO_FORMAT_AV1),
+        ];
+        // SAFETY: Enumerates registered Media Foundation MFTs using initialized `api`.
+        unsafe {
+            for (codec, sub) in specs {
+                let info = MftRegisterTypeInfo {
+                    major_type: MF_MEDIA_TYPE_VIDEO,
+                    subtype: sub,
+                };
+                if !enumerate_mfts(api, MFT_CATEGORY_VIDEO_ENCODER, None, Some(info)).is_empty() {
+                    enc.push(codec);
+                    if codec == HwCodec::Hevc {
+                        hevc_profiles.push(HevcProfile::Main);
+                        hevc_profiles.push(HevcProfile::Main10);
+                        hevc_profiles.push(HevcProfile::Main42210);
+                    }
+                }
+                if !enumerate_mfts(api, MFT_CATEGORY_VIDEO_DECODER, Some(info), None).is_empty() {
+                    dec.push(codec);
+                }
+            }
+        }
+        (enc, dec, hevc_profiles)
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod stub {
-    use super::MediaFoundationCodec;
+    use super::{HevcProfile, HwCodec, MediaFoundationCodec, MediaFoundationEncoderConfig};
     use crate::decoder::{DecodeError, DecodedPicture, VideoDecoder};
     use crate::encoder::{EncodeError, EncodedPicture, VideoEncoder};
     use crate::frame::EncodedFrame;
@@ -1859,12 +2124,23 @@ mod stub {
     impl MediaFoundationEncoder {
         /// Unavailable on non-Windows targets.
         pub fn new(
-            _codec: MediaFoundationCodec,
-            _width: u32,
-            _height: u32,
-            _fps: u32,
-            _bitrate_bps: u32,
+            codec: MediaFoundationCodec,
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
         ) -> Result<Self, EncodeError> {
+            Self::with_config(MediaFoundationEncoderConfig::new(
+                codec,
+                width,
+                height,
+                fps,
+                bitrate_bps,
+            ))
+        }
+
+        /// Unavailable on non-Windows targets.
+        pub fn with_config(_cfg: MediaFoundationEncoderConfig) -> Result<Self, EncodeError> {
             Err(EncodeError::InvalidConfig(
                 "Windows Media Foundation is only available on Windows".into(),
             ))
@@ -1874,6 +2150,12 @@ mod stub {
         #[must_use]
         pub fn is_hardware(&self) -> bool {
             false
+        }
+
+        /// Always `None` on non-Windows targets.
+        #[must_use]
+        pub fn active_hevc_profile(&self) -> Option<HevcProfile> {
+            None
         }
     }
 
@@ -1936,12 +2218,52 @@ mod stub {
             "MediaFoundation (unavailable)"
         }
     }
+
+    pub(crate) fn probe_capabilities() -> (Vec<HwCodec>, Vec<HwCodec>, Vec<HevcProfile>) {
+        (Vec::new(), Vec::new(), Vec::new())
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
+pub(crate) use stub::probe_capabilities;
+#[cfg(not(target_os = "windows"))]
 pub use stub::{MediaFoundationDecoder, MediaFoundationEncoder};
 #[cfg(target_os = "windows")]
+pub(crate) use win::probe_capabilities;
+#[cfg(target_os = "windows")]
 pub use win::{MediaFoundationDecoder, MediaFoundationEncoder};
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn mediafoundation_hevc_profile_ids_and_p010_preference() {
+        assert_eq!(mf_hevc_profile_id(HevcProfile::Main), 1);
+        assert_eq!(mf_hevc_profile_id(HevcProfile::Main10), 2);
+        assert_eq!(mf_hevc_profile_id(HevcProfile::Main42210), 4);
+
+        assert!(!mf_prefers_p010(HevcProfile::Main));
+        assert!(mf_prefers_p010(HevcProfile::Main10));
+        assert!(mf_prefers_p010(HevcProfile::Main42210));
+
+        let cfg = MediaFoundationEncoderConfig::new(
+            MediaFoundationCodec::Hevc,
+            1920,
+            1080,
+            60,
+            8_000_000,
+        )
+        .with_hevc_profile(HevcProfile::Main10);
+        assert_eq!(cfg.codec, MediaFoundationCodec::Hevc);
+        assert_eq!(cfg.hevc_profile, HevcProfile::Main10);
+
+        let av1_cfg =
+            MediaFoundationEncoderConfig::new(MediaFoundationCodec::Av1, 1280, 720, 30, 2_000_000);
+        assert_eq!(av1_cfg.codec, MediaFoundationCodec::Av1);
+        assert_eq!(av1_cfg.hevc_profile, HevcProfile::Main);
+    }
+}
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {

@@ -1,6 +1,6 @@
 //! Top-level error type for the `rtci` WebRTC engine.
 //!
-//! [`Error`] aggregates the typed errors of every protocol subcrate via `#[from]` alongside the
+//! [`enum@Error`] aggregates the typed errors of every protocol subcrate via `#[from]` alongside the
 //! PeerConnection, JSEP, and W3C WebRTC DOM-error variants. Every variant carries its underlying
 //! error as a genuine `#[source]` where applicable; there is no catch-all `Other(String)` variant.
 

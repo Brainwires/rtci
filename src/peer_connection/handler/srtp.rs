@@ -463,7 +463,7 @@ impl SrtpHandlerContext {
             if used <= sixteenth || used < limit / 2 {
                 return false;
             }
-            let s = *share.get_or_insert_with(|| needed.as_secs_f64() / elapsed.as_secs_f64());
+            let s = *share.get_or_insert(needed.as_secs_f64() / elapsed.as_secs_f64());
             // Rounded down: at the very rate that makes it equal to the sixteenth, the
             // lifetime warning alone keeps its timing.
             let needed_packets = (used as f64 * s).floor() as u64;

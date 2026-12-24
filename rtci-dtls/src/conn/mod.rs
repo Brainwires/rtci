@@ -1,6 +1,6 @@
 //! The DTLS association.
 //!
-//! [`DTLSConn`](crate::conn::DTLSConn) joins the handshake state machine to the record layer for one peer: inbound
+//! [`DTLSConn`] joins the handshake state machine to the record layer for one peer: inbound
 //! datagrams go in through [`read`](crate::conn::DTLSConn::read), application data comes out through
 //! [`incoming_application_data`](crate::conn::DTLSConn::incoming_application_data), and whatever should go on
 //! the wire is collected from [`outgoing_raw_packet`](crate::conn::DTLSConn::outgoing_raw_packet).

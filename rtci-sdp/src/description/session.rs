@@ -1,7 +1,7 @@
 //! The session description — a whole SDP document.
 //!
-//! A [`SessionDescription`](crate::description::session::SessionDescription) is the session-level fields (`v=`, `o=`, `s=`, `t=`, …) followed by
-//! any number of [`MediaDescription`](crate::description::media::MediaDescription)s. `unmarshal` parses one
+//! A [`SessionDescription`] is the session-level fields (`v=`, `o=`, `s=`, `t=`, …) followed by
+//! any number of [`MediaDescription`]s. `unmarshal` parses one
 //! from a string and `marshal` prints it back; the round trip is faithful, including attributes
 //! this crate does not interpret.
 //!

@@ -1,6 +1,6 @@
 //! `a=extmap` RTP header-extension declarations.
 //!
-//! An [`ExtMap`](crate::extmap::ExtMap) binds a header-extension URI to the small integer id that will appear in RTP
+//! An [`ExtMap`] binds a header-extension URI to the small integer id that will appear in RTP
 //! packets. Both sides must agree, which is the whole point of negotiating it in SDP: the id is
 //! per-session, while the URI is the stable name.
 //!

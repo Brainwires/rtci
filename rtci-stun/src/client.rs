@@ -5,7 +5,7 @@
 //! times in all, and the transaction fails Rm x RTO after the last one; over TCP it is sent
 //! once and fails after Ti. The RTO starts at a configurable value (500 ms) and then follows
 //! the round-trip times the server shows (RFC 6298). Build one with
-//! [`ClientBuilder`](crate::client::ClientBuilder); drive it with datagrams and time.
+//! [`ClientBuilder`]; drive it with datagrams and time.
 //!
 //! What counts as the response is checked as section 6.3 says: it comes from the server, is a
 //! success or error response of the request's method, has a valid FINGERPRINT if it has one,

@@ -2,10 +2,10 @@
 //! (Try Alternate) error response, and refusing a redirection loop.
 //!
 //! This crate performs no I/O, so it does not dial the alternate server. It gives the caller
-//! what the redirection says ([`TryAlternate`](crate::alternate::TryAlternate)) and the rule that stops a loop
-//! ([`RedirectGuard`](crate::alternate::RedirectGuard)); the caller sends the same request, with the same credentials, to the
+//! what the redirection says ([`TryAlternate`]) and the rule that stops a loop
+//! ([`RedirectGuard`]); the caller sends the same request, with the same credentials, to the
 //! new address over the same transport protocol. Over (D)TLS the caller validates the
-//! server's certificate against [`TryAlternate::domain`](crate::alternate::TryAlternate::domain) when it is there, and against the
+//! server's certificate against [`TryAlternate::domain`] when it is there, and against the
 //! original domain when it is not.
 
 #[cfg(test)]

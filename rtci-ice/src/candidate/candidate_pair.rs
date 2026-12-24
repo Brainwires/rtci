@@ -4,7 +4,7 @@
 //! them in priority order. A pair's combined priority is computed from both sides' priorities with
 //! the controlling agent's dominating, so both agents derive the same ordering.
 //!
-//! [`CandidatePairState`](crate::candidate::candidate_pair::CandidatePairState) tracks how far a pair has got (RFC 8445 Section 6.1.2.6): frozen,
+//! [`CandidatePairState`] tracks how far a pair has got (RFC 8445 Section 6.1.2.6): frozen,
 //! waiting, in progress, succeeded or failed. The controlling agent nominates one of the valid
 //! pairs, and that pair carries the media.
 use serde::{Deserialize, Serialize};

@@ -783,7 +783,7 @@ impl Flow {
             .fold((0u64, 0u64), |(bytes, packets), frame| {
                 (bytes + frame.bytes, packets + frame.packets)
             });
-        (packets > 0).then(|| bytes as f64 / packets as f64)
+        (packets > 0).then_some(bytes as f64 / packets as f64)
     }
 
     fn on_departure(
@@ -1482,9 +1482,8 @@ impl CircuitBreakerInterceptor {
             let window = summary.window;
             let packet_size = if !window.is_zero() {
                 match config.packet_size {
-                    PacketSize::SendingWindow => {
-                        (summary.packets > 0).then(|| summary.bytes as f64 / summary.packets as f64)
-                    }
+                    PacketSize::SendingWindow => (summary.packets > 0)
+                        .then_some(summary.bytes as f64 / summary.packets as f64),
                     PacketSize::LastFrames => flow.packet_size(),
                 }
             } else {

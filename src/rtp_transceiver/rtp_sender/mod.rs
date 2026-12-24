@@ -1357,7 +1357,7 @@ impl RTCRtpSender<'_> {
                     .map(|(w, h)| (u32::from(w), u32::from(h)))
                     .or(reported_size)?;
                 let pixels = f64::from(width) * f64::from(height);
-                (pixels > 0.0).then(|| pps as f64 / pixels)
+                (pixels > 0.0).then_some(pps as f64 / pixels)
             });
             let max_framerate = [max_framerate, max_fps.map(|fps| fps as f64), pps_fps]
                 .into_iter()

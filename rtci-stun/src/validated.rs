@@ -8,16 +8,16 @@
 //! HMAC, which is why RFC 8489 section 9 says attributes that follow an integrity attribute
 //! MUST be ignored (FINGERPRINT, and MESSAGE-INTEGRITY-SHA256 after MESSAGE-INTEGRITY,
 //! excepted). A receiver that checks the HMAC and then reads attributes with
-//! [`Message::get`](crate::message::Message::get),
-//! [`Message::contains`](crate::message::Message::contains) or a
-//! [`Getter`](crate::message::Getter) on the original
+//! [`Message::get`],
+//! [`Message::contains`] or a
+//! [`Getter`] on the original
 //! message does not ignore them: an ICE-CONTROLLED appended after the integrity attribute of
 //! a genuine Binding request would be obeyed.
 //!
 //! # How
 //!
-//! Run every received message through a [`Validator`](crate::validated::Validator) and read attributes only from the
-//! [`ValidatedMessage`](crate::validated::ValidatedMessage) it returns. That message holds the attributes ahead of the first
+//! Run every received message through a [`Validator`] and read attributes only from the
+//! [`ValidatedMessage`] it returns. That message holds the attributes ahead of the first
 //! integrity attribute and nothing else, so an appended attribute cannot be read by mistake.
 //!
 //! ```
@@ -66,7 +66,7 @@
 //!
 //! A message that carries no integrity by design (a Binding indication, the response of a
 //! public STUN server, a 401 challenge) goes through
-//! [`Validator::unauthenticated`](crate::validated::Validator::unauthenticated), which
+//! [`Validator::unauthenticated`], which
 //! applies the same rule: if someone put an integrity attribute in it, what follows is still
 //! not shown.
 

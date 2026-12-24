@@ -122,10 +122,10 @@ pub struct RTCDtlsFingerprint {
     pub value: String,
 }
 
-impl TryFrom<&str> for RTCDtlsFingerprint {
-    type Error = Error;
+impl std::str::FromStr for RTCDtlsFingerprint {
+    type Err = Error;
 
-    fn try_from(value: &str) -> Result<Self> {
+    fn from_str(value: &str) -> Result<Self> {
         let fields: Vec<&str> = value.split_whitespace().collect();
         if fields.len() == 2 {
             Ok(Self {
@@ -135,6 +135,14 @@ impl TryFrom<&str> for RTCDtlsFingerprint {
         } else {
             Err(Error::InvalidFingerprint)
         }
+    }
+}
+
+impl TryFrom<&str> for RTCDtlsFingerprint {
+    type Error = Error;
+
+    fn try_from(value: &str) -> Result<Self> {
+        value.parse()
     }
 }
 

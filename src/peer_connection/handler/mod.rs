@@ -1190,7 +1190,7 @@ impl RTCPeerConnection {
                     if wouts.is_empty() {
                         std::mem::swap(&mut wouts, &mut protected);
                     } else {
-                        wouts.extend(protected.drain(..));
+                        wouts.append(&mut protected);
                     }
                     self.pipeline_context.scratch.protected = protected;
                     if self

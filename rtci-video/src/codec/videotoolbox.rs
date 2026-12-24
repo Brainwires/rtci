@@ -8,6 +8,8 @@
 //! `CVPixelBufferPool`s, with live `set_bitrate` / `set_rates` reconfiguration (no session
 //! teardown on bitrate changes) and zero-reordering low-latency WebRTC output (Annex-B).
 
+use super::hw::{HevcProfile, HwCodec};
+
 /// Video codec supported by [`VideoToolboxEncoder`] and [`VideoToolboxDecoder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -15,8 +17,11 @@ pub enum VideoToolboxCodec {
     /// H.264 / AVC (default Constrained Baseline AutoLevel, configurable via
     /// [`VideoToolboxEncoderConfig`]; Annex-B wire format).
     H264,
-    /// H.265 / HEVC (Main AutoLevel, Annex-B wire format).
+    /// H.265 / HEVC (Main, Main10, or Main 4:2:2 10-bit AutoLevel, Annex-B wire format).
     Hevc,
+    /// AV1 (OBU stream; cleanly returns `InvalidConfig` / `Corrupt` so callers fall back to
+    /// software `rav1e` / `dav1d`).
+    Av1,
 }
 
 /// Input pixel format accepted by [`VideoToolboxEncoder`].
@@ -66,6 +71,26 @@ pub enum VideoToolboxHevcProfile {
     /// HEVC Main 4:2:2 10-bit Profile (`AutoLevel`, Apple Silicon Pro/Max/Ultra media engines),
     /// falling back to `Main10` → `Main` when unavailable.
     Main42210,
+}
+
+impl From<HevcProfile> for VideoToolboxHevcProfile {
+    fn from(profile: HevcProfile) -> Self {
+        match profile {
+            HevcProfile::Main => Self::Main,
+            HevcProfile::Main10 => Self::Main10,
+            HevcProfile::Main42210 => Self::Main42210,
+        }
+    }
+}
+
+impl From<VideoToolboxHevcProfile> for HevcProfile {
+    fn from(profile: VideoToolboxHevcProfile) -> Self {
+        match profile {
+            VideoToolboxHevcProfile::Main => Self::Main,
+            VideoToolboxHevcProfile::Main10 => Self::Main10,
+            VideoToolboxHevcProfile::Main42210 => Self::Main42210,
+        }
+    }
 }
 
 /// Configuration for [`VideoToolboxEncoder::with_config`].
@@ -971,6 +996,7 @@ mod mac {
                             &mut ps_count,
                             &mut nalu_hdr_len,
                         ),
+                        VideoToolboxCodec::Av1 => -1,
                     };
                     if count_rc == 0 {
                         if nalu_hdr_len == 1 || nalu_hdr_len == 2 || nalu_hdr_len == 4 {
@@ -998,6 +1024,7 @@ mod mac {
                                     null_mut(),
                                     null_mut(),
                                 ),
+                                VideoToolboxCodec::Av1 => -1,
                             };
                             if ps_rc == 0 && !ps_ptr.is_null() && ps_len > 0 {
                                 annex_b.extend_from_slice(&[0, 0, 0, 1]);
@@ -1045,6 +1072,7 @@ mod mac {
     pub struct VideoToolboxEncoder {
         api: &'static VtApi,
         codec: VideoToolboxCodec,
+        active_hevc_profile: Option<VideoToolboxHevcProfile>,
         input_format: VideoToolboxInputFormat,
         session: VTCompressionSessionRef,
         cb_state: Box<Mutex<EncCallbackState>>,
@@ -1127,6 +1155,11 @@ mod mac {
             let codec_type = match codec {
                 VideoToolboxCodec::H264 => K_CM_VIDEO_CODEC_H264,
                 VideoToolboxCodec::Hevc => K_CM_VIDEO_CODEC_HEVC,
+                VideoToolboxCodec::Av1 => {
+                    return Err(EncodeError::InvalidConfig(
+                        "VideoToolbox does not support hardware AV1 encoding; fall back to software AV1".into(),
+                    ));
+                }
             };
             let pixel_fmt = match input_format {
                 VideoToolboxInputFormat::I420 => K_CV_PIXEL_FORMAT_NV12,
@@ -1215,40 +1248,69 @@ mod mac {
                     };
                     let _ = (api.VTSessionSetProperty)(session, key, val);
                 }
-                let profile = match codec {
-                    VideoToolboxCodec::H264 => match cfg.h264_profile {
-                        VideoToolboxH264Profile::ConstrainedBaseline => api
-                            .kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel
-                            .unwrap_or(api.kVTProfileLevel_H264_Baseline_AutoLevel),
-                        VideoToolboxH264Profile::Main => api
-                            .kVTProfileLevel_H264_Main_AutoLevel
-                            .or(api.kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel)
-                            .unwrap_or(api.kVTProfileLevel_H264_Baseline_AutoLevel),
-                        VideoToolboxH264Profile::High => api
-                            .kVTProfileLevel_H264_High_AutoLevel
-                            .or(api.kVTProfileLevel_H264_Main_AutoLevel)
-                            .unwrap_or(api.kVTProfileLevel_H264_Baseline_AutoLevel),
-                    },
-                    VideoToolboxCodec::Hevc => match cfg.hevc_profile {
-                        VideoToolboxHevcProfile::Main => api
-                            .kVTProfileLevel_HEVC_Main_AutoLevel
-                            .unwrap_or(api.kVTProfileLevel_H264_Baseline_AutoLevel),
-                        VideoToolboxHevcProfile::Main10 => api
-                            .kVTProfileLevel_HEVC_Main10_AutoLevel
-                            .or(api.kVTProfileLevel_HEVC_Main_AutoLevel)
-                            .unwrap_or(api.kVTProfileLevel_H264_Baseline_AutoLevel),
-                        VideoToolboxHevcProfile::Main42210 => api
-                            .kVTProfileLevel_HEVC_Main42210_AutoLevel
-                            .or(api.kVTProfileLevel_HEVC_Main10_AutoLevel)
-                            .or(api.kVTProfileLevel_HEVC_Main_AutoLevel)
-                            .unwrap_or(api.kVTProfileLevel_H264_Baseline_AutoLevel),
-                    },
+                let active_hevc_profile = match codec {
+                    VideoToolboxCodec::H264 => {
+                        let profile = match cfg.h264_profile {
+                            VideoToolboxH264Profile::ConstrainedBaseline => api
+                                .kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel
+                                .unwrap_or(api.kVTProfileLevel_H264_Baseline_AutoLevel),
+                            VideoToolboxH264Profile::Main => api
+                                .kVTProfileLevel_H264_Main_AutoLevel
+                                .or(api.kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel)
+                                .unwrap_or(api.kVTProfileLevel_H264_Baseline_AutoLevel),
+                            VideoToolboxH264Profile::High => api
+                                .kVTProfileLevel_H264_High_AutoLevel
+                                .or(api.kVTProfileLevel_H264_Main_AutoLevel)
+                                .unwrap_or(api.kVTProfileLevel_H264_Baseline_AutoLevel),
+                        };
+                        let _ = (api.VTSessionSetProperty)(
+                            session,
+                            api.kVTCompressionPropertyKey_ProfileLevel,
+                            profile,
+                        );
+                        None
+                    }
+                    VideoToolboxCodec::Hevc => {
+                        let candidates: &[VideoToolboxHevcProfile] = match cfg.hevc_profile {
+                            VideoToolboxHevcProfile::Main => &[VideoToolboxHevcProfile::Main],
+                            VideoToolboxHevcProfile::Main10 => &[
+                                VideoToolboxHevcProfile::Main10,
+                                VideoToolboxHevcProfile::Main,
+                            ],
+                            VideoToolboxHevcProfile::Main42210 => &[
+                                VideoToolboxHevcProfile::Main42210,
+                                VideoToolboxHevcProfile::Main10,
+                                VideoToolboxHevcProfile::Main,
+                            ],
+                        };
+                        let mut chosen = VideoToolboxHevcProfile::Main;
+                        for &cand in candidates {
+                            let sym = match cand {
+                                VideoToolboxHevcProfile::Main => {
+                                    api.kVTProfileLevel_HEVC_Main_AutoLevel
+                                }
+                                VideoToolboxHevcProfile::Main10 => {
+                                    api.kVTProfileLevel_HEVC_Main10_AutoLevel
+                                }
+                                VideoToolboxHevcProfile::Main42210 => {
+                                    api.kVTProfileLevel_HEVC_Main42210_AutoLevel
+                                }
+                            };
+                            if let Some(p) = sym
+                                && (api.VTSessionSetProperty)(
+                                    session,
+                                    api.kVTCompressionPropertyKey_ProfileLevel,
+                                    p,
+                                ) == 0
+                            {
+                                chosen = cand;
+                                break;
+                            }
+                        }
+                        Some(chosen)
+                    }
+                    VideoToolboxCodec::Av1 => None,
                 };
-                let _ = (api.VTSessionSetProperty)(
-                    session,
-                    api.kVTCompressionPropertyKey_ProfileLevel,
-                    profile,
-                );
                 let kf_zero = cf_i32(api, 0);
                 let _ = (api.VTSessionSetProperty)(
                     session,
@@ -1273,6 +1335,7 @@ mod mac {
                 let mut enc = Self {
                     api,
                     codec,
+                    active_hevc_profile,
                     input_format,
                     session,
                     cb_state,
@@ -1333,6 +1396,12 @@ mod mac {
         #[must_use]
         pub fn is_hardware(&self) -> bool {
             self.is_hw
+        }
+
+        /// Active HEVC profile accepted by VideoToolbox (or `None` for non-HEVC sessions).
+        #[must_use]
+        pub fn active_hevc_profile(&self) -> Option<VideoToolboxHevcProfile> {
+            self.active_hevc_profile
         }
 
         /// Encodes one 32-bit BGRA frame directly (requires [`VideoToolboxInputFormat::Bgra`]),
@@ -1613,6 +1682,8 @@ mod mac {
                 (VideoToolboxCodec::H264, false) => "VideoToolbox H.264 (software)",
                 (VideoToolboxCodec::Hevc, true) => "VideoToolbox HEVC (hardware)",
                 (VideoToolboxCodec::Hevc, false) => "VideoToolbox HEVC (software)",
+                (VideoToolboxCodec::Av1, true) => "VideoToolbox AV1 (hardware)",
+                (VideoToolboxCodec::Av1, false) => "VideoToolbox AV1 (software)",
             }
         }
     }
@@ -1810,6 +1881,11 @@ mod mac {
         ///
         /// [`DecodeError::Corrupt`] if Apple's VideoToolbox frameworks cannot be loaded.
         pub fn new(codec: VideoToolboxCodec) -> Result<Self, DecodeError> {
+            if codec == VideoToolboxCodec::Av1 {
+                return Err(DecodeError::Corrupt(
+                    "VideoToolbox AV1 hardware decode is not wired for raw OBU streams; fall back to dav1d".into(),
+                ));
+            }
             let api = load_api().map_err(DecodeError::Corrupt)?;
             Ok(Self {
                 api,
@@ -1881,6 +1957,7 @@ mod mac {
                             &mut fmt_desc,
                         )
                     }
+                    VideoToolboxCodec::Av1 => -1,
                 };
                 if rc != 0 || fmt_desc.is_null() {
                     return Err(DecodeError::Corrupt(format!(
@@ -2011,6 +2088,11 @@ mod mac {
                             continue;
                         }
                     }
+                    VideoToolboxCodec::Av1 => {
+                        return Err(DecodeError::Corrupt(
+                            "VideoToolbox AV1 decode unsupported; fall back to dav1d".into(),
+                        ));
+                    }
                 }
                 let len = u32::try_from(nalu.len())
                     .map_err(|_| DecodeError::Corrupt("NALU exceeds u32".into()))?;
@@ -2023,6 +2105,7 @@ mod mac {
                 VideoToolboxCodec::Hevc => {
                     !self.vps.is_empty() && !self.sps.is_empty() && !self.pps.is_empty()
                 }
+                VideoToolboxCodec::Av1 => false,
             };
             if !have_ps {
                 return Err(DecodeError::NeedKeyFrame);
@@ -2134,6 +2217,8 @@ mod mac {
                 (VideoToolboxCodec::H264, false) => "VideoToolbox H.264 (software)",
                 (VideoToolboxCodec::Hevc, true) => "VideoToolbox HEVC (hardware)",
                 (VideoToolboxCodec::Hevc, false) => "VideoToolbox HEVC (software)",
+                (VideoToolboxCodec::Av1, true) => "VideoToolbox AV1 (hardware)",
+                (VideoToolboxCodec::Av1, false) => "VideoToolbox AV1 (software)",
             }
         }
 
@@ -2146,6 +2231,33 @@ mod mac {
         fn drop(&mut self) {
             self.teardown_session();
         }
+    }
+
+    pub(crate) fn probe_capabilities() -> (
+        Vec<super::HwCodec>,
+        Vec<super::HwCodec>,
+        Vec<super::HevcProfile>,
+    ) {
+        let Ok(api) = load_api() else {
+            return (Vec::new(), Vec::new(), Vec::new());
+        };
+        let mut hevc_profiles = Vec::new();
+        if api.kVTProfileLevel_HEVC_Main_AutoLevel.is_some() {
+            hevc_profiles.push(super::HevcProfile::Main);
+        }
+        if api.kVTProfileLevel_HEVC_Main10_AutoLevel.is_some() {
+            hevc_profiles.push(super::HevcProfile::Main10);
+        }
+        if api.kVTProfileLevel_HEVC_Main42210_AutoLevel.is_some() {
+            hevc_profiles.push(super::HevcProfile::Main42210);
+        }
+        let mut enc = vec![super::HwCodec::H264];
+        let mut dec = vec![super::HwCodec::H264];
+        if !hevc_profiles.is_empty() {
+            enc.push(super::HwCodec::Hevc);
+            dec.push(super::HwCodec::Hevc);
+        }
+        (enc, dec, hevc_profiles)
     }
 
     fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
@@ -2189,7 +2301,10 @@ mod mac {
 
 #[cfg(not(target_os = "macos"))]
 mod stub {
-    use super::{VideoToolboxCodec, VideoToolboxEncoderConfig, VideoToolboxInputFormat};
+    use super::{
+        HevcProfile, HwCodec, VideoToolboxCodec, VideoToolboxEncoderConfig,
+        VideoToolboxHevcProfile, VideoToolboxInputFormat,
+    };
     use crate::decoder::{DecodeError, DecodedPicture, VideoDecoder};
     use crate::encoder::{EncodeError, EncodedPicture, VideoEncoder};
     use crate::frame::EncodedFrame;
@@ -2254,6 +2369,12 @@ mod stub {
         #[must_use]
         pub fn is_hardware(&self) -> bool {
             false
+        }
+
+        /// Always `None` on non-macOS targets.
+        #[must_use]
+        pub fn active_hevc_profile(&self) -> Option<VideoToolboxHevcProfile> {
+            None
         }
 
         /// Unavailable on non-macOS targets.
@@ -2335,10 +2456,18 @@ mod stub {
             "VideoToolbox (unavailable)"
         }
     }
+
+    pub(crate) fn probe_capabilities() -> (Vec<HwCodec>, Vec<HwCodec>, Vec<HevcProfile>) {
+        (Vec::new(), Vec::new(), Vec::new())
+    }
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) use mac::probe_capabilities;
+#[cfg(target_os = "macos")]
 pub use mac::{VideoToolboxDecoder, VideoToolboxEncoder};
+#[cfg(not(target_os = "macos"))]
+pub(crate) use stub::probe_capabilities;
 #[cfg(not(target_os = "macos"))]
 pub use stub::{VideoToolboxDecoder, VideoToolboxEncoder};
 
@@ -2358,6 +2487,22 @@ mod config_tests {
         assert_eq!(
             def.h264_profile,
             VideoToolboxH264Profile::ConstrainedBaseline
+        );
+        assert_eq!(
+            VideoToolboxHevcProfile::from(HevcProfile::Main),
+            VideoToolboxHevcProfile::Main
+        );
+        assert_eq!(
+            VideoToolboxHevcProfile::from(HevcProfile::Main10),
+            VideoToolboxHevcProfile::Main10
+        );
+        assert_eq!(
+            VideoToolboxHevcProfile::from(HevcProfile::Main42210),
+            VideoToolboxHevcProfile::Main42210
+        );
+        assert_eq!(
+            HevcProfile::from(VideoToolboxHevcProfile::Main42210),
+            HevcProfile::Main42210
         );
         assert_eq!(def.max_frame_qp, None);
         assert_eq!(def.quality, None);
@@ -2887,5 +3032,49 @@ mod tests {
             let view = dec.picture().expect("decoded Main view");
             assert_non_blank_luma(&view, "VideoToolbox Main");
         }
+    }
+
+    #[test]
+    fn videotoolbox_hevc_main10_and_main42210_roundtrip() {
+        for requested in [
+            VideoToolboxHevcProfile::Main10,
+            VideoToolboxHevcProfile::Main42210,
+        ] {
+            let cfg =
+                VideoToolboxEncoderConfig::new(VideoToolboxCodec::Hevc, 320, 240, 30, 800_000)
+                    .with_hevc_profile(requested);
+            let mut enc =
+                VideoToolboxEncoder::with_config(cfg).expect("create VT HEVC 10-bit encoder");
+            assert!(enc.active_hevc_profile().is_some());
+            let mut dec =
+                VideoToolboxDecoder::new(VideoToolboxCodec::Hevc).expect("create VT HEVC decoder");
+
+            let mut frame = I420Buffer::new(320, 240);
+            for (i, px) in frame.data.iter_mut().take(320 * 240).enumerate() {
+                *px = ((i % 320) * 200 / 320 + 20) as u8;
+            }
+            let encoded = enc
+                .encode(&frame.view(), true)
+                .expect("encode HEVC")
+                .expect("keyframe emitted");
+            assert!(encoded.keyframe);
+            assert!(!encoded.data.is_empty());
+
+            let decoded = dec
+                .decode_bytes(&encoded.data)
+                .expect("decode HEVC")
+                .expect("picture decoded");
+            assert_eq!((decoded.width, decoded.height), (320, 240));
+        }
+
+        // VideoToolbox cleanly rejects AV1 so callers fall back to software AV1.
+        assert!(matches!(
+            VideoToolboxEncoder::new(VideoToolboxCodec::Av1, 320, 240, 30, 500_000),
+            Err(crate::encoder::EncodeError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            VideoToolboxDecoder::new(VideoToolboxCodec::Av1),
+            Err(crate::decoder::DecodeError::Corrupt(_))
+        ));
     }
 }

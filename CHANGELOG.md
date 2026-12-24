@@ -56,6 +56,14 @@ merged"; the first definition of a label is the one that counts. -->
 
 ## [Unreleased]
 
+### Added
+- **Cross-platform HEVC 10-bit HDR profiles & `HwCodec::Av1` hardware parity (`rtci-video`, `#214`):** Added unified `HevcProfile::{Main, Main10, Main42210}`, `HwEncoderConfig`, `open_hardware_encoder_with_config()`, `HwBackendCapabilities`, `probe_hardware_capabilities()`, and `HwCodec::Av1` routing across Apple VideoToolbox (`VideoToolboxHevcProfile::{Main, Main10, Main42210}` with runtime `VTSessionSetProperty` fallback), NVIDIA NVENC (`NvEncEncoderConfig` with `NV_ENC_HEVC_PROFILE_MAIN10_GUID` + MSB-aligned P010 upload and fallback), Linux VA-API (`VaApiEncoderConfig` + runtime DRM `VAProfileHEVCMain`/`Main10`/`Main422_10`/`AV1Profile0` entrypoint probing), and Windows Media Foundation (`MediaFoundationEncoderConfig` with `eAVEncH265VProfile` Main/Main10/4:2:2 10-bit P010 surfaces + AV1 MFT encode/decode).
+- **Drop-in `coturn` deployment kit (`deploy/rtci-turn/`, `#210`, `#211`):** Added multi-stage Docker container image (`ghcr.io/rtci-dev/rtci-turn`), `docker-compose.yml`, example `turnserver.conf`, and automated Linux release binary workflow.
+- **Benchmarks & multi-shard Room SFU scaling (`benchmarks/`, `BENCHMARK.md`, `#213`, `#214`):** Added TailRTC (C11) vs `rtci 1.3.0` head-to-head comparison in `BENCHMARK.md` and multi-shard `Room` SFU scaling support in `benchmarks/compare/rtci`.
+
+### Changed
+- **GitHub organization migration (`#212`, `#213`):** Updated repository, documentation, crate metadata, and OSS-Fuzz URLs from `Brainwires/rtci` to `rtci-dev/rtci` and normalized the rename in `scripts/check-changelog-released.py`.
+
 ## [1.3.0] - 2026-12-21
 
 Additive minor release across all 31 published crates under Semantic Versioning 2.0.0 (fully backwards compatible with `1.2.x`, `1.1.x`, and `1.0.x`).

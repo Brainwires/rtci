@@ -8,6 +8,7 @@
 
 use crate::decoder::{DecodeError, VideoDecoder};
 use crate::encoder::{EncodeError, VideoEncoder};
+use crate::picture::I420;
 
 /// Hardware video acceleration backend supported by `rtci-video`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -23,7 +24,8 @@ pub enum HwBackend {
     MediaFoundation,
 }
 
-/// Video codec requested from [`open_hardware_encoder`] or [`open_hardware_decoder`].
+/// Video codec requested from [`open_hardware_encoder`], [`open_hardware_encoder_with_config`],
+/// or [`open_hardware_decoder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum HwCodec {
@@ -36,6 +38,122 @@ pub enum HwCodec {
     Av1,
 }
 
+impl HwCodec {
+    /// Human-readable short name for diagnostics and capability reports.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
+        }
+    }
+}
+
+/// HEVC / H.265 profile level shared across all hardware video backends
+/// (Apple VideoToolbox, NVIDIA NVENC, Linux VA-API, and Windows Media Foundation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum HevcProfile {
+    /// HEVC Main Profile (8-bit 4:2:0, ITU-T H.265 `general_profile_idc = 1`) — widest browser
+    /// and hardware decode interoperability (default).
+    #[default]
+    Main,
+    /// HEVC Main10 Profile (10-bit 4:2:0 HDR, `general_profile_idc = 2`), falling back to
+    /// [`Self::Main`] when the active driver or GPU does not expose 10-bit HEVC encoding.
+    Main10,
+    /// HEVC Main 4:2:2 10-bit Profile (10-bit 4:2:2 HDR, Format Range Extensions
+    /// `general_profile_idc = 4`), falling back to [`Self::Main10`] → [`Self::Main`] when
+    /// unavailable on the active GPU.
+    Main42210,
+}
+
+impl HevcProfile {
+    /// Sample bit depth in bits per component (`8` or `10`).
+    #[must_use]
+    pub const fn bit_depth(self) -> u8 {
+        match self {
+            Self::Main => 8,
+            Self::Main10 | Self::Main42210 => 10,
+        }
+    }
+
+    /// Whether this profile carries 10-bit precision suitable for HDR10 / HLG workflows.
+    #[must_use]
+    pub const fn is_hdr_capable(self) -> bool {
+        self.bit_depth() >= 10
+    }
+
+    /// Chroma subsampling notation (`"4:2:0"` or `"4:2:2"`).
+    #[must_use]
+    pub const fn chroma_subsampling(self) -> &'static str {
+        match self {
+            Self::Main | Self::Main10 => "4:2:0",
+            Self::Main42210 => "4:2:2",
+        }
+    }
+
+    /// ITU-T H.265 `general_profile_idc` value (`1` = Main, `2` = Main10, `4` = RExt / Main 4:2:2 10).
+    #[must_use]
+    pub const fn general_profile_idc(self) -> u8 {
+        match self {
+            Self::Main => 1,
+            Self::Main10 => 2,
+            Self::Main42210 => 4,
+        }
+    }
+
+    /// Ordered graceful-degradation profile chain starting with `self`.
+    #[must_use]
+    pub const fn fallback_chain(self) -> &'static [Self] {
+        match self {
+            Self::Main => &[Self::Main],
+            Self::Main10 => &[Self::Main10, Self::Main],
+            Self::Main42210 => &[Self::Main42210, Self::Main10, Self::Main],
+        }
+    }
+}
+
+/// Configuration for [`open_hardware_encoder_with_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HwEncoderConfig {
+    /// Target video codec (`H264`, `Hevc`, or `Av1`).
+    pub codec: HwCodec,
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Expected frame rate in frames per second.
+    pub fps: u32,
+    /// Target average bitrate in bits per second.
+    pub bitrate_bps: u32,
+    /// Requested HEVC profile level (ignored for H.264 and AV1).
+    pub hevc_profile: HevcProfile,
+}
+
+impl HwEncoderConfig {
+    /// Creates an encoder configuration with default [`HevcProfile::Main`].
+    #[must_use]
+    pub const fn new(codec: HwCodec, width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Self {
+        Self {
+            codec,
+            width,
+            height,
+            fps,
+            bitrate_bps,
+            hevc_profile: HevcProfile::Main,
+        }
+    }
+
+    /// Sets the requested HEVC profile level (ignored for H.264 and AV1).
+    #[must_use]
+    pub const fn with_hevc_profile(mut self, profile: HevcProfile) -> Self {
+        self.hevc_profile = profile;
+        self
+    }
+}
+
 /// Result of runtime probing for a hardware video codec library.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HwProbeResult {
@@ -45,6 +163,44 @@ pub struct HwProbeResult {
     pub available: bool,
     /// Library path or soname that succeeded, if any.
     pub library: Option<&'static str>,
+}
+
+/// Detailed codec and HEVC profile capability report for a runtime-probed hardware backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HwBackendCapabilities {
+    /// Backend probed.
+    pub backend: HwBackend,
+    /// Whether the runtime shared library was successfully loaded.
+    pub library_available: bool,
+    /// Library path or soname that loaded, if any.
+    pub library: Option<&'static str>,
+    /// Codecs supported by this backend's encoder on the current host.
+    pub encode_codecs: Vec<HwCodec>,
+    /// Codecs supported by this backend's decoder on the current host.
+    pub decode_codecs: Vec<HwCodec>,
+    /// HEVC profiles advertised by this backend on the current host.
+    pub hevc_profiles: Vec<HevcProfile>,
+}
+
+impl HwBackendCapabilities {
+    /// Returns `true` if `codec` is advertised for hardware encoding on this backend.
+    #[must_use]
+    pub fn supports_encode(&self, codec: HwCodec) -> bool {
+        self.encode_codecs.contains(&codec)
+    }
+
+    /// Returns `true` if `codec` is advertised for hardware decoding on this backend.
+    #[must_use]
+    pub fn supports_decode(&self, codec: HwCodec) -> bool {
+        self.decode_codecs.contains(&codec)
+    }
+
+    /// Returns `true` if `profile` is advertised for HEVC encoding on this backend.
+    #[must_use]
+    pub fn supports_hevc_profile(&self, profile: HevcProfile) -> bool {
+        self.hevc_profiles.contains(&profile)
+    }
 }
 
 /// Probes all enabled hardware video codec backends at runtime without aborting or panicking
@@ -74,6 +230,98 @@ pub fn probe_hardware_backends() -> Vec<HwProbeResult> {
     results
 }
 
+/// Probes all enabled hardware backends and returns detailed per-backend codec and
+/// [`HevcProfile`] capabilities without panicking when drivers or libraries are absent.
+#[must_use]
+#[allow(clippy::vec_init_then_push)]
+pub fn probe_hardware_capabilities() -> Vec<HwBackendCapabilities> {
+    let mut caps = Vec::new();
+
+    #[cfg(feature = "videotoolbox")]
+    {
+        let probe = probe_one(
+            HwBackend::VideoToolbox,
+            &["/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox"],
+        );
+        let (encode_codecs, decode_codecs, hevc_profiles) = if probe.available {
+            super::videotoolbox::probe_capabilities()
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        caps.push(HwBackendCapabilities {
+            backend: HwBackend::VideoToolbox,
+            library_available: probe.available,
+            library: probe.library,
+            encode_codecs,
+            decode_codecs,
+            hevc_profiles,
+        });
+    }
+
+    #[cfg(feature = "vaapi")]
+    {
+        let probe = probe_one(HwBackend::VaApi, &["libva.so.2", "libva.so"]);
+        let (encode_codecs, decode_codecs, hevc_profiles) = if probe.available {
+            super::vaapi::probe_capabilities()
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        caps.push(HwBackendCapabilities {
+            backend: HwBackend::VaApi,
+            library_available: probe.available,
+            library: probe.library,
+            encode_codecs,
+            decode_codecs,
+            hevc_profiles,
+        });
+    }
+
+    #[cfg(feature = "nvcodec")]
+    {
+        let probe = probe_one(
+            HwBackend::NvCodec,
+            &[
+                "libnvidia-encode.so.1",
+                "nvEncodeAPI64.dll",
+                "nvEncodeAPI.dll",
+            ],
+        );
+        let (encode_codecs, decode_codecs, hevc_profiles) = if probe.available {
+            super::nvcodec::probe_capabilities()
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        caps.push(HwBackendCapabilities {
+            backend: HwBackend::NvCodec,
+            library_available: probe.available,
+            library: probe.library,
+            encode_codecs,
+            decode_codecs,
+            hevc_profiles,
+        });
+    }
+
+    #[cfg(feature = "mediafoundation")]
+    {
+        let probe = probe_one(HwBackend::MediaFoundation, &["mfplat.dll"]);
+        let (encode_codecs, decode_codecs, hevc_profiles) = if probe.available {
+            super::mediafoundation::probe_capabilities()
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        caps.push(HwBackendCapabilities {
+            backend: HwBackend::MediaFoundation,
+            library_available: probe.available,
+            library: probe.library,
+            encode_codecs,
+            decode_codecs,
+            hevc_profiles,
+        });
+    }
+
+    caps
+}
+
 /// Opens the best available hardware-accelerated video encoder for the current platform,
 /// trying compiled-in hardware backends in platform priority order:
 ///
@@ -89,7 +337,6 @@ pub fn probe_hardware_backends() -> Vec<HwProbeResult> {
 ///
 /// [`EncodeError::InvalidConfig`] if every enabled hardware backend is unavailable or rejects
 /// the requested codec/dimensions.
-#[allow(unused_variables, unused_mut)]
 pub fn open_hardware_encoder(
     codec: HwCodec,
     width: u32,
@@ -97,75 +344,108 @@ pub fn open_hardware_encoder(
     fps: u32,
     bitrate_bps: u32,
 ) -> Result<(HwBackend, Box<dyn VideoEncoder>), EncodeError> {
+    open_hardware_encoder_with_config(HwEncoderConfig::new(codec, width, height, fps, bitrate_bps))
+}
+
+/// Like [`open_hardware_encoder`], accepting a full [`HwEncoderConfig`] so callers can select
+/// [`HevcProfile::Main`], [`HevcProfile::Main10`], or [`HevcProfile::Main42210`] consistently
+/// across macOS, Linux, and Windows hardware backends.
+///
+/// # Errors
+///
+/// [`EncodeError::InvalidConfig`] if every enabled hardware backend is unavailable or rejects
+/// the requested codec/profile/dimensions.
+#[allow(unused_variables, unused_mut)]
+pub fn open_hardware_encoder_with_config(
+    config: HwEncoderConfig,
+) -> Result<(HwBackend, Box<dyn VideoEncoder>), EncodeError> {
+    if config.width == 0 || config.height == 0 {
+        return Err(EncodeError::InvalidConfig("zero dimensions".into()));
+    }
+
     let mut errors: Vec<String> = Vec::new();
 
     #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
     {
-        if let Some(vt_codec) = match codec {
-            HwCodec::H264 => Some(super::videotoolbox::VideoToolboxCodec::H264),
-            HwCodec::Hevc => Some(super::videotoolbox::VideoToolboxCodec::Hevc),
-            HwCodec::Av1 => None,
-        } {
-            match super::videotoolbox::VideoToolboxEncoder::new(
-                vt_codec,
-                width,
-                height,
-                fps,
-                bitrate_bps,
-            ) {
-                Ok(enc) => return Ok((HwBackend::VideoToolbox, Box::new(enc))),
-                Err(e) => errors.push(format!("videotoolbox: {e}")),
-            }
+        let vt_codec = match config.codec {
+            HwCodec::H264 => super::videotoolbox::VideoToolboxCodec::H264,
+            HwCodec::Hevc => super::videotoolbox::VideoToolboxCodec::Hevc,
+            HwCodec::Av1 => super::videotoolbox::VideoToolboxCodec::Av1,
+        };
+        let vt_cfg = super::videotoolbox::VideoToolboxEncoderConfig::new(
+            vt_codec,
+            config.width,
+            config.height,
+            config.fps,
+            config.bitrate_bps,
+        )
+        .with_hevc_profile(config.hevc_profile.into());
+        match super::videotoolbox::VideoToolboxEncoder::with_config(vt_cfg) {
+            Ok(enc) => return Ok((HwBackend::VideoToolbox, Box::new(enc))),
+            Err(e) => errors.push(format!("videotoolbox: {e}")),
         }
     }
 
     #[cfg(all(target_os = "windows", feature = "mediafoundation"))]
     {
-        if let Some(mf_codec) = match codec {
-            HwCodec::H264 => Some(super::mediafoundation::MediaFoundationCodec::H264),
-            HwCodec::Hevc => Some(super::mediafoundation::MediaFoundationCodec::Hevc),
-            HwCodec::Av1 => None,
-        } {
-            match super::mediafoundation::MediaFoundationEncoder::new(
-                mf_codec,
-                width,
-                height,
-                fps,
-                bitrate_bps,
-            ) {
-                Ok(enc) => return Ok((HwBackend::MediaFoundation, Box::new(enc))),
-                Err(e) => errors.push(format!("mediafoundation: {e}")),
-            }
+        let mf_codec = match config.codec {
+            HwCodec::H264 => super::mediafoundation::MediaFoundationCodec::H264,
+            HwCodec::Hevc => super::mediafoundation::MediaFoundationCodec::Hevc,
+            HwCodec::Av1 => super::mediafoundation::MediaFoundationCodec::Av1,
+        };
+        let mf_cfg = super::mediafoundation::MediaFoundationEncoderConfig::new(
+            mf_codec,
+            config.width,
+            config.height,
+            config.fps,
+            config.bitrate_bps,
+        )
+        .with_hevc_profile(config.hevc_profile);
+        match super::mediafoundation::MediaFoundationEncoder::with_config(mf_cfg) {
+            Ok(enc) => return Ok((HwBackend::MediaFoundation, Box::new(enc))),
+            Err(e) => errors.push(format!("mediafoundation: {e}")),
         }
     }
 
     #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "nvcodec"))]
     {
-        if let Some(nv_codec) = match codec {
-            HwCodec::H264 => Some(super::nvcodec::NvEncCodec::H264),
-            HwCodec::Hevc => Some(super::nvcodec::NvEncCodec::Hevc),
-            HwCodec::Av1 => None,
-        } {
-            match super::nvcodec::NvEncEncoder::new(nv_codec, width, height, fps, bitrate_bps) {
-                Ok(enc) => return Ok((HwBackend::NvCodec, Box::new(enc))),
-                Err(e) => errors.push(format!("nvcodec: {e}")),
-            }
+        let nv_codec = match config.codec {
+            HwCodec::H264 => super::nvcodec::NvEncCodec::H264,
+            HwCodec::Hevc => super::nvcodec::NvEncCodec::Hevc,
+            HwCodec::Av1 => super::nvcodec::NvEncCodec::Av1,
+        };
+        let nv_cfg = super::nvcodec::NvEncEncoderConfig::new(
+            nv_codec,
+            config.width,
+            config.height,
+            config.fps,
+            config.bitrate_bps,
+        )
+        .with_hevc_profile(config.hevc_profile);
+        match super::nvcodec::NvEncEncoder::with_config(nv_cfg) {
+            Ok(enc) => return Ok((HwBackend::NvCodec, Box::new(enc))),
+            Err(e) => errors.push(format!("nvcodec: {e}")),
         }
     }
 
     #[cfg(all(target_os = "linux", feature = "vaapi"))]
     {
-        if codec == HwCodec::H264 {
-            match super::vaapi::VaApiEncoder::new(
-                super::vaapi::VaApiCodec::H264,
-                width,
-                height,
-                fps,
-                bitrate_bps,
-            ) {
-                Ok(enc) => return Ok((HwBackend::VaApi, Box::new(enc))),
-                Err(e) => errors.push(format!("vaapi: {e}")),
-            }
+        let va_codec = match config.codec {
+            HwCodec::H264 => super::vaapi::VaApiCodec::H264,
+            HwCodec::Hevc => super::vaapi::VaApiCodec::Hevc,
+            HwCodec::Av1 => super::vaapi::VaApiCodec::Av1,
+        };
+        let va_cfg = super::vaapi::VaApiEncoderConfig::new(
+            va_codec,
+            config.width,
+            config.height,
+            config.fps,
+            config.bitrate_bps,
+        )
+        .with_hevc_profile(config.hevc_profile);
+        match super::vaapi::VaApiEncoder::with_config(va_cfg) {
+            Ok(enc) => return Ok((HwBackend::VaApi, Box::new(enc))),
+            Err(e) => errors.push(format!("vaapi: {e}")),
         }
     }
 
@@ -197,29 +477,27 @@ pub fn open_hardware_decoder(
 
     #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
     {
-        if let Some(vt_codec) = match codec {
-            HwCodec::H264 => Some(super::videotoolbox::VideoToolboxCodec::H264),
-            HwCodec::Hevc => Some(super::videotoolbox::VideoToolboxCodec::Hevc),
-            HwCodec::Av1 => None,
-        } {
-            match super::videotoolbox::VideoToolboxDecoder::new(vt_codec) {
-                Ok(dec) => return Ok((HwBackend::VideoToolbox, Box::new(dec))),
-                Err(e) => errors.push(format!("videotoolbox: {e}")),
-            }
+        let vt_codec = match codec {
+            HwCodec::H264 => super::videotoolbox::VideoToolboxCodec::H264,
+            HwCodec::Hevc => super::videotoolbox::VideoToolboxCodec::Hevc,
+            HwCodec::Av1 => super::videotoolbox::VideoToolboxCodec::Av1,
+        };
+        match super::videotoolbox::VideoToolboxDecoder::new(vt_codec) {
+            Ok(dec) => return Ok((HwBackend::VideoToolbox, Box::new(dec))),
+            Err(e) => errors.push(format!("videotoolbox: {e}")),
         }
     }
 
     #[cfg(all(target_os = "windows", feature = "mediafoundation"))]
     {
-        if let Some(mf_codec) = match codec {
-            HwCodec::H264 => Some(super::mediafoundation::MediaFoundationCodec::H264),
-            HwCodec::Hevc => Some(super::mediafoundation::MediaFoundationCodec::Hevc),
-            HwCodec::Av1 => None,
-        } {
-            match super::mediafoundation::MediaFoundationDecoder::new(mf_codec) {
-                Ok(dec) => return Ok((HwBackend::MediaFoundation, Box::new(dec))),
-                Err(e) => errors.push(format!("mediafoundation: {e}")),
-            }
+        let mf_codec = match codec {
+            HwCodec::H264 => super::mediafoundation::MediaFoundationCodec::H264,
+            HwCodec::Hevc => super::mediafoundation::MediaFoundationCodec::Hevc,
+            HwCodec::Av1 => super::mediafoundation::MediaFoundationCodec::Av1,
+        };
+        match super::mediafoundation::MediaFoundationDecoder::new(mf_codec) {
+            Ok(dec) => return Ok((HwBackend::MediaFoundation, Box::new(dec))),
+            Err(e) => errors.push(format!("mediafoundation: {e}")),
         }
     }
 
@@ -229,6 +507,87 @@ pub fn open_hardware_decoder(
         ))
     } else {
         Err(DecodeError::Corrupt(errors.join("; ")))
+    }
+}
+
+/// Packs an 8-bit planar `I420` picture into MSB-aligned 10-bit semi-planar `P010`
+/// (`NV_ENC_BUFFER_FORMAT_YUV420_10BIT` / `MFVideoFormat_P010`), where each sample is a
+/// little-endian `u16` with the 8-bit sample shifted into bits `15..8` (`u16::from(v) << 8`).
+#[allow(dead_code)]
+pub(crate) fn pack_i420_to_p010(
+    picture: &I420<'_>,
+    dst_y: &mut [u8],
+    y_pitch_bytes: usize,
+    dst_uv: &mut [u8],
+    uv_pitch_bytes: usize,
+) {
+    let w = picture.width as usize;
+    let h = picture.height as usize;
+    let cw = picture.chroma_width() as usize;
+    let ch = picture.chroma_height() as usize;
+
+    for r in 0..h {
+        let src = &picture.y[r * picture.y_stride..r * picture.y_stride + w];
+        let dst = &mut dst_y[r * y_pitch_bytes..r * y_pitch_bytes + w * 2];
+        for (c, &sample) in src.iter().enumerate() {
+            let le = (u16::from(sample) << 8).to_le_bytes();
+            dst[c * 2] = le[0];
+            dst[c * 2 + 1] = le[1];
+        }
+    }
+
+    for r in 0..ch {
+        let u_row = &picture.u[r * picture.uv_stride..r * picture.uv_stride + cw];
+        let v_row = &picture.v[r * picture.uv_stride..r * picture.uv_stride + cw];
+        let dst = &mut dst_uv[r * uv_pitch_bytes..r * uv_pitch_bytes + cw * 4];
+        for c in 0..cw {
+            let u_le = (u16::from(u_row[c]) << 8).to_le_bytes();
+            let v_le = (u16::from(v_row[c]) << 8).to_le_bytes();
+            dst[c * 4] = u_le[0];
+            dst[c * 4 + 1] = u_le[1];
+            dst[c * 4 + 2] = v_le[0];
+            dst[c * 4 + 3] = v_le[1];
+        }
+    }
+}
+
+/// Unpacks an MSB-aligned 10-bit semi-planar `P010` surface into tightly packed 8-bit `I420`
+/// planes by taking the high byte (`sample_u16 >> 8`) of each little-endian `u16` sample.
+#[allow(dead_code)]
+pub(crate) fn unpack_p010_to_i420(
+    src_y: &[u8],
+    y_pitch_bytes: usize,
+    src_uv: &[u8],
+    uv_pitch_bytes: usize,
+    width: usize,
+    height: usize,
+    dst_i420: &mut Vec<u8>,
+) {
+    let cw = width.div_ceil(2);
+    let ch = height.div_ceil(2);
+    dst_i420.resize(width * height + 2 * cw * ch, 0);
+    let (y_dst, rest) = dst_i420.split_at_mut(width * height);
+    let (u_dst, v_dst) = rest.split_at_mut(cw * ch);
+
+    for r in 0..height {
+        let src_row = &src_y[r * y_pitch_bytes..r * y_pitch_bytes + width * 2];
+        let dst_row = &mut y_dst[r * width..(r + 1) * width];
+        for (c, out) in dst_row.iter_mut().enumerate() {
+            let sample = u16::from_le_bytes([src_row[c * 2], src_row[c * 2 + 1]]);
+            *out = (sample >> 8) as u8;
+        }
+    }
+
+    for r in 0..ch {
+        let src_row = &src_uv[r * uv_pitch_bytes..r * uv_pitch_bytes + cw * 4];
+        let u_row = &mut u_dst[r * cw..(r + 1) * cw];
+        let v_row = &mut v_dst[r * cw..(r + 1) * cw];
+        for c in 0..cw {
+            let u = u16::from_le_bytes([src_row[c * 4], src_row[c * 4 + 1]]);
+            let v = u16::from_le_bytes([src_row[c * 4 + 2], src_row[c * 4 + 3]]);
+            u_row[c] = (u >> 8) as u8;
+            v_row[c] = (v >> 8) as u8;
+        }
     }
 }
 
@@ -254,10 +613,102 @@ fn probe_one(backend: HwBackend, candidates: &[&'static str]) -> HwProbeResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::picture::I420Buffer;
+
+    #[test]
+    fn hevc_profile_metadata_and_fallback_chains() {
+        assert_eq!(HevcProfile::default(), HevcProfile::Main);
+        assert_eq!(HevcProfile::Main.bit_depth(), 8);
+        assert!(!HevcProfile::Main.is_hdr_capable());
+        assert_eq!(HevcProfile::Main.chroma_subsampling(), "4:2:0");
+        assert_eq!(HevcProfile::Main.general_profile_idc(), 1);
+        assert_eq!(HevcProfile::Main.fallback_chain(), &[HevcProfile::Main]);
+
+        assert_eq!(HevcProfile::Main10.bit_depth(), 10);
+        assert!(HevcProfile::Main10.is_hdr_capable());
+        assert_eq!(HevcProfile::Main10.chroma_subsampling(), "4:2:0");
+        assert_eq!(HevcProfile::Main10.general_profile_idc(), 2);
+        assert_eq!(
+            HevcProfile::Main10.fallback_chain(),
+            &[HevcProfile::Main10, HevcProfile::Main]
+        );
+
+        assert_eq!(HevcProfile::Main42210.bit_depth(), 10);
+        assert!(HevcProfile::Main42210.is_hdr_capable());
+        assert_eq!(HevcProfile::Main42210.chroma_subsampling(), "4:2:2");
+        assert_eq!(HevcProfile::Main42210.general_profile_idc(), 4);
+        assert_eq!(
+            HevcProfile::Main42210.fallback_chain(),
+            &[
+                HevcProfile::Main42210,
+                HevcProfile::Main10,
+                HevcProfile::Main
+            ]
+        );
+    }
+
+    #[test]
+    fn hw_codec_and_encoder_config_builders() {
+        assert_eq!(HwCodec::H264.name(), "H.264");
+        assert_eq!(HwCodec::Hevc.name(), "HEVC");
+        assert_eq!(HwCodec::Av1.name(), "AV1");
+
+        let cfg = HwEncoderConfig::new(HwCodec::Hevc, 1920, 1080, 60, 8_000_000)
+            .with_hevc_profile(HevcProfile::Main10);
+        assert_eq!(cfg.codec, HwCodec::Hevc);
+        assert_eq!(cfg.width, 1920);
+        assert_eq!(cfg.height, 1080);
+        assert_eq!(cfg.fps, 60);
+        assert_eq!(cfg.bitrate_bps, 8_000_000);
+        assert_eq!(cfg.hevc_profile, HevcProfile::Main10);
+
+        let err = open_hardware_encoder_with_config(HwEncoderConfig::new(
+            HwCodec::Hevc,
+            0,
+            720,
+            30,
+            1_000_000,
+        ));
+        assert!(matches!(err, Err(EncodeError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn p010_pack_unpack_roundtrip_is_exact() {
+        let (w, h) = (16u32, 8u32);
+        let mut src = I420Buffer::new(w, h);
+        for (i, px) in src.data.iter_mut().enumerate() {
+            *px = ((i * 19 + 7) & 0xFF) as u8;
+        }
+        let y_pitch = (w as usize) * 2 + 8; // test non-tight stride
+        let uv_pitch = (w as usize) * 2 + 16;
+        let mut dst_y = vec![0xAAu8; y_pitch * h as usize];
+        let mut dst_uv = vec![0x55u8; uv_pitch * (h as usize / 2)];
+        pack_i420_to_p010(&src.view(), &mut dst_y, y_pitch, &mut dst_uv, uv_pitch);
+
+        // Verify MSB alignment of 10-bit P010 samples (low byte is zero, high byte is 8-bit sample).
+        assert_eq!(dst_y[0], 0);
+        assert_eq!(dst_y[1], src.data[0]);
+        assert_eq!(dst_y[2], 0);
+        assert_eq!(dst_y[3], src.data[1]);
+
+        let mut unpacked = Vec::new();
+        unpack_p010_to_i420(
+            &dst_y,
+            y_pitch,
+            &dst_uv,
+            uv_pitch,
+            w as usize,
+            h as usize,
+            &mut unpacked,
+        );
+        assert_eq!(unpacked, src.data);
+    }
 
     #[test]
     fn hardware_probe_never_panics() {
         let results = probe_hardware_backends();
+        let caps = probe_hardware_capabilities();
+        assert_eq!(results.len(), caps.len());
         #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
         {
             let vt = results
@@ -265,8 +716,18 @@ mod tests {
                 .find(|r| r.backend == HwBackend::VideoToolbox)
                 .unwrap();
             assert!(vt.available, "VideoToolbox.framework present on macOS");
+            let vt_cap = caps
+                .iter()
+                .find(|c| c.backend == HwBackend::VideoToolbox)
+                .unwrap();
+            assert!(vt_cap.library_available);
+            assert!(vt_cap.supports_encode(HwCodec::H264));
+            assert!(vt_cap.supports_encode(HwCodec::Hevc));
+            assert!(vt_cap.supports_decode(HwCodec::H264));
+            assert!(vt_cap.supports_decode(HwCodec::Hevc));
+            assert!(vt_cap.supports_hevc_profile(HevcProfile::Main));
+            assert!(vt_cap.supports_hevc_profile(HevcProfile::Main10));
         }
-        let _ = results;
     }
 
     #[test]
@@ -277,5 +738,28 @@ mod tests {
         assert_eq!(backend, HwBackend::VideoToolbox);
         let (dbackend, _dec) = open_hardware_decoder(HwCodec::H264).expect("hw dec");
         assert_eq!(dbackend, HwBackend::VideoToolbox);
+
+        for profile in [
+            HevcProfile::Main,
+            HevcProfile::Main10,
+            HevcProfile::Main42210,
+        ] {
+            let (b, _hevc_enc) = open_hardware_encoder_with_config(
+                HwEncoderConfig::new(HwCodec::Hevc, 320, 240, 30, 800_000)
+                    .with_hevc_profile(profile),
+            )
+            .expect("open VideoToolbox HEVC with profile fallback");
+            assert_eq!(b, HwBackend::VideoToolbox);
+        }
+
+        // AV1 cleanly returns InvalidConfig / Corrupt on macOS so callers fall back to software.
+        assert!(matches!(
+            open_hardware_encoder(HwCodec::Av1, 320, 240, 30, 500_000),
+            Err(EncodeError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            open_hardware_decoder(HwCodec::Av1),
+            Err(DecodeError::Corrupt(_))
+        ));
     }
 }
