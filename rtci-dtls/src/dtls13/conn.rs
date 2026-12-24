@@ -3031,7 +3031,7 @@ impl Conn13 {
             hs.verified_retry = None;
             hs.retry_keys = None;
             hs.certificate_requested = None;
-            self.incoming.extend(hs.held_application_data.drain(..));
+            self.incoming.append(&mut hs.held_application_data);
             hs.held_application_data = VecDeque::new();
             std::mem::take(&mut hs.queued_writes)
         } else {

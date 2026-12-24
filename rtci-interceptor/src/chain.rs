@@ -155,7 +155,7 @@ impl Chain {
         if outs.is_empty() {
             std::mem::swap(belt, outs);
         } else {
-            outs.extend(belt.drain(..));
+            outs.append(belt);
         }
     }
 

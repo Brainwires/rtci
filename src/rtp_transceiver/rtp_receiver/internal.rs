@@ -1504,6 +1504,16 @@ impl RTCRtpReceiverInternal {
     }
 }
 
+/// A synchronization source's last `abs-capture-time`: the capture time and the offset in
+/// milliseconds, with the RTP timestamp of its packet.
+#[derive(Debug, Clone, Copy)]
+struct CaptureReference {
+    ssrc: u32,
+    capture_ms: f64,
+    rtp_timestamp: u32,
+    offset_ms: Option<f64>,
+}
+
 #[cfg(test)]
 mod repair_association_test {
     //! Repair-flow associations on remote streams (FEC-PRE-01).
@@ -1894,14 +1904,4 @@ mod repair_association_test {
         assert_eq!(None, media.ssrc_rtx);
         assert_eq!(None, media.payload_type_rtx);
     }
-}
-
-/// A synchronization source's last `abs-capture-time`: the capture time and the offset in
-/// milliseconds, with the RTP timestamp of its packet.
-#[derive(Debug, Clone, Copy)]
-struct CaptureReference {
-    ssrc: u32,
-    capture_ms: f64,
-    rtp_timestamp: u32,
-    offset_ms: Option<f64>,
 }
