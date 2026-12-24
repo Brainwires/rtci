@@ -1,4 +1,4 @@
-//! Linux VA-API hardware-accelerated H.264 encoder (feature `vaapi`).
+//! Linux VA-API hardware-accelerated video encoder & capability probe (feature `vaapi`).
 //!
 //! Loaded dynamically at runtime via `libloading` (`libva.so.2` + `libva-drm.so.2`) — zero
 //! `libva-dev` headers and zero C compiler required at build time.
@@ -6,9 +6,13 @@
 //! Targets Intel (`iHD` / `i965`) and AMD (`radeonsi`) GPUs on Linux via `/dev/dri/renderD*`,
 //! preferring the low-power fixed-function entrypoint (`VAEntrypointEncSliceLP`) with automatic
 //! fallback to `VAEntrypointEncSlice`, encoding low-latency Constrained Baseline IPPP (zero
-//! B-frames) Annex-B streams. On headless Linux systems without a DRM render node, creation
-//! returns [`EncodeError::InvalidConfig`](crate::encoder::EncodeError::InvalidConfig) cleanly
-//! so callers can fall back to a software codec.
+//! B-frames) Annex-B H.264 streams and probing runtime DRM capabilities for HEVC
+//! (`Main`, `Main10`, `Main42210`) and AV1 (`Profile0`). On headless Linux systems without a
+//! DRM render node, creation returns
+//! [`EncodeError::InvalidConfig`](crate::encoder::EncodeError::InvalidConfig) cleanly so callers
+//! can fall back to another backend or software codec.
+
+use super::hw::{HevcProfile, HwCodec};
 
 /// Codec selected for [`VaApiEncoder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -16,6 +20,101 @@
 pub enum VaApiCodec {
     /// H.264 / AVC Constrained Baseline (Annex-B output).
     H264,
+    /// H.265 / HEVC (runtime DRM profile probing for `Main`, `Main10`, and `Main42210`;
+    /// encoder creation returns `InvalidConfig` until VA-API packed HEVC slice submission is
+    /// implemented, allowing seamless fallback to NVENC or software).
+    Hevc,
+    /// AV1 (`VAProfileAV1Profile0` runtime DRM capability probing; encoder creation cleanly
+    /// returns `InvalidConfig` so callers fall back to software AV1).
+    Av1,
+}
+
+/// Configuration for [`VaApiEncoder::with_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VaApiEncoderConfig {
+    /// Target codec (`H264`, `Hevc`, or `Av1`).
+    pub codec: VaApiCodec,
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Expected frame rate in frames per second.
+    pub fps: u32,
+    /// Target average bitrate in bits per second.
+    pub bitrate_bps: u32,
+    /// Requested HEVC profile level (ignored for H.264 and AV1).
+    pub hevc_profile: HevcProfile,
+}
+
+impl VaApiEncoderConfig {
+    /// Creates a VA-API encoder configuration with default [`HevcProfile::Main`].
+    #[must_use]
+    pub const fn new(
+        codec: VaApiCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+    ) -> Self {
+        Self {
+            codec,
+            width,
+            height,
+            fps,
+            bitrate_bps,
+            hevc_profile: HevcProfile::Main,
+        }
+    }
+
+    /// Sets the requested HEVC profile level (ignored for H.264 and AV1).
+    #[must_use]
+    pub const fn with_hevc_profile(mut self, profile: HevcProfile) -> Self {
+        self.hevc_profile = profile;
+        self
+    }
+}
+
+/// `VAProfileH264ConstrainedBaseline` (`va.h`).
+#[allow(dead_code)]
+const VA_PROFILE_H264_CONSTRAINED_BASELINE: i32 = 13;
+/// `VAProfileHEVCMain` (`va.h`).
+#[allow(dead_code)]
+const VA_PROFILE_HEVC_MAIN: i32 = 17;
+/// `VAProfileHEVCMain10` (`va.h`).
+#[allow(dead_code)]
+const VA_PROFILE_HEVC_MAIN10: i32 = 18;
+/// `VAProfileHEVCMain422_10` (`va.h`).
+#[allow(dead_code)]
+const VA_PROFILE_HEVC_MAIN422_10: i32 = 24;
+/// `VAProfileAV1Profile0` (`va.h`).
+#[allow(dead_code)]
+const VA_PROFILE_AV1_PROFILE0: i32 = 32;
+
+/// Maps an [`HevcProfile`] onto its libva `VAProfile` integer constant (`va.h`).
+#[must_use]
+#[allow(dead_code)]
+pub(crate) const fn va_profile_for_hevc(profile: HevcProfile) -> i32 {
+    match profile {
+        HevcProfile::Main => VA_PROFILE_HEVC_MAIN,
+        HevcProfile::Main10 => VA_PROFILE_HEVC_MAIN10,
+        HevcProfile::Main42210 => VA_PROFILE_HEVC_MAIN422_10,
+    }
+}
+
+/// Selects the highest-fidelity profile from `requested.fallback_chain()` that appears in
+/// `supported`.
+#[must_use]
+#[allow(dead_code)]
+pub(crate) fn select_va_hevc_profile(
+    requested: HevcProfile,
+    supported: &[HevcProfile],
+) -> Option<HevcProfile> {
+    requested
+        .fallback_chain()
+        .iter()
+        .copied()
+        .find(|p| supported.contains(p))
 }
 
 #[cfg(target_os = "linux")]
@@ -28,7 +127,10 @@ mod linux {
 
     use libloading::Library;
 
-    use super::VaApiCodec;
+    use super::{
+        HevcProfile, HwCodec, VA_PROFILE_AV1_PROFILE0, VA_PROFILE_H264_CONSTRAINED_BASELINE,
+        VaApiCodec, VaApiEncoderConfig, select_va_hevc_profile, va_profile_for_hevc,
+    };
     use crate::encoder::{EncodeError, EncodedPicture, VideoEncoder};
     use crate::picture::I420;
 
@@ -41,7 +143,7 @@ mod linux {
     type VaImageId = u32;
 
     const VA_STATUS_SUCCESS: VaStatus = 0;
-    const VA_PROFILE_H264_CONSTRAINED_BASELINE: i32 = 13;
+    const VA_ENTRYPOINT_VLD: i32 = 1;
     const VA_ENTRYPOINT_ENC_SLICE: i32 = 6;
     const VA_ENTRYPOINT_ENC_SLICE_LP: i32 = 8;
 
@@ -531,26 +633,66 @@ mod linux {
     unsafe impl Send for VaApiEncoder {}
 
     impl VaApiEncoder {
-        /// Creates a Linux VA-API hardware H.264 encoder by opening the first DRM render node
-        /// (`/dev/dri/renderD128`..`renderD135`) that exposes H.264 hardware encoding.
+        /// Creates a Linux VA-API hardware encoder by opening the first DRM render node
+        /// (`/dev/dri/renderD128`..`renderD135`) that exposes hardware encoding for `codec`.
         ///
         /// # Errors
         ///
         /// [`EncodeError::InvalidConfig`] when `libva.so.2` is absent, no DRM render node is
-        /// accessible, or the GPU driver does not support H.264 VA-API encoding.
+        /// accessible, or the requested codec/profile is unavailable.
         pub fn new(
-            _codec: VaApiCodec,
+            codec: VaApiCodec,
             width: u32,
             height: u32,
             fps: u32,
             bitrate_bps: u32,
         ) -> Result<Self, EncodeError> {
-            if width == 0 || height == 0 {
+            Self::with_config(VaApiEncoderConfig::new(
+                codec,
+                width,
+                height,
+                fps,
+                bitrate_bps,
+            ))
+        }
+
+        /// Creates a Linux VA-API hardware encoder from a full [`VaApiEncoderConfig`].
+        ///
+        /// # Errors
+        ///
+        /// [`EncodeError::InvalidConfig`] when dimensions are zero, no DRM render node is
+        /// accessible, or the requested codec/profile cannot be opened on VA-API.
+        pub fn with_config(cfg: VaApiEncoderConfig) -> Result<Self, EncodeError> {
+            if cfg.width == 0 || cfg.height == 0 {
                 return Err(EncodeError::InvalidConfig("zero dimensions".into()));
             }
+            match cfg.codec {
+                VaApiCodec::H264 => {}
+                VaApiCodec::Hevc => {
+                    let (_, _, profiles) = probe_capabilities();
+                    let detail = match select_va_hevc_profile(cfg.hevc_profile, &profiles) {
+                        Some(matched) => format!(
+                            "VA-API GPU advertises HEVC {:?} (VAProfile={}), but packed HEVC slice submission is not yet wired; fall back to NVENC or software",
+                            matched,
+                            va_profile_for_hevc(matched)
+                        ),
+                        None => format!(
+                            "VA-API DRM driver does not advertise HEVC {:?} encode support; fall back to NVENC or software",
+                            cfg.hevc_profile
+                        ),
+                    };
+                    return Err(EncodeError::InvalidConfig(detail));
+                }
+                VaApiCodec::Av1 => {
+                    return Err(EncodeError::InvalidConfig(
+                        "VA-API AV1 encode submission is not yet wired; fall back to software AV1"
+                            .into(),
+                    ));
+                }
+            }
             let api = load_api().map_err(EncodeError::InvalidConfig)?;
-            let fps = fps.max(1);
-            let bitrate_bps = bitrate_bps.max(100_000);
+            let fps = cfg.fps.max(1);
+            let bitrate_bps = cfg.bitrate_bps.max(100_000);
 
             let mut last_err = "no /dev/dri/renderD* GPU node available".to_string();
             for node in 128u32..136u32 {
@@ -558,12 +700,18 @@ mod linux {
                 let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
                     continue;
                 };
-                match Self::try_open_node(api, file, width, height, fps, bitrate_bps) {
+                match Self::try_open_node(api, file, cfg.width, cfg.height, fps, bitrate_bps) {
                     Ok(enc) => return Ok(enc),
                     Err(e) => last_err = format!("{path}: {e}"),
                 }
             }
             Err(EncodeError::InvalidConfig(last_err))
+        }
+
+        /// Active HEVC profile accepted by VA-API (`None` for H.264 sessions).
+        #[must_use]
+        pub fn active_hevc_profile(&self) -> Option<HevcProfile> {
+            None
         }
 
         fn try_open_node(
@@ -1197,11 +1345,90 @@ mod linux {
             }
         }
     }
+
+    pub(crate) fn probe_capabilities() -> (Vec<HwCodec>, Vec<HwCodec>, Vec<HevcProfile>) {
+        let Ok(api) = load_api() else {
+            return (Vec::new(), Vec::new(), Vec::new());
+        };
+        for node in 128u32..136u32 {
+            let path = format!("/dev/dri/renderD{node}");
+            let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+                continue;
+            };
+            // SAFETY: Initializes a temporary VADisplay on the DRM render node, queries
+            // supported entrypoints for H.264/HEVC/AV1 profiles, and terminates cleanly.
+            unsafe {
+                let dpy = (api.get_display_drm)(file.as_raw_fd());
+                if dpy.is_null() {
+                    continue;
+                }
+                let mut major = 0;
+                let mut minor = 0;
+                if (api.initialize)(dpy, &mut major, &mut minor) != VA_STATUS_SUCCESS {
+                    let _ = (api.terminate)(dpy);
+                    continue;
+                }
+
+                let query_eps = |profile: i32| -> (bool, bool) {
+                    let mut eps = [0i32; 16];
+                    let mut num_eps = 0;
+                    if (api.query_entrypoints)(dpy, profile, eps.as_mut_ptr(), &mut num_eps)
+                        != VA_STATUS_SUCCESS
+                        || num_eps <= 0
+                    {
+                        return (false, false);
+                    }
+                    let slice = &eps[..(num_eps as usize).min(eps.len())];
+                    let has_enc = slice.contains(&VA_ENTRYPOINT_ENC_SLICE_LP)
+                        || slice.contains(&VA_ENTRYPOINT_ENC_SLICE);
+                    let has_dec = slice.contains(&VA_ENTRYPOINT_VLD);
+                    (has_enc, has_dec)
+                };
+
+                let mut enc = Vec::new();
+                let mut dec = Vec::new();
+                let mut hevc_profiles = Vec::new();
+
+                let (h264_enc, h264_dec) = query_eps(VA_PROFILE_H264_CONSTRAINED_BASELINE);
+                if h264_enc {
+                    enc.push(HwCodec::H264);
+                }
+                if h264_dec {
+                    dec.push(HwCodec::H264);
+                }
+
+                let mut any_hevc_dec = false;
+                for profile in [
+                    HevcProfile::Main,
+                    HevcProfile::Main10,
+                    HevcProfile::Main42210,
+                ] {
+                    let (p_enc, p_dec) = query_eps(va_profile_for_hevc(profile));
+                    if p_enc {
+                        hevc_profiles.push(profile);
+                    }
+                    any_hevc_dec |= p_dec;
+                }
+                if any_hevc_dec {
+                    dec.push(HwCodec::Hevc);
+                }
+
+                let (_av1_enc, av1_dec) = query_eps(VA_PROFILE_AV1_PROFILE0);
+                if av1_dec {
+                    dec.push(HwCodec::Av1);
+                }
+
+                let _ = (api.terminate)(dpy);
+                return (enc, dec, hevc_profiles);
+            }
+        }
+        (Vec::new(), Vec::new(), Vec::new())
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod stub {
-    use super::VaApiCodec;
+    use super::{HevcProfile, HwCodec, VaApiCodec, VaApiEncoderConfig};
     use crate::encoder::{EncodeError, EncodedPicture, VideoEncoder};
     use crate::picture::I420;
 
@@ -1217,15 +1444,36 @@ mod stub {
         ///
         /// Always returns [`EncodeError::InvalidConfig`].
         pub fn new(
-            _codec: VaApiCodec,
-            _width: u32,
-            _height: u32,
-            _fps: u32,
-            _bitrate_bps: u32,
+            codec: VaApiCodec,
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
         ) -> Result<Self, EncodeError> {
+            Self::with_config(VaApiEncoderConfig::new(
+                codec,
+                width,
+                height,
+                fps,
+                bitrate_bps,
+            ))
+        }
+
+        /// Unavailable on non-Linux targets.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`EncodeError::InvalidConfig`].
+        pub fn with_config(_cfg: VaApiEncoderConfig) -> Result<Self, EncodeError> {
             Err(EncodeError::InvalidConfig(
                 "VA-API is only available on Linux".into(),
             ))
+        }
+
+        /// Always `None` on non-Linux targets.
+        #[must_use]
+        pub fn active_hevc_profile(&self) -> Option<HevcProfile> {
+            None
         }
     }
 
@@ -1244,9 +1492,60 @@ mod stub {
             "VA-API (unavailable)"
         }
     }
+
+    pub(crate) fn probe_capabilities() -> (Vec<HwCodec>, Vec<HwCodec>, Vec<HevcProfile>) {
+        (Vec::new(), Vec::new(), Vec::new())
+    }
 }
 
 #[cfg(target_os = "linux")]
 pub use linux::VaApiEncoder;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::probe_capabilities;
 #[cfg(not(target_os = "linux"))]
 pub use stub::VaApiEncoder;
+#[cfg(not(target_os = "linux"))]
+pub(crate) use stub::probe_capabilities;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vaapi_profile_mapping_and_fallback_selection() {
+        assert_eq!(va_profile_for_hevc(HevcProfile::Main), 17);
+        assert_eq!(va_profile_for_hevc(HevcProfile::Main10), 18);
+        assert_eq!(va_profile_for_hevc(HevcProfile::Main42210), 24);
+        assert_eq!(VA_PROFILE_AV1_PROFILE0, 32);
+
+        assert_eq!(
+            select_va_hevc_profile(
+                HevcProfile::Main42210,
+                &[HevcProfile::Main, HevcProfile::Main10]
+            ),
+            Some(HevcProfile::Main10)
+        );
+        assert_eq!(
+            select_va_hevc_profile(HevcProfile::Main42210, &[HevcProfile::Main]),
+            Some(HevcProfile::Main)
+        );
+        assert_eq!(select_va_hevc_profile(HevcProfile::Main10, &[]), None);
+
+        let cfg = VaApiEncoderConfig::new(VaApiCodec::Hevc, 1280, 720, 30, 3_000_000)
+            .with_hevc_profile(HevcProfile::Main42210);
+        assert_eq!(cfg.codec, VaApiCodec::Hevc);
+        assert_eq!(cfg.hevc_profile, HevcProfile::Main42210);
+    }
+
+    #[test]
+    fn vaapi_hevc_and_av1_cleanly_return_invalid_config() {
+        assert!(matches!(
+            VaApiEncoder::new(VaApiCodec::Hevc, 640, 360, 30, 1_000_000),
+            Err(crate::encoder::EncodeError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            VaApiEncoder::new(VaApiCodec::Av1, 640, 360, 30, 1_000_000),
+            Err(crate::encoder::EncodeError::InvalidConfig(_))
+        ));
+    }
+}

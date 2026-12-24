@@ -6,7 +6,10 @@
 //!
 //! Targets NVENC API 11.1 (`P1` ultra-low-latency tuning, CBR, IPPP with zero B-frames,
 //! Annex-B output with SPS/PPS repeated on every IDR), which is backwards-compatible across
-//! NVIDIA drivers R470 through R575+.
+//! NVIDIA drivers R470 through R575+ and supports HEVC `Main` (8-bit NV12) and `Main10`
+//! (10-bit `NV_ENC_BUFFER_FORMAT_YUV420_10BIT` / P010) with automatic graceful fallback.
+
+use super::hw::{HevcProfile, HwCodec};
 
 /// Codec selected for [`NvEncEncoder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -14,8 +17,105 @@
 pub enum NvEncCodec {
     /// H.264 / AVC (Annex-B output).
     H264,
-    /// H.265 / HEVC (Annex-B output).
+    /// H.265 / HEVC (Main or Main10, Annex-B output).
     Hevc,
+    /// AV1 (OBU stream; requires NVENC API 12.0+ on RTX 40-series / Ada — cleanly returns
+    /// `InvalidConfig` on NVENC 11.1 sessions so callers fall back to software AV1).
+    Av1,
+}
+
+/// Configuration for [`NvEncEncoder::with_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NvEncEncoderConfig {
+    /// Target codec (`H264`, `Hevc`, or `Av1`).
+    pub codec: NvEncCodec,
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Expected frame rate in frames per second.
+    pub fps: u32,
+    /// Target average bitrate in bits per second.
+    pub bitrate_bps: u32,
+    /// Requested HEVC profile level (ignored for H.264 and AV1).
+    ///
+    /// On NVENC API 11.1, [`HevcProfile::Main42210`] falls back gracefully to
+    /// [`HevcProfile::Main10`] → [`HevcProfile::Main`].
+    pub hevc_profile: HevcProfile,
+}
+
+impl NvEncEncoderConfig {
+    /// Creates an NVENC encoder configuration with default [`HevcProfile::Main`].
+    #[must_use]
+    pub const fn new(
+        codec: NvEncCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+    ) -> Self {
+        Self {
+            codec,
+            width,
+            height,
+            fps,
+            bitrate_bps,
+            hevc_profile: HevcProfile::Main,
+        }
+    }
+
+    /// Sets the requested HEVC profile level (ignored for H.264 and AV1).
+    #[must_use]
+    pub const fn with_hevc_profile(mut self, profile: HevcProfile) -> Self {
+        self.hevc_profile = profile;
+        self
+    }
+}
+
+#[allow(dead_code)]
+const HEVC_REPEAT_SPSPPS_MASK: u32 = 0x0000_0080;
+#[allow(dead_code)]
+const HEVC_CHROMA_FORMAT_IDC_SHIFT: u32 = 9;
+#[allow(dead_code)]
+const HEVC_CHROMA_FORMAT_IDC_MASK: u32 = 0x0000_0600;
+#[allow(dead_code)]
+const HEVC_PIXEL_BIT_DEPTH_MINUS8_SHIFT: u32 = 11;
+#[allow(dead_code)]
+const HEVC_PIXEL_BIT_DEPTH_MINUS8_MASK: u32 = 0x0000_3800;
+
+/// Returns the ordered NVENC API 11.1 HEVC profile fallback chain for `requested`.
+///
+/// NVENC API 11.1 supports 4:2:0 `Main` (8-bit) and `Main10` (10-bit); 4:2:2 10-bit HEVC
+/// requires NVENC API 13.0+ (Blackwell), so `Main42210` degrades cleanly to `Main10` → `Main`.
+#[must_use]
+#[allow(dead_code)]
+pub(crate) const fn nvenc_hevc_fallback_chain(requested: HevcProfile) -> &'static [HevcProfile] {
+    match requested {
+        HevcProfile::Main => &[HevcProfile::Main],
+        HevcProfile::Main10 | HevcProfile::Main42210 => &[HevcProfile::Main10, HevcProfile::Main],
+    }
+}
+
+/// Computes the `NV_ENC_CONFIG_HEVC` bitfield word (offset 16 in `NV_ENC_CONFIG_HEVC`)
+/// with `repeatSPSPPS = 1`, `chromaFormatIDC`, and `pixelBitDepthMinus8` set for `profile`.
+#[must_use]
+#[allow(dead_code)]
+pub(crate) const fn nvenc_hevc_config_word(base_flags: u32, profile: HevcProfile) -> u32 {
+    let chroma_idc = match profile {
+        HevcProfile::Main | HevcProfile::Main10 => 1u32, // 4:2:0
+        HevcProfile::Main42210 => 2u32,                  // 4:2:2
+    };
+    let bit_depth_minus8 = match profile {
+        HevcProfile::Main => 0u32,
+        HevcProfile::Main10 | HevcProfile::Main42210 => 2u32,
+    };
+    let cleared = base_flags & !(HEVC_CHROMA_FORMAT_IDC_MASK | HEVC_PIXEL_BIT_DEPTH_MINUS8_MASK);
+    cleared
+        | HEVC_REPEAT_SPSPPS_MASK
+        | ((chroma_idc << HEVC_CHROMA_FORMAT_IDC_SHIFT) & HEVC_CHROMA_FORMAT_IDC_MASK)
+        | ((bit_depth_minus8 << HEVC_PIXEL_BIT_DEPTH_MINUS8_SHIFT)
+            & HEVC_PIXEL_BIT_DEPTH_MINUS8_MASK)
 }
 
 #[cfg(all(
@@ -29,7 +129,11 @@ mod imp {
 
     use libloading::Library;
 
-    use super::NvEncCodec;
+    use super::{
+        HevcProfile, HwCodec, NvEncCodec, NvEncEncoderConfig, nvenc_hevc_config_word,
+        nvenc_hevc_fallback_chain,
+    };
+    use crate::codec::hw::pack_i420_to_p010;
     use crate::encoder::{EncodeError, EncodedPicture, VideoEncoder};
     use crate::picture::I420;
 
@@ -52,6 +156,7 @@ mod imp {
     const NV_ENC_SUCCESS: u32 = 0;
     const NV_ENC_DEVICE_TYPE_CUDA: u32 = 1;
     const NV_ENC_BUFFER_FORMAT_NV12: u32 = 1;
+    const NV_ENC_BUFFER_FORMAT_YUV420_10BIT: u32 = 0x0001_0000;
     const NV_ENC_PIC_STRUCT_FRAME: u32 = 1;
     const NV_ENC_PIC_TYPE_I: u32 = 2;
     const NV_ENC_PIC_TYPE_IDR: u32 = 3;
@@ -65,7 +170,6 @@ mod imp {
     const RC_ZERO_REORDER_DELAY_MASK: u32 = 0x0000_0200;
     const H264_REPEAT_SPSPPS_MASK: u32 = 0x0000_1000;
     const H264_DISABLE_SPSPPS_MASK: u32 = 0x0000_0080;
-    const HEVC_REPEAT_SPSPPS_MASK: u32 = 0x0000_0080;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -105,6 +209,12 @@ mod imp {
         data2: 0xb55b,
         data3: 0x40fa,
         data4: [0x87, 0x8f, 0xf1, 0x25, 0x3b, 0x4d, 0xfd, 0xec],
+    };
+    const NV_ENC_HEVC_PROFILE_MAIN10_GUID: Guid = Guid {
+        data1: 0xfa4d_2b6c,
+        data2: 0x3a5b,
+        data3: 0x411a,
+        data4: [0x80, 0x18, 0x0a, 0x3f, 0x5e, 0x3c, 0x9b, 0xe5],
     };
 
     /// 8-byte aligned raw ABI buffer for NVENC C structs.
@@ -359,10 +469,12 @@ mod imp {
             .map_err(Clone::clone)
     }
 
-    /// NVIDIA NVENC hardware video encoder (H.264 / HEVC, ultra-low-latency IPPP).
+    /// NVIDIA NVENC hardware video encoder (H.264 / HEVC Main & Main10, ultra-low-latency IPPP).
     pub struct NvEncEncoder {
         api: &'static NvApi,
         codec: NvEncCodec,
+        active_hevc_profile: Option<HevcProfile>,
+        buffer_format: u32,
         cu_device: i32,
         cu_ctx: *mut c_void,
         encoder: *mut c_void,
@@ -395,15 +507,38 @@ mod imp {
             fps: u32,
             bitrate_bps: u32,
         ) -> Result<Self, EncodeError> {
-            if width == 0 || height == 0 {
+            Self::with_config(NvEncEncoderConfig::new(
+                codec,
+                width,
+                height,
+                fps,
+                bitrate_bps,
+            ))
+        }
+
+        /// Creates an NVIDIA NVENC hardware encoder from a full [`NvEncEncoderConfig`],
+        /// supporting [`HevcProfile::Main`] and [`HevcProfile::Main10`] with graceful fallback
+        /// when the GPU or driver lacks 10-bit HEVC support.
+        ///
+        /// # Errors
+        ///
+        /// [`EncodeError::InvalidConfig`] when no NVIDIA CUDA/NVENC GPU is present, `Av1` is
+        /// requested on an NVENC 11.1 session, or the driver rejects the configuration.
+        pub fn with_config(cfg: NvEncEncoderConfig) -> Result<Self, EncodeError> {
+            if cfg.width == 0 || cfg.height == 0 {
                 return Err(EncodeError::InvalidConfig("zero dimensions".into()));
             }
+            if cfg.codec == NvEncCodec::Av1 {
+                return Err(EncodeError::InvalidConfig(
+                    "NVENC AV1 encoding requires NVENC API 12.0+ (RTX 40-series / Ada); fall back to software AV1".into(),
+                ));
+            }
             let api = load_api().map_err(EncodeError::InvalidConfig)?;
-            let fps = fps.max(1);
-            let bitrate = bitrate_bps.max(100_000);
+            let fps = cfg.fps.max(1);
+            let bitrate = cfg.bitrate_bps.max(100_000);
 
             // SAFETY: Initializes CUDA device 0 primary context, opens an NVENC 11.1 session,
-            // queries the P1 ultra-low-latency preset, allocates NV12 input + bitstream buffers.
+            // queries the P1 ultra-low-latency preset, allocates NV12/P010 input + bitstream buffers.
             unsafe {
                 let rc = (api.cu_init)(0);
                 if rc != 0 {
@@ -425,8 +560,41 @@ mod imp {
                 }
 
                 let _ = (api.cu_ctx_push)(cu_ctx);
-                let result =
-                    Self::init_with_ctx(api, codec, cu_device, cu_ctx, width, height, fps, bitrate);
+                let result = match cfg.codec {
+                    NvEncCodec::H264 => Self::init_with_ctx(
+                        api, cfg.codec, None, cu_device, cu_ctx, cfg.width, cfg.height, fps,
+                        bitrate,
+                    ),
+                    NvEncCodec::Hevc => {
+                        let mut last_err =
+                            EncodeError::InvalidConfig("NVENC HEVC initialization failed".into());
+                        let mut ok_enc = None;
+                        for &profile in nvenc_hevc_fallback_chain(cfg.hevc_profile) {
+                            match Self::init_with_ctx(
+                                api,
+                                cfg.codec,
+                                Some(profile),
+                                cu_device,
+                                cu_ctx,
+                                cfg.width,
+                                cfg.height,
+                                fps,
+                                bitrate,
+                            ) {
+                                Ok(enc) => {
+                                    ok_enc = Some(enc);
+                                    break;
+                                }
+                                Err(e) => last_err = e,
+                            }
+                        }
+                        ok_enc.ok_or(last_err)
+                    }
+                    NvEncCodec::Av1 => Err(EncodeError::InvalidConfig(
+                        "NVENC AV1 encoding requires NVENC API 12.0+; fall back to software AV1"
+                            .into(),
+                    )),
+                };
                 let mut popped: *mut c_void = null_mut();
                 let _ = (api.cu_ctx_pop)(&mut popped);
 
@@ -437,12 +605,19 @@ mod imp {
             }
         }
 
+        /// Active HEVC profile accepted by the NVIDIA driver (or `None` for non-HEVC sessions).
+        #[must_use]
+        pub fn active_hevc_profile(&self) -> Option<HevcProfile> {
+            self.active_hevc_profile
+        }
+
         /// # Safety
         /// Caller must have pushed `cu_ctx` onto the current thread's CUDA context stack.
         #[allow(clippy::too_many_arguments)]
         unsafe fn init_with_ctx(
             api: &'static NvApi,
             codec: NvEncCodec,
+            hevc_profile: Option<HevcProfile>,
             cu_device: i32,
             cu_ctx: *mut c_void,
             width: u32,
@@ -468,10 +643,31 @@ mod imp {
             let codec_guid = match codec {
                 NvEncCodec::H264 => NV_ENC_CODEC_H264_GUID,
                 NvEncCodec::Hevc => NV_ENC_CODEC_HEVC_GUID,
+                NvEncCodec::Av1 => {
+                    // SAFETY: Tears down opened session before returning error.
+                    unsafe {
+                        let _ = (api.destroy_encoder)(encoder);
+                    }
+                    return Err(EncodeError::InvalidConfig(
+                        "NVENC AV1 requires API 12.0+".into(),
+                    ));
+                }
             };
-            let profile_guid = match codec {
-                NvEncCodec::H264 => NV_ENC_H264_PROFILE_CONSTRAINED_HIGH_GUID,
-                NvEncCodec::Hevc => NV_ENC_HEVC_PROFILE_MAIN_GUID,
+            let active_hevc = match codec {
+                NvEncCodec::Hevc => Some(hevc_profile.unwrap_or(HevcProfile::Main)),
+                NvEncCodec::H264 | NvEncCodec::Av1 => None,
+            };
+            let (profile_guid, buffer_format) = match (codec, active_hevc) {
+                (NvEncCodec::H264, _) => (
+                    NV_ENC_H264_PROFILE_CONSTRAINED_HIGH_GUID,
+                    NV_ENC_BUFFER_FORMAT_NV12,
+                ),
+                (NvEncCodec::Hevc, Some(HevcProfile::Main10)) => (
+                    NV_ENC_HEVC_PROFILE_MAIN10_GUID,
+                    NV_ENC_BUFFER_FORMAT_YUV420_10BIT,
+                ),
+                (NvEncCodec::Hevc, _) => (NV_ENC_HEVC_PROFILE_MAIN_GUID, NV_ENC_BUFFER_FORMAT_NV12),
+                (NvEncCodec::Av1, _) => unreachable!(),
             };
 
             let mut preset_cfg = Box::new(AbiBuf::<5128>::zeroed());
@@ -524,10 +720,12 @@ mod imp {
                     encode_cfg.write_u32(168 + 8, NVENC_INFINITE_GOPLENGTH);
                 }
                 NvEncCodec::Hevc => {
-                    let f = encode_cfg.read_u32(168 + 16) | HEVC_REPEAT_SPSPPS_MASK;
+                    let profile = active_hevc.unwrap_or(HevcProfile::Main);
+                    let f = nvenc_hevc_config_word(encode_cfg.read_u32(168 + 16), profile);
                     encode_cfg.write_u32(168 + 16, f);
                     encode_cfg.write_u32(168 + 20, NVENC_INFINITE_GOPLENGTH);
                 }
+                NvEncCodec::Av1 => {}
             }
 
             let mut init_params = Box::new(AbiBuf::<1808>::zeroed());
@@ -563,7 +761,7 @@ mod imp {
             create_in.write_u32(0, VER_CREATE_IN);
             create_in.write_u32(4, width);
             create_in.write_u32(8, height);
-            create_in.write_u32(16, NV_ENC_BUFFER_FORMAT_NV12);
+            create_in.write_u32(16, buffer_format);
             // SAFETY: `create_in` matches `NV_ENC_CREATE_INPUT_BUFFER` 11.1 layout.
             let st = unsafe { (api.create_input_buf)(encoder, create_in.as_mut_ptr()) };
             let input_buf = create_in.read_ptr(24);
@@ -596,6 +794,8 @@ mod imp {
             Ok(Self {
                 api,
                 codec,
+                active_hevc_profile: active_hevc,
+                buffer_format,
                 cu_device,
                 cu_ctx,
                 encoder,
@@ -640,29 +840,38 @@ mod imp {
                     }
 
                     let dst_ptr = lock_in.read_ptr(16).cast::<u8>();
-                    let pitch = (lock_in.read_u32(24) as usize).max(self.width as usize);
+                    let min_pitch = if self.buffer_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT {
+                        (self.width as usize) * 2
+                    } else {
+                        self.width as usize
+                    };
+                    let pitch = (lock_in.read_u32(24) as usize).max(min_pitch);
                     let w = self.width as usize;
                     let h = self.height as usize;
                     let cw = picture.chroma_width() as usize;
                     let ch = picture.chroma_height() as usize;
                     if !dst_ptr.is_null() {
                         let dst_y = std::slice::from_raw_parts_mut(dst_ptr, pitch * h);
-                        for r in 0..h {
-                            dst_y[r * pitch..r * pitch + w].copy_from_slice(
-                                &picture.y[r * picture.y_stride..r * picture.y_stride + w],
-                            );
-                        }
                         let dst_uv =
                             std::slice::from_raw_parts_mut(dst_ptr.add(pitch * h), pitch * ch);
-                        for r in 0..ch {
-                            let u_row =
-                                &picture.u[r * picture.uv_stride..r * picture.uv_stride + cw];
-                            let v_row =
-                                &picture.v[r * picture.uv_stride..r * picture.uv_stride + cw];
-                            let row = &mut dst_uv[r * pitch..r * pitch + cw * 2];
-                            for c in 0..cw {
-                                row[c * 2] = u_row[c];
-                                row[c * 2 + 1] = v_row[c];
+                        if self.buffer_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT {
+                            pack_i420_to_p010(picture, dst_y, pitch, dst_uv, pitch);
+                        } else {
+                            for r in 0..h {
+                                dst_y[r * pitch..r * pitch + w].copy_from_slice(
+                                    &picture.y[r * picture.y_stride..r * picture.y_stride + w],
+                                );
+                            }
+                            for r in 0..ch {
+                                let u_row =
+                                    &picture.u[r * picture.uv_stride..r * picture.uv_stride + cw];
+                                let v_row =
+                                    &picture.v[r * picture.uv_stride..r * picture.uv_stride + cw];
+                                let row = &mut dst_uv[r * pitch..r * pitch + cw * 2];
+                                for c in 0..cw {
+                                    row[c * 2] = u_row[c];
+                                    row[c * 2 + 1] = v_row[c];
+                                }
                             }
                         }
                     }
@@ -684,7 +893,7 @@ mod imp {
                     pic.write_u64(32, 1);
                     pic.write_ptr(40, self.input_buf);
                     pic.write_ptr(48, self.bs_buf);
-                    pic.write_u32(64, NV_ENC_BUFFER_FORMAT_NV12);
+                    pic.write_u32(64, self.buffer_format);
                     pic.write_u32(68, NV_ENC_PIC_STRUCT_FRAME);
                     let st = (self.api.encode_picture)(self.encoder, pic.as_mut_ptr());
                     if st != NV_ENC_SUCCESS {
@@ -755,10 +964,24 @@ mod imp {
         }
 
         fn implementation_name(&self) -> &str {
-            match self.codec {
-                NvEncCodec::H264 => "NVENC H.264 (HW)",
-                NvEncCodec::Hevc => "NVENC HEVC (HW)",
+            match (self.codec, self.active_hevc_profile) {
+                (NvEncCodec::H264, _) => "NVENC H.264 (HW)",
+                (NvEncCodec::Hevc, Some(HevcProfile::Main10)) => "NVENC HEVC Main10 (HW)",
+                (NvEncCodec::Hevc, _) => "NVENC HEVC (HW)",
+                (NvEncCodec::Av1, _) => "NVENC AV1 (HW)",
             }
+        }
+    }
+
+    pub(crate) fn probe_capabilities() -> (Vec<HwCodec>, Vec<HwCodec>, Vec<HevcProfile>) {
+        if load_api().is_ok() {
+            (
+                vec![HwCodec::H264, HwCodec::Hevc],
+                Vec::new(),
+                vec![HevcProfile::Main, HevcProfile::Main10],
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
         }
     }
 
@@ -791,7 +1014,7 @@ mod imp {
     target_pointer_width = "64"
 )))]
 mod stub {
-    use super::NvEncCodec;
+    use super::{HevcProfile, HwCodec, NvEncCodec, NvEncEncoderConfig};
     use crate::encoder::{EncodeError, EncodedPicture, VideoEncoder};
     use crate::picture::I420;
 
@@ -807,15 +1030,36 @@ mod stub {
         ///
         /// Always returns [`EncodeError::InvalidConfig`].
         pub fn new(
-            _codec: NvEncCodec,
-            _width: u32,
-            _height: u32,
-            _fps: u32,
-            _bitrate_bps: u32,
+            codec: NvEncCodec,
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
         ) -> Result<Self, EncodeError> {
+            Self::with_config(NvEncEncoderConfig::new(
+                codec,
+                width,
+                height,
+                fps,
+                bitrate_bps,
+            ))
+        }
+
+        /// Unavailable on this target platform.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`EncodeError::InvalidConfig`].
+        pub fn with_config(_cfg: NvEncEncoderConfig) -> Result<Self, EncodeError> {
             Err(EncodeError::InvalidConfig(
                 "NVIDIA NVENC is only available on 64-bit Linux and Windows".into(),
             ))
+        }
+
+        /// Always `None` on unsupported targets.
+        #[must_use]
+        pub fn active_hevc_profile(&self) -> Option<HevcProfile> {
+            None
         }
     }
 
@@ -834,6 +1078,10 @@ mod stub {
             "NVENC (unavailable)"
         }
     }
+
+    pub(crate) fn probe_capabilities() -> (Vec<HwCodec>, Vec<HwCodec>, Vec<HevcProfile>) {
+        (Vec::new(), Vec::new(), Vec::new())
+    }
 }
 
 #[cfg(all(
@@ -841,8 +1089,75 @@ mod stub {
     target_pointer_width = "64"
 ))]
 pub use imp::NvEncEncoder;
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    target_pointer_width = "64"
+))]
+pub(crate) use imp::probe_capabilities;
 #[cfg(not(all(
     any(target_os = "linux", target_os = "windows"),
     target_pointer_width = "64"
 )))]
 pub use stub::NvEncEncoder;
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "windows"),
+    target_pointer_width = "64"
+)))]
+pub(crate) use stub::probe_capabilities;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvenc_config_and_hevc_bitfield_layout() {
+        let cfg = NvEncEncoderConfig::new(NvEncCodec::Hevc, 1920, 1080, 60, 6_000_000)
+            .with_hevc_profile(HevcProfile::Main10);
+        assert_eq!(cfg.codec, NvEncCodec::Hevc);
+        assert_eq!(cfg.hevc_profile, HevcProfile::Main10);
+
+        assert_eq!(
+            nvenc_hevc_fallback_chain(HevcProfile::Main),
+            &[HevcProfile::Main]
+        );
+        assert_eq!(
+            nvenc_hevc_fallback_chain(HevcProfile::Main10),
+            &[HevcProfile::Main10, HevcProfile::Main]
+        );
+        assert_eq!(
+            nvenc_hevc_fallback_chain(HevcProfile::Main42210),
+            &[HevcProfile::Main10, HevcProfile::Main]
+        );
+
+        let main_word = nvenc_hevc_config_word(0, HevcProfile::Main);
+        assert_ne!(main_word & HEVC_REPEAT_SPSPPS_MASK, 0);
+        assert_eq!(
+            (main_word & HEVC_CHROMA_FORMAT_IDC_MASK) >> HEVC_CHROMA_FORMAT_IDC_SHIFT,
+            1
+        );
+        assert_eq!(
+            (main_word & HEVC_PIXEL_BIT_DEPTH_MINUS8_MASK) >> HEVC_PIXEL_BIT_DEPTH_MINUS8_SHIFT,
+            0
+        );
+
+        let main10_word = nvenc_hevc_config_word(main_word, HevcProfile::Main10);
+        assert_ne!(main10_word & HEVC_REPEAT_SPSPPS_MASK, 0);
+        assert_eq!(
+            (main10_word & HEVC_CHROMA_FORMAT_IDC_MASK) >> HEVC_CHROMA_FORMAT_IDC_SHIFT,
+            1
+        );
+        assert_eq!(
+            (main10_word & HEVC_PIXEL_BIT_DEPTH_MINUS8_MASK) >> HEVC_PIXEL_BIT_DEPTH_MINUS8_SHIFT,
+            2
+        );
+    }
+
+    #[test]
+    fn nvenc_av1_cleanly_returns_invalid_config() {
+        let res = NvEncEncoder::new(NvEncCodec::Av1, 640, 360, 30, 1_000_000);
+        assert!(matches!(
+            res,
+            Err(crate::encoder::EncodeError::InvalidConfig(_))
+        ));
+    }
+}
