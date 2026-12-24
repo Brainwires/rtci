@@ -11,7 +11,8 @@ the released sections below stay byte for byte what their tags have
 definitions at the end of the file belong to the upstream entries under "Upstream changes
 merged"; the first definition of a label is the one that counts. -->
 
-[Unreleased]: https://github.com/rtci-dev/rtci/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/rtci-dev/rtci/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/rtci-dev/rtci/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/rtci-dev/rtci/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/rtci-dev/rtci/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/rtci-dev/rtci/compare/v1.0.0...v1.1.0
@@ -55,6 +56,10 @@ merged"; the first definition of a label is the one that counts. -->
 [0.21.1+brainwires.1]: https://github.com/rtci-dev/rtci/releases/tag/v0.21.1+brainwires.1
 
 ## [Unreleased]
+
+## [1.4.0] - 2026-12-24
+
+Additive minor release across all 31 published crates under Semantic Versioning 2.0.0 (fully backwards compatible with `1.3.x`, `1.2.x`, `1.1.x`, and `1.0.x`).
 
 ### Added
 - **Cross-platform HEVC 10-bit HDR profiles & `HwCodec::Av1` hardware parity (`rtci-video`, `#214`):** Added unified `HevcProfile::{Main, Main10, Main42210}`, `HwEncoderConfig`, `open_hardware_encoder_with_config()`, `HwBackendCapabilities`, `probe_hardware_capabilities()`, and `HwCodec::Av1` routing across Apple VideoToolbox (`VideoToolboxHevcProfile::{Main, Main10, Main42210}` with runtime `VTSessionSetProperty` fallback), NVIDIA NVENC (`NvEncEncoderConfig` with `NV_ENC_HEVC_PROFILE_MAIN10_GUID` + MSB-aligned P010 upload and fallback), Linux VA-API (`VaApiEncoderConfig` + runtime DRM `VAProfileHEVCMain`/`Main10`/`Main422_10`/`AV1Profile0` entrypoint probing), and Windows Media Foundation (`MediaFoundationEncoderConfig` with `eAVEncH265VProfile` Main/Main10/4:2:2 10-bit P010 surfaces + AV1 MFT encode/decode).
