@@ -285,6 +285,31 @@ impl SvcLayerRouter {
         self.manual = target;
     }
 
+    /// Returns the manually pinned [`SvcTarget`], if any.
+    #[must_use]
+    pub fn manual(&self) -> Option<SvcTarget> {
+        self.manual
+    }
+
+    /// Pins a manual [`SvcTarget`] and immediately updates `target` (and `current` for
+    /// downward or temporal-only changes) without requiring a timestamp.
+    pub fn pin_target(&mut self, target: SvcTarget) {
+        self.manual = Some(target);
+        self.up_since = None;
+        self.target = target;
+        if self.target.spatial <= self.current.spatial {
+            self.current = self.target;
+        }
+    }
+
+    /// Resets active forwarding state (e.g. after pause/resume or source switch) while
+    /// preserving any manual pin and desired target.
+    pub fn reset(&mut self) {
+        self.current = SvcTarget::default();
+        self.up_since = None;
+        self.last_keyframe_request = None;
+    }
+
     /// Returns the currently forwarded [`SvcTarget`].
     #[must_use]
     pub fn current(&self) -> SvcTarget {

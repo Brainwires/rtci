@@ -494,3 +494,143 @@ fn shard_shared_socket_ufrag_mux_multiplexes_multiple_peers() {
         pool.shard(1).remove_peer(id).unwrap();
     }
 }
+
+#[test]
+fn shard_pool_drain_and_shutdown_rejects_new_peers_and_flushes_cleanly() {
+    use rtci_stream_driver::shard::ShardError;
+
+    let mut pool = ShardPool::new(2).unwrap();
+
+    // Establish a live connected pair across shards 0 and 1 so outbound shutdown packets
+    // (DTLS close_notify / SCTP shutdown / RTCP BYE) are exercised during drain_and_shutdown.
+    let mut pc_a = build_pc();
+    let mut pc_b = build_pc();
+    let _dc_a = pc_a
+        .create_data_channel("drain-test", Some(RTCDataChannelInit::default()))
+        .unwrap();
+    let now = Instant::now();
+    let offer = pc_a.create_offer(None).unwrap();
+    pc_a.set_local_description(now, offer.clone()).unwrap();
+    pc_b.set_remote_description(now, offer).unwrap();
+    let answer = pc_b.create_answer(None).unwrap();
+    pc_b.set_local_description(now, answer.clone()).unwrap();
+    pc_a.set_remote_description(now, answer).unwrap();
+
+    let (open_tx, open_rx) = mpsc::channel();
+    let removed_count = Arc::new(AtomicUsize::new(0));
+
+    struct DrainHandler {
+        inner: TrickleState,
+        removed_count: Arc<AtomicUsize>,
+    }
+
+    impl ShardHandler for DrainHandler {
+        fn on_connection_event(
+            &mut self,
+            ctx: &mut ShardContext<'_>,
+            id: ShardPeerId,
+            event: RTCPeerConnectionEvent,
+        ) {
+            self.inner.on_connection_event(ctx, id, event);
+        }
+
+        fn on_message(
+            &mut self,
+            ctx: &mut ShardContext<'_>,
+            id: ShardPeerId,
+            message: TaggedRTCMessage,
+        ) {
+            self.inner.on_message(ctx, id, message);
+        }
+
+        fn on_removed(&mut self, _id: ShardPeerId) {
+            self.removed_count.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let id_a_cell = Arc::new(std::sync::Mutex::new(None));
+    let id_b_cell = Arc::new(std::sync::Mutex::new(None));
+
+    let id_a = pool
+        .shard(0)
+        .add_peer(
+            pc_a,
+            ShardPeerConfig::on(vec![LOOPBACK]),
+            vec![],
+            true,
+            Box::new(DrainHandler {
+                inner: TrickleState {
+                    connected: Arc::new(AtomicBool::new(false)),
+                    open_tx: Some(open_tx),
+                    other_shard: pool.shard(1).clone(),
+                    other_id: Arc::clone(&id_b_cell),
+                    echo: false,
+                    received: Arc::new(AtomicUsize::new(0)),
+                    done_tx: None,
+                },
+                removed_count: Arc::clone(&removed_count),
+            }),
+        )
+        .unwrap();
+    *id_a_cell.lock().unwrap() = Some(id_a);
+
+    let id_b = pool
+        .shard(1)
+        .add_peer(
+            pc_b,
+            ShardPeerConfig::on(vec![LOOPBACK]),
+            vec![],
+            true,
+            Box::new(DrainHandler {
+                inner: TrickleState {
+                    connected: Arc::new(AtomicBool::new(false)),
+                    open_tx: None,
+                    other_shard: pool.shard(0).clone(),
+                    other_id: Arc::clone(&id_a_cell),
+                    echo: true,
+                    received: Arc::new(AtomicUsize::new(0)),
+                    done_tx: None,
+                },
+                removed_count: Arc::clone(&removed_count),
+            }),
+        )
+        .unwrap();
+    *id_b_cell.lock().unwrap() = Some(id_b);
+
+    let _dc_id = open_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("data channel opened before drain");
+
+    // 1. Begin drain: pool marks draining and rejects new peers with ShardError::Draining.
+    assert!(!pool.is_draining());
+    pool.begin_drain();
+    assert!(pool.is_draining());
+    let rejected = pool.shard(0).add_peer(
+        build_pc(),
+        ShardPeerConfig::on(vec![LOOPBACK]),
+        vec![],
+        false,
+        Box::new(rtci_stream_driver::shard::NoopShardHandler),
+    );
+    assert!(
+        matches!(rejected, Err(ShardError::Draining)),
+        "expected ShardError::Draining, got {rejected:?}"
+    );
+
+    // 2. Graceful drain_and_shutdown flushes active peers, invokes on_removed, and joins cleanly.
+    pool.drain_and_shutdown(Duration::from_millis(250));
+    assert_eq!(removed_count.load(Ordering::Acquire), 2);
+
+    // 3. Subsequent peer additions fail with Stopped since worker threads have exited.
+    let after = pool.shard(0).add_peer(
+        build_pc(),
+        ShardPeerConfig::on(vec![LOOPBACK]),
+        vec![],
+        false,
+        Box::new(rtci_stream_driver::shard::NoopShardHandler),
+    );
+    assert!(matches!(after, Err(ShardError::Stopped)));
+
+    // 4. Calling drain_and_shutdown again (and then Drop) is idempotent.
+    pool.drain_and_shutdown(Duration::from_millis(50));
+}

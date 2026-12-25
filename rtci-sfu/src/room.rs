@@ -1,22 +1,33 @@
 //! Multi-room, multi-publisher SFU routing state (`RoomManager`, `Room`).
 //!
 //! Organizes independent rooms with arbitrary numbers of simultaneous publishers, selective
-//! per-subscriber track subscriptions, active-speaker detection, and multi-track BWE
-//! allocation. Pure sans-I/O state machine with zero runtime or I/O dependencies.
+//! per-subscriber track subscriptions, active-speaker detection, automatic Last-N video
+//! forwarding, Dynacast publisher layer pause/resume directives, single-SSRC SVC routing
+//! (`SvcLayerRouter` + `DecodeTargetSelector`), multi-track BWE allocation, and zero-downtime
+//! SFU node draining / live participant migration. Pure sans-I/O state machine with zero
+//! runtime or I/O dependencies.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::time::Instant;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
+use rtci::rtcp::transport_feedbacks::pause_resume::{PauseResume, PauseResumeEntry};
 use rtci::rtp;
+use rtci::rtp::codec::dependency_descriptor::{
+    DecodeTargetSelector, DependencyDescriptor, DependencyDescriptorReader,
+};
 use rtci::rtp::extension::audio_level_extension::AudioLevelExtension;
 use rtci::rtp_transceiver::rtp_sender::RtpCodecKind;
 
 use crate::bwe::{
     BandwidthAllocator, BweAllocatorConfig, TrackAllocation, TrackOffer, TrackPriority,
 };
-use crate::layers::{Decision, Layer, LayerPolicy, LayerRates, SubscriberLayers};
+use crate::layers::{
+    Decision, Layer, LayerPolicy, LayerRates, SubscriberLayers, SvcLayer, SvcLayerRouter, SvcTarget,
+};
 use crate::rewrite::{CodecRewriter, StreamRewriter};
 use crate::speaker::{ActiveSpeakerDetector, SpeakerChange, SpeakerConfig};
+use crate::vp9::Vp9Ids;
 
 /// Unique room identifier.
 pub type RoomId = String;
@@ -25,8 +36,224 @@ pub type ParticipantId = String;
 /// Unique published track identifier within a room.
 pub type TrackId = String;
 
+/// Default hold-down delay before Dynacast emits [`PublisherLayerDirective::PauseLayer`]
+/// after active subscriber demand for a simulcast layer drops to zero.
+pub const DEFAULT_DYNACAST_PAUSE_DELAY: Duration = Duration::from_secs(3);
+
+/// Errors returned by draining-aware [`RoomManager`] operations.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RoomError {
+    /// The SFU node is draining (or already drained) and rejects new room joins.
+    #[error("SFU node is draining (target_node={target_node:?})")]
+    NodeDraining {
+        /// Optional target SFU node identifier / URL to redirect the joining participant to.
+        target_node: Option<String>,
+    },
+}
+
+/// Lifecycle state of an SFU node drain managed by [`RoomManager`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum DrainState {
+    /// Accepting new room joins and routing media normally.
+    #[default]
+    Active,
+    /// Rejecting new room joins and migrating active participants off this node.
+    Draining {
+        /// Optional target SFU node identifier / URL to steer migrating peers toward.
+        target_node: Option<String>,
+        /// Monotonic timestamp when draining started.
+        started_at: Instant,
+        /// Optional deadline by which migration should complete.
+        deadline: Option<Instant>,
+    },
+    /// All active participants have departed; the node is safe to shut down cleanly.
+    Drained,
+}
+
+/// Progress snapshot returned by [`RoomManager::drain_status`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrainStatus {
+    /// Current drain lifecycle state.
+    pub state: DrainState,
+    /// Number of rooms that still have at least one active participant.
+    pub remaining_rooms: usize,
+    /// Number of active participants still connected across all rooms.
+    pub remaining_peers: usize,
+    /// Cumulative number of participants that have departed since draining started.
+    pub migrated_peers: usize,
+}
+
+/// Role of a migrating participant, used to order migration so receivers reconnect seamlessly
+/// before publishers shift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum MigrationRole {
+    /// Participant publishes no tracks (subscriber-only or idle); migrated first.
+    Subscriber,
+    /// Participant publishes one or more tracks; migrated after subscribers.
+    Publisher,
+}
+
+/// Client-side reconnection action requested for a migrating participant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MigrationAction {
+    /// Reconnect to the target SFU node using an ICE restart / fresh signaling session.
+    ReconnectWithIceRestart,
+}
+
+/// Structured migration directive emitted by [`RoomManager::begin_drain`] for each active peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationDirective {
+    /// Room the participant belongs to.
+    pub room_id: RoomId,
+    /// Participant identifier within the room.
+    pub peer_id: ParticipantId,
+    /// Optional target SFU node identifier / endpoint to reconnect to.
+    pub target_node: Option<String>,
+    /// Whether this participant is a subscriber-only peer or a publisher.
+    pub role: MigrationRole,
+    /// Track IDs currently published by this participant (sorted).
+    pub published_tracks: Vec<TrackId>,
+    /// Track IDs this participant is currently subscribed to (sorted).
+    pub subscriptions: Vec<TrackId>,
+    /// Recommended migration action.
+    pub action: MigrationAction,
+}
+
+/// Dynacast directive instructing a publisher (via RFC 7728 RTCP `PAUSE`/`RESUME` or signaling)
+/// to pause or resume encoding/uploading a simulcast layer based on live subscriber demand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PublisherLayerDirective {
+    /// Subscriber demand for `(track_id, rid)` remained zero for the configured hold-down
+    /// period; the publisher may pause this simulcast layer.
+    PauseLayer {
+        /// Publisher participant ID.
+        publisher_id: ParticipantId,
+        /// Published track ID.
+        track_id: TrackId,
+        /// Simulcast RID (`""` for single-layer).
+        rid: String,
+        /// Most recently observed or registered RTP SSRC for this layer, if known.
+        ssrc: Option<u32>,
+    },
+    /// Subscriber demand for a previously paused `(track_id, rid)` returned (`0 -> 1`); the
+    /// publisher should resume encoding and sending this simulcast layer.
+    ResumeLayer {
+        /// Publisher participant ID.
+        publisher_id: ParticipantId,
+        /// Published track ID.
+        track_id: TrackId,
+        /// Simulcast RID (`""` for single-layer).
+        rid: String,
+        /// Most recently observed or registered RTP SSRC for this layer, if known.
+        ssrc: Option<u32>,
+    },
+}
+
+impl PublisherLayerDirective {
+    /// Returns the publisher participant ID targeted by this directive.
+    #[must_use]
+    pub fn publisher_id(&self) -> &str {
+        match self {
+            Self::PauseLayer { publisher_id, .. } | Self::ResumeLayer { publisher_id, .. } => {
+                publisher_id
+            }
+        }
+    }
+
+    /// Returns the published track ID targeted by this directive.
+    #[must_use]
+    pub fn track_id(&self) -> &str {
+        match self {
+            Self::PauseLayer { track_id, .. } | Self::ResumeLayer { track_id, .. } => track_id,
+        }
+    }
+
+    /// Returns the simulcast RID targeted by this directive.
+    #[must_use]
+    pub fn rid(&self) -> &str {
+        match self {
+            Self::PauseLayer { rid, .. } | Self::ResumeLayer { rid, .. } => rid,
+        }
+    }
+
+    /// Returns the layer's RTP SSRC, if known.
+    #[must_use]
+    pub fn ssrc(&self) -> Option<u32> {
+        match self {
+            Self::PauseLayer { ssrc, .. } | Self::ResumeLayer { ssrc, .. } => *ssrc,
+        }
+    }
+
+    /// Converts this directive into an RFC 7728 RTCP [`PauseResume`] feedback packet targeting
+    /// the layer's SSRC, or returns `None` if no SSRC has been observed or registered yet.
+    #[must_use]
+    pub fn to_rtcp_pause_resume(&self, sender_ssrc: u32, pause_id: u16) -> Option<PauseResume> {
+        let entry = match self {
+            Self::PauseLayer { ssrc: Some(s), .. } => PauseResumeEntry::pause(*s, pause_id),
+            Self::ResumeLayer { ssrc: Some(s), .. } => PauseResumeEntry::resume(*s, pause_id),
+            Self::PauseLayer { ssrc: None, .. } | Self::ResumeLayer { ssrc: None, .. } => {
+                return None;
+            }
+        };
+        Some(PauseResume {
+            sender_ssrc,
+            entries: vec![entry],
+        })
+    }
+}
+
+/// Groups a slice of [`PublisherLayerDirective`]s with known SSRCs by publisher ID into RFC 7728
+/// RTCP [`PauseResume`] feedback packets, incrementing `next_pause_id` for each entry.
+///
+/// Directives whose `ssrc` is `None` are skipped (callers should deliver those over out-of-band
+/// signaling or register SSRCs via [`Room::set_track_layer_ssrc`] / [`Room::ingest_rtp`]).
+pub fn directives_to_pause_resume_rtcp(
+    sender_ssrc: u32,
+    directives: &[PublisherLayerDirective],
+    next_pause_id: &mut u16,
+) -> Vec<(ParticipantId, PauseResume)> {
+    let mut grouped: BTreeMap<ParticipantId, Vec<PauseResumeEntry>> = BTreeMap::new();
+    for dir in directives {
+        let entry = match dir {
+            PublisherLayerDirective::PauseLayer { ssrc: Some(s), .. } => {
+                let id = *next_pause_id;
+                *next_pause_id = next_pause_id.wrapping_add(1);
+                PauseResumeEntry::pause(*s, id)
+            }
+            PublisherLayerDirective::ResumeLayer { ssrc: Some(s), .. } => {
+                let id = *next_pause_id;
+                *next_pause_id = next_pause_id.wrapping_add(1);
+                PauseResumeEntry::resume(*s, id)
+            }
+            PublisherLayerDirective::PauseLayer { ssrc: None, .. }
+            | PublisherLayerDirective::ResumeLayer { ssrc: None, .. } => continue,
+        };
+        grouped
+            .entry(dir.publisher_id().to_owned())
+            .or_default()
+            .push(entry);
+    }
+    grouped
+        .into_iter()
+        .map(|(publisher_id, entries)| {
+            (
+                publisher_id,
+                PauseResume {
+                    sender_ssrc,
+                    entries,
+                },
+            )
+        })
+        .collect()
+}
+
 /// Configuration for a [`Room`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct RoomConfig {
     /// Simulcast/SVC layer selection policy.
     pub layer_policy: LayerPolicy,
@@ -34,6 +261,24 @@ pub struct RoomConfig {
     pub speaker: SpeakerConfig,
     /// Multi-track bandwidth allocation configuration.
     pub bwe: BweAllocatorConfig,
+    /// Optional Last-N cap on simultaneously forwarded video tracks per subscriber
+    /// (`None` = unlimited for backwards compatibility). Audio tracks are never capped.
+    pub max_forwarded_video_tracks: Option<usize>,
+    /// Hold-down delay before Dynacast emits [`PublisherLayerDirective::PauseLayer`] after
+    /// subscriber demand for a simulcast layer drops to zero (default: 3 seconds).
+    pub dynacast_pause_delay: Duration,
+}
+
+impl Default for RoomConfig {
+    fn default() -> Self {
+        Self {
+            layer_policy: LayerPolicy::default(),
+            speaker: SpeakerConfig::default(),
+            bwe: BweAllocatorConfig::default(),
+            max_forwarded_video_tracks: None,
+            dynacast_pause_delay: DEFAULT_DYNACAST_PAUSE_DELAY,
+        }
+    }
 }
 
 /// Metadata for a track published by a participant in a [`Room`].
@@ -98,6 +343,24 @@ pub enum RoomEvent {
         /// Updated speaker ranking.
         change: SpeakerChange,
     },
+    /// Dynacast emitted a pause or resume directive for a publisher simulcast layer.
+    PublisherLayerDirective {
+        /// Room identifier.
+        room_id: RoomId,
+        /// Pause or resume directive for the publisher.
+        directive: PublisherLayerDirective,
+    },
+    /// Automatic Last-N video selection updated a subscriber's forwarded video track set.
+    LastNChanged {
+        /// Room identifier.
+        room_id: RoomId,
+        /// Affected subscriber participant ID.
+        subscriber_id: ParticipantId,
+        /// Video tracks currently forwarded to this subscriber (sorted).
+        active_video_tracks: Vec<TrackId>,
+        /// Video tracks currently paused by the Last-N cap for this subscriber (sorted).
+        paused_video_tracks: Vec<TrackId>,
+    },
 }
 
 /// A rewritten RTP packet ready to be sent to a specific subscriber on a specific track.
@@ -122,10 +385,25 @@ pub struct KeyframeRequest {
     pub rid: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DynacastLayerState {
+    Active,
+    PendingPause { zero_since: Instant },
+    Paused,
+}
+
 struct TrackState {
     meta: PublishedTrack,
     rates: LayerRates,
     announced_layers: Option<Vec<Layer>>,
+    /// Advertised single-SSRC SVC operating points (sorted ascending by bitrate).
+    svc_layers: Option<Vec<SvcLayer>>,
+    /// Per-track Dependency Descriptor reader for AV1 / generic DD SVC tracks.
+    dd_reader: DependencyDescriptorReader,
+    /// Most recently observed or explicitly registered RTP SSRC per simulcast RID.
+    rid_ssrc: HashMap<String, u32>,
+    /// Per-RID Dynacast pause/resume state.
+    dynacast: HashMap<String, DynacastLayerState>,
     /// Room-level per-RID last PLI timestamp for coalescing keyframe requests across all
     /// subscribers of this track.
     last_pli: HashMap<String, Instant>,
@@ -136,8 +414,20 @@ struct Subscription {
     priority: TrackPriority,
     paused_by_user: bool,
     paused_by_bwe: bool,
+    paused_by_last_n: bool,
+    needs_resume_pli: bool,
     layers: SubscriberLayers,
+    svc_router: SvcLayerRouter,
+    svc_selector: Option<DecodeTargetSelector>,
+    svc_enabled: bool,
+    svc_initialized: bool,
     rewriter: StreamRewriter,
+}
+
+impl Subscription {
+    fn is_paused(&self) -> bool {
+        self.paused_by_user || self.paused_by_bwe || self.paused_by_last_n
+    }
 }
 
 struct ParticipantState {
@@ -153,8 +443,12 @@ pub struct Room {
     participants: HashMap<ParticipantId, ParticipantState>,
     tracks: HashMap<TrackId, TrackState>,
     speaker: ActiveSpeakerDetector,
+    recent_speakers: HashMap<ParticipantId, (Instant, u64)>,
+    speaker_seq: u64,
     allocator: BandwidthAllocator,
     events: Vec<RoomEvent>,
+    layer_directives: Vec<PublisherLayerDirective>,
+    pending_keyframe_requests: Vec<KeyframeRequest>,
 }
 
 impl Room {
@@ -167,8 +461,12 @@ impl Room {
             participants: HashMap::new(),
             tracks: HashMap::new(),
             speaker: ActiveSpeakerDetector::new(config.speaker),
+            recent_speakers: HashMap::new(),
+            speaker_seq: 0,
             allocator: BandwidthAllocator::new(config.bwe),
             events: Vec::new(),
+            layer_directives: Vec::new(),
+            pending_keyframe_requests: Vec::new(),
         }
     }
 
@@ -183,10 +481,35 @@ impl Room {
         std::mem::take(&mut self.events)
     }
 
+    /// Drains all pending Dynacast [`PublisherLayerDirective`]s.
+    pub fn drain_layer_directives(&mut self) -> Vec<PublisherLayerDirective> {
+        std::mem::take(&mut self.layer_directives)
+    }
+
+    /// Drains all pending coalesced [`KeyframeRequest`]s emitted by state transitions such as
+    /// Last-N speaker promotions.
+    pub fn drain_keyframe_requests(&mut self) -> Vec<KeyframeRequest> {
+        std::mem::take(&mut self.pending_keyframe_requests)
+    }
+
     /// Number of participants currently in the room.
     #[must_use]
     pub fn participant_count(&self) -> usize {
         self.participants.len()
+    }
+
+    /// Returns `true` if `participant_id` is currently in the room.
+    #[must_use]
+    pub fn has_participant(&self, participant_id: &str) -> bool {
+        self.participants.contains_key(participant_id)
+    }
+
+    /// Returns all participant IDs currently in the room in deterministic sorted order.
+    #[must_use]
+    pub fn participant_ids(&self) -> Vec<&str> {
+        let mut ids: Vec<&str> = self.participants.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// Number of currently published tracks in the room.
@@ -227,6 +550,7 @@ impl Room {
         let Some(state) = self.participants.remove(participant_id) else {
             return false;
         };
+        self.recent_speakers.remove(participant_id);
         for track_id in state.published {
             self.unpublish_inner(&track_id);
         }
@@ -240,6 +564,8 @@ impl Room {
             room_id: self.id.clone(),
             participant_id: participant_id.to_owned(),
         });
+        self.reconcile_last_n(Some(now));
+        self.reconcile_dynacast(now);
         true
     }
 
@@ -260,6 +586,10 @@ impl Room {
                 meta: track,
                 rates: LayerRates::default(),
                 announced_layers: None,
+                svc_layers: None,
+                dd_reader: DependencyDescriptorReader::new(),
+                rid_ssrc: HashMap::new(),
+                dynacast: HashMap::new(),
                 last_pli: HashMap::new(),
             },
         );
@@ -273,7 +603,11 @@ impl Room {
 
     /// Unpublishes `track_id` and removes every subscription to it.
     pub fn unpublish_track(&mut self, track_id: &str) -> bool {
-        self.unpublish_inner(track_id)
+        let removed = self.unpublish_inner(track_id);
+        if removed {
+            self.reconcile_last_n(None);
+        }
+        removed
     }
 
     fn unpublish_inner(&mut self, track_id: &str) -> bool {
@@ -309,8 +643,68 @@ impl Room {
             return false;
         };
         layers.sort_by(|a, b| a.bitrate_bps.total_cmp(&b.bitrate_bps));
+        for layer in &layers {
+            track
+                .dynacast
+                .entry(layer.rid.clone())
+                .or_insert(DynacastLayerState::Active);
+        }
         track.announced_layers = Some(layers);
         true
+    }
+
+    /// Registers the RTP SSRC for a simulcast layer `(track_id, rid)` so Dynacast
+    /// [`PublisherLayerDirective`]s can immediately carry the target SSRC for RFC 7728 RTCP
+    /// `PAUSE`/`RESUME` feedback even before the first RTP packet is ingested.
+    pub fn set_track_layer_ssrc(
+        &mut self,
+        track_id: &str,
+        rid: impl Into<String>,
+        ssrc: u32,
+    ) -> bool {
+        let Some(track) = self.tracks.get_mut(track_id) else {
+            return false;
+        };
+        let rid = rid.into();
+        track.rid_ssrc.insert(rid.clone(), ssrc);
+        track
+            .dynacast
+            .entry(rid)
+            .or_insert(DynacastLayerState::Active);
+        true
+    }
+
+    /// Configures single-SSRC SVC operating points (`(spatial, temporal)` + cumulative bitrate)
+    /// for `track_id` (AV1 Dependency Descriptor or VP9 L1T3–L3T3 / K-SVC).
+    pub fn set_track_svc_layers(&mut self, track_id: &str, mut layers: Vec<SvcLayer>) -> bool {
+        let Some(track) = self.tracks.get_mut(track_id) else {
+            return false;
+        };
+        layers.sort_by(|a, b| {
+            a.bitrate_bps
+                .total_cmp(&b.bitrate_bps)
+                .then_with(|| a.target.cmp(&b.target))
+        });
+        track.svc_layers = Some(layers);
+        for p in self.participants.values_mut() {
+            if let Some(sub) = p.subscriptions.get_mut(track_id) {
+                sub.svc_enabled = true;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` if `track_id` has single-SSRC SVC layers configured or has observed a
+    /// multi-target Dependency Descriptor structure.
+    #[must_use]
+    pub fn is_track_svc(&self, track_id: &str) -> bool {
+        self.tracks.get(track_id).is_some_and(|track| {
+            track.svc_layers.is_some()
+                || track
+                    .dd_reader
+                    .structure()
+                    .is_some_and(|s| s.num_decode_targets > 1)
+        })
     }
 
     /// Subscribes `subscriber_id` to `track_id` with `priority`.
@@ -325,6 +719,7 @@ impl Room {
         };
         let clock_rate = track.meta.clock_rate;
         let codec = track.meta.codec_rewriter;
+        let svc_enabled = track.svc_layers.is_some();
         let Some(sub) = self.participants.get_mut(subscriber_id) else {
             return false;
         };
@@ -335,18 +730,30 @@ impl Room {
                 priority,
                 paused_by_user: false,
                 paused_by_bwe: false,
+                paused_by_last_n: false,
+                needs_resume_pli: false,
                 layers: SubscriberLayers::default(),
+                svc_router: SvcLayerRouter::new(),
+                svc_selector: None,
+                svc_enabled,
+                svc_initialized: false,
                 rewriter: StreamRewriter::with_codec(clock_rate, codec),
             },
         );
+        self.reconcile_last_n(None);
         true
     }
 
     /// Unsubscribes `subscriber_id` from `track_id`.
     pub fn unsubscribe(&mut self, subscriber_id: &str, track_id: &str) -> bool {
-        self.participants
+        let removed = self
+            .participants
             .get_mut(subscriber_id)
-            .is_some_and(|p| p.subscriptions.remove(track_id).is_some())
+            .is_some_and(|p| p.subscriptions.remove(track_id).is_some());
+        if removed {
+            self.reconcile_last_n(None);
+        }
+        removed
     }
 
     /// Pauses or resumes a subscriber's subscription to `track_id`.
@@ -364,6 +771,7 @@ impl Room {
             return false;
         };
         sub.paused_by_user = paused;
+        self.reconcile_last_n(None);
         true
     }
 
@@ -385,8 +793,129 @@ impl Room {
         true
     }
 
+    /// Pins or unpins a manual single-SSRC SVC `(spatial, temporal)` target for a subscriber's
+    /// subscription (`None` returns control to BWE adaptation).
+    pub fn set_subscription_svc_target(
+        &mut self,
+        subscriber_id: &str,
+        track_id: &str,
+        target: Option<SvcTarget>,
+    ) -> bool {
+        let Some(sub) = self
+            .participants
+            .get_mut(subscriber_id)
+            .and_then(|p| p.subscriptions.get_mut(track_id))
+        else {
+            return false;
+        };
+        sub.svc_enabled = true;
+        match target {
+            Some(t) => {
+                sub.svc_router.pin_target(t);
+                sub.svc_initialized = true;
+                if let Some(sel) = &mut sub.svc_selector {
+                    sel.set_target(t.spatial, t.temporal);
+                }
+            }
+            None => {
+                sub.svc_router.set_manual(None);
+            }
+        }
+        true
+    }
+
+    /// Returns `(current, target)` [`SvcTarget`] for an SVC subscription, or `None` if the
+    /// subscription does not exist or is not using SVC routing.
+    #[must_use]
+    pub fn subscription_svc_target(
+        &self,
+        subscriber_id: &str,
+        track_id: &str,
+    ) -> Option<(SvcTarget, SvcTarget)> {
+        let sub = self
+            .participants
+            .get(subscriber_id)?
+            .subscriptions
+            .get(track_id)?;
+        let track = self.tracks.get(track_id)?;
+        if !sub.svc_enabled && track.svc_layers.is_none() && sub.svc_selector.is_none() {
+            return None;
+        }
+        let target = sub.svc_router.target();
+        let current = if let Some(ref sel) = sub.svc_selector
+            && let Some(dt) = sel.current_decode_target()
+            && let Some(structure) = track.dd_reader.structure()
+            && let Some(&(spatial, temporal)) = structure.decode_target_layers().get(dt)
+        {
+            SvcTarget { spatial, temporal }
+        } else {
+            sub.svc_router.current()
+        };
+        Some((current, target))
+    }
+
+    /// Returns `true` if `subscriber_id`'s subscription to `track_id` is currently paused by the
+    /// automatic Last-N video cap.
+    #[must_use]
+    pub fn is_subscription_paused_by_last_n(&self, subscriber_id: &str, track_id: &str) -> bool {
+        self.participants
+            .get(subscriber_id)
+            .and_then(|p| p.subscriptions.get(track_id))
+            .is_some_and(|s| s.paused_by_last_n)
+    }
+
+    /// Returns the sorted list of video tracks currently actively forwarded (not paused by user,
+    /// BWE, or Last-N) to `subscriber_id`.
+    #[must_use]
+    pub fn forwarded_video_tracks(&self, subscriber_id: &str) -> Vec<TrackId> {
+        let Some(p) = self.participants.get(subscriber_id) else {
+            return Vec::new();
+        };
+        let mut active: Vec<TrackId> = p
+            .subscriptions
+            .values()
+            .filter(|s| {
+                !s.is_paused()
+                    && self
+                        .tracks
+                        .get(&s.track_id)
+                        .is_some_and(|t| t.meta.kind == RtpCodecKind::Video)
+            })
+            .map(|s| s.track_id.clone())
+            .collect();
+        active.sort();
+        active
+    }
+
+    /// Returns the number of active (unpaused) subscribers currently demanding simulcast layer
+    /// `(track_id, rid)`.
+    #[must_use]
+    pub fn layer_demand(&self, track_id: &str, rid: &str) -> usize {
+        let Some(track) = self.tracks.get(track_id) else {
+            return 0;
+        };
+        self.count_layer_demand(track, rid)
+    }
+
+    /// Returns `true` if Dynacast currently considers simulcast layer `(track_id, rid)` paused.
+    #[must_use]
+    pub fn is_layer_paused_by_dynacast(&self, track_id: &str, rid: &str) -> bool {
+        self.tracks
+            .get(track_id)
+            .and_then(|t| t.dynacast.get(rid))
+            .is_some_and(|state| *state == DynacastLayerState::Paused)
+    }
+
+    /// Evaluates Dynacast demand and hold-down timers at `now` and returns all newly emitted
+    /// [`PublisherLayerDirective`]s (draining any previously queued directives as well).
+    pub fn poll_dynacast(&mut self, now: Instant) -> Vec<PublisherLayerDirective> {
+        self.reconcile_dynacast(now);
+        self.drain_layer_directives()
+    }
+
     /// Updates a subscriber's GCC bandwidth estimate (`target_bitrate_bps`) and recomputes
-    /// multi-track layer allocations across all of their subscribed video tracks.
+    /// multi-track layer allocations across all of their subscribed video tracks (both simulcast
+    /// and single-SSRC SVC).
     pub fn update_subscriber_bwe(
         &mut self,
         subscriber_id: &str,
@@ -401,25 +930,42 @@ impl Room {
             p.bwe_estimate_bps = Some(estimate_bps);
             p.subscriptions
                 .values()
-                .filter(|s| !s.paused_by_user)
+                .filter(|s| !s.paused_by_user && !s.paused_by_last_n)
                 .filter_map(|s| {
                     let track = self.tracks.get_mut(&s.track_id)?;
                     if track.meta.kind != RtpCodecKind::Video {
                         return None;
                     }
-                    let layers = track_layers(track, now, self.config.layer_policy.window);
                     let mut priority = s.priority;
                     if dominant.as_deref() == Some(track.meta.publisher_id.as_str())
                         && priority == TrackPriority::Normal
                     {
                         priority = TrackPriority::ActiveSpeaker;
                     }
-                    Some(TrackOffer {
-                        track_id: s.track_id.clone(),
-                        priority,
-                        layers,
-                        manual_rid: s.layers.manual().map(str::to_owned),
-                    })
+                    if let Some(ref svc_layers) = track.svc_layers {
+                        let layers = svc_layers
+                            .iter()
+                            .map(|l| Layer {
+                                rid: svc_layer_rid(l.target),
+                                bitrate_bps: l.bitrate_bps,
+                            })
+                            .collect();
+                        let manual_rid = s.svc_router.manual().map(svc_layer_rid);
+                        Some(TrackOffer {
+                            track_id: s.track_id.clone(),
+                            priority,
+                            layers,
+                            manual_rid,
+                        })
+                    } else {
+                        let layers = track_layers(track, now, self.config.layer_policy.window);
+                        Some(TrackOffer {
+                            track_id: s.track_id.clone(),
+                            priority,
+                            layers,
+                            manual_rid: s.layers.manual().map(str::to_owned),
+                        })
+                    }
                 })
                 .collect()
         };
@@ -430,40 +976,70 @@ impl Room {
                 if let Some(sub) = p.subscriptions.get_mut(&alloc.track_id) {
                     sub.paused_by_bwe = alloc.paused;
                     if let Some(track) = self.tracks.get_mut(&alloc.track_id) {
-                        let layers = track_layers(track, now, self.config.layer_policy.window);
-                        sub.layers.update(
-                            now,
-                            &layers,
-                            if alloc.paused {
-                                None
-                            } else {
-                                Some(
-                                    alloc.allocated_bps
-                                        / self.config.layer_policy.headroom.max(0.1),
-                                )
-                            },
-                            &self.config.layer_policy,
-                        );
+                        let effective_est = if alloc.paused {
+                            None
+                        } else {
+                            Some(alloc.allocated_bps / self.config.layer_policy.headroom.max(0.1))
+                        };
+                        if let Some(ref svc_layers) = track.svc_layers {
+                            sub.svc_enabled = true;
+                            sub.svc_initialized = true;
+                            sub.svc_router.update(
+                                now,
+                                svc_layers,
+                                effective_est,
+                                &self.config.layer_policy,
+                            );
+                            if let Some(sel) = &mut sub.svc_selector {
+                                let tgt = sub.svc_router.target();
+                                sel.set_target(tgt.spatial, tgt.temporal);
+                            }
+                        } else {
+                            let layers = track_layers(track, now, self.config.layer_policy.window);
+                            sub.layers.update(
+                                now,
+                                &layers,
+                                effective_est,
+                                &self.config.layer_policy,
+                            );
+                        }
                     }
                 }
             }
         }
+        self.reconcile_dynacast(now);
         allocations
     }
 
-    /// Feeds an audio-level extension sample for `participant_id` (RFC 6464).
+    /// Feeds an audio-level extension sample for `participant_id` (RFC 6464), updating active
+    /// speaker detection, automatic Last-N video selection (with coalesced PLIs on newly
+    /// promoted video tracks), and Dynacast demand.
     pub fn observe_audio_level(
         &mut self,
         participant_id: &str,
         ext: AudioLevelExtension,
         now: Instant,
     ) {
+        let is_speech = (!self.config.speaker.require_voice_activity || ext.voice)
+            && ext.level <= self.config.speaker.max_active_level_dbov;
+        if is_speech && self.participants.contains_key(participant_id) {
+            self.speaker_seq = self.speaker_seq.saturating_add(1);
+            self.recent_speakers
+                .insert(participant_id.to_owned(), (now, self.speaker_seq));
+        }
         if let Some(change) = self.speaker.observe(participant_id, ext, now) {
+            if let Some(ref dom) = change.dominant {
+                self.speaker_seq = self.speaker_seq.saturating_add(1);
+                self.recent_speakers
+                    .insert(dom.clone(), (now, self.speaker_seq));
+            }
             self.events.push(RoomEvent::ActiveSpeakerChanged {
                 room_id: self.id.clone(),
                 change,
             });
         }
+        self.reconcile_last_n(Some(now));
+        self.reconcile_dynacast(now);
     }
 
     /// Coalesced room-level PLI request for `(track_id, rid)`: emits a [`KeyframeRequest`] at
@@ -495,9 +1071,9 @@ impl Room {
         })
     }
 
-    /// Routes an inbound RTP packet from `track_id` (`rid` is `""` for non-simulcast) to all
-    /// subscribed participants, returning rewritten [`ForwardedPacket`]s and any room-level
-    /// coalesced [`KeyframeRequest`]s.
+    /// Routes an inbound RTP packet from `track_id` (`rid` is `""` for non-simulcast /
+    /// single-SSRC SVC) to all subscribed participants, returning rewritten [`ForwardedPacket`]s
+    /// and any room-level coalesced [`KeyframeRequest`]s.
     pub fn ingest_rtp(
         &mut self,
         now: Instant,
@@ -506,35 +1082,80 @@ impl Room {
         keyframe_start: bool,
         packet: &rtp::Packet,
     ) -> (Vec<ForwardedPacket>, Vec<KeyframeRequest>) {
-        let Some(track) = self.tracks.get_mut(track_id) else {
-            return (Vec::new(), Vec::new());
-        };
-        if track.meta.muted {
-            return (Vec::new(), Vec::new());
-        }
-        let kind = track.meta.kind;
-        let publisher_id = track.meta.publisher_id.clone();
-        track.rates.record(now, rid, packet.payload.len());
+        let (kind, publisher_id, dd, vp9_ids, layers, track_is_svc, track_svc_layers) = {
+            let Some(track) = self.tracks.get_mut(track_id) else {
+                return (Vec::new(), Vec::new());
+            };
+            if track.meta.muted {
+                return (Vec::new(), Vec::new());
+            }
+            let kind = track.meta.kind;
+            let publisher_id = track.meta.publisher_id.clone();
+            track.rates.record(now, rid, packet.payload.len());
+            track.rid_ssrc.insert(rid.to_owned(), packet.header.ssrc);
+            if kind == RtpCodecKind::Video && track.svc_layers.is_none() {
+                track
+                    .dynacast
+                    .entry(rid.to_owned())
+                    .or_insert(DynacastLayerState::Active);
+            }
 
-        let needs_layers = kind == RtpCodecKind::Video
-            && self.participants.values().any(|p| {
-                p.subscriptions.get(track_id).is_some_and(|s| {
-                    !s.paused_by_user && !s.paused_by_bwe && s.layers.target().is_none()
-                })
-            });
-        let layers = if needs_layers {
-            track_layers(track, now, self.config.layer_policy.window)
-        } else {
-            Vec::new()
+            let dd: Option<DependencyDescriptor> = match track.meta.codec_rewriter {
+                CodecRewriter::DependencyDescriptor { ext_id } => packet
+                    .header
+                    .get_extension(ext_id)
+                    .and_then(|raw| track.dd_reader.read(&raw).ok().flatten()),
+                _ => None,
+            };
+            let vp9_ids: Option<Vp9Ids> = match track.meta.codec_rewriter {
+                CodecRewriter::Vp9 => Vp9Ids::read(&packet.payload),
+                _ => None,
+            };
+            let track_has_dd_svc = dd.is_some()
+                && track
+                    .dd_reader
+                    .structure()
+                    .is_some_and(|s| s.num_decode_targets > 1);
+            let track_is_svc = track.svc_layers.is_some() || track_has_dd_svc;
+            let track_svc_layers = track.svc_layers.clone();
+
+            let needs_layers = kind == RtpCodecKind::Video
+                && !track_is_svc
+                && self.participants.values().any(|p| {
+                    p.subscriptions.get(track_id).is_some_and(|s| {
+                        !s.is_paused()
+                            && (s.layers.target().is_none()
+                                || s.layers
+                                    .manual()
+                                    .is_some_and(|m| s.layers.target() != Some(m)))
+                    })
+                });
+            let layers = if needs_layers {
+                track_layers(track, now, self.config.layer_policy.window)
+            } else {
+                Vec::new()
+            };
+
+            (
+                kind,
+                publisher_id,
+                dd,
+                vp9_ids,
+                layers,
+                track_is_svc,
+                track_svc_layers,
+            )
         };
 
+        let track_ref = &self.tracks[track_id];
         let mut forwarded = Vec::new();
         let mut wanted_rids: BTreeSet<String> = BTreeSet::new();
+
         for (sub_id, participant) in &mut self.participants {
             let Some(sub) = participant.subscriptions.get_mut(track_id) else {
                 continue;
             };
-            if sub.paused_by_user || sub.paused_by_bwe {
+            if sub.is_paused() {
                 continue;
             }
             if kind == RtpCodecKind::Audio {
@@ -552,8 +1173,115 @@ impl Room {
                 continue;
             }
 
-            // Video: ensure target is initialized when layers arrive for the first time.
-            if sub.layers.target().is_none() {
+            // Single-SSRC SVC path (Dependency Descriptor or VP9 SVC via SvcLayerRouter +
+            // DecodeTargetSelector).
+            if track_is_svc || sub.svc_enabled {
+                if !sub.svc_initialized
+                    && let Some(ref svc_layers) = track_svc_layers
+                {
+                    sub.svc_router.update(
+                        now,
+                        svc_layers,
+                        participant.bwe_estimate_bps,
+                        &self.config.layer_policy,
+                    );
+                    sub.svc_initialized = true;
+                }
+
+                if let Some(ref descriptor) = dd {
+                    let selector = sub.svc_selector.get_or_insert_with(|| {
+                        if sub.svc_initialized || sub.svc_router.manual().is_some() {
+                            let tgt = sub.svc_router.target();
+                            DecodeTargetSelector::new(tgt.spatial, tgt.temporal)
+                        } else {
+                            DecodeTargetSelector::new(u8::MAX, u8::MAX)
+                        }
+                    });
+                    if sub.svc_initialized || sub.svc_router.manual().is_some() {
+                        let tgt = sub.svc_router.target();
+                        selector.set_target(tgt.spatial, tgt.temporal);
+                    }
+                    let forward = selector.forward(descriptor, &track_ref.dd_reader);
+                    if forward {
+                        let mut out = packet.clone();
+                        let ok = if sub.rewriter.source() != Some(packet.header.ssrc) {
+                            sub.rewriter.switch(now, &mut out);
+                            true
+                        } else {
+                            sub.rewriter.rewrite(now, &mut out)
+                        };
+                        if ok {
+                            sub.needs_resume_pli = false;
+                            forwarded.push(ForwardedPacket {
+                                subscriber_id: sub_id.clone(),
+                                track_id: track_id.to_owned(),
+                                packet: out,
+                            });
+                        }
+                    } else {
+                        sub.rewriter.skip(packet);
+                    }
+                    if selector.switch_pending(&track_ref.dd_reader)
+                        || !selector.chain_intact(&track_ref.dd_reader)
+                        || sub.needs_resume_pli
+                    {
+                        sub.needs_resume_pli = false;
+                        wanted_rids.insert(rid.to_owned());
+                    }
+                } else {
+                    let (sid, tid, kf, switching_up) = match vp9_ids {
+                        Some(ids) => {
+                            let (s, t) = ids.layer_indices.unwrap_or((0, 0));
+                            (
+                                s,
+                                t,
+                                keyframe_start || ids.is_keyframe_start(),
+                                ids.switching_up_point,
+                            )
+                        }
+                        None => (0, 0, keyframe_start, false),
+                    };
+                    match sub.svc_router.on_packet(sid, tid, kf, switching_up) {
+                        Decision::Switch | Decision::Forward => {
+                            let mut out = packet.clone();
+                            let ok = if sub.rewriter.source() != Some(packet.header.ssrc) {
+                                sub.rewriter.switch(now, &mut out);
+                                true
+                            } else {
+                                sub.rewriter.rewrite(now, &mut out)
+                            };
+                            if ok {
+                                sub.needs_resume_pli = false;
+                                forwarded.push(ForwardedPacket {
+                                    subscriber_id: sub_id.clone(),
+                                    track_id: track_id.to_owned(),
+                                    packet: out,
+                                });
+                            }
+                        }
+                        Decision::Drop => {
+                            sub.rewriter.skip(packet);
+                        }
+                    }
+                    if sub
+                        .svc_router
+                        .keyframe_wanted(now, &self.config.layer_policy)
+                        || sub.needs_resume_pli
+                    {
+                        sub.needs_resume_pli = false;
+                        wanted_rids.insert(rid.to_owned());
+                    }
+                }
+                continue;
+            }
+
+            // Simulcast / single-layer video path.
+            if sub.layers.target().is_none()
+                || sub
+                    .layers
+                    .manual()
+                    .is_some_and(|m| sub.layers.target() != Some(m))
+            {
                 sub.layers.update(
                     now,
                     &layers,
@@ -565,6 +1293,7 @@ impl Room {
                 Decision::Switch => {
                     let mut out = packet.clone();
                     sub.rewriter.switch(now, &mut out);
+                    sub.needs_resume_pli = false;
                     forwarded.push(ForwardedPacket {
                         subscriber_id: sub_id.clone(),
                         track_id: track_id.to_owned(),
@@ -574,6 +1303,7 @@ impl Room {
                 Decision::Forward => {
                     let mut out = packet.clone();
                     if sub.rewriter.rewrite(now, &mut out) {
+                        sub.needs_resume_pli = false;
                         forwarded.push(ForwardedPacket {
                             subscriber_id: sub_id.clone(),
                             track_id: track_id.to_owned(),
@@ -584,7 +1314,17 @@ impl Room {
                 Decision::Drop => {}
             }
             if let Some(target_rid) = sub.layers.keyframe_wanted(now, &self.config.layer_policy) {
+                sub.needs_resume_pli = false;
                 wanted_rids.insert(target_rid);
+            } else if sub.needs_resume_pli {
+                sub.needs_resume_pli = false;
+                wanted_rids.insert(
+                    sub.layers
+                        .target()
+                        .or_else(|| sub.layers.manual())
+                        .unwrap_or(rid)
+                        .to_owned(),
+                );
             }
         }
 
@@ -607,21 +1347,338 @@ impl Room {
                 });
             }
         }
+        self.reconcile_dynacast(now);
         (forwarded, plis)
     }
 
-    /// Periodic tick (expires silent active speakers).
+    /// Periodic tick: expires silent active speakers, updates Last-N video selection, and
+    /// advances Dynacast pause hold-down timers.
     pub fn tick(&mut self, now: Instant) {
         if let Some(change) = self.speaker.tick(now) {
             self.events.push(RoomEvent::ActiveSpeakerChanged {
                 room_id: self.id.clone(),
                 change,
             });
+            self.reconcile_last_n(Some(now));
         }
+        self.reconcile_dynacast(now);
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal Last-N & Dynacast Reconciliation
+    // -------------------------------------------------------------------------
+
+    fn reconcile_last_n(&mut self, now: Option<Instant>) {
+        let Some(cap) = self.config.max_forwarded_video_tracks else {
+            return;
+        };
+        let dominant = self.speaker.dominant().map(str::to_owned);
+        let active_ranks: HashMap<String, usize> = now
+            .map(|t| {
+                self.speaker
+                    .top_speakers(t)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(rank, (id, _))| (id, rank))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut sub_ids: Vec<ParticipantId> = self.participants.keys().cloned().collect();
+        sub_ids.sort();
+
+        let mut resume_plis: BTreeSet<(TrackId, String)> = BTreeSet::new();
+
+        for sub_id in sub_ids {
+            let mut candidates = Vec::new();
+            if let Some(p) = self.participants.get(&sub_id) {
+                for sub in p.subscriptions.values() {
+                    if sub.paused_by_user {
+                        continue;
+                    }
+                    let Some(track) = self.tracks.get(&sub.track_id) else {
+                        continue;
+                    };
+                    if track.meta.kind != RtpCodecKind::Video {
+                        continue;
+                    }
+                    let pub_id = &track.meta.publisher_id;
+                    let tier: u8 = if sub.priority == TrackPriority::Pinned {
+                        4
+                    } else if dominant.as_deref() == Some(pub_id.as_str())
+                        || sub.priority == TrackPriority::ActiveSpeaker
+                    {
+                        3
+                    } else if self.recent_speakers.contains_key(pub_id) {
+                        2
+                    } else if sub.priority == TrackPriority::Normal {
+                        1
+                    } else {
+                        0
+                    };
+                    let recent = self.recent_speakers.get(pub_id).copied();
+                    let active_rank = active_ranks.get(pub_id).copied().unwrap_or(usize::MAX);
+                    candidates.push((
+                        tier,
+                        recent,
+                        Reverse(active_rank),
+                        sub.priority,
+                        !sub.paused_by_last_n,
+                        Reverse(sub.track_id.clone()),
+                    ));
+                }
+            }
+
+            candidates.sort_by(|a, b| b.cmp(a));
+            let active_set: HashSet<TrackId> = candidates
+                .into_iter()
+                .take(cap)
+                .map(|(_, _, _, _, _, Reverse(tid))| tid)
+                .collect();
+
+            let mut changed = false;
+            let mut active_video_tracks = Vec::new();
+            let mut paused_video_tracks = Vec::new();
+
+            if let Some(p) = self.participants.get_mut(&sub_id) {
+                for sub in p.subscriptions.values_mut() {
+                    let Some(track) = self.tracks.get(&sub.track_id) else {
+                        continue;
+                    };
+                    if track.meta.kind != RtpCodecKind::Video {
+                        continue;
+                    }
+                    let should_pause = !sub.paused_by_user && !active_set.contains(&sub.track_id);
+                    if sub.paused_by_last_n != should_pause {
+                        changed = true;
+                        sub.paused_by_last_n = should_pause;
+                        sub.layers.reset();
+                        sub.svc_router.reset();
+                        sub.svc_selector = None;
+                        sub.rewriter.reset_source();
+                        if !should_pause {
+                            sub.needs_resume_pli = true;
+                            let rid_hint = if track.svc_layers.is_some() || sub.svc_enabled {
+                                String::new()
+                            } else {
+                                sub.layers
+                                    .target()
+                                    .or_else(|| sub.layers.manual())
+                                    .unwrap_or("")
+                                    .to_owned()
+                            };
+                            resume_plis.insert((sub.track_id.clone(), rid_hint));
+                        }
+                    }
+                    if !sub.paused_by_user {
+                        if sub.paused_by_last_n {
+                            paused_video_tracks.push(sub.track_id.clone());
+                        } else {
+                            active_video_tracks.push(sub.track_id.clone());
+                        }
+                    }
+                }
+            }
+
+            if changed {
+                active_video_tracks.sort();
+                paused_video_tracks.sort();
+                self.events.push(RoomEvent::LastNChanged {
+                    room_id: self.id.clone(),
+                    subscriber_id: sub_id,
+                    active_video_tracks,
+                    paused_video_tracks,
+                });
+            }
+        }
+
+        if let Some(t) = now {
+            for (track_id, rid) in resume_plis {
+                if let Some(pli) = self.request_keyframe(t, &track_id, &rid) {
+                    self.pending_keyframe_requests.push(pli);
+                }
+            }
+        }
+    }
+
+    fn count_layer_demand(&self, track: &TrackState, rid: &str) -> usize {
+        self.participants
+            .values()
+            .filter(|p| {
+                p.subscriptions.get(&track.meta.track_id).is_some_and(|s| {
+                    if s.is_paused() {
+                        return false;
+                    }
+                    let demanded = sub_demanded_rid(s, track);
+                    demanded == Some(rid)
+                })
+            })
+            .count()
+    }
+
+    fn reconcile_dynacast(&mut self, now: Instant) {
+        let mut track_ids: Vec<TrackId> = self.tracks.keys().cloned().collect();
+        track_ids.sort();
+        let delay = self.config.dynacast_pause_delay;
+
+        for track_id in track_ids {
+            let (publisher_id, rids, demands, ssrcs) = {
+                let Some(track) = self.tracks.get(&track_id) else {
+                    continue;
+                };
+                if track.meta.kind != RtpCodecKind::Video
+                    || track.meta.muted
+                    || track.svc_layers.is_some()
+                {
+                    continue;
+                }
+                let mut rids: BTreeSet<String> = BTreeSet::new();
+                if let Some(ref announced) = track.announced_layers {
+                    for l in announced {
+                        rids.insert(l.rid.clone());
+                    }
+                }
+                for r in track.rid_ssrc.keys() {
+                    rids.insert(r.clone());
+                }
+                for r in track.dynacast.keys() {
+                    rids.insert(r.clone());
+                }
+                if rids.is_empty() {
+                    continue;
+                }
+                let mut demands = Vec::with_capacity(rids.len());
+                let mut ssrcs = Vec::with_capacity(rids.len());
+                for r in &rids {
+                    demands.push(self.count_layer_demand(track, r));
+                    ssrcs.push(track.rid_ssrc.get(r).copied());
+                }
+                (
+                    track.meta.publisher_id.clone(),
+                    rids.into_iter().collect::<Vec<_>>(),
+                    demands,
+                    ssrcs,
+                )
+            };
+
+            let Some(track) = self.tracks.get_mut(&track_id) else {
+                continue;
+            };
+            for ((rid, demand), ssrc) in rids.into_iter().zip(demands).zip(ssrcs) {
+                let state = track
+                    .dynacast
+                    .entry(rid.clone())
+                    .or_insert(DynacastLayerState::Active);
+                if demand > 0 {
+                    match *state {
+                        DynacastLayerState::Active => {}
+                        DynacastLayerState::PendingPause { .. } => {
+                            *state = DynacastLayerState::Active;
+                        }
+                        DynacastLayerState::Paused => {
+                            *state = DynacastLayerState::Active;
+                            let directive = PublisherLayerDirective::ResumeLayer {
+                                publisher_id: publisher_id.clone(),
+                                track_id: track_id.clone(),
+                                rid,
+                                ssrc,
+                            };
+                            self.layer_directives.push(directive.clone());
+                            self.events.push(RoomEvent::PublisherLayerDirective {
+                                room_id: self.id.clone(),
+                                directive,
+                            });
+                        }
+                    }
+                } else {
+                    match *state {
+                        DynacastLayerState::Active => {
+                            if delay.is_zero() {
+                                *state = DynacastLayerState::Paused;
+                                let directive = PublisherLayerDirective::PauseLayer {
+                                    publisher_id: publisher_id.clone(),
+                                    track_id: track_id.clone(),
+                                    rid,
+                                    ssrc,
+                                };
+                                self.layer_directives.push(directive.clone());
+                                self.events.push(RoomEvent::PublisherLayerDirective {
+                                    room_id: self.id.clone(),
+                                    directive,
+                                });
+                            } else {
+                                *state = DynacastLayerState::PendingPause { zero_since: now };
+                            }
+                        }
+                        DynacastLayerState::PendingPause { zero_since } => {
+                            if now.saturating_duration_since(zero_since) >= delay {
+                                *state = DynacastLayerState::Paused;
+                                let directive = PublisherLayerDirective::PauseLayer {
+                                    publisher_id: publisher_id.clone(),
+                                    track_id: track_id.clone(),
+                                    rid,
+                                    ssrc,
+                                };
+                                self.layer_directives.push(directive.clone());
+                                self.events.push(RoomEvent::PublisherLayerDirective {
+                                    room_id: self.id.clone(),
+                                    directive,
+                                });
+                            }
+                        }
+                        DynacastLayerState::Paused => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_migration_directives(
+        &self,
+        target_node: &Option<String>,
+    ) -> Vec<MigrationDirective> {
+        let mut out = Vec::with_capacity(self.participants.len());
+        for (peer_id, state) in &self.participants {
+            let mut published_tracks: Vec<TrackId> = state.published.iter().cloned().collect();
+            published_tracks.sort();
+            let mut subscriptions: Vec<TrackId> = state.subscriptions.keys().cloned().collect();
+            subscriptions.sort();
+            let role = if published_tracks.is_empty() {
+                MigrationRole::Subscriber
+            } else {
+                MigrationRole::Publisher
+            };
+            out.push(MigrationDirective {
+                room_id: self.id.clone(),
+                peer_id: peer_id.clone(),
+                target_node: target_node.clone(),
+                role,
+                published_tracks,
+                subscriptions,
+                action: MigrationAction::ReconnectWithIceRestart,
+            });
+        }
+        out
     }
 }
 
-fn track_layers(track: &mut TrackState, now: Instant, window: std::time::Duration) -> Vec<Layer> {
+fn sub_demanded_rid<'a>(sub: &'a Subscription, track: &TrackState) -> Option<&'a str> {
+    if let Some(manual) = sub.layers.manual()
+        && track
+            .announced_layers
+            .as_ref()
+            .is_none_or(|ls| ls.iter().any(|l| l.rid == manual))
+    {
+        return Some(manual);
+    }
+    sub.layers.target().or_else(|| sub.layers.current())
+}
+
+fn svc_layer_rid(target: SvcTarget) -> String {
+    format!("s{}t{}", target.spatial, target.temporal)
+}
+
+fn track_layers(track: &mut TrackState, now: Instant, window: Duration) -> Vec<Layer> {
     if let Some(ref announced) = track.announced_layers {
         return announced.clone();
     }
@@ -635,11 +1692,16 @@ fn track_layers(track: &mut TrackState, now: Instant, window: std::time::Duratio
     layers
 }
 
-/// Manages multiple independent [`Room`]s.
+/// Manages multiple independent [`Room`]s with zero-downtime node drain & participant migration
+/// support.
 #[derive(Default)]
 pub struct RoomManager {
     default_config: RoomConfig,
     rooms: HashMap<RoomId, Room>,
+    drain_state: DrainState,
+    drain_target_node: Option<String>,
+    drain_initial_peers: usize,
+    migrated_peers: usize,
 }
 
 impl RoomManager {
@@ -649,6 +1711,10 @@ impl RoomManager {
         Self {
             default_config,
             rooms: HashMap::new(),
+            drain_state: DrainState::Active,
+            drain_target_node: None,
+            drain_initial_peers: 0,
+            migrated_peers: 0,
         }
     }
 
@@ -667,9 +1733,17 @@ impl RoomManager {
         self.rooms.get(room_id)
     }
 
-    /// Removes an empty or finished room.
+    /// Removes an empty or finished room, updating drain state if the last remaining peers
+    /// departed.
     pub fn remove_room(&mut self, room_id: &str) -> Option<Room> {
-        self.rooms.remove(room_id)
+        let removed = self.rooms.remove(room_id);
+        if let Some(ref room) = removed
+            && matches!(self.drain_state, DrainState::Draining { .. })
+        {
+            self.migrated_peers = self.migrated_peers.saturating_add(room.participant_count());
+            self.maybe_finish_drain();
+        }
+        removed
     }
 
     /// Lists all active room IDs.
@@ -677,12 +1751,141 @@ impl RoomManager {
     pub fn room_ids(&self) -> Vec<&str> {
         self.rooms.keys().map(String::as_str).collect()
     }
+
+    /// Joins `participant_id` to `room_id`, creating the room if absent.
+    ///
+    /// Returns [`Err(RoomError::NodeDraining)`](RoomError::NodeDraining) while the node is
+    /// draining or drained so new joins are steered to `target_node`.
+    pub fn join_room(
+        &mut self,
+        room_id: impl Into<RoomId>,
+        participant_id: impl Into<ParticipantId>,
+    ) -> Result<bool, RoomError> {
+        if !matches!(self.drain_state, DrainState::Active) {
+            return Err(RoomError::NodeDraining {
+                target_node: self.drain_target_node.clone(),
+            });
+        }
+        Ok(self.room_mut(room_id).join(participant_id))
+    }
+
+    /// Removes `participant_id` from `room_id` at `now`, advancing drain migration progress and
+    /// transitioning [`DrainState::Draining`] to [`DrainState::Drained`] once `remaining_peers`
+    /// reaches zero.
+    pub fn leave_room(&mut self, room_id: &str, participant_id: &str, now: Instant) -> bool {
+        let left = self
+            .rooms
+            .get_mut(room_id)
+            .is_some_and(|room| room.leave(participant_id, now));
+        if left && matches!(self.drain_state, DrainState::Draining { .. }) {
+            self.migrated_peers = self.migrated_peers.saturating_add(1);
+            self.maybe_finish_drain();
+        }
+        left
+    }
+
+    /// Initiates a zero-downtime SFU node drain.
+    ///
+    /// Rejects subsequent [`Self::join_room`] calls with [`RoomError::NodeDraining`] and emits
+    /// structured [`MigrationDirective`]s for every active participant across all rooms, ordered
+    /// subscribers first and publishers second so receivers reconnect seamlessly before
+    /// publishers shift. If no active peers remain, transitions immediately to
+    /// [`DrainState::Drained`].
+    pub fn begin_drain(
+        &mut self,
+        target_node: Option<String>,
+        now: Instant,
+        deadline: Option<Instant>,
+    ) -> Vec<MigrationDirective> {
+        self.drain_target_node = target_node.clone();
+        self.migrated_peers = 0;
+
+        let mut directives = Vec::new();
+        for room in self.rooms.values() {
+            directives.extend(room.collect_migration_directives(&target_node));
+        }
+        directives.sort_by(|a, b| {
+            a.role
+                .cmp(&b.role)
+                .then_with(|| a.room_id.cmp(&b.room_id))
+                .then_with(|| a.peer_id.cmp(&b.peer_id))
+        });
+
+        let remaining_peers = directives.len();
+        self.drain_initial_peers = remaining_peers;
+        if remaining_peers == 0 {
+            self.drain_state = DrainState::Drained;
+        } else {
+            self.drain_state = DrainState::Draining {
+                target_node,
+                started_at: now,
+                deadline,
+            };
+        }
+        directives
+    }
+
+    /// Cancels an active or completed drain, returning this node to [`DrainState::Active`] so
+    /// new room joins are accepted again.
+    pub fn cancel_drain(&mut self) {
+        self.drain_state = DrainState::Active;
+        self.drain_target_node = None;
+        self.drain_initial_peers = 0;
+        self.migrated_peers = 0;
+    }
+
+    /// Returns `true` if this node is currently draining or already drained.
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        !matches!(self.drain_state, DrainState::Active)
+    }
+
+    /// Returns a live [`DrainStatus`] snapshot across all managed rooms.
+    #[must_use]
+    pub fn drain_status(&self) -> DrainStatus {
+        let mut remaining_rooms = 0usize;
+        let mut remaining_peers = 0usize;
+        for room in self.rooms.values() {
+            let count = room.participant_count();
+            if count > 0 {
+                remaining_rooms += 1;
+                remaining_peers += count;
+            }
+        }
+        let state = match &self.drain_state {
+            DrainState::Draining { .. } if remaining_peers == 0 => DrainState::Drained,
+            other => other.clone(),
+        };
+        let migrated_peers = match self.drain_state {
+            DrainState::Active => 0,
+            DrainState::Draining { .. } | DrainState::Drained => self
+                .migrated_peers
+                .max(self.drain_initial_peers.saturating_sub(remaining_peers)),
+        };
+        DrainStatus {
+            state,
+            remaining_rooms,
+            remaining_peers,
+            migrated_peers,
+        }
+    }
+
+    fn maybe_finish_drain(&mut self) {
+        let remaining_peers: usize = self.rooms.values().map(Room::participant_count).sum();
+        if remaining_peers == 0 && matches!(self.drain_state, DrainState::Draining { .. }) {
+            self.drain_state = DrainState::Drained;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bytes::Bytes;
+    use rtci::rtcp::transport_feedbacks::pause_resume::PauseResumeType;
+    use rtci::rtp::codec::dependency_descriptor::{
+        DecodeTargetIndication, FrameDependencyStructure, FrameDependencyTemplate,
+    };
 
     #[test]
     fn multi_publisher_room_selective_subscription_and_bwe_allocation() {
@@ -754,8 +1957,6 @@ mod tests {
 
     #[test]
     fn room_coalesces_plis_per_track_and_rid_across_join_storm() {
-        use std::time::Duration;
-
         let t0 = Instant::now();
         let mut cfg = RoomConfig::default();
         cfg.layer_policy.keyframe_interval = Duration::from_millis(500);
@@ -877,5 +2078,650 @@ mod tests {
                 rid: "q".into(),
             }]
         );
+    }
+
+    #[test]
+    fn room_manager_drain_lifecycle_orders_subscribers_before_publishers_and_cancels() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(30);
+        let mut mgr = RoomManager::new(RoomConfig::default());
+
+        assert_eq!(mgr.drain_status().state, DrainState::Active);
+        assert!(mgr.join_room("alpha", "pub-alice").unwrap());
+        assert!(mgr.join_room("alpha", "sub-bob").unwrap());
+        assert!(mgr.join_room("beta", "sub-carol").unwrap());
+
+        mgr.room_mut("alpha").publish_track(PublishedTrack {
+            track_id: "alice-cam".into(),
+            publisher_id: "pub-alice".into(),
+            kind: RtpCodecKind::Video,
+            clock_rate: 90_000,
+            codec_rewriter: CodecRewriter::None,
+            muted: false,
+        });
+        assert!(
+            mgr.room_mut("alpha")
+                .subscribe("sub-bob", "alice-cam", TrackPriority::Normal)
+        );
+
+        // Begin drain: subscribers MUST be ordered before publishers!
+        let directives = mgr.begin_drain(Some("sfu-node-2".into()), t0, Some(deadline));
+        assert_eq!(directives.len(), 3);
+        assert_eq!(directives[0].role, MigrationRole::Subscriber);
+        assert_eq!(directives[0].peer_id, "sub-bob");
+        assert_eq!(directives[0].room_id, "alpha");
+        assert_eq!(directives[0].subscriptions, vec!["alice-cam"]);
+        assert!(directives[0].published_tracks.is_empty());
+        assert_eq!(directives[0].target_node.as_deref(), Some("sfu-node-2"));
+        assert_eq!(
+            directives[0].action,
+            MigrationAction::ReconnectWithIceRestart
+        );
+
+        assert_eq!(directives[1].role, MigrationRole::Subscriber);
+        assert_eq!(directives[1].peer_id, "sub-carol");
+        assert_eq!(directives[1].room_id, "beta");
+
+        assert_eq!(directives[2].role, MigrationRole::Publisher);
+        assert_eq!(directives[2].peer_id, "pub-alice");
+        assert_eq!(directives[2].published_tracks, vec!["alice-cam"]);
+
+        // New room joins MUST be rejected with RoomError::NodeDraining carrying target_node.
+        let join_err = mgr.join_room("alpha", "newcomer").unwrap_err();
+        assert_eq!(
+            join_err,
+            RoomError::NodeDraining {
+                target_node: Some("sfu-node-2".into()),
+            }
+        );
+
+        let status = mgr.drain_status();
+        assert_eq!(
+            status.state,
+            DrainState::Draining {
+                target_node: Some("sfu-node-2".into()),
+                started_at: t0,
+                deadline: Some(deadline),
+            }
+        );
+        assert_eq!(status.remaining_rooms, 2);
+        assert_eq!(status.remaining_peers, 3);
+        assert_eq!(status.migrated_peers, 0);
+
+        // Cancel drain restores Active and permits joins again.
+        mgr.cancel_drain();
+        assert_eq!(mgr.drain_status().state, DrainState::Active);
+        assert!(mgr.join_room("alpha", "newcomer").unwrap());
+
+        // Drain again and depart every peer until remaining_peers == 0 -> DrainState::Drained.
+        let directives2 = mgr.begin_drain(Some("sfu-node-3".into()), t0, None);
+        assert_eq!(directives2.len(), 4);
+        assert!(mgr.leave_room("alpha", "sub-bob", t0 + Duration::from_secs(1)));
+        assert!(mgr.leave_room("alpha", "newcomer", t0 + Duration::from_secs(2)));
+        assert!(mgr.leave_room("beta", "sub-carol", t0 + Duration::from_secs(3)));
+
+        let mid = mgr.drain_status();
+        assert_eq!(mid.remaining_rooms, 1);
+        assert_eq!(mid.remaining_peers, 1);
+        assert_eq!(mid.migrated_peers, 3);
+        assert!(matches!(mid.state, DrainState::Draining { .. }));
+
+        assert!(mgr.leave_room("alpha", "pub-alice", t0 + Duration::from_secs(4)));
+        let done = mgr.drain_status();
+        assert_eq!(done.state, DrainState::Drained);
+        assert_eq!(done.remaining_rooms, 0);
+        assert_eq!(done.remaining_peers, 0);
+        assert_eq!(done.migrated_peers, 4);
+        // Even in Drained state, new joins remain rejected until cancel_drain().
+        assert!(matches!(
+            mgr.join_room("gamma", "latecomer"),
+            Err(RoomError::NodeDraining {
+                target_node: Some(ref n)
+            }) if n == "sfu-node-3"
+        ));
+
+        // Draining an already-empty RoomManager transitions straight to Drained.
+        let mut empty_mgr = RoomManager::new(RoomConfig::default());
+        assert!(empty_mgr.begin_drain(None, t0, None).is_empty());
+        assert_eq!(empty_mgr.drain_status().state, DrainState::Drained);
+    }
+
+    #[test]
+    fn dynacast_hold_down_hysteresis_cancellation_and_rtcp_pause_resume() {
+        let t0 = Instant::now();
+        let cfg = RoomConfig {
+            dynacast_pause_delay: Duration::from_secs(3),
+            ..RoomConfig::default()
+        };
+        let mut room = Room::new("dynacast-room", cfg);
+
+        room.publish_track(PublishedTrack {
+            track_id: "alice-vid".into(),
+            publisher_id: "alice".into(),
+            kind: RtpCodecKind::Video,
+            clock_rate: 90_000,
+            codec_rewriter: CodecRewriter::None,
+            muted: false,
+        });
+        room.set_track_layers(
+            "alice-vid",
+            vec![
+                Layer {
+                    rid: "q".into(),
+                    bitrate_bps: 150_000.0,
+                },
+                Layer {
+                    rid: "f".into(),
+                    bitrate_bps: 1_500_000.0,
+                },
+            ],
+        );
+        room.set_track_layer_ssrc("alice-vid", "q", 0x1111_0001);
+        room.set_track_layer_ssrc("alice-vid", "f", 0x1111_0002);
+
+        room.join("bob");
+        assert!(room.subscribe("bob", "alice-vid", TrackPriority::Normal));
+        assert!(room.set_subscription_layer("bob", "alice-vid", Some("f".into())));
+
+        // At t0: "f" has demand 1, "q" has demand 0 -> starts hold-down for "q", no pause yet.
+        assert_eq!(room.layer_demand("alice-vid", "f"), 1);
+        assert_eq!(room.layer_demand("alice-vid", "q"), 0);
+        assert!(room.poll_dynacast(t0).is_empty());
+        assert!(room.poll_dynacast(t0 + Duration::from_secs(2)).is_empty());
+
+        // At t0 + 3s: hold-down expires -> PauseLayer emitted for "q" with its SSRC!
+        let paused = room.poll_dynacast(t0 + Duration::from_secs(3));
+        assert_eq!(
+            paused,
+            vec![PublisherLayerDirective::PauseLayer {
+                publisher_id: "alice".into(),
+                track_id: "alice-vid".into(),
+                rid: "q".into(),
+                ssrc: Some(0x1111_0001),
+            }]
+        );
+        assert!(room.is_layer_paused_by_dynacast("alice-vid", "q"));
+
+        // Helper converts PauseLayer cleanly into RFC 7728 RTCP PauseResume.
+        let rtcp_pause = paused[0].to_rtcp_pause_resume(0xABCD_0001, 7).unwrap();
+        assert_eq!(rtcp_pause.sender_ssrc, 0xABCD_0001);
+        assert_eq!(rtcp_pause.entries.len(), 1);
+        assert_eq!(rtcp_pause.entries[0].typ, PauseResumeType::Pause);
+        assert_eq!(rtcp_pause.entries[0].target_ssrc, 0x1111_0001);
+        assert_eq!(rtcp_pause.entries[0].pause_id, 7);
+
+        // Bob switches to "q" at t0 + 4s -> "q" immediately emits ResumeLayer (0 -> 1),
+        // while "f" enters PendingPause (1 -> 0).
+        assert!(room.set_subscription_layer("bob", "alice-vid", Some("q".into())));
+        let resumed = room.poll_dynacast(t0 + Duration::from_secs(4));
+        assert_eq!(
+            resumed,
+            vec![PublisherLayerDirective::ResumeLayer {
+                publisher_id: "alice".into(),
+                track_id: "alice-vid".into(),
+                rid: "q".into(),
+                ssrc: Some(0x1111_0001),
+            }]
+        );
+        assert!(!room.is_layer_paused_by_dynacast("alice-vid", "q"));
+
+        let mut pause_id = 10;
+        let batch = directives_to_pause_resume_rtcp(0xABCD_0001, &resumed, &mut pause_id);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].0, "alice");
+        assert_eq!(batch[0].1.entries[0].typ, PauseResumeType::Resume);
+        assert_eq!(batch[0].1.entries[0].pause_id, 10);
+        assert_eq!(pause_id, 11);
+
+        // Demand for "f" returns at t0 + 5s (before 3s hold-down expires) -> cancels pending pause
+        // with zero thrashing directives!
+        room.join("carol");
+        assert!(room.subscribe("carol", "alice-vid", TrackPriority::Normal));
+        assert!(room.set_subscription_layer("carol", "alice-vid", Some("f".into())));
+        assert!(room.poll_dynacast(t0 + Duration::from_secs(5)).is_empty());
+        assert!(room.poll_dynacast(t0 + Duration::from_secs(10)).is_empty());
+        assert!(!room.is_layer_paused_by_dynacast("alice-vid", "f"));
+
+        // Carol leaves at t0 + 11s -> "f" demand drops 1 -> 0 and pauses after 3s (t0 + 14s).
+        assert!(room.leave("carol", t0 + Duration::from_secs(11)));
+        assert!(room.poll_dynacast(t0 + Duration::from_secs(13)).is_empty());
+        let paused_f = room.poll_dynacast(t0 + Duration::from_secs(14));
+        assert_eq!(
+            paused_f,
+            vec![PublisherLayerDirective::PauseLayer {
+                publisher_id: "alice".into(),
+                track_id: "alice-vid".into(),
+                rid: "f".into(),
+                ssrc: Some(0x1111_0002),
+            }]
+        );
+    }
+
+    #[test]
+    fn last_n_video_cap_keeps_pinned_promotes_active_speaker_and_triggers_pli() {
+        let t0 = Instant::now();
+        let cfg = RoomConfig {
+            max_forwarded_video_tracks: Some(2),
+            ..RoomConfig::default()
+        };
+        let mut room = Room::new("gallery", cfg);
+
+        for (pub_id, track_id) in [
+            ("alice", "alice-vid"),
+            ("bob", "bob-vid"),
+            ("carol", "carol-vid"),
+            ("dave", "dave-vid"),
+        ] {
+            room.publish_track(PublishedTrack {
+                track_id: track_id.into(),
+                publisher_id: pub_id.into(),
+                kind: RtpCodecKind::Video,
+                clock_rate: 90_000,
+                codec_rewriter: CodecRewriter::None,
+                muted: false,
+            });
+        }
+
+        room.join("viewer");
+        assert!(room.subscribe("viewer", "alice-vid", TrackPriority::Pinned));
+        assert!(room.subscribe("viewer", "bob-vid", TrackPriority::Normal));
+        assert!(room.subscribe("viewer", "carol-vid", TrackPriority::Normal));
+        assert!(room.subscribe("viewer", "dave-vid", TrackPriority::Normal));
+
+        // Pinned alice-vid stays active; among Normal idle tracks only 1 additional fits (cap=2).
+        assert!(!room.is_subscription_paused_by_last_n("viewer", "alice-vid"));
+        assert_eq!(room.forwarded_video_tracks("viewer").len(), 2);
+
+        // Bob speaks at t0 -> active set becomes [alice-vid (Pinned), bob-vid (ActiveSpeaker)].
+        room.observe_audio_level(
+            "bob",
+            AudioLevelExtension {
+                level: 20,
+                voice: true,
+            },
+            t0,
+        );
+        // Audio track from dave is NEVER capped by Last-N even when video cap is full.
+        room.publish_track(PublishedTrack {
+            track_id: "dave-aud".into(),
+            publisher_id: "dave".into(),
+            kind: RtpCodecKind::Audio,
+            clock_rate: 48_000,
+            codec_rewriter: CodecRewriter::None,
+            muted: false,
+        });
+        assert!(room.subscribe("viewer", "dave-aud", TrackPriority::Normal));
+        assert!(!room.is_subscription_paused_by_last_n("viewer", "dave-aud"));
+
+        assert_eq!(
+            room.forwarded_video_tracks("viewer"),
+            vec!["alice-vid".to_owned(), "bob-vid".to_owned()]
+        );
+        assert!(room.is_subscription_paused_by_last_n("viewer", "carol-vid"));
+        assert!(room.is_subscription_paused_by_last_n("viewer", "dave-vid"));
+        let _ = room.drain_keyframe_requests();
+
+        // After speaker hold_time, Dave speaks loudly -> Dave displaces Bob, Pinned Alice stays
+        // active, and a coalesced PLI is emitted for dave-vid!
+        let t1 = t0 + Duration::from_secs(1);
+        room.observe_audio_level(
+            "dave",
+            AudioLevelExtension {
+                level: 10,
+                voice: true,
+            },
+            t1,
+        );
+        assert_eq!(
+            room.forwarded_video_tracks("viewer"),
+            vec!["alice-vid".to_owned(), "dave-vid".to_owned()]
+        );
+        assert!(!room.is_subscription_paused_by_last_n("viewer", "alice-vid"));
+        assert!(!room.is_subscription_paused_by_last_n("viewer", "dave-vid"));
+        assert!(room.is_subscription_paused_by_last_n("viewer", "bob-vid"));
+        assert!(room.is_subscription_paused_by_last_n("viewer", "carol-vid"));
+
+        let plis = room.drain_keyframe_requests();
+        assert_eq!(
+            plis,
+            vec![KeyframeRequest {
+                publisher_id: "dave".into(),
+                track_id: "dave-vid".into(),
+                rid: String::new(),
+            }]
+        );
+
+        // Forwarding obeys Last-N: Dave's video forwards, Bob's paused video is dropped.
+        let pkt = rtp::Packet {
+            header: rtp::header::Header {
+                ssrc: 7001,
+                sequence_number: 1,
+                timestamp: 3000,
+                ..Default::default()
+            },
+            payload: Bytes::from_static(&[1, 2, 3]),
+        };
+        let (fwd_dave, _) = room.ingest_rtp(t1, "dave-vid", "", true, &pkt);
+        assert_eq!(fwd_dave.len(), 1);
+        assert_eq!(fwd_dave[0].subscriber_id, "viewer");
+
+        let (fwd_bob, _) = room.ingest_rtp(t1, "bob-vid", "", true, &pkt);
+        assert!(fwd_bob.is_empty());
+
+        // Audio from dave continues forwarding unaffected by video Last-N cap.
+        let (fwd_aud, _) = room.ingest_rtp(t1, "dave-aud", "", false, &pkt);
+        assert_eq!(fwd_aud.len(), 1);
+    }
+
+    #[test]
+    fn room_vp9_svc_per_subscriber_spatial_temporal_switching_and_bwe() {
+        let t0 = Instant::now();
+        let mut room = Room::new("svc-vp9-room", RoomConfig::default());
+
+        room.publish_track(PublishedTrack {
+            track_id: "cam-vp9".into(),
+            publisher_id: "alice".into(),
+            kind: RtpCodecKind::Video,
+            clock_rate: 90_000,
+            codec_rewriter: CodecRewriter::Vp9,
+            muted: false,
+        });
+        assert!(room.set_track_svc_layers(
+            "cam-vp9",
+            vec![
+                SvcLayer {
+                    target: SvcTarget {
+                        spatial: 0,
+                        temporal: 0,
+                    },
+                    bitrate_bps: 150_000.0,
+                },
+                SvcLayer {
+                    target: SvcTarget {
+                        spatial: 0,
+                        temporal: 1,
+                    },
+                    bitrate_bps: 300_000.0,
+                },
+                SvcLayer {
+                    target: SvcTarget {
+                        spatial: 1,
+                        temporal: 1,
+                    },
+                    bitrate_bps: 1_200_000.0,
+                },
+            ],
+        ));
+        assert!(room.is_track_svc("cam-vp9"));
+
+        room.join("low-sub");
+        room.join("hd-sub");
+        assert!(room.subscribe("low-sub", "cam-vp9", TrackPriority::Normal));
+        assert!(room.subscribe("hd-sub", "cam-vp9", TrackPriority::Normal));
+
+        // Low-BWE subscriber gets S0T0; HD subscriber pinned to S1T1.
+        room.update_subscriber_bwe("low-sub", t0, 260_000.0);
+        assert!(room.set_subscription_svc_target(
+            "hd-sub",
+            "cam-vp9",
+            Some(SvcTarget {
+                spatial: 1,
+                temporal: 1,
+            }),
+        ));
+
+        let make_vp9 = |seq: u16, pid: u16, sid: u8, tid: u8, keyframe: bool| {
+            // I=1 (0x80), P=(!keyframe << 6), L=1 (0x20), F=0, B=1 (0x08), E=1 (0x04)
+            let first = 0x80 | if keyframe { 0 } else { 0x40 } | 0x20 | 0x08 | 0x04;
+            let layer = ((tid & 0x07) << 5) | ((sid & 0x07) << 1);
+            rtp::Packet {
+                header: rtp::header::Header {
+                    ssrc: 9001,
+                    sequence_number: seq,
+                    timestamp: u32::from(seq) * 3000,
+                    ..Default::default()
+                },
+                payload: Bytes::from(vec![
+                    first,
+                    0x80 | ((pid >> 8) as u8 & 0x7f),
+                    pid as u8,
+                    layer,
+                    1,
+                    0xAA,
+                ]),
+            }
+        };
+
+        // 1. Keyframe at S0T0: both subscribers receive it; hd-sub switches up to S1T1.
+        let (fwd0, _) = room.ingest_rtp(t0, "cam-vp9", "", true, &make_vp9(100, 10, 0, 0, true));
+        assert_eq!(fwd0.len(), 2);
+
+        // 2. Inter frame at S0T1: low-sub drops it (closes seq gap), hd-sub receives it.
+        let (fwd1, _) = room.ingest_rtp(
+            t0 + Duration::from_millis(33),
+            "cam-vp9",
+            "",
+            false,
+            &make_vp9(101, 11, 0, 1, false),
+        );
+        assert_eq!(fwd1.len(), 1);
+        assert_eq!(fwd1[0].subscriber_id, "hd-sub");
+
+        // 3. Inter frame at S1T0: low-sub drops it, hd-sub receives it.
+        let (fwd2, _) = room.ingest_rtp(
+            t0 + Duration::from_millis(66),
+            "cam-vp9",
+            "",
+            false,
+            &make_vp9(102, 12, 1, 0, false),
+        );
+        assert_eq!(fwd2.len(), 1);
+        assert_eq!(fwd2[0].subscriber_id, "hd-sub");
+
+        // 4. Next S0T0 frame: both receive it, and low-sub sees continuous sequence number 101!
+        let (fwd3, _) = room.ingest_rtp(
+            t0 + Duration::from_millis(100),
+            "cam-vp9",
+            "",
+            false,
+            &make_vp9(103, 13, 0, 0, false),
+        );
+        assert_eq!(fwd3.len(), 2);
+        let low_pkt = fwd3.iter().find(|f| f.subscriber_id == "low-sub").unwrap();
+        assert_eq!(low_pkt.packet.header.sequence_number, 101);
+        let hd_pkt = fwd3.iter().find(|f| f.subscriber_id == "hd-sub").unwrap();
+        assert_eq!(hd_pkt.packet.header.sequence_number, 103);
+
+        // 5. BWE upgrade for low-sub (after up_hold) upgrades target to S1T1 and triggers PLI
+        //    until a keyframe arrives, at which point S1T1 frames start forwarding.
+        let t_probe = t0 + Duration::from_secs(1);
+        room.update_subscriber_bwe("low-sub", t_probe, 2_000_000.0);
+        let t_up = t_probe + Duration::from_secs(3);
+        room.update_subscriber_bwe("low-sub", t_up, 2_000_000.0);
+        assert_eq!(
+            room.subscription_svc_target("low-sub", "cam-vp9"),
+            Some((
+                SvcTarget {
+                    spatial: 0,
+                    temporal: 0
+                },
+                SvcTarget {
+                    spatial: 1,
+                    temporal: 1
+                }
+            ))
+        );
+        let (_, plis) =
+            room.ingest_rtp(t_up, "cam-vp9", "", false, &make_vp9(104, 14, 1, 0, false));
+        assert_eq!(
+            plis,
+            vec![KeyframeRequest {
+                publisher_id: "alice".into(),
+                track_id: "cam-vp9".into(),
+                rid: String::new(),
+            }]
+        );
+        // Keyframe unlocks S1T1 for low-sub!
+        let (fwd_kf, _) = room.ingest_rtp(
+            t_up + Duration::from_millis(33),
+            "cam-vp9",
+            "",
+            true,
+            &make_vp9(105, 15, 0, 0, true),
+        );
+        assert_eq!(fwd_kf.len(), 2);
+        let (fwd_s1, _) = room.ingest_rtp(
+            t_up + Duration::from_millis(66),
+            "cam-vp9",
+            "",
+            false,
+            &make_vp9(106, 16, 1, 1, false),
+        );
+        assert_eq!(fwd_s1.len(), 2);
+    }
+
+    #[test]
+    fn room_dependency_descriptor_svc_rewrites_frame_number_and_switches_decode_targets() {
+        let t0 = Instant::now();
+        let ext_id = 7u8;
+        let structure = FrameDependencyStructure {
+            template_id_offset: 0,
+            num_decode_targets: 2,
+            num_chains: 1,
+            templates: vec![
+                FrameDependencyTemplate {
+                    spatial_id: 0,
+                    temporal_id: 0,
+                    dtis: vec![
+                        DecodeTargetIndication::Switch,
+                        DecodeTargetIndication::Switch,
+                    ],
+                    fdiffs: vec![],
+                    chain_fdiffs: vec![0],
+                },
+                FrameDependencyTemplate {
+                    spatial_id: 0,
+                    temporal_id: 1,
+                    dtis: vec![
+                        DecodeTargetIndication::NotPresent,
+                        DecodeTargetIndication::Discardable,
+                    ],
+                    fdiffs: vec![1],
+                    chain_fdiffs: vec![0],
+                },
+            ],
+            decode_target_protected_by: vec![0, 0],
+            resolutions: vec![],
+        };
+
+        let mut room = Room::new("svc-av1-room", RoomConfig::default());
+        room.publish_track(PublishedTrack {
+            track_id: "cam-av1".into(),
+            publisher_id: "alice".into(),
+            kind: RtpCodecKind::Video,
+            clock_rate: 90_000,
+            codec_rewriter: CodecRewriter::DependencyDescriptor { ext_id },
+            muted: false,
+        });
+        room.join("t0-sub");
+        room.join("t1-sub");
+        assert!(room.subscribe("t0-sub", "cam-av1", TrackPriority::Normal));
+        assert!(room.subscribe("t1-sub", "cam-av1", TrackPriority::Normal));
+        assert!(room.set_subscription_svc_target(
+            "t0-sub",
+            "cam-av1",
+            Some(SvcTarget {
+                spatial: 0,
+                temporal: 0,
+            }),
+        ));
+        assert!(room.set_subscription_svc_target(
+            "t1-sub",
+            "cam-av1",
+            Some(SvcTarget {
+                spatial: 0,
+                temporal: 1,
+            }),
+        ));
+
+        let make_dd_pkt = |seq: u16, template_idx: usize, frame_num: u16, attach: bool| {
+            let mut dd =
+                DependencyDescriptor::from_template(&structure, template_idx, frame_num).unwrap();
+            if attach {
+                dd.attached_structure = Some(structure.clone());
+            }
+            let mut pkt = rtp::Packet {
+                header: rtp::header::Header {
+                    ssrc: 5555,
+                    sequence_number: seq,
+                    timestamp: u32::from(seq) * 3000,
+                    extension: true,
+                    extension_profile: 0xBEDE,
+                    ..Default::default()
+                },
+                payload: Bytes::from_static(&[0x01, 0x02, 0x03]),
+            };
+            pkt.header
+                .set_extension(ext_id, dd.marshal(&structure).unwrap())
+                .unwrap();
+            pkt
+        };
+
+        // Frame 100 (T0, attached structure): both subscribers receive it.
+        let (fwd0, _) = room.ingest_rtp(t0, "cam-av1", "", true, &make_dd_pkt(10, 0, 100, true));
+        assert_eq!(fwd0.len(), 2);
+        assert_eq!(
+            room.subscription_svc_target("t0-sub", "cam-av1"),
+            Some((
+                SvcTarget {
+                    spatial: 0,
+                    temporal: 0
+                },
+                SvcTarget {
+                    spatial: 0,
+                    temporal: 0
+                }
+            ))
+        );
+        assert_eq!(
+            room.subscription_svc_target("t1-sub", "cam-av1"),
+            Some((
+                SvcTarget {
+                    spatial: 0,
+                    temporal: 1
+                },
+                SvcTarget {
+                    spatial: 0,
+                    temporal: 1
+                }
+            ))
+        );
+
+        // Frame 101 (T1 discardable): only t1-sub receives it; t0-sub skips it.
+        let (fwd1, _) = room.ingest_rtp(
+            t0 + Duration::from_millis(33),
+            "cam-av1",
+            "",
+            false,
+            &make_dd_pkt(11, 1, 101, false),
+        );
+        assert_eq!(fwd1.len(), 1);
+        assert_eq!(fwd1[0].subscriber_id, "t1-sub");
+
+        // Frame 102 (T0): both receive it; t0-sub has BOTH RTP seq (11) and DD frame_number (101)
+        // rewritten continuously without gaps!
+        let (fwd2, _) = room.ingest_rtp(
+            t0 + Duration::from_millis(66),
+            "cam-av1",
+            "",
+            false,
+            &make_dd_pkt(12, 0, 102, false),
+        );
+        assert_eq!(fwd2.len(), 2);
+        let t0_pkt = fwd2.iter().find(|f| f.subscriber_id == "t0-sub").unwrap();
+        assert_eq!(t0_pkt.packet.header.sequence_number, 11);
+        let raw_dd = t0_pkt.packet.header.get_extension(ext_id).unwrap();
+        let (_, _, _, wire_fn) = DependencyDescriptor::unmarshal_mandatory(&raw_dd).unwrap();
+        assert_eq!(wire_fn, 101);
     }
 }

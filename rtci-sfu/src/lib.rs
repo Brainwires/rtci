@@ -54,8 +54,8 @@ pub mod vp9;
 pub use error::SfuError;
 pub use federation::{
     FederatedTrackId, FederationAction, FederationConfig, FederationRouter, FederationStats,
-    FederationTopology, HealthConfig, HopPath, LinkHealth, LinkMetricsSample, RegionHealthState,
-    RegionId, RegionLink, RouteEntry,
+    FederationTopology, HealthConfig, HopPath, LinkHealth, LinkMetricsSample, NodeId,
+    RegionHealthState, RegionId, RegionLink, RouteEntry,
 };
 pub use multiroom::{
     FloorDuckingConfig, MultiRoomAudioDirective, MultiRoomAudioRouter, RoomAudioEndpoint,
