@@ -362,3 +362,22 @@ fn test_set_ice_credentials() {
     assert!(offer.contains(&format!("a=ice-ufrag:{ufrag}")), "{offer}");
     assert!(offer.contains(&format!("a=ice-pwd:{pwd}")), "{offer}");
 }
+
+#[test]
+fn test_continuous_nomination_setting() {
+    let default_engine = SettingEngine::default();
+    assert!(!default_engine.continuous_nomination());
+    assert!(!default_engine.ice().continuous_nomination());
+
+    let via_builder = SettingEngine::builder()
+        .with_continuous_nomination(true)
+        .build();
+    assert!(via_builder.continuous_nomination());
+    assert!(via_builder.ice().continuous_nomination());
+
+    let via_ice = SettingEngineBuilder::new()
+        .ice(|ice| ice.with_continuous_nomination(true))
+        .build();
+    assert!(via_ice.continuous_nomination());
+    assert!(via_ice.ice().continuous_nomination());
+}

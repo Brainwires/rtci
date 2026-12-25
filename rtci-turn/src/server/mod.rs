@@ -99,11 +99,12 @@ pub use shared::TransportProtocol;
 pub use stun::Error as StreamError;
 #[cfg(feature = "tls")]
 pub use tls::{
-    DEFAULT_CERT_RELOAD_INTERVAL, DEFAULT_HANDSHAKE_MAX_SOURCES, DEFAULT_HANDSHAKE_RATE_BURST,
-    DEFAULT_HANDSHAKE_RATE_PER_SECOND, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_TLS_CONNECTIONS,
-    DEFAULT_OUTBOUND_QUEUE_CAPACITY, DEFAULT_STREAM_IDLE_TIMEOUT, DEFAULT_TLS_PORT,
-    ReloadableCertResolver, TURN_TLS_ALPN, TlsError, TlsServerConfig, TurnStreamEvent,
-    TurnTlsAcceptor, TurnTlsHandle, TurnTlsListeners, default_rustls_crypto_provider,
+    AlpnDemux, AlpnDispatch, DEFAULT_CERT_RELOAD_INTERVAL, DEFAULT_HANDSHAKE_MAX_SOURCES,
+    DEFAULT_HANDSHAKE_RATE_BURST, DEFAULT_HANDSHAKE_RATE_PER_SECOND, DEFAULT_HANDSHAKE_TIMEOUT,
+    DEFAULT_MAX_TLS_CONNECTIONS, DEFAULT_OUTBOUND_QUEUE_CAPACITY, DEFAULT_PORT443_ALPN,
+    DEFAULT_STREAM_IDLE_TIMEOUT, DEFAULT_TLS_PORT, HTTP2_ALPN, HTTP11_ALPN, ReloadableCertResolver,
+    SniCertResolver, TURN_TLS_ALPN, TlsError, TlsServerConfig, TurnStreamEvent, TurnTlsAcceptor,
+    TurnTlsHandle, TurnTlsListeners, accept_with_alpn_dispatch, default_rustls_crypto_provider,
     drive_turn_stream, read_turn_frame, spawn_cert_reloader, spawn_turn_stream,
 };
 
@@ -140,6 +141,9 @@ use crate::proto::connid::ConnectionId;
 use crate::proto::data::Data;
 use crate::proto::icmp::Icmp;
 use crate::proto::lifetime::Lifetime;
+use crate::proto::mobility_ticket::{
+    ATTR_MOBILITY_TICKET, MobilityTicket, mobility_forbidden_error,
+};
 use crate::proto::peeraddr::PeerAddress;
 use crate::proto::relayaddr::RelayedAddress;
 use crate::proto::reqfamily::{
@@ -192,6 +196,10 @@ const DEFAULT_MAX_TCP_TOTAL: usize = 4096;
 /// Hex digits of a nonce's expiry, and of its MAC.
 const NONCE_EXPIRY_HEX: usize = 16;
 const NONCE_MAC_BYTES: usize = 12;
+/// Truncated HMAC-SHA256 tag length inside an RFC 8016 `MOBILITY-TICKET`.
+const MOBILITY_TICKET_MAC_BYTES: usize = 16;
+/// Fixed wire length of a server-issued RFC 8016 `MOBILITY-TICKET` (`seq(8) || relay(8) || tag(16)`).
+const MOBILITY_TICKET_LEN: usize = 8 + 8 + MOBILITY_TICKET_MAC_BYTES;
 
 /// The long-term credentials a [`Server`] accepts: users with a password (or a precomputed
 /// key), a REST shared secret, or both. A user listed by name is looked up first.
@@ -481,6 +489,19 @@ pub enum ServerEvent {
         /// The user.
         username: String,
     },
+    /// An allocation was migrated in-place to a new client 5-tuple via RFC 8016 `MOBILITY-TICKET`.
+    AllocationMigrated {
+        /// The client's previous 5-tuple.
+        old_tuple: FiveTuple,
+        /// The client's new 5-tuple.
+        new_tuple: FiveTuple,
+        /// Primary relay socket preserved across migration.
+        relay: RelayId,
+        /// Relayed address preserved across migration.
+        relayed: SocketAddr,
+        /// The authenticated user owning the allocation.
+        username: String,
+    },
 }
 
 /// What the driver does next: [`Server::poll_output`] until `None` after every input.
@@ -624,6 +645,8 @@ pub struct Metrics {
     pub unauth_rate_limited: u64,
     /// New `Allocate` requests rejected because the server is in draining mode.
     pub drain_rejected_allocates: u64,
+    /// Allocations successfully migrated to a new client 5-tuple via RFC 8016 `MOBILITY-TICKET`.
+    pub allocations_migrated: u64,
     /// Whether the server is currently in draining mode.
     pub draining: bool,
 }
@@ -710,7 +733,10 @@ impl Metrics {
              rtci_turn_unauth_rate_limited_total {}\n\
              # HELP rtci_turn_drain_rejected_allocates_total Total new Allocate requests rejected while draining.\n\
              # TYPE rtci_turn_drain_rejected_allocates_total counter\n\
-             rtci_turn_drain_rejected_allocates_total {}",
+             rtci_turn_drain_rejected_allocates_total {}\n\
+             # HELP rtci_turn_allocations_migrated_total Total TURN allocations migrated via RFC 8016 MOBILITY-TICKET.\n\
+             # TYPE rtci_turn_allocations_migrated_total counter\n\
+             rtci_turn_allocations_migrated_total {}",
             self.allocations_created,
             self.allocations_deleted,
             self.challenges,
@@ -733,6 +759,7 @@ impl Metrics {
             self.icmp_indications,
             self.unauth_rate_limited,
             self.drain_rejected_allocates,
+            self.allocations_migrated,
         );
         out
     }
@@ -860,6 +887,10 @@ struct Allocation {
     tcp_connections: HashMap<u32, TcpPeerConnection>,
     to_peer: Option<ByteBucket>,
     to_client: Option<ByteBucket>,
+    /// Whether the client requested RFC 8016 mobility (`MOBILITY-TICKET`) on `Allocate`.
+    mobility_requested: bool,
+    /// Active opaque RFC 8016 `MOBILITY-TICKET` currently bound to this allocation.
+    mobility_ticket: Option<Vec<u8>>,
 }
 
 impl Allocation {
@@ -1001,18 +1032,22 @@ pub struct Server {
     binding_limiter: PerSourceRateLimiter,
     unauth_limiter: PerSourceRateLimiter,
     nonce_key: SecretVec,
+    mobility_key: SecretVec,
     start: Instant,
     unix_anchor: (Instant, SystemTime),
     allocations: HashMap<FiveTuple, Allocation>,
     relays: HashMap<RelayId, (FiveTuple, AddressFamily)>,
     tcp_conn_index: HashMap<u32, FiveTuple>,
+    ticket_to_tuple: HashMap<Vec<u8>, FiveTuple>,
     quota_use: HashMap<String, u32>,
     next_relay: u64,
     next_tcp_conn_id: u32,
+    next_ticket_seq: u64,
     next_sweep: Option<Instant>,
     outputs: VecDeque<Output>,
     metrics: Metrics,
     tcp_relay_enabled: bool,
+    mobility_enabled: bool,
     pending_allocation_timeout: Duration,
     password_algorithms: bool,
     username_anonymity: bool,
@@ -1096,6 +1131,8 @@ impl Server {
 
         let mut nonce_key = SecretVec::new(vec![0u8; 32]);
         provider.random().fill_secret(nonce_key.as_mut())?;
+        let mut mobility_key = SecretVec::new(vec![0u8; 32]);
+        provider.random().fill_secret(mobility_key.as_mut())?;
 
         let known = [
             &STUN_ATTRIBUTES[..],
@@ -1109,6 +1146,7 @@ impl Server {
                 ATTR_ADDITIONAL_ADDRESS_FAMILY,
                 ATTR_DONT_FRAGMENT,
                 ATTR_CONNECTION_ID,
+                ATTR_MOBILITY_TICKET,
                 ATTR_PASSWORD_ALGORITHM,
                 ATTR_PASSWORD_ALGORITHMS,
                 ATTR_USER_HASH,
@@ -1135,18 +1173,22 @@ impl Server {
             binding_limiter,
             unauth_limiter,
             nonce_key,
+            mobility_key,
             start: now,
             unix_anchor: (now, unix_time),
             allocations: HashMap::new(),
             relays: HashMap::new(),
             tcp_conn_index: HashMap::new(),
+            ticket_to_tuple: HashMap::new(),
             quota_use: HashMap::new(),
             next_relay: 1,
             next_tcp_conn_id: 1,
+            next_ticket_seq: 1,
             next_sweep: None,
             outputs: VecDeque::new(),
             metrics: Metrics::default(),
             tcp_relay_enabled: false,
+            mobility_enabled: true,
             pending_allocation_timeout: DEFAULT_PENDING_ALLOCATION_TIMEOUT,
             password_algorithms: true,
             username_anonymity: false,
@@ -1163,6 +1205,16 @@ impl Server {
     #[must_use]
     pub fn with_tcp_relay(mut self, enabled: bool) -> Self {
         self.tcp_relay_enabled = enabled;
+        self
+    }
+
+    /// Enables or disables RFC 8016 TURN mobility (`MOBILITY-TICKET`, attribute `0x0030`).
+    ///
+    /// Enabled by default (`true`). When disabled, `Allocate` and `Refresh` requests carrying
+    /// `MOBILITY-TICKET` are rejected with `405 Mobility Forbidden`.
+    #[must_use]
+    pub fn with_mobility(mut self, enabled: bool) -> Self {
+        self.mobility_enabled = enabled;
         self
     }
 
@@ -1463,6 +1515,16 @@ impl Server {
             allocation.allocate_responded = true;
             allocation.expires = now + allocation.lifetime;
             let username = allocation.username.clone();
+            let need_ticket = allocation.mobility_requested && allocation.mobility_ticket.is_none();
+            if need_ticket {
+                let ticket = self.issue_mobility_ticket(primary_relay, &username);
+                if let Some(ticket) = ticket {
+                    if let Some(a) = self.allocations.get_mut(&tuple) {
+                        a.mobility_ticket = Some(ticket.clone());
+                    }
+                    self.ticket_to_tuple.insert(ticket, tuple);
+                }
+            }
             let response = self.allocate_success(tuple, tid, integrity, &key);
             self.metrics.allocations_created += 1;
             self.send(tuple, response);
@@ -2421,6 +2483,80 @@ impl Server {
         self.send(tuple, response);
     }
 
+    fn signed_mobility_forbidden(&mut self, tuple: FiveTuple, auth: &Authenticated) {
+        self.metrics.error_responses += 1;
+        let response = self.build(
+            auth.request.typ.method,
+            CLASS_ERROR_RESPONSE,
+            auth.request.transaction_id,
+            vec![Box::new(mobility_forbidden_error())],
+            Some((auth.key.as_ref(), auth.integrity)),
+        );
+        self.send(tuple, response);
+    }
+
+    /// Deterministically derives an HMAC-SHA256-authenticated opaque RFC 8016 `MOBILITY-TICKET`
+    /// (`seq(8) || relay(8) || mac(16)`) without any ambient clock or RNG calls.
+    fn issue_mobility_ticket(&mut self, relay: RelayId, username: &str) -> Option<Vec<u8>> {
+        let seq = self.next_ticket_seq;
+        self.next_ticket_seq = self.next_ticket_seq.wrapping_add(1).max(1);
+        let tag = self.mobility_ticket_mac(seq, relay.0, username)?;
+        let mut ticket = Vec::with_capacity(MOBILITY_TICKET_LEN);
+        ticket.extend_from_slice(&seq.to_be_bytes());
+        ticket.extend_from_slice(&relay.0.to_be_bytes());
+        ticket.extend_from_slice(&tag);
+        Some(ticket)
+    }
+
+    fn mobility_ticket_mac(
+        &self,
+        seq: u64,
+        relay_id: u64,
+        username: &str,
+    ) -> Option<[u8; MOBILITY_TICKET_MAC_BYTES]> {
+        let mut mac = self
+            .provider
+            .crypto()
+            .new_hmac(HmacAlgorithm::Sha256, self.mobility_key.as_ref())
+            .ok()?;
+        let mut out = [0u8; 32];
+        let out_len = mac.output_len();
+        if out_len < MOBILITY_TICKET_MAC_BYTES || out_len > out.len() {
+            return None;
+        }
+        mac.sign(
+            &[
+                &seq.to_be_bytes(),
+                &relay_id.to_be_bytes(),
+                username.as_bytes(),
+                b"\0",
+                self.config.realm.as_bytes(),
+            ],
+            &mut out[..out_len],
+        )
+        .ok()?;
+        let mut tag = [0u8; MOBILITY_TICKET_MAC_BYTES];
+        tag.copy_from_slice(&out[..MOBILITY_TICKET_MAC_BYTES]);
+        Some(tag)
+    }
+
+    fn verify_mobility_ticket(&self, ticket: &[u8], username: &str) -> bool {
+        if ticket.len() != MOBILITY_TICKET_LEN {
+            return false;
+        }
+        let seq = u64::from_be_bytes([
+            ticket[0], ticket[1], ticket[2], ticket[3], ticket[4], ticket[5], ticket[6], ticket[7],
+        ]);
+        let relay_id = u64::from_be_bytes([
+            ticket[8], ticket[9], ticket[10], ticket[11], ticket[12], ticket[13], ticket[14],
+            ticket[15],
+        ]);
+        let Some(expected) = self.mobility_ticket_mac(seq, relay_id, username) else {
+            return false;
+        };
+        constant_time_eq(&ticket[16..MOBILITY_TICKET_LEN], &expected)
+    }
+
     fn success(
         &mut self,
         tuple: FiveTuple,
@@ -2476,6 +2612,9 @@ impl Server {
             ip: tuple.client.ip(),
             port: tuple.client.port(),
         }));
+        if let Some(ticket) = &allocation.mobility_ticket {
+            attrs.push(Box::new(MobilityTicket::new(ticket.clone())));
+        }
         self.build(
             METHOD_ALLOCATE,
             CLASS_SUCCESS_RESPONSE,
@@ -2557,6 +2696,19 @@ impl Server {
         if req_transport.get_from(&auth.request).is_err() {
             return self.signed_error(tuple, &auth, CODE_BAD_REQUEST);
         }
+        let mobility_requested = if auth.request.contains(ATTR_MOBILITY_TICKET) {
+            let mut ticket = MobilityTicket::default();
+            if ticket.get_from(&auth.request).is_err() || !ticket.is_empty() {
+                // RFC 8016 §3.1: Allocate MUST carry a zero-length MOBILITY-TICKET.
+                return self.signed_error(tuple, &auth, CODE_BAD_REQUEST);
+            }
+            if !self.mobility_enabled {
+                return self.signed_mobility_forbidden(tuple, &auth);
+            }
+            true
+        } else {
+            false
+        };
         let relay_transport = if req_transport.protocol == PROTO_UDP {
             RelayTransport::Udp
         } else if req_transport.protocol == PROTO_TCP {
@@ -2693,6 +2845,8 @@ impl Server {
                 tcp_connections: HashMap::new(),
                 to_peer: bucket,
                 to_client: bucket,
+                mobility_requested,
+                mobility_ticket: None,
             },
         );
         if self.next_sweep.is_none() {
@@ -2716,6 +2870,10 @@ impl Server {
     }
 
     fn refresh(&mut self, now: Instant, tuple: FiveTuple, auth: Authenticated) {
+        if auth.request.contains(ATTR_MOBILITY_TICKET) {
+            self.refresh_with_mobility(now, tuple, auth);
+            return;
+        }
         let Some(allocation) = self.allocations.get(&tuple).filter(|a| a.active(now)) else {
             return self.signed_error(tuple, &auth, CODE_ALLOC_MISMATCH);
         };
@@ -2759,6 +2917,147 @@ impl Server {
             allocation.expires = now + lifetime;
         }
         self.success(tuple, &auth, vec![Box::new(Lifetime(lifetime))]);
+    }
+
+    /// RFC 8016 §3.2: authenticated `Refresh` carrying a server-issued `MOBILITY-TICKET`.
+    /// Verifies ticket integrity, liveness, and username ownership; re-keys the allocation
+    /// in-place to `tuple` (preserving relayed address(es), permissions, and channel bindings),
+    /// rotates a fresh `MOBILITY-TICKET`, and returns it in the `Refresh` success response.
+    fn refresh_with_mobility(&mut self, now: Instant, tuple: FiveTuple, auth: Authenticated) {
+        if !self.mobility_enabled {
+            return self.signed_mobility_forbidden(tuple, &auth);
+        }
+        let mut ticket = MobilityTicket::default();
+        if ticket.get_from(&auth.request).is_err()
+            || ticket.is_empty()
+            || !self.verify_mobility_ticket(ticket.as_bytes(), &auth.username)
+        {
+            return self.signed_mobility_forbidden(tuple, &auth);
+        }
+        let Some(&old_tuple) = self.ticket_to_tuple.get(ticket.as_bytes()) else {
+            return self.signed_mobility_forbidden(tuple, &auth);
+        };
+        let valid_owner = self.allocations.get(&old_tuple).is_some_and(|a| {
+            a.active(now)
+                && a.username == auth.username
+                && a.mobility_ticket.as_deref() == Some(ticket.as_bytes())
+        });
+        if !valid_owner {
+            return self.signed_mobility_forbidden(tuple, &auth);
+        }
+        if old_tuple != tuple && self.allocations.contains_key(&tuple) {
+            // RFC 8016 §3.2: another allocation already occupies the new 5-tuple.
+            return self.signed_error(tuple, &auth, CODE_ALLOC_MISMATCH);
+        }
+
+        let target_family = match requested_family(&auth.request) {
+            RequestedFamily::Absent => None,
+            RequestedFamily::Family(family)
+                if self
+                    .allocations
+                    .get(&old_tuple)
+                    .is_some_and(|a| a.has_active_family(family)) =>
+            {
+                Some(family)
+            }
+            RequestedFamily::Malformed => {
+                return self.signed_error(tuple, &auth, CODE_BAD_REQUEST);
+            }
+            _ => return self.signed_error(tuple, &auth, CODE_PEER_ADDR_FAMILY_MISMATCH),
+        };
+
+        // Re-key the allocation in-place when arriving from a new 5-tuple.
+        self.ticket_to_tuple.remove(ticket.as_bytes());
+        let Some(mut allocation) = self.allocations.remove(&old_tuple) else {
+            return self.signed_mobility_forbidden(tuple, &auth);
+        };
+        allocation.mobility_ticket = None;
+        allocation.key = auth.key.clone();
+        allocation.integrity = auth.integrity;
+
+        if old_tuple != tuple {
+            if let Some(slot) = &allocation.v4
+                && let Some(entry) = self.relays.get_mut(&slot.relay)
+            {
+                entry.0 = tuple;
+            }
+            if let Some(slot) = &allocation.v6
+                && let Some(entry) = self.relays.get_mut(&slot.relay)
+            {
+                entry.0 = tuple;
+            }
+            for &cid in allocation.tcp_connections.keys() {
+                if let Some(entry) = self.tcp_conn_index.get_mut(&cid) {
+                    *entry = tuple;
+                }
+            }
+        }
+
+        let primary = allocation.any_relayed();
+        let lifetime = self.requested_lifetime(&auth.request);
+        let mut deleted = false;
+        if lifetime.is_zero() {
+            if let Some(family) = target_family {
+                let other = match family {
+                    AddressFamily::Ipv4 => AddressFamily::Ipv6,
+                    AddressFamily::Ipv6 => AddressFamily::Ipv4,
+                };
+                if !allocation.has_active_family(other) {
+                    self.allocations.insert(tuple, allocation);
+                    self.delete_allocation(tuple, DeleteReason::Released);
+                    deleted = true;
+                } else {
+                    let removed = match family {
+                        AddressFamily::Ipv4 => allocation.v4.take(),
+                        AddressFamily::Ipv6 => allocation.v6.take(),
+                    };
+                    if let Some(slot) = removed {
+                        self.relays.remove(&slot.relay);
+                        self.outputs
+                            .push_back(Output::CloseRelay { relay: slot.relay });
+                    }
+                    self.allocations.insert(tuple, allocation);
+                }
+            } else {
+                self.allocations.insert(tuple, allocation);
+                self.delete_allocation(tuple, DeleteReason::Released);
+                deleted = true;
+            }
+        } else {
+            allocation.lifetime = lifetime;
+            allocation.expires = now + lifetime;
+            self.allocations.insert(tuple, allocation);
+        }
+
+        if old_tuple != tuple
+            && let Some((primary_relay, primary_addr)) = primary
+        {
+            self.metrics.allocations_migrated += 1;
+            self.outputs
+                .push_back(Output::Event(ServerEvent::AllocationMigrated {
+                    old_tuple,
+                    new_tuple: tuple,
+                    relay: primary_relay,
+                    relayed: primary_addr,
+                    username: auth.username.clone(),
+                }));
+        }
+
+        let mut attrs: Vec<Box<dyn Setter + '_>> = vec![Box::new(Lifetime(lifetime))];
+        if !deleted
+            && let Some((primary_relay, _)) = self
+                .allocations
+                .get(&tuple)
+                .and_then(Allocation::any_relayed)
+            && let Some(new_ticket) = self.issue_mobility_ticket(primary_relay, &auth.username)
+        {
+            if let Some(a) = self.allocations.get_mut(&tuple) {
+                a.mobility_ticket = Some(new_ticket.clone());
+            }
+            self.ticket_to_tuple.insert(new_ticket.clone(), tuple);
+            attrs.push(Box::new(MobilityTicket::new(new_ticket)));
+        }
+        self.success(tuple, &auth, attrs);
     }
 
     /// The XOR-PEER-ADDRESS attributes of `request`, in order; `None` when one does not
@@ -3048,6 +3347,9 @@ impl Server {
         let Some(allocation) = self.allocations.remove(&tuple) else {
             return;
         };
+        if let Some(ticket) = &allocation.mobility_ticket {
+            self.ticket_to_tuple.remove(ticket);
+        }
         let mut relays_to_close = Vec::with_capacity(2);
         if let Some(slot) = &allocation.v4 {
             self.relays.remove(&slot.relay);

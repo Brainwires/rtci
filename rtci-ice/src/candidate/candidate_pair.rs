@@ -4,7 +4,7 @@
 //! them in priority order. A pair's combined priority is computed from both sides' priorities with
 //! the controlling agent's dominating, so both agents derive the same ordering.
 //!
-//! [`CandidatePairState`] tracks how far a pair has got (RFC 8445 Section 6.1.2.6): frozen,
+//! [`CandidatePairState`](crate::candidate::candidate_pair::CandidatePairState) tracks how far a pair has got (RFC 8445 Section 6.1.2.6): frozen,
 //! waiting, in progress, succeeded or failed. The controlling agent nominates one of the valid
 //! pairs, and that pair carries the media.
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,9 @@ pub struct CandidatePair {
     pub(crate) triggered: bool,
     /// Controlling agent: the next check on this pair carries USE-CANDIDATE (Section 8.1.1).
     pub(crate) nominate: bool,
+    /// Controlling agent with `continuous_nomination`: the 24-bit `NOMINATION` attribute
+    /// value assigned to this pair's latest nomination (0 until nominated continuously).
+    pub(crate) local_nomination: u32,
     /// The highest nomination the controlling peer has sent on this pair (controlled agent):
     /// 1 for `USE-CANDIDATE`, or libwebrtc's `NOMINATION` value. 0 until it nominates the pair.
     pub(crate) remote_nomination: u32,
@@ -212,6 +215,7 @@ impl CandidatePair {
             valid_pair: None,
             triggered: false,
             nominate: false,
+            local_nomination: 0,
             remote_nomination: 0,
             nomination_pending: false,
             removed: false,

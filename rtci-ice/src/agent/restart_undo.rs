@@ -15,6 +15,7 @@ pub(crate) struct RestartUndo {
     remote_candidates: Vec<Candidate>,
     candidate_pairs: Vec<CandidatePair>,
     nominated_pair: Option<usize>,
+    nomination_counter: u32,
     selected_pair: Option<usize>,
     previous_media_path: Option<MediaPath>,
     previous_generation: Option<Box<PreviousGeneration>>,
@@ -58,6 +59,7 @@ impl Agent {
                 remote_candidates: self.remote_candidates.clone(),
                 candidate_pairs: self.candidate_pairs.clone(),
                 nominated_pair: self.nominated_pair,
+                nomination_counter: self.nomination_counter,
                 selected_pair: self.selected_pair,
                 previous_media_path: self.previous_media_path(),
                 previous_generation: self.previous_generation.clone(),
@@ -141,6 +143,7 @@ impl Agent {
         self.remote_candidates = undo.remote_candidates;
         self.candidate_pairs = undo.candidate_pairs;
         self.nominated_pair = undo.nominated_pair;
+        self.nomination_counter = undo.nomination_counter;
         self.selected_pair = undo.selected_pair;
         // The pair data went on before the selection is found again from the restored pairs.
         if let Some(cold) = self.cold.as_deref_mut() {

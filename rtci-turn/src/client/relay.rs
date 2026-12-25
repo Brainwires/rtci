@@ -65,6 +65,8 @@ pub(crate) struct RelayState {
     pub(crate) mapped_addr: Option<SocketAddr>,
     /// The RESERVATION-TOKEN of the Allocate success response.
     pub(crate) reservation_token: Option<proto::rsrvtoken::ReservationToken>,
+    /// The latest server-issued RFC 8016 `MOBILITY-TICKET` bytes for this allocation.
+    pub(crate) mobility_ticket: Option<Vec<u8>>,
     /// Why the server did not allocate one of the two families asked for.
     pub(crate) address_error: Option<proto::addrerror::AddressErrorCode>,
     /// Whether the server took an Allocate with DONT-FRAGMENT, so supports it.
@@ -114,6 +116,7 @@ impl RelayState {
             addrs: vec![relayed_addr],
             mapped_addr: None,
             reservation_token: None,
+            mobility_ticket: None,
             address_error: None,
             dont_fragment: false,
             transport: RelayTransport::Udp,
@@ -522,6 +525,40 @@ impl Relay<'_> {
     #[must_use]
     pub fn reservation_token(&self) -> Option<proto::rsrvtoken::ReservationToken> {
         self.state()?.reservation_token.clone()
+    }
+
+    /// Returns the latest server-issued RFC 8016 `MOBILITY-TICKET` bytes for this allocation.
+    #[must_use]
+    pub fn mobility_ticket(&self) -> Option<&[u8]> {
+        self.state()?.mobility_ticket.as_deref()
+    }
+
+    /// Migrates this allocation to `new_local_addr` by sending an authenticated RFC 8016
+    /// `Refresh` request carrying the stored `MOBILITY-TICKET`.
+    ///
+    /// Updates the owning [`Client`]'s local transport address to `new_local_addr` before
+    /// transmitting so the server binds the allocation to the new 5-tuple while preserving the
+    /// relayed address, permissions, and channel bindings.
+    pub fn migrate_refresh(
+        &mut self,
+        now: Instant,
+        new_local_addr: SocketAddr,
+    ) -> Result<TransactionId> {
+        let (lifetime, ticket) = {
+            let Some(relay) = self.client.relays.get(&self.relayed_addr) else {
+                return Err(Error::ErrConnClosed);
+            };
+            if relay.releasing {
+                return Err(Error::ErrConnClosed);
+            }
+            let ticket = relay
+                .mobility_ticket
+                .clone()
+                .ok_or(Error::NoMobilityTicket)?;
+            (relay.lifetime, ticket)
+        };
+        self.client.local_addr = new_local_addr;
+        self.refresh_allocation_with(now, lifetime, Some(ticket), Retry::default())
     }
 
     /// Whether the server supports DONT-FRAGMENT: the allocation was made with it and the
@@ -1242,32 +1279,35 @@ impl Relay<'_> {
     }
 
     pub(super) fn refresh_allocation(&mut self, now: Instant, lifetime: Duration) -> Result<()> {
-        self.refresh_allocation_with(now, lifetime, Retry::default())
+        let _ = self.refresh_allocation_with(now, lifetime, None, Retry::default())?;
+        Ok(())
     }
 
     pub(super) fn refresh_allocation_with(
         &mut self,
         now: Instant,
         lifetime: Duration,
+        mobility_ticket: Option<Vec<u8>>,
         retry: Retry,
-    ) -> Result<()> {
+    ) -> Result<TransactionId> {
         let Some(relay) = self.client.relays.get(&self.relayed_addr) else {
             return Err(Error::ErrConnClosed);
         };
-        let msg = self.client.build_request(
-            METHOD_REFRESH,
-            vec![Box::new(proto::lifetime::Lifetime(lifetime))],
-            relay,
-        )?;
+        let mut attrs: Vec<Box<dyn Setter>> = vec![Box::new(proto::lifetime::Lifetime(lifetime))];
+        if let Some(ticket) = &mobility_ticket {
+            attrs.push(Box::new(proto::mobility_ticket::MobilityTicket::new(
+                ticket.clone(),
+            )));
+        }
+        let msg = self.client.build_request(METHOD_REFRESH, attrs, relay)?;
         let credential = Some(relay.credential.clone());
-        let _ = self.client.perform_transaction(
+        self.client.perform_transaction(
             now,
             &msg,
             self.client.turn_server_addr_or_err()?,
-            TransactionType::RefreshRequest(self.relayed_addr, lifetime, retry),
+            TransactionType::RefreshRequest(self.relayed_addr, lifetime, mobility_ticket, retry),
             credential,
-        );
-        Ok(())
+        )
     }
 
     /// Handles a Refresh response as if it answered a first request for the current lifetime.
@@ -1282,7 +1322,13 @@ impl Relay<'_> {
             .relays
             .get(&self.relayed_addr)
             .map_or(Duration::ZERO, |relay| relay.lifetime);
-        self.handle_refresh_response(now, Response::unchecked(&res), lifetime, Retry::default())
+        self.handle_refresh_response(
+            now,
+            Response::unchecked(&res),
+            lifetime,
+            None,
+            Retry::default(),
+        )
     }
 
     /// Handles the response to a Refresh that asked for `lifetime`.
@@ -1291,6 +1337,7 @@ impl Relay<'_> {
         now: Instant,
         res: Response,
         lifetime: Duration,
+        mobility_ticket: Option<Vec<u8>>,
         retry: Retry,
     ) -> Result<()> {
         if !self.client.relays.contains_key(&self.relayed_addr) {
@@ -1301,13 +1348,15 @@ impl Relay<'_> {
             let mut err = res.error();
             if self.take_challenge(&res) {
                 if !retry.stale_nonce {
-                    // The same LIFETIME again (zero for a release), with the new nonce and a
-                    // new transaction id.
-                    return self.refresh_allocation_with(
+                    // The same LIFETIME (and MOBILITY-TICKET, if migrating) again, with the new
+                    // nonce and a new transaction id.
+                    let _ = self.refresh_allocation_with(
                         now,
                         lifetime,
+                        mobility_ticket,
                         retry.after_stale_nonce(res.transaction_id),
-                    );
+                    )?;
+                    return Ok(());
                 }
                 err = RequestError::Failed(Error::ErrTryAgain);
             }
@@ -1336,6 +1385,11 @@ impl Relay<'_> {
             return Ok(());
         }
 
+        let mut rotated_ticket = proto::mobility_ticket::MobilityTicket::default();
+        let next_ticket = (rotated_ticket.get_from(&res).is_ok() && !rotated_ticket.is_empty())
+            .then_some(rotated_ticket.0);
+
+        let name = self.name();
         if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
             relay.lifetime = updated_lifetime.0;
             relay.expires_at = now.add(relay.lifetime);
@@ -1343,7 +1397,15 @@ impl Relay<'_> {
                 relay.lifetime,
                 relay.allocation_refresh_interval_cap,
             ));
+            if let Some(ticket) = next_ticket {
+                relay.mobility_ticket = Some(ticket);
+            }
             debug!("updated lifetime: {} seconds", relay.lifetime.as_secs());
+        }
+        if mobility_ticket.is_some() {
+            self.client
+                .events
+                .push_back(Event::AllocationMigrated(name));
         }
 
         Ok(())

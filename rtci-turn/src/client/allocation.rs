@@ -21,6 +21,7 @@ use crate::proto::addrerror::AddressErrorCode;
 use crate::proto::dontfrag::DontFragmentAttr;
 use crate::proto::evenport::EvenPort;
 use crate::proto::lifetime::Lifetime;
+use crate::proto::mobility_ticket::MobilityTicket;
 use crate::proto::reqfamily::{
     REQUESTED_FAMILY_IPV4, REQUESTED_FAMILY_IPV6, RequestedAddressFamily,
 };
@@ -366,6 +367,9 @@ impl Client {
         if let Some(token) = &options.reservation_token {
             attrs.push(Box::new(token.clone()));
         }
+        if self.mobility {
+            attrs.push(Box::new(MobilityTicket::empty()));
+        }
         let msg = self.build_request_as(id, METHOD_ALLOCATE, attrs, &state.credential)?;
 
         let to = self.turn_server_addr_or_err()?;
@@ -629,6 +633,10 @@ impl Client {
         let mut token = ReservationToken::default();
         let reservation_token = token.get_from(response).is_ok().then_some(token);
 
+        let mut mob_ticket = MobilityTicket::default();
+        let mobility_ticket = (mob_ticket.get_from(response).is_ok() && !mob_ticket.is_empty())
+            .then_some(mob_ticket.0);
+
         // RFC 8489 §9.2.3.2: the realm, nonce and password algorithm the server accepted are
         // cached for later requests to it (`Client::cached_credential`).
         if state.credential.is_established()
@@ -650,6 +658,7 @@ impl Client {
         relay.addrs = relayed;
         relay.mapped_addr = mapped;
         relay.reservation_token = reservation_token;
+        relay.mobility_ticket = mobility_ticket;
         relay.address_error = address_error;
         // The server took the request with DONT-FRAGMENT in it, so it supports it.
         relay.dont_fragment = state.options.dont_fragment;

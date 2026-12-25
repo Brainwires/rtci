@@ -908,6 +908,11 @@ pub struct Agent {
     pub(crate) pacing_group: Option<Arc<PacingGroup>>,
     /// The controlling agent's consent checks carry USE-CANDIDATE (libwebrtc).
     pub(crate) nominate_on_consent_checks: bool,
+    /// Controlling-side continuous ICE nomination / renomination (`AgentConfig::continuous_nomination`).
+    pub(crate) continuous_nomination: bool,
+    /// Strictly monotonic 24-bit nomination counter (`1..=0x00FF_FFFF`) used when
+    /// `continuous_nomination` is enabled on the controlling agent.
+    pub(crate) nomination_counter: u32,
     /// How long a consent request waits for its response.
     pub(crate) consent_response_wait: ConsentResponseWait,
     /// Error responses to unauthenticated requests, or nothing.
@@ -1246,6 +1251,8 @@ impl Agent {
             failed_nomination: config.failed_nomination,
             pacing_group: config.pacing_group.clone(),
             nominate_on_consent_checks: config.nominate_on_consent_checks,
+            continuous_nomination: config.continuous_nomination,
+            nomination_counter: 0,
             consent_response_wait: config.consent_response_wait,
             unauthenticated_requests: config.unauthenticated_requests,
             unauthenticated_response_tokens: MAX_UNAUTHENTICATED_RESPONSE_BURST,
@@ -1792,7 +1799,10 @@ impl Agent {
         // within an ICE session after nomination of a candidate pair". A candidate gathered
         // after it is not taken (so not announced either); an ICE restart takes it. One
         // gathered for a staged restart is taken but not paired before the restart.
-        let awaiting_restart = self.selected_pair.is_some();
+        // With `continuous_nomination` enabled on the controlling agent, newly discovered
+        // local interfaces (e.g. Wi-Fi <-> 5G roaming) continue to be added and probed.
+        let awaiting_restart =
+            self.selected_pair.is_some() && !(self.continuous_nomination && self.is_controlling);
         if awaiting_restart && !staged {
             debug!(
                 "[{}]: ignoring local candidate {}: a pair has been nominated",
@@ -4428,6 +4438,9 @@ impl Agent {
                 self.lite_keepalive(now);
             } else {
                 self.check_keepalive(now);
+                if self.continuous_nomination && self.is_controlling {
+                    self.backup_keepalive(now);
+                }
             }
         }
 
@@ -4470,6 +4483,13 @@ impl Agent {
         // Connected: the next consent request, or the moment its silence counts.
         if let Some(at) = self.selected_pair_deadline() {
             by(at);
+        }
+        if self.continuous_nomination && self.is_controlling && self.selected_pair.is_some() {
+            for index in self.backup_pairs() {
+                by(self.candidate_pairs[index]
+                    .backup_consent_at
+                    .unwrap_or(self.last_checking_time));
+            }
         }
         // Connected through the pair data goes on before the selection: its next consent
         // request, and the moment its consent expires.
@@ -5045,20 +5065,34 @@ impl Agent {
     /// agent, or without consent requests (`keepalive_interval` zero). A pair whose consent has
     /// expired, or that was left for its silence, is not one: its consent is kept, not sought.
     fn backup_pairs(&self) -> Vec<usize> {
-        let Some(in_use) = self.preselected_pair() else {
+        let post_selection_continuous =
+            self.continuous_nomination && self.is_controlling && self.selected_pair.is_some();
+        let Some(in_use) = (if post_selection_continuous {
+            self.selected_pair
+        } else {
+            self.preselected_pair()
+        }) else {
             return Vec::new();
         };
-        if self.lite
-            || self.keepalive_interval == ZERO_DURATION
-            || self.selected_pair.is_some()
-            || self.selection_produced
-        {
+        if self.lite || self.keepalive_interval == ZERO_DURATION {
+            return Vec::new();
+        }
+        if !post_selection_continuous && (self.selected_pair.is_some() || self.selection_produced) {
             return Vec::new();
         }
         let mut eligible: Vec<usize> = (0..self.candidate_pairs.len())
             .filter(|&index| {
                 !self.same_five_tuple(in_use, index)
-                    && self.may_back_up_data_before_selection(index)
+                    && if post_selection_continuous {
+                        let p = &self.candidate_pairs[index];
+                        p.state == CandidatePairState::Succeeded
+                            && p.valid
+                            && !p.removed
+                            && self.consent_alive(index, self.clock)
+                            && !self.left_silent(index)
+                    } else {
+                        self.may_back_up_data_before_selection(index)
+                    }
             })
             .collect();
         // Highest priority first; the sort is stable, so the first of equal priorities leads.
@@ -5238,7 +5272,21 @@ impl Agent {
         };
 
         if since_consent >= self.consent_expiry() {
-            if self.may_report_failed(now) {
+            let continuous_has_fallback = self.continuous_nomination
+                && self.is_controlling
+                && (self
+                    .best_valid_pair_where(|i| {
+                        i != pair_index
+                            && !self.candidate_pairs[i].removed
+                            && !self.consent_lost_evidence(i, now)
+                    })
+                    .is_some()
+                    || self.pairs_left_to_check());
+            if continuous_has_fallback {
+                self.lose_consent_waiting_for_candidates(now, pair_index);
+                self.nominated_pair = None;
+                self.maybe_nominate(now);
+            } else if self.may_report_failed(now) {
                 self.update_connection_state(Some(now), ConnectionState::Failed);
             } else {
                 self.lose_consent_waiting_for_candidates(now, pair_index);

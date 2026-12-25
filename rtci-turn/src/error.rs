@@ -231,4 +231,13 @@ pub enum Error {
     /// Peer policy CIDR prefix is not a valid number.
     #[error("{0:?}: the prefix is not a number")]
     InvalidPolicyPrefix(String),
+    /// Enterprise proxy handshake or framing error (HTTP CONNECT or SOCKS5).
+    #[error("proxy error: {0}")]
+    Proxy(String),
+    /// RFC 6455 WebSocket framing or upgrade handshake error.
+    #[error("WebSocket tunnel error: {0}")]
+    WebSocket(String),
+    /// Allocation does not hold an RFC 8016 `MOBILITY-TICKET` for migration.
+    #[error("allocation has no RFC 8016 MOBILITY-TICKET")]
+    NoMobilityTicket,
 }

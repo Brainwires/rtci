@@ -56,6 +56,7 @@ pub struct IceSettings {
     pub(crate) pacing: Option<Duration>,
     pub(crate) pacing_group: Option<Arc<ice::PacingGroup>>,
     pub(crate) nominate_on_consent_checks: bool,
+    pub(crate) continuous_nomination: bool,
     pub(crate) consent_response_wait: ConsentResponseWait,
     pub(crate) unauthenticated_requests: UnauthenticatedRequests,
     pub(crate) data_from_selected_pair_only: bool,
@@ -108,6 +109,7 @@ impl Default for IceSettings {
             pacing: None,
             pacing_group: None,
             nominate_on_consent_checks: false,
+            continuous_nomination: false,
             consent_response_wait: ConsentResponseWait::default(),
             unauthenticated_requests: UnauthenticatedRequests::default(),
             data_from_selected_pair_only: false,
@@ -709,6 +711,26 @@ impl IceSettings {
     pub fn with_nomination_on_consent_checks(mut self, enabled: bool) -> Self {
         self.nominate_on_consent_checks = enabled;
         self
+    }
+
+    /// Enables or disables controlling-side continuous ICE nomination / renomination
+    /// (`NOMINATION` attribute `0xC001`).
+    ///
+    /// Off by default (`false`) for strict RFC 8445 backwards compatibility. When enabled on a
+    /// controlling agent, nominating Binding requests carry a strictly monotonic 24-bit
+    /// `NOMINATION` value alongside `USE-CANDIDATE`, newly added and backup candidate pairs
+    /// keep being checked after initial nomination, and the agent automatically renominates
+    /// when a strictly higher-priority path succeeds or the active path loses consent,
+    /// switching paths seamlessly without an SDP ICE restart.
+    pub fn with_continuous_nomination(mut self, enabled: bool) -> Self {
+        self.continuous_nomination = enabled;
+        self
+    }
+
+    /// Returns whether controlling-side continuous ICE nomination / renomination is enabled.
+    #[must_use]
+    pub fn continuous_nomination(&self) -> bool {
+        self.continuous_nomination
     }
 
     /// How long an ICE consent request (RFC 7675) waits for its response, that is, how long a

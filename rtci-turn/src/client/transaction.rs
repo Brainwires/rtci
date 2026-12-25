@@ -79,8 +79,9 @@ pub(crate) enum TransactionType {
     /// The relay, the peer a caller asked for (`None` for a permission refresh), every peer
     /// the request names, and its retry state.
     CreatePermissionRequest(RelayedAddr, Option<SocketAddr>, Vec<SocketAddr>, Retry),
-    /// The relay, the LIFETIME the request asks for, and its retry state.
-    RefreshRequest(RelayedAddr, Duration, Retry),
+    /// The relay, the LIFETIME the request asks for, optional RFC 8016 `MOBILITY-TICKET`, and
+    /// its retry state.
+    RefreshRequest(RelayedAddr, Duration, Option<Vec<u8>>, Retry),
     /// The relay, the peer being bound, and the retry state.
     ChannelBindRequest(RelayedAddr, SocketAddr, Retry),
     /// A Connect to a peer through a TCP allocation (RFC 6062 §4.3): the relay, the peer, and
@@ -116,7 +117,7 @@ impl TransactionType {
         match self {
             Self::AllocateAttempt(state) | Self::AllocateRequest(state) => state.report_id,
             Self::CreatePermissionRequest(_, _, _, retry)
-            | Self::RefreshRequest(_, _, retry)
+            | Self::RefreshRequest(_, _, _, retry)
             | Self::FamilyRelease(_, _, retry)
             | Self::ConnectRequest(_, _, retry)
             | Self::ChannelBindRequest(_, _, retry)
@@ -134,7 +135,7 @@ impl TransactionType {
                 Some(state.server_errors)
             }
             Self::CreatePermissionRequest(_, _, _, retry)
-            | Self::RefreshRequest(_, _, retry)
+            | Self::RefreshRequest(_, _, _, retry)
             | Self::FamilyRelease(_, _, retry)
             | Self::ConnectRequest(_, _, retry)
             | Self::ChannelBindRequest(_, _, retry)
@@ -158,8 +159,8 @@ impl TransactionType {
             Self::CreatePermissionRequest(relayed, peer, peers, retry) => {
                 Self::CreatePermissionRequest(relayed, peer, peers, retry.after_server_error(wire))
             }
-            Self::RefreshRequest(relayed, lifetime, retry) => {
-                Self::RefreshRequest(relayed, lifetime, retry.after_server_error(wire))
+            Self::RefreshRequest(relayed, lifetime, ticket, retry) => {
+                Self::RefreshRequest(relayed, lifetime, ticket, retry.after_server_error(wire))
             }
             Self::FamilyRelease(relayed, family, retry) => {
                 Self::FamilyRelease(relayed, family, retry.after_server_error(wire))

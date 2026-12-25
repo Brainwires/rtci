@@ -353,6 +353,12 @@ impl SettingEngine {
         self.ice.discard_local_candidates_during_ice_restart
     }
 
+    /// Whether controlling-side continuous ICE nomination / renomination is enabled.
+    #[must_use]
+    pub fn continuous_nomination(&self) -> bool {
+        self.ice.continuous_nomination
+    }
+
     /// The ICE credentials configured on this engine.
     ///
     /// Both empty (the default) means every peer connection generates fresh random
@@ -595,6 +601,13 @@ impl SettingEngineBuilder {
     pub fn with_cnsa_2_0(mut self, policy: Cnsa20Policy) -> Self {
         self.0.dtls = self.0.dtls.with_cnsa_2_0(policy);
         self.0.srtp = self.0.srtp.with_cnsa_2_0();
+        self
+    }
+
+    /// Enables or disables controlling-side continuous ICE nomination / renomination
+    /// ([`IceSettings::with_continuous_nomination`]).
+    pub fn with_continuous_nomination(mut self, enabled: bool) -> Self {
+        self.0.ice = self.0.ice.with_continuous_nomination(enabled);
         self
     }
 
