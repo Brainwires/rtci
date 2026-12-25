@@ -114,16 +114,38 @@ pub enum AqmOutcome {
     Dropped,
 }
 
+/// Cumulative statistics from an [`AqmQueue`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AqmStats {
+    /// Total packets accepted into the queue.
+    pub enqueued: u64,
+    /// Total packets dropped due to queue overflow (`sojourn > max_queue`).
+    pub dropped: u64,
+    /// Total packets marked with `EcnCodepoint::Ce`.
+    pub ce_marked: u64,
+    /// Peak queue sojourn delay observed across all enqueued packets.
+    pub peak_sojourn: Duration,
+    /// Most recent queue sojourn delay observed.
+    pub last_sojourn: Duration,
+}
+
 /// Deterministic virtual-time token/sojourn queue implementing [`AqmConfig`].
 #[derive(Debug, Clone, Copy)]
 pub struct AqmQueue {
     config: AqmConfig,
     /// Virtual instant at which all currently queued bytes will finish draining.
     drain_until: Option<Instant>,
+    /// Count of accepted packets.
+    enqueued: u64,
     /// Count of packets marked ECN-CE by this queue.
     ce_marks: u64,
     /// Count of tail drops.
     drops: u64,
+    /// Peak sojourn delay observed.
+    peak_sojourn: Duration,
+    /// Last sojourn delay observed.
+    last_sojourn: Duration,
 }
 
 impl AqmQueue {
@@ -132,9 +154,28 @@ impl AqmQueue {
         Self {
             config,
             drain_until: None,
+            enqueued: 0,
             ce_marks: 0,
             drops: 0,
+            peak_sojourn: Duration::ZERO,
+            last_sojourn: Duration::ZERO,
         }
+    }
+
+    /// Returns the active [`AqmConfig`].
+    pub fn config(&self) -> AqmConfig {
+        self.config
+    }
+
+    /// Updates the queue's bottleneck drain rate in bits per second (e.g. from a dynamic
+    /// bandwidth schedule).
+    pub fn set_rate_bps(&mut self, rate_bps: u64) {
+        self.config.rate_bps = rate_bps.max(1);
+    }
+
+    /// Number of packets accepted into the queue so far.
+    pub fn enqueued(&self) -> u64 {
+        self.enqueued
     }
 
     /// Number of packets marked ECN-CE so far.
@@ -145,6 +186,22 @@ impl AqmQueue {
     /// Number of packets dropped due to full queue so far.
     pub fn drops(&self) -> u64 {
         self.drops
+    }
+
+    /// Peak sojourn delay observed across all enqueued packets.
+    pub fn peak_sojourn(&self) -> Duration {
+        self.peak_sojourn
+    }
+
+    /// Snapshot of cumulative [`AqmStats`].
+    pub fn stats(&self) -> AqmStats {
+        AqmStats {
+            enqueued: self.enqueued,
+            dropped: self.drops,
+            ce_marked: self.ce_marks,
+            peak_sojourn: self.peak_sojourn,
+            last_sojourn: self.last_sojourn,
+        }
     }
 
     /// Enqueues a packet of `bytes` arriving at `now` carrying `ecn`, using uniform sample
@@ -166,6 +223,11 @@ impl AqmQueue {
             return AqmOutcome::Dropped;
         }
         self.drain_until = Some(finish);
+        self.enqueued += 1;
+        self.last_sojourn = sojourn;
+        if sojourn > self.peak_sojourn {
+            self.peak_sojourn = sojourn;
+        }
 
         let out_ecn = match ecn {
             Some(EcnCodepoint::Ect1) if sojourn >= self.config.ce_threshold => {
@@ -240,6 +302,12 @@ mod tests {
         // Non-ECN packet is never marked CE.
         let o3 = q.enqueue(t0, 1250, None, 0.0);
         assert!(matches!(o3, AqmOutcome::Enqueued { ecn: None, .. }));
+
+        let stats = q.stats();
+        assert_eq!(stats.enqueued, 3);
+        assert_eq!(stats.ce_marked, 1);
+        assert_eq!(stats.dropped, 0);
+        assert!(stats.peak_sojourn > Duration::from_millis(20));
     }
 
     #[test]
