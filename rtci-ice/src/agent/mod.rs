@@ -908,7 +908,8 @@ pub struct Agent {
     pub(crate) pacing_group: Option<Arc<PacingGroup>>,
     /// The controlling agent's consent checks carry USE-CANDIDATE (libwebrtc).
     pub(crate) nominate_on_consent_checks: bool,
-    /// Controlling-side continuous ICE nomination / renomination (`AgentConfig::continuous_nomination`).
+    /// Controlling-side continuous ICE nomination / renomination
+    /// ([`Agent::with_continuous_nomination`]).
     pub(crate) continuous_nomination: bool,
     /// Strictly monotonic 24-bit nomination counter (`1..=0x00FF_FFFF`) used when
     /// `continuous_nomination` is enabled on the controlling agent.
@@ -1251,7 +1252,7 @@ impl Agent {
             failed_nomination: config.failed_nomination,
             pacing_group: config.pacing_group.clone(),
             nominate_on_consent_checks: config.nominate_on_consent_checks,
-            continuous_nomination: config.continuous_nomination,
+            continuous_nomination: false,
             nomination_counter: 0,
             consent_response_wait: config.consent_response_wait,
             unauthenticated_requests: config.unauthenticated_requests,
@@ -2910,6 +2911,36 @@ impl Agent {
     /// See [`Agent::set_failed_without_end_of_candidates`].
     pub fn failed_without_end_of_candidates(&self) -> bool {
         self.failed_without_end_of_candidates
+    }
+
+    /// Enables or disables controlling-side continuous ICE nomination / renomination
+    /// (draft-thatcher-ice-renomination, `NOMINATION` attribute `0xC001`).
+    ///
+    /// Off by default (`false`) for strict RFC 8445 backwards compatibility. When enabled on a
+    /// controlling agent, nominating Binding requests carry a strictly monotonic 24-bit
+    /// `NOMINATION` attribute (`1..=0x00FF_FFFF`) alongside `USE-CANDIDATE`, newly added and
+    /// backup candidate pairs keep being checked after initial nomination, and the agent
+    /// automatically renominates when a strictly higher-priority pair becomes valid or when the
+    /// selected path loses consent — switching paths seamlessly without an SDP ICE restart.
+    #[must_use]
+    pub fn with_continuous_nomination(mut self, enabled: bool) -> Self {
+        self.set_continuous_nomination(enabled);
+        self
+    }
+
+    /// Enables or disables controlling-side continuous ICE nomination / renomination
+    /// ([`Agent::with_continuous_nomination`]).
+    pub fn set_continuous_nomination(&mut self, enabled: bool) {
+        self.continuous_nomination = enabled;
+        if enabled {
+            self.request_connectivity_check();
+        }
+    }
+
+    /// Returns whether controlling-side continuous ICE nomination / renomination is enabled.
+    #[must_use]
+    pub fn continuous_nomination(&self) -> bool {
+        self.continuous_nomination
     }
 
     /// The peer has no more candidates for this generation: its end-of-candidates indication,

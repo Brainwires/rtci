@@ -2061,7 +2061,7 @@ impl Agent {
     }
 
     /// Controlling agent, regular nomination (Section 8.1.1) and, when
-    /// [`AgentConfig::continuous_nomination`] is enabled, continuous renomination: once the
+    /// [`Agent::with_continuous_nomination`] is enabled, continuous renomination: once the
     /// best valid pair with consent (`best_pair_to_nominate`) has waited long enough for its
     /// type, that pair is put on the triggered-check queue for a check with `USE-CANDIDATE`
     /// (and `NOMINATION` when continuous nomination is on). One nomination is in flight at a

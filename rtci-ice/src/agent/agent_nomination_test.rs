@@ -621,8 +621,7 @@ fn test_continuous_nomination_upgrade_and_failover_without_ice_restart() {
         failed_timeout: Some(Duration::from_secs(25)),
         keepalive_interval: Some(Duration::from_secs(5)),
         ..AgentConfig::default()
-    }
-    .with_continuous_nomination(true);
+    };
 
     let ctrd_cfg = AgentConfig {
         is_controlling: false,
@@ -635,7 +634,10 @@ fn test_continuous_nomination_upgrade_and_failover_without_ice_restart() {
         ..AgentConfig::default()
     };
 
-    let mut controlling = Agent::new(base, Arc::new(ctrl_cfg), provider()).unwrap();
+    let mut controlling = Agent::new(base, Arc::new(ctrl_cfg), provider())
+        .unwrap()
+        .with_continuous_nomination(true);
+    assert!(controlling.continuous_nomination());
     let mut controlled = Agent::new(base, Arc::new(ctrd_cfg), provider()).unwrap();
 
     controlling
@@ -757,8 +759,6 @@ fn test_continuous_nomination_disabled_by_default() {
         local_pwd: "ctrlpassword123456789012".to_owned(),
         ..AgentConfig::default()
     };
-    assert!(!ctrl_cfg.continuous_nomination);
-
     let ctrd_cfg = AgentConfig {
         is_controlling: false,
         nomination_acceptance: NominationAcceptance::Latest,
@@ -768,6 +768,7 @@ fn test_continuous_nomination_disabled_by_default() {
     };
 
     let mut controlling = Agent::new(base, Arc::new(ctrl_cfg), provider()).unwrap();
+    assert!(!controlling.continuous_nomination());
     let mut controlled = Agent::new(base, Arc::new(ctrd_cfg), provider()).unwrap();
     controlling
         .set_remote_credentials(

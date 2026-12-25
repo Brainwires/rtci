@@ -100,16 +100,6 @@ pub(crate) const MAX_BUFFER_SIZE: usize = 1000 * 1000; // 1MB
 pub(crate) const MAX_PENDING_BINDING_REQUESTS: usize = 50;
 
 impl AgentConfig {
-    /// Enables or disables controlling-side continuous ICE nomination / renomination
-    /// (`NOMINATION` attribute `0xC001`).
-    ///
-    /// Defaults to `false` (strict RFC 8445 single-nomination behaviour).
-    #[must_use]
-    pub fn with_continuous_nomination(mut self, enabled: bool) -> Self {
-        self.continuous_nomination = enabled;
-        self
-    }
-
     /// Builds the 1:1 NAT mapper and checks it can take effect: a `Host` mapping cannot be used
     /// with mDNS host names (the address would be hidden anyway) and needs host candidates, a
     /// `ServerReflexive` one needs server-reflexive candidates.
@@ -460,17 +450,6 @@ pub struct AgentConfig {
     /// where the peer has shown that it lost it (a role conflict the agent wins after it
     /// nominated).
     pub nominate_on_consent_checks: bool,
-
-    /// Controlling-side continuous ICE nomination / renomination (draft-thatcher-ice-renomination).
-    ///
-    /// Off by default (`false`) for strict RFC 8445 backwards compatibility. When enabled on a
-    /// controlling agent, nominating Binding requests carry a strictly monotonic 24-bit
-    /// `NOMINATION` attribute (`0xC001`, values `1..=0x00FF_FFFF`) alongside `USE-CANDIDATE`,
-    /// connectivity checks continue on newly added and backup candidate pairs after initial
-    /// nomination, and the agent automatically renominates when a strictly higher-priority pair
-    /// becomes valid or when the currently selected path loses consent / degrades — switching the
-    /// selected pair seamlessly without an SDP ICE restart.
-    pub continuous_nomination: bool,
 
     /// How long a consent request waits for its response: see [`ConsentResponseWait`].
     pub consent_response_wait: ConsentResponseWait,
