@@ -210,7 +210,7 @@ or no RFC-permitted setting changes it:
   the RTCP bandwidth (`rtcp.immediate-congestion-feedback`, the engine's default too, where
   it follows libwebrtc's transport feedback timer).
 
-## 2. Engine-only capabilities: the same in every profile (38)
+## 2. Engine-only capabilities: the same in every profile (40)
 
 A capability the engine has and Chrome lacks stays on under `Chrome`: it negotiates
 down with a Chrome peer, or a Chrome peer does not notice it. Further engine-only
@@ -251,6 +251,8 @@ Chromium leaves), and Chromium adds the X25519MLKEM768 key share under its
 | `SdpSettings::with_video_receive_limits` | a=imageattr (RFC 6236); none by default in every profile, Chromium writes none |
 | `SdpSettings::with_codec_video_receive_limits` | a=imageattr per codec; none by default |
 | `IceSettings::with_candidate_pair_proposals` | webrtc-extensions 7 icecandidatepairnominate; off in every profile (Chrome does not ship the event) |
+| `IceSettings::with_continuous_nomination` | controlling-side continuous ICE renomination (NOMINATION 0xC001); opt-in and off by default in every profile for strict RFC 8445 backwards compatibility |
+| `SettingEngineBuilder::with_continuous_nomination` | convenience setter for IceSettings::with_continuous_nomination; opt-in and off by default in every profile |
 | `MediaEngine::set_flexfec_with_retransmission` | RFC 8627 flexfec answering rule; libwebrtc offers flexfec-03 only under the WebRTC-FlexFEC-03 field trial (pc/media_session.cc @ a222406d), off by default: the Chromium fixtures carry no FEC format but red / ulpfec |
 | `MediaEngine::set_header_extension_encryption` | RFC 6904 form of an extension the application registers: in the clear unless it asks, in every profile, as libwebrtc (preferred_encrypt false unless asked, pc/media_session.cc). The audio level extensions the default interceptors register are the governed row rtp.audio-level-encryption |
 | `DefaultInterceptorOptions::congestion_feedback` | RFC 8888 (ack ccfb) offered beside transport-cc; libwebrtc offers and accepts it only under the WebRTC-RFC8888CongestionControlFeedback field trial (pc/media_session.cc::OfferRfc8888 @ a222406d), so Chromium answers transport-cc |

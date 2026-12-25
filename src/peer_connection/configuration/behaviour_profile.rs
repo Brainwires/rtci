@@ -1665,6 +1665,16 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "webrtc-extensions 7 icecandidatepairnominate; off in every profile (Chrome does not ship the event)",
     },
     NotGoverned {
+        setting: "IceSettings::with_continuous_nomination",
+        class: NotGovernedClass::EngineOnly,
+        note: "controlling-side continuous ICE renomination (NOMINATION 0xC001); opt-in and off by default in every profile for strict RFC 8445 backwards compatibility",
+    },
+    NotGoverned {
+        setting: "SettingEngineBuilder::with_continuous_nomination",
+        class: NotGovernedClass::EngineOnly,
+        note: "convenience setter for IceSettings::with_continuous_nomination; opt-in and off by default in every profile",
+    },
+    NotGoverned {
         setting: "SdpSettings::with_published_rid_id_grammar",
         class: NotGovernedClass::Same,
         note: "off: received rid-ids follow RFC 8851 10 as corrected by erratum 7132, 1*255(alpha-numeric). libwebrtc is stricter (modules/rtp_rtcp/include/rtp_rtcp_defines.cc @ a222406d: IsLegalRsidName takes 1 to kMidRsidMaxSize 16 alphanumerics; pc/webrtc_sdp.cc discards a malformed a=rid line), and Firefox refuses '-' and '_' and more than 255 (dom/media/webrtc/sdp/SdpAttribute.cpp, CheckRidValidity, citing eid7132); no browser in the fixtures writes another rid",
