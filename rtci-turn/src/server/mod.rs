@@ -1253,8 +1253,8 @@ impl Server {
     /// Enables or disables zero-interruption draining mode.
     ///
     /// While draining, new `Allocate` requests are rejected with `300 Try Alternate` (when an
-    /// alternate server is configured via [`set_alternate_server`](Self::set_alternate_server)
-    /// or [`with_alternate_server`](Self::with_alternate_server)) or `503 Server Draining`,
+    /// alternate server is configured via [`Self::set_alternate_server`]
+    /// or [`Self::with_alternate_server`]) or `503 Server Draining`,
     /// while all existing allocations, `Refresh`, `CreatePermission`, `ChannelBind`, `Send`,
     /// `Data`, `ChannelData`, and RFC 6062 TCP relays continue uninterrupted.
     pub fn set_draining(&mut self, draining: bool) {
@@ -1271,17 +1271,17 @@ impl Server {
     /// Rotates the REST authentication shared secret without interrupting in-flight credentials.
     ///
     /// Moves the current primary REST secret (if any) into the previous-secret slot and installs
-    /// `new_secret` as the new primary secret. Until
-    /// [`clear_previous_rest_secret`](Self::clear_previous_rest_secret) is called, REST
-    /// credentials signed with either the new or previous secret authenticate cleanly.
+    /// `new_secret` as the new primary secret. Until [`Self::clear_previous_rest_secret`] is
+    /// called, REST credentials signed with either the new or previous secret authenticate
+    /// cleanly.
     pub fn rotate_rest_secret(&mut self, new_secret: String) {
         let prev = self.config.credentials.rest_secret.take();
         self.config.credentials.previous_rest_secret = prev;
         self.config.credentials.rest_secret = Some(SecretVec::new(new_secret.into_bytes()));
     }
 
-    /// Drops and zeroizes the previous REST secret retained by
-    /// [`rotate_rest_secret`](Self::rotate_rest_secret), completing the rollover window.
+    /// Drops and zeroizes the previous REST secret retained by [`Self::rotate_rest_secret`],
+    /// completing the rollover window.
     pub fn clear_previous_rest_secret(&mut self) {
         self.config.credentials.previous_rest_secret = None;
     }
