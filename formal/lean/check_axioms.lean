@@ -173,3 +173,60 @@ only standard Lean 4 core axioms (`propext`, `Quot.sound`, `Classical.choice`,
 #print axioms RtciFormal.TraceMonitor.validateTrace_no_srtp_nonce_reuse
 #print axioms RtciFormal.TraceMonitor.validateTrace_no_dtls_replay
 #print axioms RtciFormal.TraceMonitor.validateTrace_no_sframe_replay
+
+-- Single-Node SFU Room & Tenant Isolation + Dynacast Safety (`rtci-sfu`)
+#print axioms RtciFormal.SfuIsolation.SfuState.wf_empty
+#print axioms RtciFormal.SfuIsolation.SfuState.wf_joinPeer
+#print axioms RtciFormal.SfuIsolation.SfuState.wf_subscribe
+#print axioms RtciFormal.SfuIsolation.SfuState.wf_setLayerPaused
+#print axioms RtciFormal.SfuIsolation.SfuState.wf_switchLayer
+#print axioms RtciFormal.SfuIsolation.SfuState.wf_beginDrain
+#print axioms RtciFormal.SfuIsolation.SfuState.wf_forwardMedia
+#print axioms RtciFormal.SfuIsolation.no_cross_room_media_leak
+#print axioms RtciFormal.SfuIsolation.no_cross_room_pli_or_dc_leak
+#print axioms RtciFormal.SfuIsolation.paused_layer_never_forwarded
+#print axioms RtciFormal.SfuIsolation.setLayerPaused_true_blocks_forwarding
+#print axioms RtciFormal.SfuIsolation.drain_rejects_new_joins
+#print axioms RtciFormal.SfuIsolation.rewrite_seq_monotonic
+
+-- RFC 8656 TURN Server SSRF, Allocation Auth, Drain & Amplification Bounds (`rtci-turn`)
+#print axioms RtciFormal.TurnSecurity.embeddedIpv4_ipv4Mapped
+#print axioms RtciFormal.TurnSecurity.embeddedIpv4_nat64WellKnown
+#print axioms RtciFormal.TurnSecurity.embeddedIpv4_sixToFour
+#print axioms RtciFormal.TurnSecurity.ssrf_ipv4_blocked
+#print axioms RtciFormal.TurnSecurity.ssrf_ipv4_named_ranges_blocked
+#print axioms RtciFormal.TurnSecurity.ssrf_ipv6_direct_blocked
+#print axioms RtciFormal.TurnSecurity.ssrf_ipv6_named_ranges_blocked
+#print axioms RtciFormal.TurnSecurity.ssrf_embedded_ipv6_blocked
+#print axioms RtciFormal.TurnSecurity.ssrf_all_three_embeddings_blocked
+#print axioms RtciFormal.TurnSecurity.relay_requires_valid_alloc_and_perm
+#print axioms RtciFormal.TurnSecurity.draining_never_creates_allocation
+#print axioms RtciFormal.TurnSecurity.prefixKeyOf_v6_ignores_host64
+#print axioms RtciFormal.TurnSecurity.unauth_amplification_bounded
+
+-- RFC 9605 SFrame Sender-Side Nonce-Reuse Impossibility (`rtci-sframe`)
+#print axioms RtciFormal.SframeSender.SFrameSenderState.wf_init
+#print axioms RtciFormal.SframeSender.sender_ctr_strictly_monotonic
+#print axioms RtciFormal.SframeSender.no_nonce_reuse_same_key
+#print axioms RtciFormal.SframeSender.ratchet_preserves_key_ctr_uniqueness
+#print axioms RtciFormal.SframeSender.multi_sender_nonce_disjointness
+
+-- DTLS 1.3 Flight Retransmission Termination & Handshake Reassembly Bounds (`rtci-dtls`)
+#print axioms RtciFormal.DtlsFlight.timeout_strictly_decreases_measure
+#print axioms RtciFormal.DtlsFlight.flight_retransmission_terminates
+#print axioms RtciFormal.DtlsFlight.ack_advances_flight_monotonically
+#print axioms RtciFormal.DtlsFlight.failed_flight_absorbing
+#print axioms RtciFormal.DtlsFlight.ReassemblyBuf.wf_empty
+#print axioms RtciFormal.DtlsFlight.out_of_range_fragment_rejected
+#print axioms RtciFormal.DtlsFlight.ReassemblyBuf.wf_insertFragment
+#print axioms RtciFormal.DtlsFlight.fragment_reassembly_bounded
+
+-- ICE Pacing, Triggered-Queue Bounds & Restart Generation Isolation (`rtci-ice`)
+#print axioms RtciFormal.IcePacing.triggered_queue_bounded
+#print axioms RtciFormal.IcePacing.CandidatePair.measure_zero_iff_terminal
+#print axioms RtciFormal.IcePacing.CandidatePair.terminal_absorbing
+#print axioms RtciFormal.IcePacing.CandidatePair.driveOnce_strictly_decreases_measure
+#print axioms RtciFormal.IcePacing.checklist_finite_termination
+#print axioms RtciFormal.IcePacing.IcePacingState.wf_init
+#print axioms RtciFormal.IcePacing.restart_generation_isolated
+#print axioms RtciFormal.IcePacing.pacing_enforces_ta_interval
