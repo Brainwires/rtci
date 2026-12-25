@@ -18,9 +18,17 @@
 //! * [`fmp4`] — Spec-compliant [`Fmp4Muxer`] producing CMAF/ISO BMFF initialization
 //!   segments (`ftyp` + `moov`) and per-GOP media fragments (`moof` + `mdat`) for H.264,
 //!   H.265, AV1, VP9, and Opus.
-//! * [`recorder`] — [`Recorder`] combines timeline sync, muxing, and keyframe-aligned
-//!   duration/size segmentation to emit self-contained [`RecordedSegment`] buffers ready
-//!   for local disk ([`FileSegmentSink`]) or object-store upload.
+//! * [`recorder`] — [`Recorder`] combines timeline sync, muxing, PCI-DSS redaction, and
+//!   keyframe-aligned duration/size segmentation to emit self-contained [`RecordedSegment`]
+//!   buffers ready for atomic local disk persistence ([`FileSegmentSink`]) or object-store
+//!   upload; [`StreamingRecorder`] + [`CrashSafeFileSink`] stream WebM `Cluster`s and fMP4
+//!   `init` + `moof+mdat` fragments directly to `.inprogress` files with per-fragment
+//!   flush/sync and crash salvage via [`recover_inprogress_segments`].
+//! * [`compliance`] — Pure-Rust FIPS 180-4 [`Sha256`] and tamper-evident hash-chained
+//!   [`ComplianceAuditLog`] with JSON serialization and integrity verification.
+//! * [`multitrack`] — [`MultiTrackRecorder`] for synchronized dual-track / multi-participant
+//!   legal recording with per-participant and call-wide redaction and unified verifiable
+//!   [`SessionManifest`] generation.
 //!
 //! # Example
 //!
@@ -48,19 +56,32 @@
 //! assert_eq!(&segment.data[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
 //! ```
 
+pub mod compliance;
 pub mod ebml;
 pub mod error;
 pub mod fmp4;
 #[cfg(test)]
 mod lean_oracle_test;
+pub mod multitrack;
 pub mod recorder;
 pub mod sync;
 pub mod webm;
 
+pub use compliance::{
+    AuditEntry, AuditError, AuditEventKind, ComplianceAuditLog, GENESIS_HASH, Sha256,
+    hex_decode_32, hex_encode_32, sha256,
+};
 pub use error::{RecordError, Result};
 pub use fmp4::{Fmp4Config, Fmp4Muxer};
+pub use multitrack::{
+    ManifestParticipantEntry, ManifestSegmentEntry, MultiTrackConfig, MultiTrackRecorder,
+    NTP_UNIX_EPOCH_OFFSET_SECS, ParticipantConfig, ParticipantSegment, SessionManifest,
+    unix_ms_to_ntp,
+};
 pub use recorder::{
-    ContainerFormat, FileSegmentSink, RecordedSegment, Recorder, RecorderConfig, SegmentPolicy,
+    ContainerFormat, CrashSafeFileSink, FileSegmentSink, INPROGRESS_SUFFIX, RecordedSegment,
+    Recorder, RecorderConfig, RecoveredSegment, SealedSegment, SegmentPolicy, StreamingRecorder,
+    recover_inprogress_segments,
 };
 pub use sync::{
     AUDIO_RTP_CLOCK_RATE, RtpClock, SyncedTimestamp, TimelineSync, VIDEO_RTP_CLOCK_RATE,

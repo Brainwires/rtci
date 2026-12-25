@@ -71,4 +71,24 @@ pub enum RecordError {
     /// Frame payload is invalid (for example, empty or exceeding container block limits).
     #[error("invalid frame payload: {0}")]
     InvalidFramePayload(&'static str),
+
+    /// Compliance audit log verification or serialization error.
+    #[error("compliance audit error: {0}")]
+    Audit(#[from] crate::compliance::AuditError),
+
+    /// Referenced participant identifier is not registered in a multi-track session.
+    #[error("unknown participant: {0}")]
+    UnknownParticipant(String),
+
+    /// Attempted to register a participant identifier that already exists.
+    #[error("duplicate participant: {0}")]
+    DuplicateParticipant(String),
+
+    /// Referenced RTP SSRC is not registered in a multi-track session.
+    #[error("unknown SSRC: {0}")]
+    UnknownSsrc(u32),
+
+    /// Attempted to register an RTP SSRC already bound to a participant.
+    #[error("duplicate SSRC: {0}")]
+    DuplicateSsrc(u32),
 }
