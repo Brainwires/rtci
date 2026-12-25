@@ -1,19 +1,32 @@
-//! Keyframe-aligned segmenting recorder and file segment sink.
+//! Keyframe-aligned segmenting recorders, crash-safe streaming disk recording, and
+//! atomic file segment sinks.
 //!
-//! [`Recorder`] wraps [`crate::sync::TimelineSync`] and either [`crate::webm::WebmMuxer`]
-//! or [`crate::fmp4::Fmp4Muxer`] to emit complete, self-contained [`RecordedSegment`]
-//! buffers in memory (ready for local disk or object-store upload such as S3/GCS without
-//! forcing any I/O model on callers). [`FileSegmentSink`] is a small helper for persisting
-//! numbered segments to a local directory.
+//! * [`Recorder`] wraps [`crate::sync::TimelineSync`] and either [`crate::webm::WebmMuxer`]
+//!   or [`crate::fmp4::Fmp4Muxer`] to emit complete, self-contained [`RecordedSegment`]
+//!   buffers in memory (ready for local disk or object-store upload such as S3/GCS without
+//!   forcing any I/O model on callers).
+//! * [`FileSegmentSink`] persists numbered [`RecordedSegment`] files atomically using a
+//!   sibling `.tmp` file, `sync_all()`, and atomic `rename()`.
+//! * [`StreamingRecorder`] (also constructible via [`Recorder::with_streaming_sink`]) with
+//!   [`CrashSafeFileSink`] streams WebM `Cluster`s and fMP4 `init` + `moof+mdat` GOP
+//!   fragments directly to `.inprogress` files on disk with per-fragment flush/sync and
+//!   atomic rename on segment seal, ensuring an abrupt crash loses at most the single
+//!   in-flight GOP. [`recover_inprogress_segments`] salvages `.inprogress` files after a
+//!   crash.
+//! * Both [`Recorder`] and [`StreamingRecorder`] support PCI-DSS pause/resume redaction
+//!   and maintain a tamper-evident SHA-256 hash-chained [`ComplianceAuditLog`].
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::compliance::{AuditEventKind, ComplianceAuditLog, Sha256, sha256};
+use crate::ebml::{self, VintSize};
 use crate::error::{RecordError, Result};
 use crate::fmp4::{Fmp4Config, Fmp4Muxer};
 use crate::sync::TimelineSync;
-use crate::webm::{WebmConfig, WebmMuxer};
+use crate::webm::{self, WebmConfig, WebmMuxer};
 use crate::{AudioTrackConfig, VideoTrackConfig};
 
 /// Internal timeline track ID for the video track.
@@ -21,7 +34,10 @@ const SYNC_VIDEO_TRACK_ID: u32 = 1;
 /// Internal timeline track ID for the audio track.
 const SYNC_AUDIO_TRACK_ID: u32 = 2;
 
-/// Output container format produced by [`Recorder`].
+/// Suffix appended to actively streaming segment files prior to atomic seal.
+pub const INPROGRESS_SUFFIX: &str = ".inprogress";
+
+/// Output container format produced by [`Recorder`] and [`StreamingRecorder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ContainerFormat {
     /// WebM / Matroska container (`.webm`).
@@ -39,9 +55,19 @@ impl ContainerFormat {
             Self::Fmp4 => "mp4",
         }
     }
+
+    /// Infers a [`ContainerFormat`] from a lowercase file extension string.
+    #[must_use]
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        match ext.to_ascii_lowercase().as_str() {
+            "webm" | "mkv" => Some(Self::Webm),
+            "mp4" | "m4s" | "m4v" | "m4a" => Some(Self::Fmp4),
+            _ => None,
+        }
+    }
 }
 
-/// Controls when [`Recorder`] rotates and emits a completed [`RecordedSegment`].
+/// Controls when [`Recorder`] or [`StreamingRecorder`] rotates and seals a segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentPolicy {
     /// Maximum segment duration in milliseconds before rotation is triggered.
@@ -111,7 +137,49 @@ pub struct RecordedSegment {
     pub audio_frames: u64,
 }
 
-/// Configuration for [`Recorder`].
+/// Metadata describing a segment sealed directly on disk by [`StreamingRecorder`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedSegment {
+    /// Zero-based monotonically increasing segment sequence number.
+    pub sequence: u64,
+    /// Unified recording timeline start timestamp of this segment in milliseconds.
+    pub start_ms: u64,
+    /// Duration covered by this segment in milliseconds.
+    pub duration_ms: u64,
+    /// Container format of the file at `path`.
+    pub format: ContainerFormat,
+    /// Final atomically committed file path on disk.
+    pub path: PathBuf,
+    /// Exact byte size of the sealed file.
+    pub bytes: u64,
+    /// FIPS 180-4 SHA-256 digest of the complete file bytes.
+    pub sha256: [u8; 32],
+    /// Total number of video frames written into this segment.
+    pub video_frames: u64,
+    /// Total number of audio frames written into this segment.
+    pub audio_frames: u64,
+}
+
+/// Metadata describing an `.inprogress` segment salvaged by [`recover_inprogress_segments`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveredSegment {
+    /// Final path to which the salvaged segment was atomically renamed.
+    pub path: PathBuf,
+    /// Original `.inprogress` path prior to recovery.
+    pub original_path: PathBuf,
+    /// Detected container format.
+    pub format: ContainerFormat,
+    /// Final valid byte length after truncating any partial trailing bytes.
+    pub bytes: u64,
+    /// Number of trailing partial/corrupt bytes truncated during salvage (`0` if clean).
+    pub truncated_trailing_bytes: u64,
+    /// Number of complete media units recovered (WebM `Cluster`s or fMP4 `moof+mdat` fragments).
+    pub complete_units: u64,
+    /// FIPS 180-4 SHA-256 digest of the salvaged file bytes.
+    pub sha256: [u8; 32],
+}
+
+/// Configuration for [`Recorder`] and [`StreamingRecorder`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecorderConfig {
     /// Target container format (`Webm` or `Fmp4`).
@@ -213,6 +281,18 @@ impl ActiveSegmentMuxer {
         }
     }
 
+    fn flush_boundary(&mut self) -> Result<()> {
+        match self {
+            Self::Webm(m) => m.flush_cluster(),
+            Self::Fmp4 { muxer, buffer } => {
+                if let Some(frag) = muxer.flush_fragment()? {
+                    buffer.extend_from_slice(&frag);
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn finish(self) -> Result<Vec<u8>> {
         match self {
             Self::Webm(m) => m.finish(),
@@ -233,8 +313,9 @@ impl ActiveSegmentMuxer {
 ///
 /// Accepts encoded video and audio frames (with either raw 32-bit RTP timestamps or
 /// pre-normalized millisecond timestamps), synchronizes independent audio/video RTP
-/// clocks across wraparounds and late joins, muxes into WebM or fMP4, and emits
-/// keyframe-aligned self-contained [`RecordedSegment`]s.
+/// clocks across wraparounds and late joins, muxes into WebM or fMP4, emits
+/// keyframe-aligned self-contained [`RecordedSegment`]s, supports PCI-DSS pause/resume
+/// redaction, and maintains a SHA-256 hash-chained [`ComplianceAuditLog`].
 #[derive(Debug)]
 pub struct Recorder {
     config: RecorderConfig,
@@ -243,8 +324,14 @@ pub struct Recorder {
     next_sequence: u64,
     segment_start_ms: Option<u64>,
     segment_max_ms: u64,
+    last_ts_ms: u64,
     segment_video_frames: u64,
     segment_audio_frames: u64,
+    redacting: bool,
+    redaction_gap_pending: bool,
+    redacted_video_frames: u64,
+    redacted_audio_frames: u64,
+    audit_log: ComplianceAuditLog,
     finalized: bool,
 }
 
@@ -258,19 +345,15 @@ impl Recorder {
     /// [`RecordError::InvalidCodecConfig`], or [`RecordError::InvalidClockRate`] on invalid
     /// configuration.
     pub fn new(config: RecorderConfig) -> Result<Self> {
-        if config.video.is_none() && config.audio.is_none() {
-            return Err(RecordError::NoTracksConfigured);
-        }
-
-        let mut sync = TimelineSync::new();
-        if let Some(ref v) = config.video {
-            sync.add_track(SYNC_VIDEO_TRACK_ID, v.clock_rate)?;
-        }
-        if let Some(ref a) = config.audio {
-            sync.add_track(SYNC_AUDIO_TRACK_ID, a.clock_rate)?;
-        }
-
+        let sync = build_timeline_sync(&config)?;
         let active = ActiveSegmentMuxer::new(&config)?;
+
+        let mut audit_log = ComplianceAuditLog::new();
+        audit_log.append(
+            0,
+            AuditEventKind::RecordingStarted,
+            format!("format={}", config.format.file_extension()),
+        );
 
         Ok(Self {
             config,
@@ -279,10 +362,29 @@ impl Recorder {
             next_sequence: 0,
             segment_start_ms: None,
             segment_max_ms: 0,
+            last_ts_ms: 0,
             segment_video_frames: 0,
             segment_audio_frames: 0,
+            redacting: false,
+            redaction_gap_pending: false,
+            redacted_video_frames: 0,
+            redacted_audio_frames: 0,
+            audit_log,
             finalized: false,
         })
+    }
+
+    /// Creates a crash-safe [`StreamingRecorder`] backed by `sink` that writes completed
+    /// WebM `Cluster`s and fMP4 `init` + `moof+mdat` GOP fragments directly to disk.
+    ///
+    /// # Errors
+    ///
+    /// Validates tracks, codecs, and RTP clock rates immediately.
+    pub fn with_streaming_sink(
+        config: RecorderConfig,
+        sink: CrashSafeFileSink,
+    ) -> Result<StreamingRecorder> {
+        StreamingRecorder::new(config, sink)
     }
 
     /// Returns the active [`RecorderConfig`].
@@ -297,13 +399,70 @@ impl Recorder {
         self.next_sequence
     }
 
+    /// Pauses media recording for PCI-DSS / PII redaction.
+    ///
+    /// While redacting, incoming audio and video frames are suppressed and never written
+    /// to RAM buffers or disk, while RTP timeline synchronization continues smoothly so
+    /// recording resumes monotonically without timestamp drift.
+    pub fn pause_redaction(&mut self, reason: impl Into<String>, ts_ms: u64) {
+        if self.redacting {
+            return;
+        }
+        self.redacting = true;
+        self.redaction_gap_pending = true;
+        self.last_ts_ms = self.last_ts_ms.max(ts_ms);
+        self.audit_log.append(
+            ts_ms,
+            AuditEventKind::RedactionPaused {
+                reason: reason.into(),
+            },
+            "",
+        );
+    }
+
+    /// Resumes media recording after a PCI-DSS / PII redaction window.
+    pub fn resume_redaction(&mut self, ts_ms: u64) {
+        if !self.redacting {
+            return;
+        }
+        self.redacting = false;
+        self.last_ts_ms = self.last_ts_ms.max(ts_ms);
+        self.audit_log
+            .append(ts_ms, AuditEventKind::RedactionResumed, "");
+    }
+
+    /// Returns `true` if the recorder is currently suppressing frames for redaction.
+    #[must_use]
+    pub fn is_redacting(&self) -> bool {
+        self.redacting
+    }
+
+    /// Returns the total number of video frames suppressed during redaction windows.
+    #[must_use]
+    pub fn redacted_video_frames(&self) -> u64 {
+        self.redacted_video_frames
+    }
+
+    /// Returns the total number of audio frames suppressed during redaction windows.
+    #[must_use]
+    pub fn redacted_audio_frames(&self) -> u64 {
+        self.redacted_audio_frames
+    }
+
+    /// Returns a reference to the tamper-evident SHA-256 hash-chained [`ComplianceAuditLog`].
+    #[must_use]
+    pub fn audit_log(&self) -> &ComplianceAuditLog {
+        &self.audit_log
+    }
+
     /// Pushes an encoded video frame using its 32-bit RTP timestamp.
     ///
     /// Returns `Ok(Some(segment))` if this frame triggered rotation of the previous segment.
     ///
     /// # Errors
     ///
-    /// Fails if finalized, no video track is configured, `data` is empty, or muxing fails.
+    /// Fails if finalized, no video track is configured, `data` is empty (when not
+    /// redacting), or muxing fails.
     pub fn push_video_rtp(
         &mut self,
         rtp_timestamp: u32,
@@ -320,7 +479,8 @@ impl Recorder {
     ///
     /// # Errors
     ///
-    /// Fails if finalized, no video track is configured, `data` is empty, or muxing fails.
+    /// Fails if finalized, no video track is configured, `data` is empty (when not
+    /// redacting), or muxing fails.
     pub fn push_video_rtp_at(
         &mut self,
         rtp_timestamp: u32,
@@ -341,7 +501,8 @@ impl Recorder {
     ///
     /// # Errors
     ///
-    /// Fails if finalized, no audio track is configured, `data` is empty, or muxing fails.
+    /// Fails if finalized, no audio track is configured, `data` is empty (when not
+    /// redacting), or muxing fails.
     pub fn push_audio_rtp(
         &mut self,
         rtp_timestamp: u32,
@@ -357,7 +518,8 @@ impl Recorder {
     ///
     /// # Errors
     ///
-    /// Fails if finalized, no audio track is configured, `data` is empty, or muxing fails.
+    /// Fails if finalized, no audio track is configured, `data` is empty (when not
+    /// redacting), or muxing fails.
     pub fn push_audio_rtp_at(
         &mut self,
         rtp_timestamp: u32,
@@ -375,7 +537,8 @@ impl Recorder {
     ///
     /// # Errors
     ///
-    /// Fails if finalized, no video track is configured, `data` is empty, or muxing fails.
+    /// Fails if finalized, no video track is configured, `data` is empty (when not
+    /// redacting), or muxing fails.
     pub fn push_video_frame(
         &mut self,
         pts_ms: u64,
@@ -397,7 +560,8 @@ impl Recorder {
     ///
     /// # Errors
     ///
-    /// Fails if finalized, no audio track is configured, `data` is empty, or muxing fails.
+    /// Fails if finalized, no audio track is configured, `data` is empty (when not
+    /// redacting), or muxing fails.
     pub fn push_audio_frame(
         &mut self,
         pts_ms: u64,
@@ -427,14 +591,18 @@ impl Recorder {
         self.finalized = true;
 
         let active = self.active.take().ok_or(RecordError::AlreadyFinalized)?;
-        if !self.segment_has_frames() {
-            return Ok(None);
-        }
+        let segment = if self.segment_has_frames() {
+            let start_ms = self.segment_start_ms.unwrap_or(0);
+            let duration_ms = self.segment_max_ms.saturating_sub(start_ms);
+            Some(self.build_segment(active, start_ms, duration_ms)?)
+        } else {
+            None
+        };
 
-        let start_ms = self.segment_start_ms.unwrap_or(0);
-        let duration_ms = self.segment_max_ms.saturating_sub(start_ms);
-        let segment = self.build_segment(active, start_ms, duration_ms)?;
-        Ok(Some(segment))
+        let final_ts = self.last_ts_ms.max(self.segment_max_ms);
+        self.audit_log
+            .append(final_ts, AuditEventKind::RecordingFinalized, "");
+        Ok(segment)
     }
 
     fn ensure_open(&self) -> Result<()> {
@@ -449,6 +617,18 @@ impl Recorder {
         self.segment_video_frames > 0 || self.segment_audio_frames > 0
     }
 
+    fn flush_pending_redaction_boundary(&mut self) -> Result<()> {
+        if self.redaction_gap_pending {
+            self.redaction_gap_pending = false;
+            if self.segment_has_frames()
+                && let Some(active) = self.active.as_mut()
+            {
+                active.flush_boundary()?;
+            }
+        }
+        Ok(())
+    }
+
     fn push_video_internal(
         &mut self,
         pts_ms: u64,
@@ -456,12 +636,18 @@ impl Recorder {
         is_keyframe: bool,
         data: &[u8],
     ) -> Result<Option<RecordedSegment>> {
+        self.last_ts_ms = self.last_ts_ms.max(pts_ms);
+        if self.redacting {
+            self.redacted_video_frames += 1;
+            return Ok(None);
+        }
         if data.is_empty() {
             return Err(RecordError::InvalidFramePayload(
                 "video frame payload cannot be empty",
             ));
         }
 
+        self.flush_pending_redaction_boundary()?;
         let emitted = self.maybe_rotate(pts_ms, is_keyframe)?;
 
         let seg_start = *self.segment_start_ms.get_or_insert(pts_ms);
@@ -483,12 +669,18 @@ impl Recorder {
         track_ticks: u64,
         data: &[u8],
     ) -> Result<Option<RecordedSegment>> {
+        self.last_ts_ms = self.last_ts_ms.max(pts_ms);
+        if self.redacting {
+            self.redacted_audio_frames += 1;
+            return Ok(None);
+        }
         if data.is_empty() {
             return Err(RecordError::InvalidFramePayload(
                 "audio frame payload cannot be empty",
             ));
         }
 
+        self.flush_pending_redaction_boundary()?;
         let emitted = self.maybe_rotate(pts_ms, false)?;
 
         let seg_start = *self.segment_start_ms.get_or_insert(pts_ms);
@@ -558,6 +750,21 @@ impl Recorder {
         let data = muxer.finish()?;
         let sequence = self.next_sequence;
         self.next_sequence += 1;
+        let digest = sha256(&data);
+        let filename = format!(
+            "segment_{sequence:06}.{}",
+            self.config.format.file_extension()
+        );
+        self.audit_log.append(
+            start_ms.saturating_add(duration_ms),
+            AuditEventKind::SegmentSealed {
+                index: sequence,
+                filename,
+                bytes: data.len() as u64,
+                sha256: digest,
+            },
+            format!("format={}", self.config.format.file_extension()),
+        );
         Ok(RecordedSegment {
             sequence,
             start_ms,
@@ -570,12 +777,47 @@ impl Recorder {
     }
 }
 
+fn build_timeline_sync(config: &RecorderConfig) -> Result<TimelineSync> {
+    if config.video.is_none() && config.audio.is_none() {
+        return Err(RecordError::NoTracksConfigured);
+    }
+
+    let mut sync = TimelineSync::new();
+    if let Some(ref v) = config.video {
+        sync.add_track(SYNC_VIDEO_TRACK_ID, v.clock_rate)?;
+    }
+    if let Some(ref a) = config.audio {
+        sync.add_track(SYNC_AUDIO_TRACK_ID, a.clock_rate)?;
+    }
+    Ok(sync)
+}
+
+fn validate_muxer_config(config: &RecorderConfig) -> Result<()> {
+    match config.format {
+        ContainerFormat::Webm => {
+            let _ = WebmMuxer::new(
+                io::sink(),
+                WebmConfig::new(config.video.clone(), config.audio.clone()),
+            )?;
+        }
+        ContainerFormat::Fmp4 => {
+            let muxer =
+                Fmp4Muxer::new(Fmp4Config::new(config.video.clone(), config.audio.clone()))?;
+            let _ = muxer.init_segment()?;
+        }
+    }
+    Ok(())
+}
+
 fn ms_to_ticks(ms: u64, clock_rate: u32) -> Result<u64> {
     let ticks = (u128::from(ms) * u128::from(clock_rate)) / 1_000;
     u64::try_from(ticks).map_err(|_| RecordError::TimestampOverflow)
 }
 
-/// Helper sink that writes numbered [`RecordedSegment`] files to a local directory.
+/// Helper sink that writes numbered [`RecordedSegment`] files atomically to a local directory.
+///
+/// Writes go to a sibling `.tmp` file, call [`File::sync_all`], close the handle, and
+/// atomically rename onto the target filename (plus parent-directory sync on Unix).
 #[derive(Debug, Clone)]
 pub struct FileSegmentSink {
     dir: PathBuf,
@@ -609,24 +851,1144 @@ impl FileSegmentSink {
         ))
     }
 
-    /// Creates the target directory if needed and writes `segment.data` to disk, returning
-    /// the written file path.
+    /// Creates the target directory if needed and atomically writes `segment.data` to disk
+    /// via a sibling `.tmp` file, `File::sync_all()`, and `fs::rename()`, returning the
+    /// final committed path.
     ///
     /// # Errors
     ///
-    /// Returns [`RecordError::Io`] on filesystem failure.
+    /// Returns [`RecordError::Io`] on filesystem failure (cleaning up any leftover `.tmp`
+    /// file on write/sync failure).
     pub fn write_segment(&self, segment: &RecordedSegment) -> Result<PathBuf> {
         fs::create_dir_all(&self.dir)?;
         let path = self.segment_path(segment);
-        fs::write(&path, &segment.data)?;
+        atomic_write_file(&path, &segment.data)?;
         Ok(path)
     }
+}
+
+/// Configuration for [`StreamingRecorder`]'s crash-safe local file sink.
+///
+/// Each active segment streams directly to `<dir>/<prefix>_<sequence:06>.<ext>.inprogress`
+/// with per-cluster / per-GOP flush (and optional `sync_data()`) and is atomically renamed
+/// to `<dir>/<prefix>_<sequence:06>.<ext>` upon segment seal.
+#[derive(Debug, Clone)]
+pub struct CrashSafeFileSink {
+    dir: PathBuf,
+    prefix: String,
+    sync_per_fragment: bool,
+}
+
+impl CrashSafeFileSink {
+    /// Creates a new crash-safe sink with per-fragment `sync_data()` enabled by default.
+    #[must_use]
+    pub fn new(dir: impl Into<PathBuf>, prefix: impl Into<String>) -> Self {
+        Self {
+            dir: dir.into(),
+            prefix: prefix.into(),
+            sync_per_fragment: true,
+        }
+    }
+
+    /// Configures whether [`File::sync_data`] is called after every flushed WebM `Cluster`
+    /// or fMP4 `init`/`moof+mdat` fragment (defaults to `true`).
+    #[must_use]
+    pub fn with_sync_per_fragment(mut self, sync_per_fragment: bool) -> Self {
+        self.sync_per_fragment = sync_per_fragment;
+        self
+    }
+
+    /// Returns the output directory path.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Returns the segment filename prefix.
+    #[must_use]
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// Returns `true` if `sync_data()` is issued after every flushed cluster/fragment.
+    #[must_use]
+    pub fn sync_per_fragment(&self) -> bool {
+        self.sync_per_fragment
+    }
+
+    /// Computes the final sealed segment path for `(sequence, format)`.
+    #[must_use]
+    pub fn segment_path(&self, sequence: u64, format: ContainerFormat) -> PathBuf {
+        self.dir.join(format!(
+            "{}_{:06}.{}",
+            self.prefix,
+            sequence,
+            format.file_extension()
+        ))
+    }
+
+    /// Computes the `.inprogress` path used while `(sequence, format)` is actively streaming.
+    #[must_use]
+    pub fn inprogress_path(&self, sequence: u64, format: ContainerFormat) -> PathBuf {
+        self.dir.join(format!(
+            "{}_{:06}.{}{}",
+            self.prefix,
+            sequence,
+            format.file_extension(),
+            INPROGRESS_SUFFIX
+        ))
+    }
+}
+
+/// Incremental file writer that hashes every committed byte with SHA-256 and flushes/syncs
+/// per completed container unit (WebM header/cluster or fMP4 init/fragment).
+#[derive(Debug)]
+struct CrashSafeFileWriter {
+    file: File,
+    inprogress_path: PathBuf,
+    sync_on_write: bool,
+    hasher: Sha256,
+    bytes_written: u64,
+}
+
+impl CrashSafeFileWriter {
+    fn create(inprogress_path: PathBuf, sync_on_write: bool) -> Result<Self> {
+        if let Some(parent) = inprogress_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&inprogress_path)?;
+        Ok(Self {
+            file,
+            inprogress_path,
+            sync_on_write,
+            hasher: Sha256::new(),
+            bytes_written: 0,
+        })
+    }
+
+    fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
+        self.write_all(data)?;
+        Ok(())
+    }
+
+    fn sync_data_if_enabled(&mut self) -> Result<()> {
+        self.file.flush()?;
+        if self.sync_on_write {
+            self.file.sync_data()?;
+        }
+        Ok(())
+    }
+
+    fn seal_into(self, final_path: &Path) -> Result<(u64, [u8; 32])> {
+        let Self {
+            mut file,
+            inprogress_path,
+            hasher,
+            bytes_written,
+            ..
+        } = self;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        atomic_rename(&inprogress_path, final_path)?;
+        if let Some(parent) = final_path.parent() {
+            sync_parent_dir(parent)?;
+        }
+        Ok((bytes_written, hasher.finalize()))
+    }
+}
+
+impl Write for CrashSafeFileWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.file.write(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.bytes_written += n as u64;
+        }
+        Ok(n)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.file.write_all(buf)?;
+        self.hasher.update(buf);
+        self.bytes_written += buf.len() as u64;
+        self.file.flush()?;
+        if self.sync_on_write {
+            self.file.sync_data()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()?;
+        if self.sync_on_write {
+            self.file.sync_data()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+enum ActiveStreamingMuxer {
+    Webm {
+        muxer: WebmMuxer<CrashSafeFileWriter>,
+        inprogress_path: PathBuf,
+    },
+    Fmp4 {
+        muxer: Fmp4Muxer,
+        writer: CrashSafeFileWriter,
+    },
+}
+
+impl ActiveStreamingMuxer {
+    fn new(
+        config: &RecorderConfig,
+        inprogress_path: PathBuf,
+        sync_per_fragment: bool,
+    ) -> Result<Self> {
+        let mut writer = CrashSafeFileWriter::create(inprogress_path.clone(), sync_per_fragment)?;
+        match config.format {
+            ContainerFormat::Webm => {
+                let muxer = WebmMuxer::new(
+                    writer,
+                    WebmConfig::new(config.video.clone(), config.audio.clone()),
+                )?;
+                Ok(Self::Webm {
+                    muxer,
+                    inprogress_path,
+                })
+            }
+            ContainerFormat::Fmp4 => {
+                let muxer =
+                    Fmp4Muxer::new(Fmp4Config::new(config.video.clone(), config.audio.clone()))?;
+                let init = muxer.init_segment()?;
+                writer.write_chunk(&init)?;
+                Ok(Self::Fmp4 { muxer, writer })
+            }
+        }
+    }
+
+    fn inprogress_path(&self) -> &Path {
+        match self {
+            Self::Webm {
+                inprogress_path, ..
+            } => inprogress_path,
+            Self::Fmp4 { writer, .. } => &writer.inprogress_path,
+        }
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        match self {
+            Self::Webm { muxer, .. } => muxer.estimated_total_bytes(),
+            Self::Fmp4 { muxer, writer } => {
+                let written = usize::try_from(writer.bytes_written).unwrap_or(usize::MAX);
+                let buffered = muxer.buffered_payload_bytes();
+                if buffered == 0 {
+                    written
+                } else {
+                    written.saturating_add(buffered).saturating_add(128)
+                }
+            }
+        }
+    }
+
+    fn write_video(
+        &mut self,
+        rel_pts_ms: u64,
+        track_ticks: u64,
+        is_keyframe: bool,
+        data: &[u8],
+    ) -> Result<()> {
+        match self {
+            Self::Webm { muxer, .. } => muxer.write_video_frame(rel_pts_ms, is_keyframe, data),
+            Self::Fmp4 { muxer, writer } => {
+                if let Some(frag) = muxer.write_video_frame(track_ticks, None, is_keyframe, data)? {
+                    writer.write_chunk(&frag)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn write_audio(&mut self, rel_pts_ms: u64, track_ticks: u64, data: &[u8]) -> Result<()> {
+        match self {
+            Self::Webm { muxer, .. } => muxer.write_audio_frame(rel_pts_ms, data),
+            Self::Fmp4 { muxer, .. } => muxer.write_audio_frame(track_ticks, None, data),
+        }
+    }
+
+    fn flush_fragment(&mut self) -> Result<()> {
+        match self {
+            Self::Webm { muxer, .. } => muxer.flush_cluster(),
+            Self::Fmp4 { muxer, writer } => {
+                if let Some(frag) = muxer.flush_fragment()? {
+                    writer.write_chunk(&frag)?;
+                } else {
+                    writer.sync_data_if_enabled()?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn seal(self, final_path: &Path) -> Result<(u64, [u8; 32])> {
+        match self {
+            Self::Webm { muxer, .. } => {
+                let writer = muxer.finish()?;
+                writer.seal_into(final_path)
+            }
+            Self::Fmp4 {
+                mut muxer,
+                mut writer,
+            } => {
+                if let Some(frag) = muxer.finish()? {
+                    writer.write_chunk(&frag)?;
+                }
+                writer.seal_into(final_path)
+            }
+        }
+    }
+}
+
+/// Crash-safe incremental streaming recorder that writes completed WebM `Cluster`s and
+/// fMP4 `init` + `moof+mdat` GOP fragments directly to `.inprogress` files on disk.
+///
+/// Even if the process crashes or is killed (`kill -9`) before [`Self::finish`] is called,
+/// all previously flushed headers and GOPs/clusters remain durably on disk inside the
+/// `.inprogress` file (losing at most the single in-flight GOP) and can be salvaged with
+/// [`recover_inprogress_segments`].
+#[derive(Debug)]
+pub struct StreamingRecorder {
+    config: RecorderConfig,
+    sink: CrashSafeFileSink,
+    sync: TimelineSync,
+    active: Option<ActiveStreamingMuxer>,
+    next_sequence: u64,
+    segment_start_ms: Option<u64>,
+    segment_max_ms: u64,
+    last_ts_ms: u64,
+    segment_video_frames: u64,
+    segment_audio_frames: u64,
+    redacting: bool,
+    redaction_gap_pending: bool,
+    redacted_video_frames: u64,
+    redacted_audio_frames: u64,
+    audit_log: ComplianceAuditLog,
+    finalized: bool,
+}
+
+impl StreamingRecorder {
+    /// Creates a new crash-safe streaming recorder writing segments via `sink`.
+    ///
+    /// # Errors
+    ///
+    /// Validates tracks, codecs, and RTP clock rates immediately without creating any
+    /// empty segment files on disk.
+    pub fn new(config: RecorderConfig, sink: CrashSafeFileSink) -> Result<Self> {
+        let sync = build_timeline_sync(&config)?;
+        validate_muxer_config(&config)?;
+
+        let mut audit_log = ComplianceAuditLog::new();
+        audit_log.append(
+            0,
+            AuditEventKind::RecordingStarted,
+            format!("mode=streaming,format={}", config.format.file_extension()),
+        );
+
+        Ok(Self {
+            config,
+            sink,
+            sync,
+            active: None,
+            next_sequence: 0,
+            segment_start_ms: None,
+            segment_max_ms: 0,
+            last_ts_ms: 0,
+            segment_video_frames: 0,
+            segment_audio_frames: 0,
+            redacting: false,
+            redaction_gap_pending: false,
+            redacted_video_frames: 0,
+            redacted_audio_frames: 0,
+            audit_log,
+            finalized: false,
+        })
+    }
+
+    /// Returns the active [`RecorderConfig`].
+    #[must_use]
+    pub fn config(&self) -> &RecorderConfig {
+        &self.config
+    }
+
+    /// Returns the underlying [`CrashSafeFileSink`].
+    #[must_use]
+    pub fn sink(&self) -> &CrashSafeFileSink {
+        &self.sink
+    }
+
+    /// Returns the sequence number that will be assigned to the next sealed segment.
+    #[must_use]
+    pub fn next_sequence(&self) -> u64 {
+        self.next_sequence
+    }
+
+    /// Returns the path of the currently open `.inprogress` segment file, if one is active.
+    #[must_use]
+    pub fn active_inprogress_path(&self) -> Option<&Path> {
+        self.active
+            .as_ref()
+            .map(ActiveStreamingMuxer::inprogress_path)
+    }
+
+    /// Pauses media recording for PCI-DSS / PII redaction.
+    ///
+    /// While redacting, incoming frames are completely suppressed (never written to disk
+    /// or buffered in memory), while RTP timeline synchronization continues smoothly.
+    pub fn pause_redaction(&mut self, reason: impl Into<String>, ts_ms: u64) {
+        if self.redacting {
+            return;
+        }
+        self.redacting = true;
+        self.redaction_gap_pending = true;
+        self.last_ts_ms = self.last_ts_ms.max(ts_ms);
+        self.audit_log.append(
+            ts_ms,
+            AuditEventKind::RedactionPaused {
+                reason: reason.into(),
+            },
+            "",
+        );
+    }
+
+    /// Resumes media recording after a PCI-DSS / PII redaction window.
+    pub fn resume_redaction(&mut self, ts_ms: u64) {
+        if !self.redacting {
+            return;
+        }
+        self.redacting = false;
+        self.last_ts_ms = self.last_ts_ms.max(ts_ms);
+        self.audit_log
+            .append(ts_ms, AuditEventKind::RedactionResumed, "");
+    }
+
+    /// Returns `true` if the recorder is currently suppressing frames for redaction.
+    #[must_use]
+    pub fn is_redacting(&self) -> bool {
+        self.redacting
+    }
+
+    /// Returns the total number of video frames suppressed during redaction windows.
+    #[must_use]
+    pub fn redacted_video_frames(&self) -> u64 {
+        self.redacted_video_frames
+    }
+
+    /// Returns the total number of audio frames suppressed during redaction windows.
+    #[must_use]
+    pub fn redacted_audio_frames(&self) -> u64 {
+        self.redacted_audio_frames
+    }
+
+    /// Returns a reference to the tamper-evident SHA-256 hash-chained [`ComplianceAuditLog`].
+    #[must_use]
+    pub fn audit_log(&self) -> &ComplianceAuditLog {
+        &self.audit_log
+    }
+
+    /// Immediately flushes the currently buffered WebM `Cluster` or fMP4 `moof+mdat`
+    /// fragment directly to the active `.inprogress` file on disk (and calls `sync_data()`
+    /// if configured on [`CrashSafeFileSink`]).
+    ///
+    /// # Errors
+    ///
+    /// Fails if finalized or on I/O / muxing error.
+    pub fn flush_fragment(&mut self) -> Result<()> {
+        self.ensure_open()?;
+        if let Some(active) = self.active.as_mut() {
+            active.flush_fragment()?;
+        }
+        Ok(())
+    }
+
+    /// Pushes an encoded video frame using its 32-bit RTP timestamp.
+    ///
+    /// Returns `Ok(Some(sealed))` if this frame triggered segment rotation and atomic seal.
+    ///
+    /// # Errors
+    ///
+    /// Fails if finalized, no video track is configured, `data` is empty (when not
+    /// redacting), or on I/O / muxing error.
+    pub fn push_video_rtp(
+        &mut self,
+        rtp_timestamp: u32,
+        is_keyframe: bool,
+        data: &[u8],
+    ) -> Result<Option<SealedSegment>> {
+        self.ensure_open()?;
+        let synced = self.sync.observe(SYNC_VIDEO_TRACK_ID, rtp_timestamp)?;
+        self.push_video_internal(synced.pts_ms, synced.track_ticks, is_keyframe, data)
+    }
+
+    /// Pushes an encoded video frame using its 32-bit RTP timestamp and a deterministic
+    /// caller-supplied arrival time.
+    ///
+    /// # Errors
+    ///
+    /// Fails if finalized, no video track is configured, `data` is empty (when not
+    /// redacting), or on I/O / muxing error.
+    pub fn push_video_rtp_at(
+        &mut self,
+        rtp_timestamp: u32,
+        arrival: Duration,
+        is_keyframe: bool,
+        data: &[u8],
+    ) -> Result<Option<SealedSegment>> {
+        self.ensure_open()?;
+        let synced = self
+            .sync
+            .observe_at(SYNC_VIDEO_TRACK_ID, rtp_timestamp, arrival)?;
+        self.push_video_internal(synced.pts_ms, synced.track_ticks, is_keyframe, data)
+    }
+
+    /// Pushes an encoded audio frame using its 32-bit RTP timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Fails if finalized, no audio track is configured, `data` is empty (when not
+    /// redacting), or on I/O / muxing error.
+    pub fn push_audio_rtp(
+        &mut self,
+        rtp_timestamp: u32,
+        data: &[u8],
+    ) -> Result<Option<SealedSegment>> {
+        self.ensure_open()?;
+        let synced = self.sync.observe(SYNC_AUDIO_TRACK_ID, rtp_timestamp)?;
+        self.push_audio_internal(synced.pts_ms, synced.track_ticks, data)
+    }
+
+    /// Pushes an encoded audio frame using its 32-bit RTP timestamp and a deterministic
+    /// caller-supplied arrival time.
+    ///
+    /// # Errors
+    ///
+    /// Fails if finalized, no audio track is configured, `data` is empty (when not
+    /// redacting), or on I/O / muxing error.
+    pub fn push_audio_rtp_at(
+        &mut self,
+        rtp_timestamp: u32,
+        arrival: Duration,
+        data: &[u8],
+    ) -> Result<Option<SealedSegment>> {
+        self.ensure_open()?;
+        let synced = self
+            .sync
+            .observe_at(SYNC_AUDIO_TRACK_ID, rtp_timestamp, arrival)?;
+        self.push_audio_internal(synced.pts_ms, synced.track_ticks, data)
+    }
+
+    /// Pushes an encoded video frame with a pre-normalized timeline timestamp in milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// Fails if finalized, no video track is configured, `data` is empty (when not
+    /// redacting), or on I/O / muxing error.
+    pub fn push_video_frame(
+        &mut self,
+        pts_ms: u64,
+        is_keyframe: bool,
+        data: &[u8],
+    ) -> Result<Option<SealedSegment>> {
+        self.ensure_open()?;
+        let clock_rate = self
+            .config
+            .video
+            .as_ref()
+            .ok_or(RecordError::UnknownTrack(SYNC_VIDEO_TRACK_ID))?
+            .clock_rate;
+        let ticks = ms_to_ticks(pts_ms, clock_rate)?;
+        self.push_video_internal(pts_ms, ticks, is_keyframe, data)
+    }
+
+    /// Pushes an encoded audio frame with a pre-normalized timeline timestamp in milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// Fails if finalized, no audio track is configured, `data` is empty (when not
+    /// redacting), or on I/O / muxing error.
+    pub fn push_audio_frame(&mut self, pts_ms: u64, data: &[u8]) -> Result<Option<SealedSegment>> {
+        self.ensure_open()?;
+        let clock_rate = self
+            .config
+            .audio
+            .as_ref()
+            .ok_or(RecordError::UnknownTrack(SYNC_AUDIO_TRACK_ID))?
+            .clock_rate;
+        let ticks = ms_to_ticks(pts_ms, clock_rate)?;
+        self.push_audio_internal(pts_ms, ticks, data)
+    }
+
+    /// Finalizes the streaming recorder, flushing any buffered final cluster/fragment,
+    /// calling `sync_all()`, and atomically renaming the active `.inprogress` segment file
+    /// to its final path.
+    ///
+    /// Returns `Ok(None)` if no frames were recorded in the active segment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecordError::AlreadyFinalized`] if already finalized, or any I/O or
+    /// muxing error.
+    pub fn finish(&mut self) -> Result<Option<SealedSegment>> {
+        self.ensure_open()?;
+        self.finalized = true;
+
+        let sealed = if let Some(active) = self.active.take() {
+            if self.segment_has_frames() {
+                let start_ms = self.segment_start_ms.unwrap_or(0);
+                let duration_ms = self.segment_max_ms.saturating_sub(start_ms);
+                Some(self.seal_active(active, start_ms, duration_ms)?)
+            } else {
+                let stale = active.inprogress_path().to_path_buf();
+                drop(active);
+                let _ = fs::remove_file(stale);
+                None
+            }
+        } else {
+            None
+        };
+
+        let final_ts = self.last_ts_ms.max(self.segment_max_ms);
+        self.audit_log
+            .append(final_ts, AuditEventKind::RecordingFinalized, "");
+        Ok(sealed)
+    }
+
+    fn ensure_open(&self) -> Result<()> {
+        if self.finalized {
+            Err(RecordError::AlreadyFinalized)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn segment_has_frames(&self) -> bool {
+        self.segment_video_frames > 0 || self.segment_audio_frames > 0
+    }
+
+    fn ensure_active_muxer(&mut self) -> Result<&mut ActiveStreamingMuxer> {
+        if self.active.is_none() {
+            let inprogress_path = self
+                .sink
+                .inprogress_path(self.next_sequence, self.config.format);
+            let muxer = ActiveStreamingMuxer::new(
+                &self.config,
+                inprogress_path,
+                self.sink.sync_per_fragment,
+            )?;
+            self.active = Some(muxer);
+        }
+        self.active.as_mut().ok_or(RecordError::AlreadyFinalized)
+    }
+
+    fn flush_pending_redaction_boundary(&mut self) -> Result<()> {
+        if self.redaction_gap_pending {
+            self.redaction_gap_pending = false;
+            if self.segment_has_frames()
+                && let Some(active) = self.active.as_mut()
+            {
+                active.flush_fragment()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_video_internal(
+        &mut self,
+        pts_ms: u64,
+        track_ticks: u64,
+        is_keyframe: bool,
+        data: &[u8],
+    ) -> Result<Option<SealedSegment>> {
+        self.last_ts_ms = self.last_ts_ms.max(pts_ms);
+        if self.redacting {
+            self.redacted_video_frames += 1;
+            return Ok(None);
+        }
+        if data.is_empty() {
+            return Err(RecordError::InvalidFramePayload(
+                "video frame payload cannot be empty",
+            ));
+        }
+
+        self.flush_pending_redaction_boundary()?;
+        let emitted = self.maybe_rotate(pts_ms, is_keyframe)?;
+
+        let seg_start = *self.segment_start_ms.get_or_insert(pts_ms);
+        if pts_ms > self.segment_max_ms {
+            self.segment_max_ms = pts_ms;
+        }
+        let rel_ms = pts_ms.saturating_sub(seg_start);
+
+        let active = self.ensure_active_muxer()?;
+        active.write_video(rel_ms, track_ticks, is_keyframe, data)?;
+        self.segment_video_frames += 1;
+
+        Ok(emitted)
+    }
+
+    fn push_audio_internal(
+        &mut self,
+        pts_ms: u64,
+        track_ticks: u64,
+        data: &[u8],
+    ) -> Result<Option<SealedSegment>> {
+        self.last_ts_ms = self.last_ts_ms.max(pts_ms);
+        if self.redacting {
+            self.redacted_audio_frames += 1;
+            return Ok(None);
+        }
+        if data.is_empty() {
+            return Err(RecordError::InvalidFramePayload(
+                "audio frame payload cannot be empty",
+            ));
+        }
+
+        self.flush_pending_redaction_boundary()?;
+        let emitted = self.maybe_rotate(pts_ms, false)?;
+
+        let seg_start = *self.segment_start_ms.get_or_insert(pts_ms);
+        if pts_ms > self.segment_max_ms {
+            self.segment_max_ms = pts_ms;
+        }
+        let rel_ms = pts_ms.saturating_sub(seg_start);
+
+        let active = self.ensure_active_muxer()?;
+        active.write_audio(rel_ms, track_ticks, data)?;
+        self.segment_audio_frames += 1;
+
+        Ok(emitted)
+    }
+
+    fn maybe_rotate(
+        &mut self,
+        incoming_pts_ms: u64,
+        is_video_keyframe: bool,
+    ) -> Result<Option<SealedSegment>> {
+        if !self.segment_has_frames() {
+            return Ok(None);
+        }
+
+        let seg_start = self.segment_start_ms.unwrap_or(0);
+        let policy = &self.config.segment_policy;
+
+        let duration_reached = policy
+            .max_duration_ms
+            .is_some_and(|max_dur| incoming_pts_ms.saturating_sub(seg_start) >= max_dur);
+
+        let bytes_reached = policy.max_bytes.is_some_and(|max_bytes| {
+            self.active
+                .as_ref()
+                .is_some_and(|m| m.estimated_bytes() >= max_bytes)
+        });
+
+        if !duration_reached && !bytes_reached {
+            return Ok(None);
+        }
+
+        if policy.align_to_keyframe && self.config.video.is_some() && !is_video_keyframe {
+            return Ok(None);
+        }
+
+        let old_active = self.active.take().ok_or(RecordError::AlreadyFinalized)?;
+        let duration_ms = incoming_pts_ms.saturating_sub(seg_start);
+        let sealed = self.seal_active(old_active, seg_start, duration_ms)?;
+
+        self.segment_start_ms = None;
+        self.segment_max_ms = 0;
+        self.segment_video_frames = 0;
+        self.segment_audio_frames = 0;
+
+        Ok(Some(sealed))
+    }
+
+    fn seal_active(
+        &mut self,
+        muxer: ActiveStreamingMuxer,
+        start_ms: u64,
+        duration_ms: u64,
+    ) -> Result<SealedSegment> {
+        let sequence = self.next_sequence;
+        let final_path = self.sink.segment_path(sequence, self.config.format);
+        let (bytes, digest) = muxer.seal(&final_path)?;
+        self.next_sequence += 1;
+
+        let filename = final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("segment")
+            .to_owned();
+
+        self.audit_log.append(
+            start_ms.saturating_add(duration_ms),
+            AuditEventKind::SegmentSealed {
+                index: sequence,
+                filename,
+                bytes,
+                sha256: digest,
+            },
+            format!("format={}", self.config.format.file_extension()),
+        );
+
+        Ok(SealedSegment {
+            sequence,
+            start_ms,
+            duration_ms,
+            format: self.config.format,
+            path: final_path,
+            bytes,
+            sha256: digest,
+            video_frames: self.segment_video_frames,
+            audio_frames: self.segment_audio_frames,
+        })
+    }
+}
+
+/// Scans `dir` for leftover `.inprogress` segment files left behind by an abrupt crash,
+/// validates container headers, trims any partial trailing cluster/fragment bytes, and
+/// atomically promotes each salvageable recording to its final `.webm` / `.mp4` path.
+///
+/// Files that do not contain valid container headers (for example, a crash before headers
+/// finished flushing) or whose destination path already exists are left untouched.
+///
+/// # Errors
+///
+/// Returns [`RecordError::Io`] on directory or filesystem errors.
+pub fn recover_inprogress_segments(dir: impl AsRef<Path>) -> Result<Vec<RecoveredSegment>> {
+    let dir = dir.as_ref();
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.ends_with(INPROGRESS_SUFFIX) {
+            candidates.push(path);
+        }
+    }
+    candidates.sort();
+
+    let mut recovered = Vec::new();
+    for inprogress_path in candidates {
+        let Some(name) = inprogress_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stripped_name) = name.strip_suffix(INPROGRESS_SUFFIX) else {
+            continue;
+        };
+        let final_path = dir.join(stripped_name);
+        if final_path.exists() {
+            continue;
+        }
+        let Some(ext) = final_path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let Some(format) = ContainerFormat::from_extension(ext) else {
+            continue;
+        };
+
+        let data = fs::read(&inprogress_path)?;
+        let salvaged = match format {
+            ContainerFormat::Webm => salvage_webm(&data),
+            ContainerFormat::Fmp4 => salvage_fmp4(&data),
+        };
+        let Some((valid_len, complete_units)) = salvaged else {
+            continue;
+        };
+
+        let truncated_trailing_bytes = (data.len() - valid_len) as u64;
+        {
+            let file = OpenOptions::new().write(true).open(&inprogress_path)?;
+            if truncated_trailing_bytes > 0 {
+                file.set_len(valid_len as u64)?;
+            }
+            file.sync_all()?;
+        }
+
+        atomic_rename(&inprogress_path, &final_path)?;
+        sync_parent_dir(dir)?;
+
+        let digest = sha256(&data[..valid_len]);
+        recovered.push(RecoveredSegment {
+            path: final_path,
+            original_path: inprogress_path,
+            format,
+            bytes: valid_len as u64,
+            truncated_trailing_bytes,
+            complete_units,
+            sha256: digest,
+        });
+    }
+
+    Ok(recovered)
+}
+
+/// Validates a streaming WebM file and returns `(valid_len, complete_cluster_count)`.
+///
+/// Requires a complete EBML header plus a streaming `Segment` containing complete `Info`
+/// and `Tracks` elements. Any partial/corrupt trailing `Cluster` is trimmed cleanly.
+fn salvage_webm(data: &[u8]) -> Option<(usize, u64)> {
+    // 1. Complete EBML header
+    let (ebml_id, id_len) = ebml::decode_element_id(data).ok()?;
+    if ebml_id != webm::ids::EBML {
+        return None;
+    }
+    let (ebml_sz, sz_len) = ebml::decode_vint_size(&data[id_len..]).ok()?;
+    let VintSize::Known(ebml_body_len) = ebml_sz else {
+        return None;
+    };
+    let ebml_end = id_len
+        .checked_add(sz_len)?
+        .checked_add(usize::try_from(ebml_body_len).ok()?)?;
+    if ebml_end > data.len() {
+        return None;
+    }
+
+    // 2. Segment element (typically unknown streaming size, or known size)
+    let seg_slice = &data[ebml_end..];
+    let (seg_id, seg_id_len) = ebml::decode_element_id(seg_slice).ok()?;
+    if seg_id != webm::ids::SEGMENT {
+        return None;
+    }
+    let (seg_sz, seg_sz_len) = ebml::decode_vint_size(&seg_slice[seg_id_len..]).ok()?;
+    let mut pos = ebml_end.checked_add(seg_id_len)?.checked_add(seg_sz_len)?;
+    let seg_limit = match seg_sz {
+        VintSize::Unknown => data.len(),
+        VintSize::Known(n) => {
+            let end = pos.checked_add(usize::try_from(n).ok()?)?;
+            end.min(data.len())
+        }
+    };
+
+    // 3. Walk Segment children: require Info + Tracks, count complete Clusters.
+    let mut saw_info = false;
+    let mut saw_tracks = false;
+    let mut clusters = 0u64;
+    let mut valid_end = pos;
+
+    while pos < seg_limit {
+        let rest = &data[pos..seg_limit];
+        let Ok((child_id, child_id_len)) = ebml::decode_element_id(rest) else {
+            break;
+        };
+        let Ok((child_sz, child_sz_len)) = ebml::decode_vint_size(&rest[child_id_len..]) else {
+            break;
+        };
+        let VintSize::Known(body_len) = child_sz else {
+            break;
+        };
+        let Ok(body_len_usize) = usize::try_from(body_len) else {
+            break;
+        };
+        let Some(elem_end) = pos
+            .checked_add(child_id_len)
+            .and_then(|v| v.checked_add(child_sz_len))
+            .and_then(|v| v.checked_add(body_len_usize))
+        else {
+            break;
+        };
+        if elem_end > seg_limit {
+            break;
+        }
+        match child_id {
+            webm::ids::INFO => saw_info = true,
+            webm::ids::TRACKS => saw_tracks = true,
+            webm::ids::CLUSTER => clusters += 1,
+            _ => {}
+        }
+        pos = elem_end;
+        valid_end = elem_end;
+    }
+
+    if saw_info && saw_tracks {
+        Some((valid_end, clusters))
+    } else {
+        None
+    }
+}
+
+/// Validates a fragmented MP4 file and returns `(valid_len, complete_fragment_count)`.
+///
+/// Requires complete `ftyp` and `moov` boxes, and only keeps complete `moof` + `mdat` pairs
+/// (never leaving a dangling `moof` without its matching `mdat`).
+fn salvage_fmp4(data: &[u8]) -> Option<(usize, u64)> {
+    let mut pos = 0usize;
+    let mut saw_ftyp = false;
+    let mut saw_moov = false;
+    let mut pending_moof = false;
+    let mut valid_end = 0usize;
+    let mut fragments = 0u64;
+
+    while pos + 8 <= data.len() {
+        let size32 = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+        let box_type = &data[pos + 4..pos + 8];
+        let box_len: usize = if size32 == 1 {
+            if pos + 16 > data.len() {
+                break;
+            }
+            let size64 = u64::from_be_bytes([
+                data[pos + 8],
+                data[pos + 9],
+                data[pos + 10],
+                data[pos + 11],
+                data[pos + 12],
+                data[pos + 13],
+                data[pos + 14],
+                data[pos + 15],
+            ]);
+            if size64 < 16 {
+                break;
+            }
+            usize::try_from(size64).ok()?
+        } else {
+            if size32 < 8 {
+                break;
+            }
+            size32 as usize
+        };
+
+        let Some(box_end) = pos.checked_add(box_len) else {
+            break;
+        };
+        if box_end > data.len() {
+            break;
+        }
+
+        match box_type {
+            b"ftyp" => {
+                saw_ftyp = true;
+                if saw_moov {
+                    valid_end = box_end;
+                }
+            }
+            b"moov" => {
+                saw_moov = true;
+                if saw_ftyp {
+                    valid_end = box_end;
+                }
+            }
+            b"moof" => {
+                pending_moof = true;
+            }
+            b"mdat" => {
+                if pending_moof && saw_ftyp && saw_moov {
+                    pending_moof = false;
+                    fragments += 1;
+                    valid_end = box_end;
+                } else {
+                    break;
+                }
+            }
+            _ => {
+                if !pending_moof && saw_ftyp && saw_moov {
+                    valid_end = box_end;
+                }
+            }
+        }
+
+        pos = box_end;
+    }
+
+    if saw_ftyp && saw_moov && valid_end > 0 {
+        Some((valid_end, fragments))
+    } else {
+        None
+    }
+}
+
+/// Atomically writes `data` to `final_path` via `<final_path>.tmp`, `sync_all()`, and
+/// `rename()` (plus parent directory sync on Unix).
+pub(crate) fn atomic_write_file(final_path: &Path, data: &[u8]) -> Result<()> {
+    let mut tmp_os = final_path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+
+    let write_res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        atomic_rename(&tmp_path, final_path)?;
+        if let Some(parent) = final_path.parent() {
+            sync_parent_dir(parent)?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(RecordError::Io(err));
+    }
+    Ok(())
+}
+
+fn atomic_rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        if to.exists() {
+            fs::remove_file(to)?;
+        }
+    }
+    fs::rename(from, to)
+}
+
+fn sync_parent_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        if !dir.as_os_str().is_empty() {
+            let d = File::open(dir)?;
+            d.sync_all()?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compliance::AuditError;
     use crate::{AudioTrackConfig, VideoCodec, VideoTrackConfig};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let n = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("rtci_record_{tag}_{}_{}", std::process::id(), n));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn keyframe_aligned_rotation_never_splits_mid_gop_webm_and_fmp4() {
@@ -711,6 +2073,10 @@ mod tests {
             ));
             assert!(matches!(rec.finish(), Err(RecordError::AlreadyFinalized)));
 
+            // Audit log verifies cleanly and records Started + 2 SegmentSealed + Finalized.
+            assert_eq!(rec.audit_log().verify_chain(), Ok(()));
+            assert_eq!(rec.audit_log().len(), 4);
+
             // Verify every emitted segment is a complete self-contained container.
             for seg in &segments {
                 match format {
@@ -773,10 +2139,8 @@ mod tests {
     }
 
     #[test]
-    fn file_segment_sink_writes_numbered_files() {
-        let mut dir = std::env::temp_dir();
-        dir.push(format!("rtci_record_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+    fn file_segment_sink_writes_atomically_without_leftover_tmp() {
+        let dir = unique_temp_dir("atomic_sink");
 
         let sink = FileSegmentSink::new(&dir, "session");
         let seg = RecordedSegment {
@@ -784,7 +2148,7 @@ mod tests {
             start_ms: 6000,
             duration_ms: 2000,
             format: ContainerFormat::Fmp4,
-            data: b"example-fmp4-bytes".to_vec(),
+            data: b"example-fmp4-bytes-atomic".to_vec(),
             video_frames: 60,
             audio_frames: 100,
         };
@@ -794,7 +2158,22 @@ mod tests {
             path.file_name().and_then(|n| n.to_str()),
             Some("session_000003.mp4")
         );
-        assert_eq!(fs::read(&path).unwrap(), b"example-fmp4-bytes");
+        assert_eq!(fs::read(&path).unwrap(), b"example-fmp4-bytes-atomic");
+
+        // Overwrite with updated bytes: must succeed cleanly with zero leftover .tmp files.
+        let seg2 = RecordedSegment {
+            data: b"updated-atomic-payload-v2".to_vec(),
+            ..seg
+        };
+        let path2 = sink.write_segment(&seg2).unwrap();
+        assert_eq!(path2, path);
+        assert_eq!(fs::read(&path2).unwrap(), b"updated-atomic-payload-v2");
+
+        let files: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files, vec!["session_000003.mp4"]);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -834,5 +2213,257 @@ mod tests {
         assert_eq!(seg1.sequence, 1);
         assert_eq!(seg1.start_ms, 1000);
         assert_eq!(seg1.audio_frames, 1);
+    }
+
+    #[test]
+    fn streaming_recorder_crash_recovery_preserves_flushed_gops_webm_and_fmp4() {
+        for (format, codec) in [
+            (ContainerFormat::Webm, VideoCodec::Vp9),
+            (ContainerFormat::Fmp4, VideoCodec::H264),
+        ] {
+            let dir = unique_temp_dir(&format!("crash_{}", format.file_extension()));
+            let config = RecorderConfig::new(
+                format,
+                Some(VideoTrackConfig::new(codec, 1280, 720)),
+                Some(AudioTrackConfig::opus(48_000, 2)),
+            )
+            .with_segment_policy(SegmentPolicy::unsegmented());
+
+            let sink = CrashSafeFileSink::new(&dir, "call").with_sync_per_fragment(true);
+            {
+                let mut rec = Recorder::with_streaming_sink(config, sink).unwrap();
+
+                // Write 3 complete GOPs (GOP 0, GOP 1, GOP 2) plus a 4th in-flight GOP 3.
+                // Each new keyframe flushes the prior completed Cluster / moof+mdat directly
+                // to the .inprogress file on disk!
+                rec.push_video_frame(0, true, b"GOP0-KEY").unwrap();
+                rec.push_audio_frame(20, b"GOP0-AUD").unwrap();
+                rec.push_video_frame(33, false, b"GOP0-DELTA").unwrap();
+
+                rec.push_video_frame(1000, true, b"GOP1-KEY").unwrap();
+                rec.push_audio_frame(1020, b"GOP1-AUD").unwrap();
+                rec.push_video_frame(1033, false, b"GOP1-DELTA").unwrap();
+
+                rec.push_video_frame(2000, true, b"GOP2-KEY").unwrap();
+                rec.push_audio_frame(2020, b"GOP2-AUD").unwrap();
+                rec.push_video_frame(2033, false, b"GOP2-DELTA").unwrap();
+
+                // Starting GOP 3 flushes GOP 2 cleanly to disk; GOP 3 remains in-flight.
+                rec.push_video_frame(3000, true, b"GOP3-INFLIGHT").unwrap();
+
+                assert!(rec.active_inprogress_path().is_some());
+                // Simulate abrupt process crash / `kill -9` by dropping without `finish()`!
+            }
+
+            // Verify `.inprogress` exists on disk before recovery.
+            let inprog = dir.join(format!(
+                "call_000000.{}.inprogress",
+                format.file_extension()
+            ));
+            assert!(inprog.exists(), "expected .inprogress file on disk");
+
+            // Also append simulated partial/corrupt trailing bytes (mid-write crash) to
+            // prove recovery truncates partial writes cleanly!
+            {
+                let mut f = OpenOptions::new().append(true).open(&inprog).unwrap();
+                f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x42]).unwrap();
+            }
+
+            let recovered = recover_inprogress_segments(&dir).unwrap();
+            assert_eq!(recovered.len(), 1);
+            let seg = &recovered[0];
+            assert_eq!(seg.format, format);
+            assert_eq!(
+                seg.complete_units, 3,
+                "all 3 flushed GOPs must be recovered"
+            );
+            assert_eq!(seg.truncated_trailing_bytes, 5);
+            assert!(!inprog.exists(), ".inprogress must be renamed on recovery");
+            assert!(seg.path.exists());
+
+            let bytes = fs::read(&seg.path).unwrap();
+            assert_eq!(bytes.len() as u64, seg.bytes);
+            assert_eq!(sha256(&bytes), seg.sha256);
+
+            // Verify valid headers and all 3 flushed GOPs present (and in-flight GOP 3 absent).
+            match format {
+                ContainerFormat::Webm => {
+                    assert_eq!(&bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+                    assert_eq!(salvage_webm(&bytes), Some((bytes.len(), 3)));
+                }
+                ContainerFormat::Fmp4 => {
+                    assert_eq!(&bytes[4..8], b"ftyp");
+                    assert_eq!(salvage_fmp4(&bytes), Some((bytes.len(), 3)));
+                }
+            }
+            for needle in [
+                &b"GOP0-KEY"[..],
+                &b"GOP0-AUD"[..],
+                &b"GOP1-KEY"[..],
+                &b"GOP1-AUD"[..],
+                &b"GOP2-KEY"[..],
+                &b"GOP2-AUD"[..],
+            ] {
+                assert!(
+                    bytes.windows(needle.len()).any(|w| w == needle),
+                    "recovered file missing expected payload {:?}",
+                    std::str::from_utf8(needle)
+                );
+            }
+            assert!(
+                !bytes.windows(13).any(|w| w == b"GOP3-INFLIGHT"),
+                "unflushed in-flight GOP should not be present"
+            );
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn streaming_recorder_normal_rotation_and_seal_matches_audit_sha256() {
+        let dir = unique_temp_dir("streaming_seal");
+        let config = RecorderConfig::new(
+            ContainerFormat::Fmp4,
+            Some(VideoTrackConfig::new(VideoCodec::H264, 1280, 720)),
+            Some(AudioTrackConfig::opus(48_000, 2)),
+        )
+        .with_segment_policy(
+            SegmentPolicy::default()
+                .with_max_duration_ms(1000)
+                .with_align_to_keyframe(true),
+        );
+
+        let sink = CrashSafeFileSink::new(&dir, "stream");
+        let mut rec = StreamingRecorder::new(config, sink).unwrap();
+
+        assert!(rec.push_video_frame(0, true, b"SEG0-K").unwrap().is_none());
+        assert!(rec.push_audio_frame(20, b"SEG0-A").unwrap().is_none());
+        let seg0 = rec
+            .push_video_frame(1000, true, b"SEG1-K")
+            .unwrap()
+            .expect("segment 0 sealed on rotation");
+        assert_eq!(seg0.sequence, 0);
+        assert_eq!(seg0.bytes, fs::metadata(&seg0.path).unwrap().len());
+        assert_eq!(sha256(&fs::read(&seg0.path).unwrap()), seg0.sha256);
+
+        let seg1 = rec.finish().unwrap().expect("segment 1 sealed on finish");
+        assert_eq!(seg1.sequence, 1);
+        assert_eq!(seg1.bytes, fs::metadata(&seg1.path).unwrap().len());
+        assert_eq!(sha256(&fs::read(&seg1.path).unwrap()), seg1.sha256);
+
+        // No leftover .inprogress files
+        for entry in fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.ends_with(INPROGRESS_SUFFIX));
+        }
+
+        // Audit chain must verify and match both sealed segment digests.
+        assert_eq!(rec.audit_log().verify_chain(), Ok(()));
+        let sealed_events: Vec<_> = rec
+            .audit_log()
+            .entries()
+            .iter()
+            .filter_map(|e| match &e.kind {
+                AuditEventKind::SegmentSealed {
+                    index,
+                    bytes,
+                    sha256,
+                    ..
+                } => Some((*index, *bytes, *sha256)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sealed_events,
+            vec![(0, seg0.bytes, seg0.sha256), (1, seg1.bytes, seg1.sha256),]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pci_dss_redaction_suppresses_frames_preserves_monotonicity_and_audit_chain() {
+        for (format, codec) in [
+            (ContainerFormat::Webm, VideoCodec::Vp9),
+            (ContainerFormat::Fmp4, VideoCodec::H264),
+        ] {
+            let config = RecorderConfig::new(
+                format,
+                Some(VideoTrackConfig::new(codec, 1280, 720)),
+                Some(AudioTrackConfig::opus(48_000, 2)),
+            );
+            let mut rec = Recorder::new(config).unwrap();
+
+            // Pre-redaction media (RTP timestamps near wraparound to prove sync stays intact!)
+            let v_rtp_0 = 0xFFFF_F000u32;
+            let a_rtp_0 = 0xFFFF_FE00u32;
+            rec.push_video_rtp_at(v_rtp_0, Duration::from_millis(0), true, b"PUBLIC-V0")
+                .unwrap();
+            rec.push_audio_rtp_at(a_rtp_0, Duration::from_millis(20), b"PUBLIC-A0")
+                .unwrap();
+
+            // Pause recording for credit card / PII collection
+            assert!(!rec.is_redacting());
+            rec.pause_redaction("pci-dss-credit-card", 100);
+            assert!(rec.is_redacting());
+
+            // Sensitive frames arrive across a 32-bit RTP wraparound while redacting!
+            let v_rtp_mid = v_rtp_0.wrapping_add(90_000); // +1000 ms (wrapped!)
+            let a_rtp_mid = a_rtp_0.wrapping_add(48_000); // +1000 ms (wrapped!)
+            assert!(
+                rec.push_video_rtp_at(
+                    v_rtp_mid,
+                    Duration::from_millis(1000),
+                    true,
+                    b"SECRET-PAN-4111111111111111"
+                )
+                .unwrap()
+                .is_none()
+            );
+            assert!(
+                rec.push_audio_rtp_at(a_rtp_mid, Duration::from_millis(1020), b"SECRET-CVV-999")
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(rec.redacted_video_frames(), 1);
+            assert_eq!(rec.redacted_audio_frames(), 1);
+
+            // Resume recording at t=2000 ms
+            rec.resume_redaction(2000);
+            assert!(!rec.is_redacting());
+
+            let v_rtp_post = v_rtp_mid.wrapping_add(90_000); // +2000 ms total
+            let a_rtp_post = a_rtp_mid.wrapping_add(48_000); // +2020 ms total
+            rec.push_video_rtp_at(v_rtp_post, Duration::from_millis(2000), true, b"PUBLIC-V2")
+                .unwrap();
+            rec.push_audio_rtp_at(a_rtp_post, Duration::from_millis(2020), b"PUBLIC-A2")
+                .unwrap();
+
+            let seg = rec.finish().unwrap().expect("final segment");
+            // Only the 2 public video frames and 2 public audio frames are recorded!
+            assert_eq!(seg.video_frames, 2);
+            assert_eq!(seg.audio_frames, 2);
+            assert_eq!(seg.start_ms, 0);
+            assert_eq!(seg.duration_ms, 2020);
+
+            // Zero redacted bytes may appear anywhere in the output container!
+            assert!(
+                !seg.data.windows(6).any(|w| w == b"SECRET"),
+                "redacted PII leaked into recorded segment!"
+            );
+            assert!(seg.data.windows(9).any(|w| w == b"PUBLIC-V0"));
+            assert!(seg.data.windows(9).any(|w| w == b"PUBLIC-A0"));
+            assert!(seg.data.windows(9).any(|w| w == b"PUBLIC-V2"));
+            assert!(seg.data.windows(9).any(|w| w == b"PUBLIC-A2"));
+
+            // Verify audit chain integrity & tamper detection
+            assert_eq!(rec.audit_log().verify_chain(), Ok(()));
+            let mut tampered = rec.audit_log().clone().into_entries();
+            tampered[1].ts_ms ^= 1; // Flip 1 bit in RedactionPaused timestamp
+            assert_eq!(
+                ComplianceAuditLog::from_entries(tampered).verify_chain(),
+                Err(AuditError::HashMismatch { seq: 1 })
+            );
+        }
     }
 }
