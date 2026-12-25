@@ -11,14 +11,17 @@
 //! byte). Wayland is a separate backend (PipeWire portal) — not this file.
 
 use crate::{
-    CaptureConfig, CaptureError, CaptureSession, DisplayInfo, Frame, FrameSink, PixelFormat,
+    AudioSink, CaptureConfig, CaptureError, CaptureHandle, CaptureSession, DisplayInfo, Frame,
+    FrameSink, PixelFormat, WindowInfo,
 };
 use bytes::Bytes;
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ptr::null;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, ImageFormat};
 
 /// Connect to the local X session without mutating the process environment.
 fn x_connect() -> Result<(x11rb::rust_connection::RustConnection, usize), CaptureError> {
@@ -300,6 +303,327 @@ pub fn start_capture(
                 std::thread::sleep(frame_interval);
             }
             log::info!("X11 capture stopped");
+        })?;
+
+    Ok(Box::new(LinuxCaptureSession { stop }))
+}
+
+/// Enumerates top-level X11 windows advertised by the window manager via `_NET_CLIENT_LIST`.
+pub fn list_windows() -> Result<Vec<WindowInfo>, CaptureError> {
+    warn_if_wayland();
+    let (conn, _) = x_connect()?;
+    let atom = |name: &[u8]| -> Option<u32> {
+        conn.intern_atom(false, name)
+            .ok()?
+            .reply()
+            .ok()
+            .map(|r| r.atom)
+    };
+    let net_client_list = atom(b"_NET_CLIENT_LIST").unwrap_or(0);
+    let net_wm_name = atom(b"_NET_WM_NAME").unwrap_or(0);
+    let utf8_string = atom(b"UTF8_STRING").unwrap_or(0);
+    let wm_name = u32::from(AtomEnum::WM_NAME);
+    let wm_class = u32::from(AtomEnum::WM_CLASS);
+    let window_type = u32::from(AtomEnum::WINDOW);
+    let string_type = u32::from(AtomEnum::STRING);
+
+    let mut out = Vec::new();
+    for (screen_idx, screen) in conn.setup().roots.iter().enumerate() {
+        if net_client_list == 0 {
+            continue;
+        }
+        let Ok(cookie) =
+            conn.get_property(false, screen.root, net_client_list, window_type, 0, 4096)
+        else {
+            continue;
+        };
+        let Ok(reply) = cookie.reply() else {
+            continue;
+        };
+        let Some(windows) = reply.value32() else {
+            continue;
+        };
+        for win in windows {
+            let Ok(geom_cookie) = conn.get_geometry(win) else {
+                continue;
+            };
+            let Ok(geom) = geom_cookie.reply() else {
+                continue;
+            };
+            if geom.width == 0 || geom.height == 0 {
+                continue;
+            }
+            let title = read_window_string(&conn, win, net_wm_name, utf8_string)
+                .or_else(|| read_window_string(&conn, win, wm_name, string_type))
+                .unwrap_or_default();
+            let app_name = read_window_class(&conn, win, wm_class, string_type).unwrap_or_default();
+            out.push(WindowInfo {
+                id: u64::from(win),
+                title,
+                app_name,
+                width: u32::from(geom.width),
+                height: u32::from(geom.height),
+                display_id: Some(screen_idx as u32),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn read_window_string<C: Connection>(conn: &C, win: u32, prop: u32, ty: u32) -> Option<String> {
+    if prop == 0 || ty == 0 {
+        return None;
+    }
+    let reply = conn
+        .get_property(false, win, prop, ty, 0, 1024)
+        .ok()?
+        .reply()
+        .ok()?;
+    if reply.value.is_empty() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&reply.value)
+            .trim_end_matches('\0')
+            .to_owned(),
+    )
+}
+
+fn read_window_class<C: Connection>(conn: &C, win: u32, prop: u32, ty: u32) -> Option<String> {
+    let reply = conn
+        .get_property(false, win, prop, ty, 0, 1024)
+        .ok()?
+        .reply()
+        .ok()?;
+    if reply.value.is_empty() {
+        return None;
+    }
+    // `WM_CLASS` holds `instance\0class\0`; prefer the class name if present.
+    let mut parts = reply.value.split(|&b| b == 0).filter(|p| !p.is_empty());
+    let first = parts.next()?;
+    let chosen = parts.next().unwrap_or(first);
+    Some(String::from_utf8_lossy(chosen).into_owned())
+}
+
+/// Starts capturing a single X11 window identified by XID `window_id` via `XGetImage`.
+pub fn start_window_capture(
+    config: CaptureConfig,
+    window_id: u64,
+    sink: FrameSink,
+) -> Result<CaptureHandle, CaptureError> {
+    let win = u32::try_from(window_id).map_err(|_| CaptureError::NoSuchWindow(window_id))?;
+    {
+        let (conn, _) = x_connect()?;
+        let geom = conn
+            .get_geometry(win)
+            .map_err(|_| CaptureError::NoSuchWindow(window_id))?
+            .reply()
+            .map_err(|_| CaptureError::NoSuchWindow(window_id))?;
+        if geom.width == 0 || geom.height == 0 {
+            return Err(CaptureError::NoSuchWindow(window_id));
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let fps = config.fps.max(1);
+    let cap_w = config.width;
+    let cap_h = config.height;
+    let clock = config.clock.clone();
+
+    std::thread::Builder::new()
+        .name("rtci-x11-window-capture".into())
+        .spawn(move || {
+            let Ok((conn, _)) = x_connect() else {
+                return;
+            };
+            let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps));
+            let mut frame_idx = 0u64;
+            while !stop_thread.load(Ordering::Relaxed) {
+                let Some((width, height)) = current_root_size(&conn, win) else {
+                    break;
+                };
+                if width == 0 || height == 0 {
+                    std::thread::sleep(frame_interval);
+                    continue;
+                }
+                let Ok(cookie) =
+                    conn.get_image(ImageFormat::Z_PIXMAP, win, 0, 0, width, height, !0)
+                else {
+                    std::thread::sleep(frame_interval);
+                    continue;
+                };
+                let Ok(reply) = cookie.reply() else {
+                    std::thread::sleep(frame_interval);
+                    continue;
+                };
+                let h = height as usize;
+                let bytes_per_row = reply.data.len().checked_div(h).unwrap_or(0);
+                let ts = super::ts_micros(clock.as_ref(), frame_idx, fps);
+                frame_idx += 1;
+
+                let (dw, dh) = fit_within(width, height, cap_w, cap_h);
+                let frame = if (dw, dh) != (width, height)
+                    && bytes_per_row >= width as usize * 4
+                    && reply.data.len() >= bytes_per_row * h
+                {
+                    let scaled = downscale_bgra(
+                        &reply.data,
+                        width as usize,
+                        height as usize,
+                        bytes_per_row,
+                        dw as usize,
+                        dh as usize,
+                    );
+                    Frame {
+                        width: dw as u32,
+                        height: dh as u32,
+                        bytes_per_row: dw as u32 * 4,
+                        format: PixelFormat::Bgra,
+                        data: Bytes::from(scaled),
+                        capture_ts_micros: ts,
+                    }
+                } else {
+                    Frame {
+                        width: width as u32,
+                        height: height as u32,
+                        bytes_per_row: bytes_per_row as u32,
+                        format: PixelFormat::Bgra,
+                        data: Bytes::from(reply.data),
+                        capture_ts_micros: ts,
+                    }
+                };
+                if sink.send(frame).is_err() {
+                    break;
+                }
+                std::thread::sleep(frame_interval);
+            }
+        })
+        .map_err(|e| CaptureError::Backend(format!("spawn window capture thread: {e}")))?;
+
+    Ok(Box::new(LinuxCaptureSession { stop }))
+}
+
+// ---------------------------------------------------------------------------
+// Linux desktop audio loopback (PipeWire / PulseAudio via `libpulse-simple.so.0`)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct PaSampleSpec {
+    format: c_int,
+    rate: u32,
+    channels: u8,
+}
+
+const PA_SAMPLE_S16LE: c_int = 3;
+const PA_STREAM_RECORD: c_int = 2;
+
+type PaSimpleNewFn = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    c_int,
+    *const c_char,
+    *const c_char,
+    *const PaSampleSpec,
+    *const c_void,
+    *const c_void,
+    *mut c_int,
+) -> *mut c_void;
+type PaSimpleReadFn = unsafe extern "C" fn(*mut c_void, *mut c_void, usize, *mut c_int) -> c_int;
+type PaSimpleFreeFn = unsafe extern "C" fn(*mut c_void);
+type PaStrerrorFn = unsafe extern "C" fn(c_int) -> *const c_char;
+
+/// Starts capturing Linux desktop/system audio (mono 48 kHz `i16` PCM) from `@DEFAULT_MONITOR@`
+/// via runtime-loaded `libpulse-simple.so.0` (compatible with both PipeWire's `pipewire-pulse`
+/// compatibility layer and PulseAudio).
+pub fn start_audio_capture(
+    _display_index: usize,
+    sink: AudioSink,
+) -> anyhow::Result<Box<dyn CaptureSession>> {
+    // SAFETY: Dynamically probes `libpulse-simple.so.0` (no build-time headers needed) and
+    // opens a 48 kHz mono S16LE recording stream on `@DEFAULT_MONITOR@`.
+    let (lib, read_fn, free_fn, handle) = unsafe {
+        let lib = libloading::Library::new("libpulse-simple.so.0")
+            .or_else(|_| libloading::Library::new("libpulse-simple.so"))
+            .map_err(|e| CaptureError::Backend(format!("libpulse-simple.so.0 unavailable: {e}")))?;
+        let new_fn: PaSimpleNewFn = *lib
+            .get(b"pa_simple_new\0")
+            .map_err(|e| CaptureError::Backend(format!("pa_simple_new: {e}")))?;
+        let read_fn: PaSimpleReadFn = *lib
+            .get(b"pa_simple_read\0")
+            .map_err(|e| CaptureError::Backend(format!("pa_simple_read: {e}")))?;
+        let free_fn: PaSimpleFreeFn = *lib
+            .get(b"pa_simple_free\0")
+            .map_err(|e| CaptureError::Backend(format!("pa_simple_free: {e}")))?;
+        let strerror_fn: Option<PaStrerrorFn> =
+            lib.get::<PaStrerrorFn>(b"pa_strerror\0").ok().map(|s| *s);
+
+        let ss = PaSampleSpec {
+            format: PA_SAMPLE_S16LE,
+            rate: 48_000,
+            channels: 1,
+        };
+        let mut err: c_int = 0;
+        let handle = new_fn(
+            null(),
+            c"rtci-capture".as_ptr(),
+            PA_STREAM_RECORD,
+            c"@DEFAULT_MONITOR@".as_ptr(),
+            c"desktop-audio".as_ptr(),
+            &ss,
+            null(),
+            null(),
+            &mut err,
+        );
+        if handle.is_null() {
+            let msg = strerror_fn
+                .and_then(|f| {
+                    let p = f(err);
+                    (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| format!("error code {err}"));
+            return Err(CaptureError::Backend(format!(
+                "pa_simple_new(@DEFAULT_MONITOR@) failed: {msg}"
+            ))
+            .into());
+        }
+        (lib, read_fn, free_fn, handle as usize)
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+
+    std::thread::Builder::new()
+        .name("rtci-linux-audio-capture".into())
+        .spawn(move || {
+            let _lib_guard = lib;
+            let pa_ptr = handle as *mut c_void;
+            // 20 ms chunks at 48 kHz mono = 960 i16 samples = 1920 bytes.
+            let mut buf = vec![0i16; 960];
+            let mut err: c_int = 0;
+            while !stop_thread.load(Ordering::Relaxed) {
+                // SAFETY: `pa_ptr` is exclusively owned by this thread until freed below;
+                // `buf` holds `960 * 2 = 1920` writable bytes.
+                let rc = unsafe {
+                    read_fn(
+                        pa_ptr,
+                        buf.as_mut_ptr().cast(),
+                        std::mem::size_of_val(buf.as_slice()),
+                        &mut err,
+                    )
+                };
+                if rc < 0 {
+                    log::warn!("pa_simple_read failed (err={err}); stopping Linux audio capture");
+                    break;
+                }
+                if sink.send(buf.clone()).is_err() {
+                    break;
+                }
+            }
+            // SAFETY: Releases the `pa_simple` handle before `_lib_guard` unloads the library.
+            unsafe {
+                free_fn(pa_ptr);
+            }
         })?;
 
     Ok(Box::new(LinuxCaptureSession { stop }))

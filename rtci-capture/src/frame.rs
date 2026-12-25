@@ -290,6 +290,35 @@ pub enum VideoFrame {
         /// Raw JPEG bytes.
         data: Vec<u8>,
     },
+    /// 10-bit packed `R10G10B10A2` (little-endian `u32` per pixel: `R` bits 0..10, `G` bits
+    /// 10..20, `B` bits 20..30, `A` bits 30..32) for HDR10 / HLG capture pipelines.
+    Rgba1010102 {
+        /// Width in pixels.
+        width: u32,
+        /// Height in pixels.
+        height: u32,
+        /// Tightly-packed 4-byte-per-pixel `R10G10B10A2` bytes.
+        data: Vec<u8>,
+    },
+    /// 10-bit 4:2:0 semi-planar `P010` (MSB-aligned little-endian `u16` Y plane followed by
+    /// interleaved `u16` UV plane) for zero-truncation 10-bit HDR capture.
+    P010 {
+        /// Width in pixels.
+        width: u32,
+        /// Height in pixels.
+        height: u32,
+        /// Tightly-packed `P010` bytes (`(w * h + 2 * cw * ch) * 2`).
+        data: Vec<u8>,
+    },
+    /// 8-bit 4:4:4 planar Y, U, V at full chroma resolution for crisp text/CAD capture.
+    I444 {
+        /// Width in pixels.
+        width: u32,
+        /// Height in pixels.
+        height: u32,
+        /// Tightly-packed Y, U, V planes (`3 * width * height` bytes).
+        data: Vec<u8>,
+    },
 }
 
 impl VideoFrame {
@@ -301,7 +330,10 @@ impl VideoFrame {
             | VideoFrame::Yuyv { width, height, .. }
             | VideoFrame::Rgb24 { width, height, .. }
             | VideoFrame::Bgr24 { width, height, .. }
-            | VideoFrame::Mjpeg { width, height, .. } => (*width, *height),
+            | VideoFrame::Mjpeg { width, height, .. }
+            | VideoFrame::Rgba1010102 { width, height, .. }
+            | VideoFrame::P010 { width, height, .. }
+            | VideoFrame::I444 { width, height, .. } => (*width, *height),
         }
     }
 
@@ -314,11 +346,16 @@ impl VideoFrame {
             VideoFrame::Rgb24 { .. } => "RGB24",
             VideoFrame::Bgr24 { .. } => "BGR24",
             VideoFrame::Mjpeg { .. } => "MJPEG",
+            VideoFrame::Rgba1010102 { .. } => "RGBA1010102",
+            VideoFrame::P010 { .. } => "P010",
+            VideoFrame::I444 { .. } => "I444",
         }
     }
 
-    /// Convert to I420 (BT.601 limited range for the RGB formats; YUV formats keep their
-    /// levels). I420 and NV12 need no feature; the others need `convert`.
+    /// Convert to I420 (BT.601 limited range for 8-bit RGB formats; BT.709 limited range for
+    /// 10-bit `Rgba1010102`; YUV formats keep their levels with proper rounding for `P010` and
+    /// 2x2 chroma averaging for `I444`). `I420`, `NV12`, `Rgba1010102`, `P010`, and `I444` need
+    /// no feature; the others need `convert`.
     pub fn into_i420(self) -> Result<I420Frame, MediaError> {
         match self {
             VideoFrame::I420(f) => Ok(f),
@@ -327,6 +364,21 @@ impl VideoFrame {
                 height,
                 data,
             } => nv12_to_i420(width, height, &data),
+            VideoFrame::P010 {
+                width,
+                height,
+                data,
+            } => p010_bytes_to_i420(width, height, &data),
+            VideoFrame::I444 {
+                width,
+                height,
+                data,
+            } => i444_bytes_to_i420(width, height, &data),
+            VideoFrame::Rgba1010102 {
+                width,
+                height,
+                data,
+            } => rgba1010102_to_i420(width, height, &data),
             #[cfg(feature = "convert")]
             other => convert::to_i420(other),
             #[cfg(not(feature = "convert"))]
@@ -363,6 +415,107 @@ fn nv12_to_i420(width: u32, height: u32, data: &[u8]) -> Result<I420Frame, Media
     {
         *u = pair[0];
         *v = pair[1];
+    }
+    Ok(out)
+}
+
+fn p010_bytes_to_i420(width: u32, height: u32, data: &[u8]) -> Result<I420Frame, MediaError> {
+    let mut out = I420Frame::new(width, height);
+    let luma_samples = width as usize * height as usize;
+    let (cw, ch) = out.chroma_dims();
+    let y_bytes = luma_samples * 2;
+    let uv_bytes = cw * ch * 4;
+    let want = y_bytes + uv_bytes;
+    if data.len() < want {
+        return Err(short_buffer("P010", width, height, data.len(), want));
+    }
+    let (y, u, v) = out.planes_mut();
+    for (i, dst) in y.iter_mut().enumerate() {
+        let sample = u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]);
+        *dst = ((u32::from(sample) + 128) >> 8).min(255) as u8;
+    }
+    let uv = &data[y_bytes..want];
+    for i in 0..(cw * ch) {
+        let su = u16::from_le_bytes([uv[i * 4], uv[i * 4 + 1]]);
+        let sv = u16::from_le_bytes([uv[i * 4 + 2], uv[i * 4 + 3]]);
+        u[i] = ((u32::from(su) + 128) >> 8).min(255) as u8;
+        v[i] = ((u32::from(sv) + 128) >> 8).min(255) as u8;
+    }
+    Ok(out)
+}
+
+fn i444_bytes_to_i420(width: u32, height: u32, data: &[u8]) -> Result<I420Frame, MediaError> {
+    let w = width as usize;
+    let h = height as usize;
+    let plane = w * h;
+    let want = plane * 3;
+    if data.len() < want {
+        return Err(short_buffer("I444", width, height, data.len(), want));
+    }
+    let mut out = I420Frame::new(width, height);
+    let (cw, ch) = out.chroma_dims();
+    let (y, u, v) = out.planes_mut();
+    y.copy_from_slice(&data[..plane]);
+    let src_u = &data[plane..2 * plane];
+    let src_v = &data[2 * plane..3 * plane];
+    for cy in 0..ch {
+        let y0 = cy * 2;
+        let y1 = (y0 + 1).min(h.saturating_sub(1));
+        for cx in 0..cw {
+            let x0 = cx * 2;
+            let x1 = (x0 + 1).min(w.saturating_sub(1));
+            let su = u16::from(src_u[y0 * w + x0])
+                + u16::from(src_u[y0 * w + x1])
+                + u16::from(src_u[y1 * w + x0])
+                + u16::from(src_u[y1 * w + x1]);
+            let sv = u16::from(src_v[y0 * w + x0])
+                + u16::from(src_v[y0 * w + x1])
+                + u16::from(src_v[y1 * w + x0])
+                + u16::from(src_v[y1 * w + x1]);
+            u[cy * cw + cx] = ((su + 2) / 4) as u8;
+            v[cy * cw + cx] = ((sv + 2) / 4) as u8;
+        }
+    }
+    Ok(out)
+}
+
+fn rgba1010102_to_i420(width: u32, height: u32, data: &[u8]) -> Result<I420Frame, MediaError> {
+    let w = width as usize;
+    let h = height as usize;
+    let want = w * h * 4;
+    if data.len() < want {
+        return Err(short_buffer("RGBA1010102", width, height, data.len(), want));
+    }
+    let mut out = I420Frame::new(width, height);
+    let (cw, ch) = out.chroma_dims();
+    let (y_dst, u_dst, v_dst) = out.planes_mut();
+    let mut cb_sum = vec![0.0f64; cw * ch];
+    let mut cr_sum = vec![0.0f64; cw * ch];
+    let mut cnt = vec![0u32; cw * ch];
+    // BT.709 limited-range conversion from 10-bit RGB samples.
+    const KR: f64 = 0.2126;
+    const KB: f64 = 0.0722;
+    const KG: f64 = 1.0 - KR - KB;
+    for row in 0..h {
+        let cy = row / 2;
+        for col in 0..w {
+            let off = (row * w + col) * 4;
+            let word = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+            let r = (word & 0x3FF) as f64 / 1023.0;
+            let g = ((word >> 10) & 0x3FF) as f64 / 1023.0;
+            let b = ((word >> 20) & 0x3FF) as f64 / 1023.0;
+            let yp = KR * r + KG * g + KB * b;
+            y_dst[row * w + col] = (yp * 219.0 + 16.0).round().clamp(16.0, 235.0) as u8;
+            let cidx = cy * cw + (col / 2);
+            cb_sum[cidx] += (b - yp) / (2.0 * (1.0 - KB));
+            cr_sum[cidx] += (r - yp) / (2.0 * (1.0 - KR));
+            cnt[cidx] += 1;
+        }
+    }
+    for i in 0..(cw * ch) {
+        let n = f64::from(cnt[i].max(1));
+        u_dst[i] = ((cb_sum[i] / n) * 224.0 + 128.0).round().clamp(16.0, 240.0) as u8;
+        v_dst[i] = ((cr_sum[i] / n) * 224.0 + 128.0).round().clamp(16.0, 240.0) as u8;
     }
     Ok(out)
 }
@@ -502,6 +655,21 @@ mod convert {
                 height,
                 data,
             } => super::nv12_to_i420(width, height, &data),
+            VideoFrame::P010 {
+                width,
+                height,
+                data,
+            } => super::p010_bytes_to_i420(width, height, &data),
+            VideoFrame::I444 {
+                width,
+                height,
+                data,
+            } => super::i444_bytes_to_i420(width, height, &data),
+            VideoFrame::Rgba1010102 {
+                width,
+                height,
+                data,
+            } => super::rgba1010102_to_i420(width, height, &data),
         }
     }
 
@@ -629,6 +797,68 @@ mod tests {
         let f = I420Frame::black(4, 2);
         assert!(f.plane(0).iter().all(|&p| p == 16));
         assert!(f.plane(1).iter().chain(f.plane(2)).all(|&p| p == 128));
+    }
+
+    #[test]
+    fn p010_i444_and_rgba1010102_convert_to_i420_and_validate_lengths() {
+        // P010: 4x2 with MSB-aligned 10-bit samples 512, 513, 514, 515 (tests rounding to 128/129)
+        let mut p010_bytes = Vec::new();
+        for s in [512u16, 513, 514, 515, 64, 940, 256, 768] {
+            p010_bytes.extend_from_slice(&(s << 6).to_le_bytes());
+        }
+        // 2x1 chroma pairs: (U=320, V=704) and (U=512, V=512)
+        for s in [320u16, 704, 512, 512] {
+            p010_bytes.extend_from_slice(&(s << 6).to_le_bytes());
+        }
+        let p010 = VideoFrame::P010 {
+            width: 4,
+            height: 2,
+            data: p010_bytes,
+        };
+        assert_eq!(p010.format_name(), "P010");
+        assert_eq!(p010.size(), (4, 2));
+        let i420 = p010.into_i420().unwrap();
+        assert_eq!(i420.plane(0), &[128, 128, 129, 129, 16, 235, 64, 192]);
+        assert_eq!(i420.plane(1), &[80, 128]);
+        assert_eq!(i420.plane(2), &[176, 128]);
+        assert!(
+            VideoFrame::P010 {
+                width: 4,
+                height: 2,
+                data: vec![0; 4]
+            }
+            .into_i420()
+            .is_err()
+        );
+
+        // I444: 2x2 with Y=[10,20,30,40], U=[60,80,100,120] (avg=90), V=[200,200,200,200]
+        let i444 = VideoFrame::I444 {
+            width: 2,
+            height: 2,
+            data: vec![10, 20, 30, 40, 60, 80, 100, 120, 200, 200, 200, 200],
+        };
+        assert_eq!(i444.format_name(), "I444");
+        let i420 = i444.into_i420().unwrap();
+        assert_eq!(i420.plane(0), &[10, 20, 30, 40]);
+        assert_eq!(i420.plane(1), &[90]);
+        assert_eq!(i420.plane(2), &[200]);
+
+        // RGBA1010102: 2x2 white (1023, 1023, 1023, 3) -> limited-range white Y=235, U=V=128
+        let white = 1023u32 | (1023u32 << 10) | (1023u32 << 20) | (3u32 << 30);
+        let mut rgba10 = Vec::new();
+        for _ in 0..4 {
+            rgba10.extend_from_slice(&white.to_le_bytes());
+        }
+        let f10 = VideoFrame::Rgba1010102 {
+            width: 2,
+            height: 2,
+            data: rgba10,
+        };
+        assert_eq!(f10.format_name(), "RGBA1010102");
+        let i420 = f10.into_i420().unwrap();
+        assert!(i420.plane(0).iter().all(|&y| y == 235));
+        assert_eq!(i420.plane(1), &[128]);
+        assert_eq!(i420.plane(2), &[128]);
     }
 
     #[cfg(feature = "convert")]

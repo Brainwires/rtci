@@ -80,6 +80,12 @@ const E_AV_ENC_H265_VPROFILE_MAIN_420_10: u32 = 2;
 /// `eAVEncH265VProfile_Main_422_10` (`codecapi.h`).
 #[allow(dead_code)]
 const E_AV_ENC_H265_VPROFILE_MAIN_422_10: u32 = 4;
+/// `eAVEncH265VProfile_Main_444_8` (`codecapi.h`).
+#[allow(dead_code)]
+const E_AV_ENC_H265_VPROFILE_MAIN_444_8: u32 = 5;
+/// `eAVEncH265VProfile_Main_444_10` (`codecapi.h`).
+#[allow(dead_code)]
+const E_AV_ENC_H265_VPROFILE_MAIN_444_10: u32 = 6;
 
 /// Maps an [`HevcProfile`] onto Windows Media Foundation's `eAVEncH265VProfile` value for
 /// `MF_MT_MPEG2_PROFILE` (`codecapi.h`).
@@ -90,6 +96,8 @@ pub(crate) const fn mf_hevc_profile_id(profile: HevcProfile) -> u32 {
         HevcProfile::Main => E_AV_ENC_H265_VPROFILE_MAIN_420_8,
         HevcProfile::Main10 => E_AV_ENC_H265_VPROFILE_MAIN_420_10,
         HevcProfile::Main42210 => E_AV_ENC_H265_VPROFILE_MAIN_422_10,
+        HevcProfile::Main444 => E_AV_ENC_H265_VPROFILE_MAIN_444_8,
+        HevcProfile::Main44410 => E_AV_ENC_H265_VPROFILE_MAIN_444_10,
     }
 }
 
@@ -113,11 +121,14 @@ mod win {
         HevcProfile, HwCodec, MediaFoundationCodec, MediaFoundationEncoderConfig,
         mf_hevc_profile_id, mf_prefers_p010,
     };
-    use crate::codec::hw::{pack_i420_to_p010, unpack_p010_to_i420};
+    use crate::codec::hw::pack_i420_to_p010;
     use crate::decoder::{DecodeError, DecodedPicture, VideoDecoder};
     use crate::encoder::{EncodeError, EncodedPicture, VideoEncoder};
     use crate::frame::EncodedFrame;
-    use crate::picture::{I420, I420Buffer};
+    use crate::picture::{
+        I420, I420Buffer, P010, P010Buffer, p010_to_i420, pack_p010_into_bytes,
+        unpack_p010_from_bytes,
+    };
 
     #[allow(clippy::upper_case_acronyms)]
     type HRESULT = i32;
@@ -1144,6 +1155,13 @@ mod win {
                         Some(HevcProfile::Main10),
                         Some(HevcProfile::Main),
                     ],
+                    HevcProfile::Main444 => &[Some(HevcProfile::Main444), Some(HevcProfile::Main)],
+                    HevcProfile::Main44410 => &[
+                        Some(HevcProfile::Main44410),
+                        Some(HevcProfile::Main42210),
+                        Some(HevcProfile::Main10),
+                        Some(HevcProfile::Main),
+                    ],
                 },
                 MediaFoundationCodec::H264 | MediaFoundationCodec::Av1 => &[None],
             };
@@ -1500,55 +1518,17 @@ mod win {
                 Ok(None)
             }
         }
-    }
-
-    impl VideoEncoder for MediaFoundationEncoder {
-        fn encode(
+        fn submit_scratch(
             &mut self,
-            picture: &I420<'_>,
             keyframe: bool,
         ) -> Result<Option<EncodedPicture>, EncodeError> {
-            if picture.width != self.width || picture.height != self.height || !picture.is_valid() {
-                return Err(EncodeError::InvalidPicture("dimension mismatch".into()));
-            }
-            let w = self.width as usize;
-            let h = self.height as usize;
-            let cw = picture.chroma_width() as usize;
-            let ch = picture.chroma_height() as usize;
-            if self.input_is_p010 {
-                let y_pitch = w * 2;
-                let uv_pitch = cw * 4;
-                let y_len = y_pitch * h;
-                self.nv12_scratch.resize(y_len + uv_pitch * ch, 0);
-                let (y_dst, uv_dst) = self.nv12_scratch.split_at_mut(y_len);
-                pack_i420_to_p010(picture, y_dst, y_pitch, uv_dst, uv_pitch);
-            } else {
-                let y_len = w * h;
-                self.nv12_scratch.resize(y_len + 2 * cw * ch, 0);
-                let (y_dst, uv_dst) = self.nv12_scratch.split_at_mut(y_len);
-                for r in 0..h {
-                    y_dst[r * w..(r + 1) * w].copy_from_slice(
-                        &picture.y[r * picture.y_stride..r * picture.y_stride + w],
-                    );
-                }
-                for r in 0..ch {
-                    let u_row = &picture.u[r * picture.uv_stride..r * picture.uv_stride + cw];
-                    let v_row = &picture.v[r * picture.uv_stride..r * picture.uv_stride + cw];
-                    let dst_row = &mut uv_dst[r * cw * 2..(r + 1) * cw * 2];
-                    for c in 0..cw {
-                        dst_row[c * 2] = u_row[c];
-                        dst_row[c * 2 + 1] = v_row[c];
-                    }
-                }
-            }
-
             let source_index = self.frames_in;
             self.frames_in += 1;
             let dur = 10_000_000i64 / (self.fps as i64);
             let time = (source_index as i64) * dur;
 
-            // SAFETY: Submits the NV12 sample to the active encoder MFT (async event loop or sync)
-            // and pulls any resulting encoded access unit.
+            // SAFETY: Submits the NV12/P010 sample in `self.nv12_scratch` to the active encoder
+            // MFT (async event loop or sync) and pulls any resulting encoded access unit.
             unsafe {
                 if (keyframe || source_index == 0)
                     && let Some(ref ca) = self.codec_api
@@ -1563,8 +1543,6 @@ mod win {
                     .map_err(EncodeError::Failed)?;
 
                 if let Some(evgen_ptr) = self.evgen.as_ref().map(ComPtr::as_ptr) {
-                    // Async hardware MFT credit loop: preserve unused METransformNeedInput
-                    // credits across calls so 1-frame pipeline startup never deadlocks.
                     let mut fed = false;
                     if self.pending_need_input > 0 {
                         self.pending_need_input -= 1;
@@ -1610,7 +1588,6 @@ mod win {
                                 }
                             }
                             ME_TRANSFORM_NEED_INPUT => {
-                                // Save the credit for the next `encode` call and return any queued output.
                                 self.pending_need_input += 1;
                                 return Ok(self.pending_outputs.pop_front());
                             }
@@ -1630,6 +1607,80 @@ mod win {
                     self.pull_output()
                 }
             }
+        }
+    }
+
+    impl VideoEncoder for MediaFoundationEncoder {
+        fn encode(
+            &mut self,
+            picture: &I420<'_>,
+            keyframe: bool,
+        ) -> Result<Option<EncodedPicture>, EncodeError> {
+            if picture.width != self.width || picture.height != self.height || !picture.is_valid() {
+                return Err(EncodeError::InvalidPicture("dimension mismatch".into()));
+            }
+            let w = self.width as usize;
+            let h = self.height as usize;
+            let cw = picture.chroma_width() as usize;
+            let ch = picture.chroma_height() as usize;
+            if self.input_is_p010 {
+                let y_pitch = w * 2;
+                let uv_pitch = cw * 4;
+                let y_len = y_pitch * h;
+                self.nv12_scratch.resize(y_len + uv_pitch * ch, 0);
+                let (y_dst, uv_dst) = self.nv12_scratch.split_at_mut(y_len);
+                pack_i420_to_p010(picture, y_dst, y_pitch, uv_dst, uv_pitch);
+            } else {
+                let y_len = w * h;
+                self.nv12_scratch.resize(y_len + 2 * cw * ch, 0);
+                let (y_dst, uv_dst) = self.nv12_scratch.split_at_mut(y_len);
+                for r in 0..h {
+                    y_dst[r * w..(r + 1) * w].copy_from_slice(
+                        &picture.y[r * picture.y_stride..r * picture.y_stride + w],
+                    );
+                }
+                for r in 0..ch {
+                    let u_row = &picture.u[r * picture.uv_stride..r * picture.uv_stride + cw];
+                    let v_row = &picture.v[r * picture.uv_stride..r * picture.uv_stride + cw];
+                    let dst_row = &mut uv_dst[r * cw * 2..(r + 1) * cw * 2];
+                    for c in 0..cw {
+                        dst_row[c * 2] = u_row[c];
+                        dst_row[c * 2 + 1] = v_row[c];
+                    }
+                }
+            }
+            self.submit_scratch(keyframe)
+        }
+
+        fn encode_p010(
+            &mut self,
+            picture: &P010<'_>,
+            keyframe: bool,
+        ) -> Result<Option<EncodedPicture>, EncodeError> {
+            if !self.input_is_p010 {
+                let i420 = p010_to_i420(picture);
+                return self.encode(&i420.view(), keyframe);
+            }
+            if picture.width != self.width || picture.height != self.height || !picture.is_valid() {
+                return Err(EncodeError::InvalidPicture(
+                    "P010 dimension mismatch".into(),
+                ));
+            }
+            let w = self.width as usize;
+            let h = self.height as usize;
+            let cw = picture.chroma_width() as usize;
+            let ch = picture.chroma_height() as usize;
+            let y_pitch = w * 2;
+            let uv_pitch = cw * 4;
+            let y_len = y_pitch * h;
+            self.nv12_scratch.resize(y_len + uv_pitch * ch, 0);
+            let (y_dst, uv_dst) = self.nv12_scratch.split_at_mut(y_len);
+            pack_p010_into_bytes(picture, y_dst, y_pitch, uv_dst, uv_pitch);
+            self.submit_scratch(keyframe)
+        }
+
+        fn supports_p010(&self) -> bool {
+            self.input_is_p010
         }
 
         fn set_bitrate(&mut self, bitrate_bps: u32) {
@@ -1689,6 +1740,8 @@ mod win {
         frames_in: u64,
         pending_need_input: usize,
         last: I420Buffer,
+        last_p010: P010Buffer,
+        has_p010: bool,
         has_picture: bool,
         is_hw: bool,
     }
@@ -1761,6 +1814,8 @@ mod win {
                     frames_in: 0,
                     pending_need_input: 0,
                     last: I420Buffer::default(),
+                    last_p010: P010Buffer::default(),
+                    has_p010: false,
                     has_picture: false,
                     is_hw,
                 };
@@ -1922,15 +1977,17 @@ mod win {
                         self.last.height = self.height;
                         let uv_base = stride * coded_h;
                         if self.output_is_p010 {
-                            unpack_p010_to_i420(
+                            unpack_p010_from_bytes(
                                 &raw[..uv_base],
                                 stride,
                                 &raw[uv_base..],
                                 stride,
-                                w,
-                                h,
-                                &mut self.last.data,
+                                self.width,
+                                self.height,
+                                &mut self.last_p010,
                             );
+                            self.last = p010_to_i420(&self.last_p010.view());
+                            self.has_p010 = true;
                         } else {
                             self.last.data.resize(w * h + 2 * cw * ch, 0);
                             let (y_dst, rest) = self.last.data.split_at_mut(w * h);
@@ -1949,6 +2006,7 @@ mod win {
                                     v_row[c] = src_row[c * 2 + 1];
                                 }
                             }
+                            self.has_p010 = false;
                         }
                         self.has_picture = true;
                         buffer_unlock(buf.as_ptr());
@@ -2044,6 +2102,10 @@ mod win {
 
         fn picture(&self) -> Option<I420<'_>> {
             self.has_picture.then(|| self.last.view())
+        }
+
+        fn picture_p010(&self) -> Option<P010<'_>> {
+            (self.has_picture && self.has_p010).then(|| self.last_p010.view())
         }
 
         fn implementation_name(&self) -> &str {

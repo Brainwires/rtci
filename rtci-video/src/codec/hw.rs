@@ -8,7 +8,7 @@
 
 use crate::decoder::{DecodeError, VideoDecoder};
 use crate::encoder::{EncodeError, VideoEncoder};
-use crate::picture::I420;
+use crate::picture::{I420, VideoColorSpace};
 
 /// Hardware video acceleration backend supported by `rtci-video`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,6 +66,13 @@ pub enum HevcProfile {
     /// `general_profile_idc = 4`), falling back to [`Self::Main10`] → [`Self::Main`] when
     /// unavailable on the active GPU.
     Main42210,
+    /// HEVC Main 4:4:4 Profile (8-bit 4:4:4 full-chroma for sharp IDE/CAD/medical text,
+    /// `general_profile_idc = 4`), falling back to [`Self::Main`] when unavailable.
+    Main444,
+    /// HEVC Main 4:4:4 10-bit Profile (10-bit 4:4:4 HDR + full-chroma,
+    /// `general_profile_idc = 4`), falling back to [`Self::Main42210`] → [`Self::Main10`] →
+    /// [`Self::Main`] when unavailable.
+    Main44410,
 }
 
 impl HevcProfile {
@@ -73,8 +80,8 @@ impl HevcProfile {
     #[must_use]
     pub const fn bit_depth(self) -> u8 {
         match self {
-            Self::Main => 8,
-            Self::Main10 | Self::Main42210 => 10,
+            Self::Main | Self::Main444 => 8,
+            Self::Main10 | Self::Main42210 | Self::Main44410 => 10,
         }
     }
 
@@ -84,22 +91,23 @@ impl HevcProfile {
         self.bit_depth() >= 10
     }
 
-    /// Chroma subsampling notation (`"4:2:0"` or `"4:2:2"`).
+    /// Chroma subsampling notation (`"4:2:0"`, `"4:2:2"`, or `"4:4:4"`).
     #[must_use]
     pub const fn chroma_subsampling(self) -> &'static str {
         match self {
             Self::Main | Self::Main10 => "4:2:0",
             Self::Main42210 => "4:2:2",
+            Self::Main444 | Self::Main44410 => "4:4:4",
         }
     }
 
-    /// ITU-T H.265 `general_profile_idc` value (`1` = Main, `2` = Main10, `4` = RExt / Main 4:2:2 10).
+    /// ITU-T H.265 `general_profile_idc` value (`1` = Main, `2` = Main10, `4` = RExt).
     #[must_use]
     pub const fn general_profile_idc(self) -> u8 {
         match self {
             Self::Main => 1,
             Self::Main10 => 2,
-            Self::Main42210 => 4,
+            Self::Main42210 | Self::Main444 | Self::Main44410 => 4,
         }
     }
 
@@ -110,6 +118,49 @@ impl HevcProfile {
             Self::Main => &[Self::Main],
             Self::Main10 => &[Self::Main10, Self::Main],
             Self::Main42210 => &[Self::Main42210, Self::Main10, Self::Main],
+            Self::Main444 => &[Self::Main444, Self::Main],
+            Self::Main44410 => &[Self::Main44410, Self::Main42210, Self::Main10, Self::Main],
+        }
+    }
+}
+
+/// AV1 bitstream profile (`seq_profile` in the AV1 Sequence Header OBU).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum Av1Profile {
+    /// AV1 Main Profile (`seq_profile = 0`: 8-bit or 10-bit 4:2:0 — widest hardware support).
+    #[default]
+    Main,
+    /// AV1 High Profile (`seq_profile = 1`: 8-bit or 10-bit 4:4:4 full chroma for crisp text/CAD).
+    High444,
+    /// AV1 Professional Profile (`seq_profile = 2`: up to 12-bit 4:2:2 / 4:4:4).
+    Professional,
+}
+
+impl Av1Profile {
+    /// AV1 Sequence Header `seq_profile` value (`0`, `1`, or `2`).
+    #[must_use]
+    pub const fn seq_profile(self) -> u8 {
+        match self {
+            Self::Main => 0,
+            Self::High444 => 1,
+            Self::Professional => 2,
+        }
+    }
+
+    /// Returns `true` when this AV1 profile carries full 4:4:4 chroma.
+    #[must_use]
+    pub const fn is_444(self) -> bool {
+        matches!(self, Self::High444 | Self::Professional)
+    }
+
+    /// Ordered graceful-degradation profile chain starting with `self`.
+    #[must_use]
+    pub const fn fallback_chain(self) -> &'static [Self] {
+        match self {
+            Self::Main => &[Self::Main],
+            Self::High444 => &[Self::High444, Self::Main],
+            Self::Professional => &[Self::Professional, Self::High444, Self::Main],
         }
     }
 }
@@ -130,10 +181,15 @@ pub struct HwEncoderConfig {
     pub bitrate_bps: u32,
     /// Requested HEVC profile level (ignored for H.264 and AV1).
     pub hevc_profile: HevcProfile,
+    /// Requested AV1 profile level (ignored for H.264 and HEVC).
+    pub av1_profile: Av1Profile,
+    /// Optional color space / HDR10 / HLG metadata tagged on the hardware bitstream.
+    pub color_space: Option<VideoColorSpace>,
 }
 
 impl HwEncoderConfig {
-    /// Creates an encoder configuration with default [`HevcProfile::Main`].
+    /// Creates an encoder configuration with default [`HevcProfile::Main`] and
+    /// [`Av1Profile::Main`].
     #[must_use]
     pub const fn new(codec: HwCodec, width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Self {
         Self {
@@ -143,6 +199,8 @@ impl HwEncoderConfig {
             fps,
             bitrate_bps,
             hevc_profile: HevcProfile::Main,
+            av1_profile: Av1Profile::Main,
+            color_space: None,
         }
     }
 
@@ -150,6 +208,20 @@ impl HwEncoderConfig {
     #[must_use]
     pub const fn with_hevc_profile(mut self, profile: HevcProfile) -> Self {
         self.hevc_profile = profile;
+        self
+    }
+
+    /// Sets the requested AV1 profile level (ignored for H.264 and HEVC).
+    #[must_use]
+    pub const fn with_av1_profile(mut self, profile: Av1Profile) -> Self {
+        self.av1_profile = profile;
+        self
+    }
+
+    /// Sets optional color space / HDR10 / HLG metadata for the hardware encoder VUI.
+    #[must_use]
+    pub const fn with_color_space(mut self, color_space: VideoColorSpace) -> Self {
+        self.color_space = Some(color_space);
         self
     }
 }
@@ -372,7 +444,7 @@ pub fn open_hardware_encoder_with_config(
             HwCodec::Hevc => super::videotoolbox::VideoToolboxCodec::Hevc,
             HwCodec::Av1 => super::videotoolbox::VideoToolboxCodec::Av1,
         };
-        let vt_cfg = super::videotoolbox::VideoToolboxEncoderConfig::new(
+        let mut vt_cfg = super::videotoolbox::VideoToolboxEncoderConfig::new(
             vt_codec,
             config.width,
             config.height,
@@ -380,6 +452,9 @@ pub fn open_hardware_encoder_with_config(
             config.bitrate_bps,
         )
         .with_hevc_profile(config.hevc_profile.into());
+        if let Some(cs) = config.color_space {
+            vt_cfg = vt_cfg.with_color_space(cs);
+        }
         match super::videotoolbox::VideoToolboxEncoder::with_config(vt_cfg) {
             Ok(enc) => return Ok((HwBackend::VideoToolbox, Box::new(enc))),
             Err(e) => errors.push(format!("videotoolbox: {e}")),
@@ -461,7 +536,8 @@ pub fn open_hardware_encoder_with_config(
 /// Opens the best available hardware-accelerated video decoder for the current platform:
 ///
 /// - **macOS**: Apple VideoToolbox (`videotoolbox`)
-/// - **Windows**: Windows Media Foundation (`mediafoundation`)
+/// - **Windows**: Windows Media Foundation (`mediafoundation`) → NVIDIA NVDEC (`nvcodec`)
+/// - **Linux**: NVIDIA NVDEC (`nvcodec`) → VA-API (`vaapi`)
 ///
 /// Returns `Ok((backend, decoder))` on success, or [`DecodeError::Corrupt`] when no hardware
 /// decoder is available so the caller can fall back to a software decoder.
@@ -498,6 +574,32 @@ pub fn open_hardware_decoder(
         match super::mediafoundation::MediaFoundationDecoder::new(mf_codec) {
             Ok(dec) => return Ok((HwBackend::MediaFoundation, Box::new(dec))),
             Err(e) => errors.push(format!("mediafoundation: {e}")),
+        }
+    }
+
+    #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "nvcodec"))]
+    {
+        let nv_codec = match codec {
+            HwCodec::H264 => super::nvcodec::NvEncCodec::H264,
+            HwCodec::Hevc => super::nvcodec::NvEncCodec::Hevc,
+            HwCodec::Av1 => super::nvcodec::NvEncCodec::Av1,
+        };
+        match super::nvcodec::NvDecDecoder::new(nv_codec) {
+            Ok(dec) => return Ok((HwBackend::NvCodec, Box::new(dec))),
+            Err(e) => errors.push(format!("nvdec: {e}")),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    {
+        let va_codec = match codec {
+            HwCodec::H264 => super::vaapi::VaApiCodec::H264,
+            HwCodec::Hevc => super::vaapi::VaApiCodec::Hevc,
+            HwCodec::Av1 => super::vaapi::VaApiCodec::Av1,
+        };
+        match super::vaapi::VaApiDecoder::new(va_codec) {
+            Ok(dec) => return Ok((HwBackend::VaApi, Box::new(dec))),
+            Err(e) => errors.push(format!("vaapi: {e}")),
         }
     }
 
@@ -645,6 +747,41 @@ mod tests {
                 HevcProfile::Main
             ]
         );
+
+        assert_eq!(HevcProfile::Main444.bit_depth(), 8);
+        assert!(!HevcProfile::Main444.is_hdr_capable());
+        assert_eq!(HevcProfile::Main444.chroma_subsampling(), "4:4:4");
+        assert_eq!(HevcProfile::Main444.general_profile_idc(), 4);
+        assert_eq!(
+            HevcProfile::Main444.fallback_chain(),
+            &[HevcProfile::Main444, HevcProfile::Main]
+        );
+
+        assert_eq!(HevcProfile::Main44410.bit_depth(), 10);
+        assert!(HevcProfile::Main44410.is_hdr_capable());
+        assert_eq!(HevcProfile::Main44410.chroma_subsampling(), "4:4:4");
+        assert_eq!(HevcProfile::Main44410.general_profile_idc(), 4);
+        assert_eq!(
+            HevcProfile::Main44410.fallback_chain(),
+            &[
+                HevcProfile::Main44410,
+                HevcProfile::Main42210,
+                HevcProfile::Main10,
+                HevcProfile::Main
+            ]
+        );
+
+        assert_eq!(Av1Profile::default(), Av1Profile::Main);
+        assert_eq!(Av1Profile::Main.seq_profile(), 0);
+        assert!(!Av1Profile::Main.is_444());
+        assert_eq!(Av1Profile::High444.seq_profile(), 1);
+        assert!(Av1Profile::High444.is_444());
+        assert_eq!(
+            Av1Profile::High444.fallback_chain(),
+            &[Av1Profile::High444, Av1Profile::Main]
+        );
+        assert_eq!(Av1Profile::Professional.seq_profile(), 2);
+        assert!(Av1Profile::Professional.is_444());
     }
 
     #[test]
@@ -653,14 +790,19 @@ mod tests {
         assert_eq!(HwCodec::Hevc.name(), "HEVC");
         assert_eq!(HwCodec::Av1.name(), "AV1");
 
+        let cs = VideoColorSpace::bt2020_hdr10(None);
         let cfg = HwEncoderConfig::new(HwCodec::Hevc, 1920, 1080, 60, 8_000_000)
-            .with_hevc_profile(HevcProfile::Main10);
+            .with_hevc_profile(HevcProfile::Main10)
+            .with_av1_profile(Av1Profile::High444)
+            .with_color_space(cs);
         assert_eq!(cfg.codec, HwCodec::Hevc);
         assert_eq!(cfg.width, 1920);
         assert_eq!(cfg.height, 1080);
         assert_eq!(cfg.fps, 60);
         assert_eq!(cfg.bitrate_bps, 8_000_000);
         assert_eq!(cfg.hevc_profile, HevcProfile::Main10);
+        assert_eq!(cfg.av1_profile, Av1Profile::High444);
+        assert_eq!(cfg.color_space, Some(cs));
 
         let err = open_hardware_encoder_with_config(HwEncoderConfig::new(
             HwCodec::Hevc,
@@ -670,6 +812,16 @@ mod tests {
             1_000_000,
         ));
         assert!(matches!(err, Err(EncodeError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn open_hardware_decoder_gracefully_probes_without_panicking() {
+        for codec in [HwCodec::H264, HwCodec::Hevc, HwCodec::Av1] {
+            let res = open_hardware_decoder(codec);
+            if let Ok((_backend, dec)) = res {
+                assert!(!dec.implementation_name().is_empty());
+            }
+        }
     }
 
     #[test]
