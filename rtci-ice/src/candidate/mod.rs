@@ -1,7 +1,6 @@
 //! ICE candidates: the addresses an agent can be reached at.
 //!
-//! A [`Candidate`](crate::candidate::Candidate) pairs a transport address with a
-//! [`CandidateType`](crate::candidate::CandidateType) — host, server-reflexive,
+//! A [`Candidate`] pairs a transport address with a [`CandidateType`] — host, server-reflexive,
 //! peer-reflexive or relay — and the bookkeeping ICE needs: a priority, a foundation, and
 //! last-sent/last-received times that feed consent freshness.
 //!
@@ -11,7 +10,7 @@
 //! so redundant checks can be skipped.
 //!
 //! Each type has its own constructor module (`candidate_host`, `candidate_relay`, …), all
-//! built on the shared [`CandidateConfig`](crate::candidate::CandidateConfig).
+//! built on the shared [`CandidateConfig`].
 
 #[cfg(test)]
 mod candidate_pair_test;
