@@ -47,6 +47,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// The link type of the interface: a raw IPv4 or IPv6 packet (`LINKTYPE_RAW`).
 pub const LINKTYPE_RAW: u16 = 101;
 
+/// PCAPNG block type for a Decryption Secrets Block (DSB, PCAPNG §4.7).
+pub const BLOCK_DECRYPTION_SECRETS: u32 = 0x0000_000A;
+
+/// PCAPNG DSB secrets type for TLS/DTLS NSS `SSLKEYLOGFILE` secrets (`"TLSK"`).
+pub const SECRETS_TYPE_TLS_KEY_LOG: u32 = 0x544C_534B;
+
 const BLOCK_SECTION_HEADER: u32 = 0x0A0D_0D0A;
 const BLOCK_INTERFACE_DESCRIPTION: u32 = 0x0000_0001;
 const BLOCK_ENHANCED_PACKET: u32 = 0x0000_0006;
@@ -199,6 +205,28 @@ impl<W: Write> PcapngWriter<W> {
             data: &packet.data,
             comment: Some(comment),
         })
+    }
+
+    /// Writes a PCAPNG Decryption Secrets Block (DSB, block type `0x0000000A`) carrying an NSS
+    /// `SSLKEYLOGFILE` payload (secrets type `0x544C534B` / `TLSK`).
+    ///
+    /// Embedding DTLS/TLS session secrets directly inside the `.pcapng` lets Wireshark
+    /// auto-decrypt DTLS and DTLS-SRTP traffic from a single self-contained capture file with
+    /// zero external keylog configuration.
+    ///
+    /// **Security notice:** The resulting `.pcapng` file contains the session's decryption keys
+    /// in the clear.
+    pub fn write_decryption_secrets_block(&mut self, keylog: &str) -> io::Result<()> {
+        let secrets = keylog.as_bytes();
+        let secrets_len = u32::try_from(secrets.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "keylog too large"))?;
+        let padded_len = secrets.len().next_multiple_of(4);
+        let mut body = Vec::with_capacity(8 + padded_len);
+        body.extend_from_slice(&SECRETS_TYPE_TLS_KEY_LOG.to_le_bytes());
+        body.extend_from_slice(&secrets_len.to_le_bytes());
+        body.extend_from_slice(secrets);
+        body.resize(8 + padded_len, 0);
+        write_block(&mut self.out, BLOCK_DECRYPTION_SECRETS, &body)
     }
 
     /// Flushes the writer.
@@ -612,5 +640,64 @@ mod tests {
         assert_eq!(outbound[9], IP_PROTOCOL_SCTP);
         assert_eq!(outbound[12..16], [192, 0, 2, 1], "from this side");
         assert_eq!(&outbound[20..], b"\x13\x88\x13\x88plaintext");
+    }
+
+    /// PCAPNG Decryption Secrets Block (0x0000000A) with TLS Key Log secrets type (0x544C534B
+    /// `TLSK`), exact unpadded length, 32-bit zero padding, and matching trailing block length.
+    #[test]
+    fn decryption_secrets_block_has_spec_compliant_tlsk_layout() {
+        let anchor = Instant::now();
+        let wall = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut writer = PcapngWriter::new(Vec::new(), anchor, wall).unwrap();
+        // Deliberately non-4-byte-aligned length (41 bytes -> pads with 3 zero bytes to 44).
+        let keylog = "CLIENT_RANDOM 001122334455667788 99aabbcc\n";
+        assert_eq!(keylog.len() % 4, 2);
+        writer.write_decryption_secrets_block(keylog).unwrap();
+
+        let file = writer.into_inner().unwrap();
+        let parsed = blocks(&file);
+        assert_eq!(parsed.len(), 3, "SHB + IDB + DSB");
+        let (block_type, dsb) = &parsed[2];
+        assert_eq!(*block_type, BLOCK_DECRYPTION_SECRETS);
+        assert_eq!(*block_type, 0x0000_000A);
+
+        let secrets_type = u32::from_le_bytes(dsb[0..4].try_into().unwrap());
+        let secrets_len = u32::from_le_bytes(dsb[4..8].try_into().unwrap()) as usize;
+        assert_eq!(secrets_type, SECRETS_TYPE_TLS_KEY_LOG);
+        assert_eq!(secrets_type, 0x544C_534B);
+        assert_eq!(secrets_len, keylog.len());
+        assert_eq!(dsb.len(), 8 + keylog.len().next_multiple_of(4));
+        assert_eq!(&dsb[8..8 + secrets_len], keylog.as_bytes());
+        assert!(
+            dsb[8 + secrets_len..].iter().all(|&b| b == 0),
+            "padding bytes must be zero"
+        );
+    }
+
+    #[cfg(feature = "peer")]
+    #[test]
+    fn keylog_writer_embeds_cleanly_into_pcapng_dsb() {
+        use rtci::observability::{KeyLogLabel, KeyLogWriter};
+        let mut keylog = KeyLogWriter::in_memory();
+        let cr = [0x11; 32];
+        keylog
+            .write_tls13_secret(KeyLogLabel::ClientTrafficSecret0, &cr, &[0x22; 32])
+            .unwrap();
+        keylog
+            .write_tls13_secret(KeyLogLabel::ExporterSecret, &cr, &[0x33; 32])
+            .unwrap();
+
+        let anchor = Instant::now();
+        let mut pcap =
+            PcapngWriter::new(Vec::new(), anchor, UNIX_EPOCH + Duration::from_secs(1)).unwrap();
+        pcap.write_decryption_secrets_block(keylog.as_str())
+            .unwrap();
+        let file = pcap.into_inner().unwrap();
+        let parsed = blocks(&file);
+        let (block_type, dsb) = &parsed[2];
+        assert_eq!(*block_type, BLOCK_DECRYPTION_SECRETS);
+        let len = u32::from_le_bytes(dsb[4..8].try_into().unwrap()) as usize;
+        let extracted = std::str::from_utf8(&dsb[8..8 + len]).unwrap();
+        assert_eq!(extracted, keylog.as_str());
     }
 }
