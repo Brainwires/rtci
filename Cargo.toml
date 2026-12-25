@@ -386,6 +386,13 @@ name = "event-log-dump"
 path = "examples/event-log-dump/event-log-dump.rs"
 bench = false
 
+# `test = true`: subcommands, SDP inspection, replay, TURN test, bench, and diagnostics have unit tests.
+[[example]]
+name = "rtci-cli"
+path = "examples/rtci-cli/rtci-cli.rs"
+bench = false
+test = true
+
 [[example]]
 name = "broadcast"
 path = "examples/broadcast/broadcast.rs"
