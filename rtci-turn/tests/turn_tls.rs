@@ -743,3 +743,172 @@ async fn turn_stream_framing_reusable_over_plaintext_tcp() {
         Some(TurnStreamEvent::Closed { .. })
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_tls_enforces_max_connections_and_releases_permits() {
+    let cert = generate_self_signed_cert("turn.test", "turn.test");
+    let cert_dir = TempCertDir::new("max-conns", &cert);
+
+    let tls_cfg = TlsServerConfig::new(cert_dir.cert_path(), cert_dir.key_path())
+        .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .with_cert_reload_interval(None)
+        .with_reload_on_sighup(false)
+        .with_max_connections(2)
+        .with_handshake_rate_limit(100, 100);
+    assert_eq!(tls_cfg.max_connections(), 2);
+    assert_eq!(tls_cfg.handshake_rate_limit(), (100, 100));
+
+    let listeners = TurnTlsListeners::bind(tls_cfg).await.expect("bind");
+    let tls_addr = listeners.local_addrs()[0];
+    let (events_tx, mut events_rx) = mpsc::channel::<TurnStreamEvent>(64);
+    let handle = listeners.spawn(events_tx);
+
+    let connector = tls_client_connector(&[&cert.cert_der]);
+
+    // First 2 TLS connections fill max_connections = 2.
+    let tcp1 = TcpStream::connect(tls_addr).await.expect("connect 1");
+    let tls1 = connector
+        .connect(ServerName::try_from("turn.test").unwrap(), tcp1)
+        .await
+        .expect("handshake 1");
+    assert!(matches!(
+        events_rx.recv().await,
+        Some(TurnStreamEvent::Opened { .. })
+    ));
+
+    let tcp2 = TcpStream::connect(tls_addr).await.expect("connect 2");
+    let _tls2 = connector
+        .connect(ServerName::try_from("turn.test").unwrap(), tcp2)
+        .await
+        .expect("handshake 2");
+    assert!(matches!(
+        events_rx.recv().await,
+        Some(TurnStreamEvent::Opened { .. })
+    ));
+
+    // 3rd concurrent connection is rejected immediately because both semaphore permits are held.
+    let tcp3 = TcpStream::connect(tls_addr).await.expect("connect 3");
+    let res3 = tokio::time::timeout(
+        Duration::from_secs(2),
+        connector.connect(ServerName::try_from("turn.test").unwrap(), tcp3),
+    )
+    .await
+    .expect("3rd handshake attempt must not hang");
+    assert!(
+        res3.is_err(),
+        "3rd connection must be rejected when max_connections=2"
+    );
+
+    // Closing connection 1 frees a semaphore permit so a new client can connect.
+    drop(tls1);
+    let closed_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let ev = tokio::time::timeout_at(closed_deadline, events_rx.recv())
+            .await
+            .expect("waiting for Closed event")
+            .expect("channel open");
+        if matches!(ev, TurnStreamEvent::Closed { .. }) {
+            break;
+        }
+    }
+    // Give the spawned task a moment to drop its OwnedSemaphorePermit after sending Closed.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    let tcp4 = TcpStream::connect(tls_addr).await.expect("connect 4");
+    let _tls4 = connector
+        .connect(ServerName::try_from("turn.test").unwrap(), tcp4)
+        .await
+        .expect("4th connection must succeed after permit release");
+
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_tls_enforces_handshake_timeout_and_releases_permit() {
+    use tokio::io::AsyncReadExt as _;
+
+    let cert = generate_self_signed_cert("turn.test", "turn.test");
+    let cert_dir = TempCertDir::new("hs-timeout", &cert);
+
+    let tls_cfg = TlsServerConfig::new(cert_dir.cert_path(), cert_dir.key_path())
+        .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .with_cert_reload_interval(None)
+        .with_reload_on_sighup(false)
+        .with_max_connections(1)
+        .with_handshake_timeout(Duration::from_millis(150))
+        .with_handshake_rate_limit(100, 100);
+
+    let listeners = TurnTlsListeners::bind(tls_cfg).await.expect("bind");
+    let tls_addr = listeners.local_addrs()[0];
+    let (events_tx, mut events_rx) = mpsc::channel::<TurnStreamEvent>(16);
+    let handle = listeners.spawn(events_tx);
+
+    // Connect raw TCP and stall (never send ClientHello). Server must close after ~150 ms.
+    let mut stalled = TcpStream::connect(tls_addr).await.expect("connect stalled");
+    let mut buf = [0u8; 64];
+    let read_res = tokio::time::timeout(Duration::from_secs(2), stalled.read(&mut buf))
+        .await
+        .expect("server must close stalled TLS handshake before 2s");
+    assert!(
+        matches!(read_res, Ok(0) | Err(_)),
+        "expected EOF or reset after handshake timeout, got {read_res:?}"
+    );
+    drop(stalled);
+
+    // Permit must have been released so a legitimate TLS client succeeds immediately.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let connector = tls_client_connector(&[&cert.cert_der]);
+    let tcp = TcpStream::connect(tls_addr).await.expect("connect valid");
+    let _tls = connector
+        .connect(ServerName::try_from("turn.test").unwrap(), tcp)
+        .await
+        .expect("valid TLS handshake must succeed after stalled client timed out");
+    assert!(matches!(
+        events_rx.recv().await,
+        Some(TurnStreamEvent::Opened { .. })
+    ));
+
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_tls_enforces_per_source_handshake_rate_limit() {
+    let cert = generate_self_signed_cert("turn.test", "turn.test");
+    let cert_dir = TempCertDir::new("hs-ratelimit", &cert);
+
+    let tls_cfg = TlsServerConfig::new(cert_dir.cert_path(), cert_dir.key_path())
+        .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .with_cert_reload_interval(None)
+        .with_reload_on_sighup(false)
+        .with_max_connections(16)
+        .with_handshake_rate_limit(2, 0);
+
+    let listeners = TurnTlsListeners::bind(tls_cfg).await.expect("bind");
+    let tls_addr = listeners.local_addrs()[0];
+    let (events_tx, _events_rx) = mpsc::channel::<TurnStreamEvent>(16);
+    let handle = listeners.spawn(events_tx);
+
+    let connector = tls_client_connector(&[&cert.cert_der]);
+    for i in 0..2 {
+        let tcp = TcpStream::connect(tls_addr).await.expect("connect");
+        let _tls = connector
+            .connect(ServerName::try_from("turn.test").unwrap(), tcp)
+            .await
+            .unwrap_or_else(|e| panic!("handshake {i} within burst should succeed: {e}"));
+    }
+
+    // 3rd handshake from the same loopback source exceeds burst=2, rate=0 and is dropped.
+    let tcp3 = TcpStream::connect(tls_addr).await.expect("connect 3");
+    let res3 = tokio::time::timeout(
+        Duration::from_secs(2),
+        connector.connect(ServerName::try_from("turn.test").unwrap(), tcp3),
+    )
+    .await
+    .expect("rate-limited handshake must not hang");
+    assert!(
+        res3.is_err(),
+        "3rd handshake from same source must be rate-limited"
+    );
+
+    handle.shutdown();
+}

@@ -2065,3 +2065,478 @@ fn channel_data_fast_path_matches_standard_relay() {
     assert!(is_success(&hl.bind(0x4000, peer()), METHOD_CHANNEL_BIND));
     assert!(hl.server.channel_route(hl.now, hl.tuple, 0x4000).is_none());
 }
+
+#[test]
+fn unauthenticated_udp_turn_flood_is_rate_limited_by_ipv4_32_and_ipv6_64() {
+    let mut h = Harness::standard();
+    h.server = Server::new(config(), provider(), h.now, unix_start())
+        .unwrap()
+        .with_unauth_rate_limit(4, 2);
+
+    // Send unauthenticated UDP Allocate, Refresh, CreatePermission, ChannelBind across
+    // different source ports of the same IPv4 /32: first 4 get 401, subsequent ones drop.
+    let methods = [
+        METHOD_ALLOCATE,
+        METHOD_REFRESH,
+        METHOD_CREATE_PERMISSION,
+        METHOD_CHANNEL_BIND,
+    ];
+    for (i, &method) in methods.iter().enumerate() {
+        h.tuple = udp(SocketAddr::new(
+            IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+            40_000 + i as u16,
+        ));
+        let req = build_request(method, TransactionId::new(), vec![], None);
+        let outs = h.input(&req);
+        let sent = Harness::to_client(&outs, h.tuple);
+        assert_eq!(sent.len(), 1, "request {i} within burst must get 401");
+        assert_eq!(code_of(&decode(&sent[0])), Some(401));
+    }
+    assert_eq!(h.server.metrics().challenges, 4);
+    assert_eq!(h.server.metrics().unauth_rate_limited, 0);
+
+    // Next 6 unauthenticated UDP requests from the same IPv4 /32 (even on fresh ports) are
+    // silently dropped, preventing 401 reflection amplification.
+    for i in 0..6u16 {
+        h.tuple = udp(SocketAddr::new(
+            IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+            50_000 + i,
+        ));
+        let req = build_request(METHOD_ALLOCATE, TransactionId::new(), vec![], None);
+        let outs = h.input(&req);
+        assert!(
+            Harness::to_client(&outs, h.tuple).is_empty(),
+            "rate-limited request {i} must emit zero bytes"
+        );
+    }
+    assert_eq!(h.server.metrics().unauth_rate_limited, 6);
+
+    // A different IPv4 /32 has its own bucket and is unaffected.
+    h.tuple = udp(addr("192.0.2.2:41000"));
+    let (r, _) = h.exchange_raw(&build_request(
+        METHOD_ALLOCATE,
+        TransactionId::new(),
+        vec![],
+        None,
+    ));
+    assert_eq!(code_of(&r), Some(401));
+
+    // TCP streams from the exhausted IPv4 are NOT dropped by the UDP amplification limiter.
+    h.tuple = tcp(addr("192.0.2.1:55555"));
+    let (r, _) = h.exchange_raw(&build_request(
+        METHOD_ALLOCATE,
+        TransactionId::new(),
+        vec![],
+        None,
+    ));
+    assert_eq!(code_of(&r), Some(401));
+
+    // IPv6 /64 bucketing: distinct host addresses inside the same /64 share one bucket.
+    let v6_hosts = [
+        "[2001:db8:abcd:1::1]:4000",
+        "[2001:db8:abcd:1::2]:4001",
+        "[2001:db8:abcd:1::3]:4002",
+        "[2001:db8:abcd:1::4]:4003",
+    ];
+    for host in v6_hosts {
+        h.tuple = udp(addr(host));
+        let (r, _) = h.exchange_raw(&build_request(
+            METHOD_ALLOCATE,
+            TransactionId::new(),
+            vec![],
+            None,
+        ));
+        assert_eq!(code_of(&r), Some(401));
+    }
+    h.tuple = udp(addr("[2001:db8:abcd:1::ffff]:4004"));
+    let outs = h.input(&build_request(
+        METHOD_ALLOCATE,
+        TransactionId::new(),
+        vec![],
+        None,
+    ));
+    assert!(
+        Harness::to_client(&outs, h.tuple).is_empty(),
+        "5th host in same IPv6 /64 must be rate-limited"
+    );
+    assert_eq!(h.server.metrics().unauth_rate_limited, 7);
+
+    // Different IPv6 /64 is unaffected.
+    h.tuple = udp(addr("[2001:db8:abcd:2::1]:4000"));
+    let (r, _) = h.exchange_raw(&build_request(
+        METHOD_ALLOCATE,
+        TransactionId::new(),
+        vec![],
+        None,
+    ));
+    assert_eq!(code_of(&r), Some(401));
+
+    // Advancing 1 second refills 2 tokens for 192.0.2.1.
+    h.now += Duration::from_secs(1);
+    h.tuple = udp(addr("192.0.2.1:42000"));
+    for _ in 0..2 {
+        let (r, _) = h.exchange_raw(&build_request(
+            METHOD_ALLOCATE,
+            TransactionId::new(),
+            vec![],
+            None,
+        ));
+        assert_eq!(code_of(&r), Some(401));
+    }
+    let outs = h.input(&build_request(
+        METHOD_ALLOCATE,
+        TransactionId::new(),
+        vec![],
+        None,
+    ));
+    assert!(Harness::to_client(&outs, h.tuple).is_empty());
+    assert_eq!(h.server.metrics().unauth_rate_limited, 8);
+}
+
+#[test]
+fn draining_mode_rejects_new_allocates_while_existing_allocation_continues() {
+    let alt_v4 = addr("192.0.2.200:3478");
+    let alt_v6 = addr("[2001:db8::200]:5349");
+
+    let mut h = Harness::standard();
+    h.server.set_alternate_server(Some(alt_v4));
+    assert_eq!(h.server.alternate_server(), Some(alt_v4));
+    assert!(!h.server.is_draining());
+    assert!(!h.server.metrics().draining);
+
+    // Existing client allocates, binds channel 0x4000, and relays before draining starts.
+    let existing_tuple = h.tuple;
+    let existing_nonce = {
+        let relay = h.allocate();
+        assert!(is_success(&h.bind(0x4000, peer()), METHOD_CHANNEL_BIND));
+        let _ = relay;
+        h.nonce.clone()
+    };
+    let existing_relay = h
+        .server
+        .channel_route(h.now, existing_tuple, 0x4000)
+        .expect("channel bound")
+        .0;
+
+    // Enter draining mode.
+    h.server.set_draining(true);
+    assert!(h.server.is_draining());
+    assert!(h.server.metrics().draining);
+
+    // New client B gets signed 300 Try Alternate with ALTERNATE-SERVER = alt_v4.
+    h.tuple = udp(addr("192.0.2.50:40000"));
+    h.nonce.clear();
+    let (r, outs) = h.exchange(METHOD_ALLOCATE, vec![requested_transport(PROTO_UDP)]);
+    assert_eq!(code_of(&r), Some(300));
+    assert!(r.contains(ATTR_MESSAGE_INTEGRITY));
+    let mut got_alt = AlternateServer::default();
+    got_alt
+        .get_from(&r)
+        .expect("300 Try Alternate must carry ALTERNATE-SERVER");
+    assert_eq!(SocketAddr::new(got_alt.ip, got_alt.port), alt_v4);
+    assert!(
+        !outs.iter().any(|o| matches!(o, Output::OpenRelay { .. })),
+        "draining must not open relays for rejected allocates"
+    );
+    assert_eq!(h.server.allocation_count(), 1);
+    assert_eq!(h.server.metrics().drain_rejected_allocates, 1);
+
+    // Without an alternate server, new Allocate gets signed 503 Server Draining.
+    h.server.set_alternate_server(None);
+    h.tuple = udp(addr("192.0.2.51:40000"));
+    h.nonce.clear();
+    let (r, _) = h.exchange(METHOD_ALLOCATE, vec![requested_transport(PROTO_UDP)]);
+    let mut ec = ErrorCodeAttribute::default();
+    ec.get_from(&r).unwrap();
+    assert_eq!(ec.code, ErrorCode(503));
+    assert_eq!(ec.reason, b"Server Draining");
+    assert!(r.contains(ATTR_MESSAGE_INTEGRITY));
+    assert!(!r.contains(ATTR_ALTERNATE_SERVER));
+    assert_eq!(h.server.metrics().drain_rejected_allocates, 2);
+
+    // IPv6 ALTERNATE-SERVER works cleanly too.
+    h.server.set_alternate_server(Some(alt_v6));
+    h.tuple = udp(addr("192.0.2.52:40000"));
+    h.nonce.clear();
+    let (r, _) = h.exchange(METHOD_ALLOCATE, vec![requested_transport(PROTO_UDP)]);
+    assert_eq!(code_of(&r), Some(300));
+    let mut got_alt6 = AlternateServer::default();
+    got_alt6.get_from(&r).unwrap();
+    assert_eq!(SocketAddr::new(got_alt6.ip, got_alt6.port), alt_v6);
+    assert_eq!(h.server.metrics().drain_rejected_allocates, 3);
+
+    // Existing client's allocation continues Refresh, CreatePermission, ChannelBind, and
+    // ChannelData relay completely uninterrupted while draining!
+    h.tuple = existing_tuple;
+    h.nonce = existing_nonce;
+    let (refreshed, _) = h.exchange(
+        METHOD_REFRESH,
+        vec![Box::new(Lifetime(Duration::from_secs(900)))],
+    );
+    assert!(is_success(&refreshed, METHOD_REFRESH));
+
+    let peer2 = addr("198.51.100.25:7000");
+    assert!(is_success(&h.permit(&[peer2]), METHOD_CREATE_PERMISSION));
+    assert!(is_success(&h.bind(0x4001, peer2), METHOD_CHANNEL_BIND));
+
+    // Bidirectional ChannelData relay while draining.
+    let mut cd = ChannelData {
+        number: ChannelNumber(0x4000),
+        data: b"drain-live-media".to_vec(),
+        ..Default::default()
+    };
+    cd.encode().unwrap();
+    let outs = h.input(&cd.raw);
+    assert!(outs.iter().any(|o| matches!(
+        o,
+        Output::ToPeer { relay, peer: p, data }
+            if *relay == existing_relay && *p == peer() && data == b"drain-live-media"
+    )));
+    h.server
+        .handle_peer(h.now, existing_relay, peer(), b"drain-reply");
+    let peer_outs = h.drain();
+    assert_eq!(Harness::to_client(&peer_outs, existing_tuple).len(), 1);
+
+    // Undrain: new Allocate succeeds again.
+    h.server.set_draining(false);
+    assert!(!h.server.is_draining());
+    assert!(!h.server.metrics().draining);
+    h.tuple = udp(addr("192.0.2.53:40000"));
+    h.nonce.clear();
+    let _new_relay = h.allocate();
+    assert_eq!(h.server.allocation_count(), 2);
+}
+
+#[test]
+fn dual_secret_rest_rotation_validates_old_and_new_secrets_until_cleared() {
+    let mut h = Harness::standard();
+    let expiry = 1_800_000_000 + 3600;
+    let old_secret = SECRET;
+    let new_secret = b"south-rotated-secret";
+
+    let derive_rest_keys = |secret: &[u8], username: &str, alg: u16| -> Vec<u8> {
+        let p = provider();
+        let pw = rest_password(secret, username, p.crypto()).unwrap();
+        let pw = std::str::from_utf8(pw.as_ref()).unwrap();
+        long_term_key(alg, username, REALM, pw, p.crypto()).unwrap()
+    };
+
+    // 1. Pre-rotation client allocates using old secret (MD5 + HMAC-SHA1).
+    let old_user = format!("{expiry}:old-client");
+    h.username = old_user.clone();
+    h.key = derive_rest_keys(old_secret, &old_user, PASSWORD_ALGORITHM_MD5);
+    h.sha256 = false;
+    let old_tuple = udp(addr("192.0.2.10:40000"));
+    h.tuple = old_tuple;
+    let _ = h.allocate();
+    let old_nonce = h.nonce.clone();
+
+    // 2. Rotate secret: both old and new secrets must now validate!
+    h.server
+        .rotate_rest_secret(String::from_utf8(new_secret.to_vec()).unwrap());
+    assert!(h.server.config().credentials.has_previous_rest_secret());
+
+    // Existing client using old secret refreshes cleanly.
+    h.tuple = old_tuple;
+    h.nonce = old_nonce;
+    let (r, _) = h.exchange(METHOD_REFRESH, vec![]);
+    assert!(is_success(&r, METHOD_REFRESH));
+
+    // Brand-new client with in-flight token signed under OLD secret + SHA-256 integrity succeeds.
+    let old_sha256_user = format!("{expiry}:old-sha256");
+    h.tuple = udp(addr("192.0.2.11:40000"));
+    h.username = old_sha256_user.clone();
+    h.key = derive_rest_keys(old_secret, &old_sha256_user, PASSWORD_ALGORITHM_SHA256);
+    h.sha256 = true;
+    h.nonce.clear();
+    let _ = h.fetch_nonce();
+    let req = build_request(
+        METHOD_ALLOCATE,
+        TransactionId::new(),
+        vec![
+            requested_transport(PROTO_UDP),
+            Box::new(PasswordAlgorithm::new(PASSWORD_ALGORITHM_SHA256)),
+        ],
+        Some((&h.username, REALM, &h.nonce, &h.key, true)),
+    );
+    let outs = h.input(&req);
+    let relay = outs
+        .iter()
+        .find_map(|o| match o {
+            Output::OpenRelay { relay, .. } => Some(*relay),
+            _ => None,
+        })
+        .expect("old-secret SHA-256 REST token must authenticate during rollover");
+    h.server.relay_opened(h.now, relay, Some(relayed_v4()));
+    let sent = Harness::to_client(&h.drain(), h.tuple);
+    assert!(is_success(&decode(&sent[0]), METHOD_ALLOCATE));
+
+    // New client with token signed under NEW secret (MD5 + HMAC-SHA1) succeeds.
+    let new_user = format!("{expiry}:new-client");
+    h.tuple = udp(addr("192.0.2.12:40000"));
+    h.username = new_user.clone();
+    h.key = derive_rest_keys(new_secret, &new_user, PASSWORD_ALGORITHM_MD5);
+    h.sha256 = false;
+    h.nonce.clear();
+    let _ = h.allocate();
+
+    // New client with token signed under NEW secret + SHA-256 integrity succeeds.
+    let new_sha256_user = format!("{expiry}:new-sha256");
+    h.tuple = udp(addr("192.0.2.13:40000"));
+    h.username = new_sha256_user.clone();
+    h.key = derive_rest_keys(new_secret, &new_sha256_user, PASSWORD_ALGORITHM_SHA256);
+    h.sha256 = true;
+    h.nonce.clear();
+    let _ = h.fetch_nonce();
+    let req = build_request(
+        METHOD_ALLOCATE,
+        TransactionId::new(),
+        vec![
+            requested_transport(PROTO_UDP),
+            Box::new(PasswordAlgorithm::new(PASSWORD_ALGORITHM_SHA256)),
+        ],
+        Some((&h.username, REALM, &h.nonce, &h.key, true)),
+    );
+    let outs = h.input(&req);
+    let relay = outs
+        .iter()
+        .find_map(|o| match o {
+            Output::OpenRelay { relay, .. } => Some(*relay),
+            _ => None,
+        })
+        .expect("new-secret SHA-256 REST token must authenticate");
+    h.server.relay_opened(h.now, relay, Some(relayed_v4()));
+    let sent = Harness::to_client(&h.drain(), h.tuple);
+    assert!(is_success(&decode(&sent[0]), METHOD_ALLOCATE));
+
+    // Unrelated secret is rejected with 401.
+    let bogus_user = format!("{expiry}:bogus");
+    h.tuple = udp(addr("192.0.2.14:40000"));
+    h.username = bogus_user.clone();
+    h.key = derive_rest_keys(b"wrong-secret", &bogus_user, PASSWORD_ALGORITHM_MD5);
+    h.sha256 = false;
+    h.nonce.clear();
+    let _ = h.fetch_nonce();
+    let (r, _) = h.exchange_once(METHOD_ALLOCATE, vec![requested_transport(PROTO_UDP)]);
+    assert_eq!(code_of(&r), Some(401));
+
+    // 3. Clear previous secret: old-secret tokens must now fail with 401 while new-secret stays valid.
+    h.server.clear_previous_rest_secret();
+    assert!(!h.server.config().credentials.has_previous_rest_secret());
+
+    h.tuple = udp(addr("192.0.2.15:40000"));
+    h.username = old_user.clone();
+    h.key = derive_rest_keys(old_secret, &old_user, PASSWORD_ALGORITHM_MD5);
+    h.sha256 = false;
+    h.nonce.clear();
+    let _ = h.fetch_nonce();
+    let (r, _) = h.exchange_once(METHOD_ALLOCATE, vec![requested_transport(PROTO_UDP)]);
+    assert_eq!(code_of(&r), Some(401));
+
+    h.tuple = udp(addr("192.0.2.16:40000"));
+    h.username = new_user.clone();
+    h.key = derive_rest_keys(new_secret, &new_user, PASSWORD_ALGORITHM_MD5);
+    h.nonce.clear();
+    let _ = h.allocate();
+}
+
+#[test]
+fn hot_update_quotas_and_peer_policy_preserves_active_allocations() {
+    let mut h = Harness::standard();
+    let tuple1 = h.tuple;
+    let _relay1 = h.allocate();
+    assert!(is_success(&h.permit(&[peer()]), METHOD_CREATE_PERMISSION));
+
+    // Tighten quotas at runtime: active allocation stays alive, new Allocate gets 486.
+    h.server.set_quotas(1, 1);
+    assert_eq!(h.server.allocation_count(), 1);
+    h.tuple = udp(addr("192.0.2.2:40000"));
+    h.nonce.clear();
+    let (r, _) = h.exchange(METHOD_ALLOCATE, vec![requested_transport(PROTO_UDP)]);
+    assert_eq!(code_of(&r), Some(486));
+    assert_eq!(h.server.allocation_count(), 1);
+
+    // Raise quotas at runtime: new Allocate succeeds.
+    h.server.set_quotas(2, 2);
+    let _relay2 = h.allocate();
+    assert_eq!(h.server.allocation_count(), 2);
+
+    // Tighten peer policy at runtime (default policy denies 198.51.100.0/24):
+    // active allocations stay intact, new CreatePermission is denied with 403.
+    h.server.set_peer_policy(PeerPolicy::new());
+    assert_eq!(h.server.allocation_count(), 2);
+    let (r, _) = h.exchange(METHOD_CREATE_PERMISSION, vec![peer_attr(peer())]);
+    assert_eq!(code_of(&r), Some(403));
+
+    // Original allocation still exists.
+    assert!(h.server.relayed_address(&tuple1).is_some());
+}
+
+#[test]
+fn metrics_to_prometheus_formats_counters_and_gauges() {
+    let m = Metrics {
+        allocations_created: 42,
+        allocations_deleted: 35,
+        challenges: 50,
+        auth_failures: 3,
+        stale_nonces: 2,
+        peers_denied: 4,
+        quota_refusals: 1,
+        error_responses: 9,
+        bindings: 12,
+        packets_to_peers: 1000,
+        bytes_to_peers: 512_000,
+        packets_to_clients: 900,
+        bytes_to_clients: 450_000,
+        bandwidth_drops: 5,
+        permission_drops: 6,
+        loop_drops: 7,
+        malformed: 8,
+        tcp_connections_created: 11,
+        tcp_connections_failed: 2,
+        icmp_indications: 3,
+        unauth_rate_limited: 99,
+        drain_rejected_allocates: 14,
+        draining: true,
+    };
+
+    let text = m.to_prometheus(7, true);
+    assert!(
+        text.contains(
+            "# TYPE rtci_turn_active_allocations gauge\nrtci_turn_active_allocations 7\n"
+        )
+    );
+    assert!(text.contains("# TYPE rtci_turn_draining gauge\nrtci_turn_draining 1\n"));
+    assert!(text.contains("# TYPE rtci_turn_allocations_created_total counter\nrtci_turn_allocations_created_total 42\n"));
+    assert!(text.contains("# TYPE rtci_turn_unauth_rate_limited_total counter\nrtci_turn_unauth_rate_limited_total 99\n"));
+    assert!(text.contains("# TYPE rtci_turn_drain_rejected_allocates_total counter\nrtci_turn_drain_rejected_allocates_total 14\n"));
+    assert!(text.contains("rtci_turn_bytes_to_peers_total 512000\n"));
+    assert!(text.contains("rtci_turn_bytes_to_clients_total 450000\n"));
+
+    // Verify every non-comment line is `<metric_name> <integer>` and every metric has # HELP + # TYPE.
+    let mut help_count = 0usize;
+    let mut type_count = 0usize;
+    let mut sample_count = 0usize;
+    for line in text.lines() {
+        if line.starts_with("# HELP rtci_turn_") {
+            help_count += 1;
+        } else if line.starts_with("# TYPE rtci_turn_") {
+            type_count += 1;
+        } else {
+            let mut parts = line.split_whitespace();
+            let name = parts.next().expect("metric name");
+            let val = parts.next().expect("metric value");
+            assert!(parts.next().is_none(), "extra tokens on line: {line}");
+            assert!(name.starts_with("rtci_turn_"), "unexpected metric: {name}");
+            assert!(val.parse::<u64>().is_ok(), "non-numeric value: {val}");
+            sample_count += 1;
+        }
+    }
+    assert_eq!(help_count, sample_count);
+    assert_eq!(type_count, sample_count);
+    assert_eq!(sample_count, 24);
+
+    let inactive = m.to_prometheus(0, false);
+    assert!(inactive.contains("rtci_turn_active_allocations 0\n"));
+    assert!(inactive.contains("rtci_turn_draining 0\n"));
+}

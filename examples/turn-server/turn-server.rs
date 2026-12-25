@@ -21,9 +21,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -34,8 +34,11 @@ use rtci::turn::server::{
     ServerEvent, TransportProtocol, stream_frame_len,
 };
 use rtci::turn::{self as turn};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -70,6 +73,10 @@ struct Settings {
     max_connections: usize,
     idle_timeout: Duration,
     metrics_interval: Duration,
+    metrics_addr: Option<SocketAddr>,
+    alternate_server: Option<SocketAddr>,
+    drain_timeout: Duration,
+    cert_reload_interval: Duration,
     no_stdout_log: bool,
     offload_engine: OffloadEngine,
     offload_interfaces: Vec<String>,
@@ -196,6 +203,14 @@ fn apply(
         }
         "idle-timeout" => settings.idle_timeout = secs(need()?)?,
         "metrics-interval" => settings.metrics_interval = secs(need()?)?,
+        "metrics-addr" => {
+            settings.metrics_addr = Some(need()?.parse().context("metrics-addr")?);
+        }
+        "alternate-server" => {
+            settings.alternate_server = Some(need()?.parse().context("alternate-server")?);
+        }
+        "drain-timeout" => settings.drain_timeout = secs(need()?)?,
+        "cert-reload-interval" => settings.cert_reload_interval = secs(need()?)?,
         "no-stdout-log" => settings.no_stdout_log = flag()?,
         "offload" => {
             settings.offload_engine = need()?.parse().context("offload")?;
@@ -307,6 +322,8 @@ fn usage() -> ! {
     eprintln!(
         "usage: turn-server [--config FILE] [--NAME[=VALUE] | --NAME VALUE]...\n\
          options are coturn's names; see examples/turn-server/README.md\n\
+         ops & metrics: --metrics-addr <ip:port> --alternate-server <ip:port>\n\
+         \x20 --drain-timeout <secs> --cert-reload-interval <secs>\n\
          eBPF kernel offload (Linux): --offload <none|auto|xdp|xdp-generic|tc>\n\
          \x20 --offload-iface <iface> (repeatable) --offload-bpf <path>"
     );
@@ -332,6 +349,10 @@ fn settings() -> Result<Settings> {
         max_connections: 4096,
         idle_timeout: Duration::from_secs(600),
         metrics_interval: Duration::from_secs(60),
+        metrics_addr: None,
+        alternate_server: None,
+        drain_timeout: Duration::ZERO,
+        cert_reload_interval: Duration::from_secs(300),
         no_stdout_log: false,
         offload_engine: OffloadEngine::None,
         offload_interfaces: vec![],
@@ -457,6 +478,34 @@ fn is_flag(name: &str) -> bool {
     )
 }
 
+/// Snapshot returned by `/admin/status`, `/admin/drain`, and `/admin/undrain`.
+#[derive(Debug, Clone)]
+struct AdminStatus {
+    draining: bool,
+    active_allocations: usize,
+    alternate_server: Option<SocketAddr>,
+    drain_rejected_allocates: u64,
+}
+
+impl AdminStatus {
+    fn to_json(&self) -> String {
+        serde_json::json!({
+            "draining": self.draining,
+            "active_allocations": self.active_allocations,
+            "alternate_server": self.alternate_server.map(|a| a.to_string()),
+            "drain_rejected_allocates": self.drain_rejected_allocates,
+        })
+        .to_string()
+    }
+}
+
+/// Control/metrics requests forwarded from the loopback admin HTTP server to `Core`.
+enum AdminCommand {
+    Metrics(oneshot::Sender<String>),
+    Status(oneshot::Sender<AdminStatus>),
+    SetDraining(bool, oneshot::Sender<AdminStatus>),
+}
+
 /// What the socket tasks hand the core.
 enum Input {
     Client(FiveTuple, Vec<u8>),
@@ -471,6 +520,7 @@ enum Input {
     PeerTcpAccepted(RelayId, SocketAddr, TcpStream),
     PeerTcpConnectDone(FiveTuple, RelayId, u32, Option<TcpStream>),
     PeerTcpClosed(RelayId, u32),
+    Admin(AdminCommand),
 }
 
 /// The relay addresses per family: the address to bind and the one to hand out.
@@ -1337,29 +1387,240 @@ async fn serve_connection(
     let _ = inputs.send(Input::TcpClosed(tuple)).await;
 }
 
-/// Builds a rustls `ServerConfig` with BCP 195 + PQ hybrid key exchange and ALPN `stun.turn`.
-fn build_tls_server_config(cert_path: &str, key_path: &str) -> Result<Arc<rustls::ServerConfig>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+fn file_stamp(path: &Path) -> std::io::Result<FileStamp> {
+    let meta = std::fs::metadata(path)?;
+    Ok(FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+fn load_certified_key(
+    cert_path: &Path,
+    key_path: &Path,
+    provider: &CryptoProvider,
+) -> Result<(Arc<CertifiedKey>, FileStamp, FileStamp)> {
+    let cert_stamp = file_stamp(cert_path)
+        .with_context(|| format!("reading cert metadata {}", cert_path.display()))?;
+    let key_stamp = file_stamp(key_path)
+        .with_context(|| format!("reading key metadata {}", key_path.display()))?;
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
-        .with_context(|| format!("reading cert {cert_path}"))?
+        .with_context(|| format!("reading cert {}", cert_path.display()))?
         .collect::<std::result::Result<Vec<_>, _>>()
-        .with_context(|| format!("parsing PEM certs in {cert_path}"))?;
+        .with_context(|| format!("parsing PEM certs in {}", cert_path.display()))?;
     if certs.is_empty() {
-        bail!("cert file {cert_path} contained no certificates");
+        bail!(
+            "cert file {} contained no certificates",
+            cert_path.display()
+        );
     }
     let key = PrivateKeyDer::from_pem_file(key_path)
-        .with_context(|| format!("reading private key {key_path}"))?;
+        .with_context(|| format!("reading private key {}", key_path.display()))?;
+    let certified_key =
+        CertifiedKey::from_der(certs, key, provider).context("invalid TLS certificate/key pair")?;
+    Ok((Arc::new(certified_key), cert_stamp, key_stamp))
+}
+
+/// Zero-downtime hot-reloadable [`ResolvesServerCert`] matching
+/// `rtci_turn::server::tls::ReloadableCertResolver`: active TLS sessions continue uninterrupted
+/// while new handshakes atomically pick up reloaded certificates. Invalid or half-written PEM
+/// files leave the previous valid certificate active.
+struct ReloadableCertResolver {
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    provider: Arc<CryptoProvider>,
+    current: RwLock<Arc<CertifiedKey>>,
+    stamps: Mutex<(FileStamp, FileStamp)>,
+}
+
+impl std::fmt::Debug for ReloadableCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReloadableCertResolver")
+            .field("cert_path", &self.cert_path)
+            .field("key_path", &self.key_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReloadableCertResolver {
+    fn from_pem_files(
+        cert_path: impl Into<PathBuf>,
+        key_path: impl Into<PathBuf>,
+        provider: Arc<CryptoProvider>,
+    ) -> Result<Self> {
+        let cert_path = cert_path.into();
+        let key_path = key_path.into();
+        let (certified_key, cert_stamp, key_stamp) =
+            load_certified_key(&cert_path, &key_path, &provider)?;
+        Ok(Self {
+            cert_path,
+            key_path,
+            provider,
+            current: RwLock::new(certified_key),
+            stamps: Mutex::new((cert_stamp, key_stamp)),
+        })
+    }
+
+    #[cfg(test)]
+    fn current_leaf_cert_der(&self) -> Vec<u8> {
+        self.current
+            .read()
+            .ok()
+            .and_then(|g| g.cert.first().map(|c| c.as_ref().to_vec()))
+            .unwrap_or_default()
+    }
+
+    fn reload(&self) -> Result<bool> {
+        let (next_key, cert_stamp, key_stamp) =
+            load_certified_key(&self.cert_path, &self.key_path, &self.provider)?;
+        let mut guard = self
+            .current
+            .write()
+            .map_err(|_| anyhow!("cert resolver lock poisoned"))?;
+        let changed = guard.cert != next_key.cert;
+        *guard = next_key;
+        drop(guard);
+        if let Ok(mut stamps) = self.stamps.lock() {
+            *stamps = (cert_stamp, key_stamp);
+        }
+        info!(
+            "TURN TLS certificate reloaded from {} (changed={changed})",
+            self.cert_path.display()
+        );
+        Ok(changed)
+    }
+
+    fn reload_if_changed(&self) -> Result<bool> {
+        let cert_stamp = file_stamp(&self.cert_path)
+            .with_context(|| format!("reading cert metadata {}", self.cert_path.display()))?;
+        let key_stamp = file_stamp(&self.key_path)
+            .with_context(|| format!("reading key metadata {}", self.key_path.display()))?;
+        let unchanged = self
+            .stamps
+            .lock()
+            .map(|guard| *guard == (cert_stamp, key_stamp))
+            .unwrap_or(false);
+        if unchanged {
+            return Ok(false);
+        }
+        let _ = self.reload()?;
+        Ok(true)
+    }
+}
+
+impl ResolvesServerCert for ReloadableCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.current.read().ok().map(|guard| Arc::clone(&guard))
+    }
+}
+
+/// Periodically checks PEM `mtime`/size changes and listens for Unix `SIGHUP` to hot-reload the
+/// TLS certificate without interrupting active connections.
+async fn run_cert_reloader(resolver: Arc<ReloadableCertResolver>, interval: Option<Duration>) {
+    let mut ticker = interval.filter(|d| !d.is_zero()).map(|d| {
+        let mut iv = tokio::time::interval(d);
+        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        iv
+    });
+    if let Some(iv) = ticker.as_mut() {
+        iv.tick().await;
+    }
+
+    #[cfg(unix)]
+    let mut sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(sig) => Some(sig),
+        Err(e) => {
+            warn!("failed to install SIGHUP handler for TLS cert reload: {e}");
+            None
+        }
+    };
+
+    loop {
+        let tick_fut = async {
+            match ticker.as_mut() {
+                Some(iv) => {
+                    iv.tick().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        #[cfg(unix)]
+        let sighup_fut = async {
+            match sighup.as_mut() {
+                Some(sig) => {
+                    sig.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        #[cfg(unix)]
+        tokio::select! {
+            _ = tick_fut => {
+                let r = Arc::clone(&resolver);
+                match tokio::task::spawn_blocking(move || r.reload_if_changed()).await {
+                    Ok(Ok(true)) => debug!("TURN TLS cert hot-reloaded on mtime change"),
+                    Ok(Ok(false)) => {}
+                    Ok(Err(e)) => warn!("TURN TLS mtime cert reload failed (keeping previous cert): {e}"),
+                    Err(e) => warn!("TURN TLS cert reload task panicked: {e}"),
+                }
+            }
+            _ = sighup_fut => {
+                let r = Arc::clone(&resolver);
+                match tokio::task::spawn_blocking(move || r.reload()).await {
+                    Ok(Ok(_)) => info!("TURN TLS cert reloaded on SIGHUP"),
+                    Ok(Err(e)) => warn!("TURN TLS SIGHUP cert reload failed (keeping previous cert): {e}"),
+                    Err(e) => warn!("TURN TLS SIGHUP reload task panicked: {e}"),
+                }
+            }
+        }
+
+        #[cfg(not(unix))]
+        {
+            tick_fut.await;
+            let r = Arc::clone(&resolver);
+            match tokio::task::spawn_blocking(move || r.reload_if_changed()).await {
+                Ok(Ok(true)) => debug!("TURN TLS cert hot-reloaded on mtime change"),
+                Ok(Ok(false)) => {}
+                Ok(Err(e)) => {
+                    warn!("TURN TLS mtime cert reload failed (keeping previous cert): {e}")
+                }
+                Err(e) => warn!("TURN TLS cert reload task panicked: {e}"),
+            }
+        }
+    }
+}
+
+/// Builds a hot-reloadable rustls `ServerConfig` with BCP 195 + PQ hybrid key exchange and ALPN
+/// `stun.turn`.
+fn build_tls_server_config(
+    cert_path: &str,
+    key_path: &str,
+) -> Result<(Arc<rustls::ServerConfig>, Arc<ReloadableCertResolver>)> {
     #[cfg(feature = "crypto-aws-lc-rs")]
-    let crypto_provider = rtci::dtls::rustls_provider::aws_lc_rs_crypto_provider();
+    let crypto_provider = Arc::new(rtci::dtls::rustls_provider::aws_lc_rs_crypto_provider());
     #[cfg(all(not(feature = "crypto-aws-lc-rs"), feature = "crypto-ring"))]
-    let crypto_provider = rtci::dtls::rustls_provider::ring_crypto_provider();
-    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider))
+    let crypto_provider = Arc::new(rtci::dtls::rustls_provider::ring_crypto_provider());
+
+    let resolver = Arc::new(ReloadableCertResolver::from_pem_files(
+        cert_path,
+        key_path,
+        Arc::clone(&crypto_provider),
+    )?);
+    let mut cfg = rustls::ServerConfig::builder_with_provider(crypto_provider)
         .with_safe_default_protocol_versions()
         .context("TLS protocol versions")?
         .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .context("TLS certificate/key")?;
+        .with_cert_resolver(Arc::clone(&resolver) as Arc<dyn ResolvesServerCert>);
     cfg.alpn_protocols = vec![b"stun.turn".to_vec()];
-    Ok(Arc::new(cfg))
+    Ok((Arc::new(cfg), resolver))
 }
 
 /// TURN over TLS (RFC 8656 / RFC 7350): drives `rustls::ServerConnection` over `TcpStream`,
@@ -1629,6 +1890,200 @@ async fn serve_tcp_relay(listener: TcpListener, relay: RelayId, inputs: mpsc::Se
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
+    }
+}
+
+async fn handle_admin_http_conn(mut stream: TcpStream, inputs: mpsc::Sender<Input>) {
+    const MAX_REQ_BYTES: usize = 8192;
+    const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+    let mut req = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if req.len() >= MAX_REQ_BYTES {
+            let _ = write_http_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "text/plain; charset=utf-8",
+                "request headers too large\n",
+                IO_TIMEOUT,
+            )
+            .await;
+            return;
+        }
+        match tokio::time::timeout(IO_TIMEOUT, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+            Ok(Ok(n)) => req.extend_from_slice(&chunk[..n]),
+        }
+    };
+
+    let head = String::from_utf8_lossy(&req[..header_end]);
+    let Some(request_line) = head.lines().next() else {
+        let _ = write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            "bad request\n",
+            IO_TIMEOUT,
+        )
+        .await;
+        return;
+    };
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(raw_target), Some(_version)) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        let _ = write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            "bad request line\n",
+            IO_TIMEOUT,
+        )
+        .await;
+        return;
+    };
+    let path = raw_target.split('?').next().unwrap_or(raw_target);
+
+    let (status, content_type, body) = match (method, path) {
+        ("GET", "/metrics") => {
+            let (tx, rx) = oneshot::channel();
+            if inputs
+                .send(Input::Admin(AdminCommand::Metrics(tx)))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            match tokio::time::timeout(IO_TIMEOUT, rx).await {
+                Ok(Ok(metrics)) => (
+                    "200 OK",
+                    "text/plain; version=0.0.4; charset=utf-8",
+                    metrics,
+                ),
+                _ => (
+                    "503 Service Unavailable",
+                    "text/plain; charset=utf-8",
+                    "server unavailable\n".to_owned(),
+                ),
+            }
+        }
+        ("GET", "/admin/status") => {
+            let (tx, rx) = oneshot::channel();
+            if inputs
+                .send(Input::Admin(AdminCommand::Status(tx)))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            match tokio::time::timeout(IO_TIMEOUT, rx).await {
+                Ok(Ok(st)) => ("200 OK", "application/json", st.to_json()),
+                _ => (
+                    "503 Service Unavailable",
+                    "text/plain; charset=utf-8",
+                    "server unavailable\n".to_owned(),
+                ),
+            }
+        }
+        ("POST", "/admin/drain") => {
+            let (tx, rx) = oneshot::channel();
+            if inputs
+                .send(Input::Admin(AdminCommand::SetDraining(true, tx)))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            match tokio::time::timeout(IO_TIMEOUT, rx).await {
+                Ok(Ok(st)) => ("200 OK", "application/json", st.to_json()),
+                _ => (
+                    "503 Service Unavailable",
+                    "text/plain; charset=utf-8",
+                    "server unavailable\n".to_owned(),
+                ),
+            }
+        }
+        ("POST", "/admin/undrain") => {
+            let (tx, rx) = oneshot::channel();
+            if inputs
+                .send(Input::Admin(AdminCommand::SetDraining(false, tx)))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            match tokio::time::timeout(IO_TIMEOUT, rx).await {
+                Ok(Ok(st)) => ("200 OK", "application/json", st.to_json()),
+                _ => (
+                    "503 Service Unavailable",
+                    "text/plain; charset=utf-8",
+                    "server unavailable\n".to_owned(),
+                ),
+            }
+        }
+        (_, "/metrics" | "/admin/status" | "/admin/drain" | "/admin/undrain") => (
+            "405 Method Not Allowed",
+            "text/plain; charset=utf-8",
+            "method not allowed\n".to_owned(),
+        ),
+        _ => (
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            "not found\n".to_owned(),
+        ),
+    };
+
+    let _ = write_http_response(&mut stream, status, content_type, &body, IO_TIMEOUT).await;
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    let response = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {body}",
+        body.len()
+    );
+    match tokio::time::timeout(timeout, stream.write_all(response.as_bytes())).await {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "http write timed out",
+        )),
+    }
+}
+
+/// Minimal bounded HTTP/1.1 listener serving Prometheus `/metrics` and `/admin/{status,drain,undrain}`.
+async fn serve_admin_http(listener: TcpListener, inputs: mpsc::Sender<Input>) {
+    let permits = Arc::new(Semaphore::new(32));
+    loop {
+        let (stream, _from) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                warn!("admin/metrics HTTP accept: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            continue;
+        };
+        let inputs = inputs.clone();
+        tokio::spawn(async move {
+            handle_admin_http_conn(stream, inputs).await;
+            drop(permit);
+        });
     }
 }
 
@@ -1923,6 +2378,46 @@ impl Core {
                 self.server.peer_connection_closed(relay, cid);
                 self.dispatch(now);
             }
+            Input::Admin(cmd) => self.handle_admin(cmd),
+        }
+    }
+
+    fn admin_status(&self) -> AdminStatus {
+        AdminStatus {
+            draining: self.server.is_draining(),
+            active_allocations: self.server.allocation_count(),
+            alternate_server: self.server.alternate_server(),
+            drain_rejected_allocates: self.server.metrics().drain_rejected_allocates,
+        }
+    }
+
+    fn prometheus_metrics(&self) -> String {
+        let mut snapshot = self.server.metrics().clone();
+        snapshot.packets_to_peers += self.fast_routes.packets_to_peers.load(Ordering::Relaxed);
+        snapshot.bytes_to_peers += self.fast_routes.bytes_to_peers.load(Ordering::Relaxed);
+        snapshot.to_prometheus(self.server.allocation_count(), self.server.is_draining())
+    }
+
+    fn handle_admin(&mut self, cmd: AdminCommand) {
+        match cmd {
+            AdminCommand::Metrics(reply) => {
+                let _ = reply.send(self.prometheus_metrics());
+            }
+            AdminCommand::Status(reply) => {
+                let _ = reply.send(self.admin_status());
+            }
+            AdminCommand::SetDraining(draining, reply) => {
+                self.server.set_draining(draining);
+                if draining {
+                    info!(
+                        "entering draining mode via admin API (active_allocations={})",
+                        self.server.allocation_count()
+                    );
+                } else {
+                    info!("leaving draining mode via admin API");
+                }
+                let _ = reply.send(self.admin_status());
+            }
         }
     }
 
@@ -2115,13 +2610,16 @@ impl Core {
     fn log_metrics(&self) {
         let m = self.server.metrics();
         info!(
-            "allocations {} (created {}, ended {}); relayed to peers {} packets / {} bytes, \
-             to clients {} / {}; tcp_conns {}/{} fail; icmp {}; 401 {} challenges, {} failures; \
+            "allocations {} (created {}, ended {}, draining {}, drain_rejected {}); \
+             relayed to peers {} packets / {} bytes, to clients {} / {}; \
+             tcp_conns {}/{} fail; icmp {}; 401 {} challenges, {} failures, {} rate_limited; \
              438 {}; 403 {}; 486 {}; dropped: bandwidth {}, permission {}, loop {}, malformed {}; \
              bindings {}",
             self.server.allocation_count(),
             m.allocations_created,
             m.allocations_deleted,
+            self.server.is_draining(),
+            m.drain_rejected_allocates,
             m.packets_to_peers + self.fast_routes.packets_to_peers.load(Ordering::Relaxed),
             m.bytes_to_peers + self.fast_routes.bytes_to_peers.load(Ordering::Relaxed),
             m.packets_to_clients,
@@ -2131,6 +2629,7 @@ impl Core {
             m.icmp_indications,
             m.challenges,
             m.auth_failures,
+            m.unauth_rate_limited,
             m.stale_nonces,
             m.peers_denied,
             m.quota_refusals,
@@ -2215,7 +2714,7 @@ async fn main() -> Result<()> {
         );
     }
 
-    let tls_cfg = if settings.tls {
+    let tls_bundle = if settings.tls {
         match (&settings.cert, &settings.pkey) {
             (Some(cert), Some(pkey)) => Some(build_tls_server_config(cert, pkey)?),
             (Some(_), None) | (None, Some(_)) => {
@@ -2226,10 +2725,33 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    let tls_cfg = tls_bundle.as_ref().map(|(cfg, _)| Arc::clone(cfg));
 
     let (inputs, mut rx) = mpsc::channel::<Input>(2048);
     let fast_routes = Arc::new(FastRoutes::new());
     let mut tasks = tokio::task::JoinSet::new();
+    if let Some((_, resolver)) = &tls_bundle {
+        let interval =
+            (!settings.cert_reload_interval.is_zero()).then_some(settings.cert_reload_interval);
+        tasks.spawn(run_cert_reloader(Arc::clone(resolver), interval));
+    }
+    if let Some(metrics_addr) = settings.metrics_addr {
+        if !metrics_addr.ip().is_loopback() {
+            warn!(
+                "metrics/admin HTTP endpoint bound to non-loopback address {metrics_addr}; \
+                 /admin/drain and /admin/undrain are unauthenticated"
+            );
+        }
+        let socket = bind(metrics_addr, Type::STREAM, Protocol::TCP)
+            .with_context(|| format!("metrics-addr {metrics_addr}"))?;
+        socket.listen(128)?;
+        let listener = TcpListener::from_std(socket.into())?;
+        info!(
+            "Prometheus metrics & admin HTTP on {}",
+            listener.local_addr()?
+        );
+        tasks.spawn(serve_admin_http(listener, inputs.clone()));
+    }
     let mut listeners = HashMap::new();
     let mut own = vec![];
     let connections = Arc::new(Semaphore::new(settings.max_connections));
@@ -2316,7 +2838,7 @@ async fn main() -> Result<()> {
     settings.config.own_addresses = own;
 
     let provider = turn::crypto::default_provider().map_err(|e| anyhow!("crypto provider: {e}"))?;
-    let server = Server::new(
+    let mut server = Server::new(
         settings.config.clone(),
         provider.clone(),
         Instant::now(),
@@ -2324,6 +2846,9 @@ async fn main() -> Result<()> {
     )
     .map_err(|e| anyhow!("{e}"))?
     .with_tcp_relay(settings.tcp_relay);
+    if let Some(alt) = settings.alternate_server {
+        server = server.with_alternate_server(alt);
+    }
     info!(
         "realm {:?}; {} users{}; quotas: user {}, total {}; max-bps {}; tcp-relay {}",
         settings.config.realm,
@@ -2405,24 +2930,32 @@ async fn main() -> Result<()> {
 
     let mut metrics = tokio::time::interval(settings.metrics_interval);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
-    let shutdown = async {
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("install SIGTERM handler");
+    #[cfg(unix)]
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .expect("install SIGINT handler");
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let drain_timeout_fut = async {
+            match drain_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         #[cfg(unix)]
-        {
-            let mut sigterm =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .expect("install SIGTERM handler");
+        let signal_fut = async {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
+                _ = sigint.recv() => {}
                 _ = sigterm.recv() => {}
             }
-        }
+        };
         #[cfg(not(unix))]
-        {
+        let signal_fut = async {
             let _ = tokio::signal::ctrl_c().await;
-        }
-    };
-    tokio::pin!(shutdown);
-    loop {
+        };
+
         tokio::select! {
             input = rx.recv() => {
                 let Some(input) = input else { break };
@@ -2434,6 +2967,10 @@ async fn main() -> Result<()> {
                         Err(_) => break,
                     }
                 }
+                if drain_deadline.is_some() && core.server.allocation_count() == 0 {
+                    info!("all allocations drained cleanly; stopping");
+                    break;
+                }
             }
             _ = tick.tick() => {
                 let now = Instant::now();
@@ -2442,11 +2979,37 @@ async fn main() -> Result<()> {
                     core.server.handle_timeout(now);
                 }
                 core.dispatch(now);
+                if drain_deadline.is_some() && core.server.allocation_count() == 0 {
+                    info!("all allocations drained cleanly; stopping");
+                    break;
+                }
             }
             _ = metrics.tick() => core.log_metrics(),
-            _ = &mut shutdown => {
-                info!("stopping");
+            _ = drain_timeout_fut => {
+                warn!(
+                    "drain timeout {:?} reached with {} active allocation(s); stopping",
+                    settings.drain_timeout,
+                    core.server.allocation_count()
+                );
                 break;
+            }
+            _ = signal_fut => {
+                if drain_deadline.is_some() {
+                    warn!("second signal received during drain; forcing immediate exit");
+                    break;
+                }
+                let active = core.server.allocation_count();
+                if settings.drain_timeout.is_zero() || active == 0 {
+                    info!("stopping");
+                    break;
+                }
+                core.server.set_draining(true);
+                drain_deadline = Some(tokio::time::Instant::now() + settings.drain_timeout);
+                info!(
+                    "signal received: entering draining mode for up to {:?} ({active} active allocation(s)); \
+                     send another signal to force immediate exit",
+                    settings.drain_timeout
+                );
             }
             _ = tasks.join_next() => {
                 warn!("a listener stopped");
@@ -2525,6 +3088,10 @@ mod tests {
             max_connections: 4096,
             idle_timeout: Duration::from_secs(600),
             metrics_interval: Duration::from_secs(60),
+            metrics_addr: None,
+            alternate_server: None,
+            drain_timeout: Duration::ZERO,
+            cert_reload_interval: Duration::from_secs(300),
             no_stdout_log: false,
             offload_engine: OffloadEngine::None,
             offload_interfaces: vec![],
@@ -2839,5 +3406,195 @@ mod tests {
             IpAddr::V4(Ipv4Addr::LOCALHOST)
         );
         assert_eq!(peer_seen, stream.local_addr().unwrap());
+    }
+
+    #[test]
+    fn ops_cli_options_parse() {
+        let mut s = Settings {
+            listening_ips: vec![],
+            listening_port: turn::proto::DEFAULT_PORT,
+            tls_listening_port: 5349,
+            udp: true,
+            tcp: true,
+            tls: true,
+            tcp_relay: true,
+            cert: None,
+            pkey: None,
+            relay_ips: vec![],
+            external_ips: vec![],
+            min_port: 49152,
+            max_port: 65535,
+            max_connections: 4096,
+            idle_timeout: Duration::from_secs(600),
+            metrics_interval: Duration::from_secs(60),
+            metrics_addr: None,
+            alternate_server: None,
+            drain_timeout: Duration::ZERO,
+            cert_reload_interval: Duration::from_secs(300),
+            no_stdout_log: false,
+            offload_engine: OffloadEngine::None,
+            offload_interfaces: vec![],
+            offload_bpf: None,
+            config: ServerConfig::default(),
+        };
+        let mut secret = None;
+        apply(&mut s, "metrics-addr", Some("127.0.0.1:9641"), &mut secret).unwrap();
+        apply(
+            &mut s,
+            "alternate-server",
+            Some("192.0.2.200:3478"),
+            &mut secret,
+        )
+        .unwrap();
+        apply(&mut s, "drain-timeout", Some("45"), &mut secret).unwrap();
+        apply(&mut s, "cert-reload-interval", Some("120"), &mut secret).unwrap();
+
+        assert_eq!(s.metrics_addr, Some("127.0.0.1:9641".parse().unwrap()));
+        assert_eq!(
+            s.alternate_server,
+            Some("192.0.2.200:3478".parse().unwrap())
+        );
+        assert_eq!(s.drain_timeout, Duration::from_secs(45));
+        assert_eq!(s.cert_reload_interval, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn reloadable_cert_resolver_reloads_and_preserves_valid_cert_on_error() {
+        let cert_a = rcgen::generate_simple_self_signed(vec!["turn-a.test".to_owned()]).unwrap();
+        let cert_b = rcgen::generate_simple_self_signed(vec!["turn-b.test".to_owned()]).unwrap();
+
+        let unique = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rtci-turn-server-cert-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("fullchain.pem");
+        let key_path = dir.join("privkey.pem");
+        std::fs::write(&cert_path, cert_a.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert_a.signing_key.serialize_pem()).unwrap();
+
+        #[cfg(feature = "crypto-aws-lc-rs")]
+        let provider = Arc::new(rtci::dtls::rustls_provider::aws_lc_rs_crypto_provider());
+        #[cfg(all(not(feature = "crypto-aws-lc-rs"), feature = "crypto-ring"))]
+        let provider = Arc::new(rtci::dtls::rustls_provider::ring_crypto_provider());
+
+        let resolver =
+            ReloadableCertResolver::from_pem_files(&cert_path, &key_path, provider).unwrap();
+        assert_eq!(resolver.current_leaf_cert_der(), cert_a.cert.der().as_ref());
+        assert!(!resolver.reload_if_changed().unwrap());
+
+        // Corrupt PEM keeps Cert A active.
+        std::fs::write(&cert_path, b"corrupt pem").unwrap();
+        assert!(resolver.reload().is_err());
+        assert_eq!(resolver.current_leaf_cert_der(), cert_a.cert.der().as_ref());
+
+        // Valid Cert B swaps atomically.
+        std::fs::write(&cert_path, cert_b.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert_b.signing_key.serialize_pem()).unwrap();
+        assert!(resolver.reload().unwrap());
+        assert_eq!(resolver.current_leaf_cert_der(), cert_b.cert.der().as_ref());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn admin_http_endpoints_serve_metrics_and_toggle_drain() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (inputs, mut rx) = mpsc::channel::<Input>(32);
+
+        let provider = turn::crypto::default_provider().unwrap();
+        let alt: SocketAddr = "192.0.2.200:3478".parse().unwrap();
+        let server = Server::new(
+            ServerConfig::default(),
+            provider.clone(),
+            Instant::now(),
+            SystemTime::now(),
+        )
+        .unwrap()
+        .with_alternate_server(alt);
+
+        let mut core = Core {
+            server,
+            listeners: HashMap::new(),
+            connections: HashMap::new(),
+            relays: Relays {
+                v4: None,
+                v6: None,
+                min_port: 49152,
+                max_port: 65535,
+                provider,
+                sockets: HashMap::new(),
+                tcp_listeners: HashMap::new(),
+                pending_peer_streams: HashMap::new(),
+                used_v4_ports: HashSet::new(),
+                used_v6_ports: HashSet::new(),
+                relay_ports: HashMap::new(),
+            },
+            inputs: inputs.clone(),
+            fast_routes: Arc::new(FastRoutes::new()),
+            offload: None,
+            offloaded_channels: HashMap::new(),
+            peer_out_buf: Vec::new(),
+        };
+
+        let http_task = tokio::spawn(serve_admin_http(listener, inputs));
+        let core_task = tokio::spawn(async move {
+            while let Some(input) = rx.recv().await {
+                core.handle_input(Instant::now(), input);
+            }
+        });
+
+        async fn http_req(addr: SocketAddr, req: &str) -> String {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out
+        }
+
+        let resp = http_req(
+            addr,
+            "GET /admin/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.contains("\"draining\":false"));
+        assert!(resp.contains("\"alternate_server\":\"192.0.2.200:3478\""));
+
+        let resp = http_req(
+            addr,
+            "POST /admin/drain HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.contains("\"draining\":true"));
+
+        let resp = http_req(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.contains("text/plain; version=0.0.4"));
+        assert!(resp.contains("rtci_turn_active_allocations 0\n"));
+        assert!(resp.contains("rtci_turn_draining 1\n"));
+
+        let resp = http_req(
+            addr,
+            "POST /admin/undrain HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.contains("\"draining\":false"));
+
+        let resp = http_req(addr, "GET /admin/drain HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+
+        let resp = http_req(addr, "GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+        http_task.abort();
+        core_task.abort();
     }
 }
