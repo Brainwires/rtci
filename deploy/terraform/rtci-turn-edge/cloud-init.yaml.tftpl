@@ -1,0 +1,181 @@
+#cloud-config
+# Hardened cloud-init bootstrap for an rtci-turn edge node:
+#  1. Kernel socket buffer & busy-poll sysctl tuning
+#  2. nftables / iptables nf_conntrack NOTRACK bypass on UDP relay ports (${min_relay_port}-${max_relay_port})
+#  3. Systemd unit with CAP_NET_BIND_SERVICE, LimitNOFILE=1048576, SIGHUP TLS reload, --drain-timeout
+#  4. Zero-drop auto-drain reboot guard (/usr/local/sbin/rtci-turn-drain-reboot.sh)
+
+package_update: true
+packages:
+  - curl
+  - jq
+  - nftables
+  - ca-certificates
+
+write_files:
+  - path: /etc/sysctl.d/99-rtci-turn.conf
+    permissions: "0644"
+    content: |
+      # High-throughput UDP/TCP TURN relay socket buffers (32 MiB max)
+      net.core.rmem_max = 33554432
+      net.core.wmem_max = 33554432
+      net.core.rmem_default = 4194304
+      net.core.wmem_default = 4194304
+      net.core.netdev_max_backlog = 65536
+      net.core.somaxconn = 8192
+      net.ipv4.udp_rmem_min = 65536
+      net.ipv4.udp_wmem_min = 65536
+      net.ipv4.tcp_max_syn_backlog = 8192
+      net.ipv4.ip_local_port_range = 10000 48999
+      # Expand conntrack table for control TCP/TLS flows
+      net.netfilter.nf_conntrack_max = 1048576
+
+  - path: /etc/nftables.d/rtci-turn-notrack.nft
+    permissions: "0644"
+    content: |
+      # Bypass nf_conntrack on high-PPS TURN UDP relay traffic to prevent conntrack table exhaustion
+      # and shave kernel packet-processing overhead.
+      table inet rtci_turn_raw {
+        chain prerouting {
+          type filter hook prerouting priority raw; policy accept;
+          udp dport ${turn_port} notrack
+          udp dport ${min_relay_port}-${max_relay_port} notrack
+        }
+        chain output {
+          type filter hook output priority raw; policy accept;
+          udp sport ${turn_port} notrack
+          udp sport ${min_relay_port}-${max_relay_port} notrack
+        }
+      }
+
+  - path: /etc/rtci-turn/turnserver.conf
+    permissions: "0640"
+    content: |
+      listening-ip=0.0.0.0
+      listening-port=${turn_port}
+%{ if tls_cert_path != "" && tls_key_path != "" ~}
+      tls-listening-port=${turns_port}
+      cert=${tls_cert_path}
+      pkey=${tls_key_path}
+%{ endif ~}
+      min-port=${min_relay_port}
+      max-port=${max_relay_port}
+      realm=${turn_realm}
+      use-auth-secret
+      static-auth-secret-file=/etc/rtci-turn/secret
+      user-quota=${user_quota}
+      total-quota=${total_quota}
+      max-bps=${max_bps}
+      stale-nonce=600
+      metrics-interval=60
+      metrics-addr=${metrics_addr}
+      drain-timeout=${drain_timeout_seconds}
+      cert-reload-interval=${cert_reload_interval}
+%{ if alternate_server != "" ~}
+      alternate-server=${alternate_server}
+%{ endif ~}
+
+  - path: /etc/systemd/system/rtci-turn.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=rtci-turn pure-Rust RFC 8656 / RFC 6062 TURN & STUN Server
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      User=rtci
+      Group=rtci
+      ExecStart=/usr/local/bin/rtci-turn --config /etc/rtci-turn/turnserver.conf%{ if enable_ebpf } --offload auto --offload-iface ${ebpf_iface}%{ endif }
+      ExecReload=/bin/kill -HUP $MAINPID
+      Restart=on-failure
+      RestartSec=2s
+      LimitNOFILE=1048576
+      TimeoutStopSec=3600
+      KillSignal=SIGTERM
+      Environment=RUST_LOG=info
+%{ if enable_ebpf ~}
+      AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_BPF CAP_NET_ADMIN
+      CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_BPF CAP_NET_ADMIN
+%{ else ~}
+      AmbientCapabilities=CAP_NET_BIND_SERVICE
+      CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+%{ endif ~}
+      NoNewPrivileges=true
+      PrivateTmp=true
+      ProtectSystem=strict
+      ProtectHome=true
+      ProtectKernelTunables=true
+      ProtectKernelModules=true
+      ProtectControlGroups=true
+      ReadOnlyPaths=/etc/rtci-turn
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /usr/local/sbin/rtci-turn-drain-reboot.sh
+    permissions: "0755"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      METRICS_ADDR="$${METRICS_ADDR:-${metrics_addr}}"
+      MAX_WAIT="$${MAX_WAIT:-${drain_timeout_seconds}}"
+      POLL_INTERVAL="$${POLL_INTERVAL:-5}"
+      DO_REBOOT="$${1:-reboot}"
+
+      echo "[rtci-turn-drain] POST http://$${METRICS_ADDR}/admin/drain"
+      curl -fsS -X POST "http://$${METRICS_ADDR}/admin/drain" >/dev/null
+
+      ELAPSED=0
+      while [ "$${ELAPSED}" -lt "$${MAX_WAIT}" ]; do
+        ACTIVE="$(curl -fsS "http://$${METRICS_ADDR}/metrics" | awk '/^rtci_turn_active_allocations /{print $2; exit}')"
+        echo "[rtci-turn-drain] active_allocations=$${ACTIVE:-unknown} elapsed=$${ELAPSED}s/$${MAX_WAIT}s"
+        if [ "$${ACTIVE:-}" = "0" ]; then
+          echo "[rtci-turn-drain] all allocations drained cleanly"
+          break
+        fi
+        sleep "$${POLL_INTERVAL}"
+        ELAPSED=$((ELAPSED + POLL_INTERVAL))
+      done
+
+      systemctl stop rtci-turn.service
+      if [ "$${DO_REBOOT}" = "reboot" ]; then
+        systemctl reboot
+      fi
+
+runcmd:
+  - sysctl --system
+  - nft -f /etc/nftables.d/rtci-turn-notrack.nft
+  - id -u rtci >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin rtci
+  - mkdir -p /etc/rtci-turn && chown root:rtci /etc/rtci-turn && chmod 0750 /etc/rtci-turn
+  - |
+    ARCH="$(uname -m)"
+    case "$ARCH" in
+      x86_64) ARCH_TAG="x86_64" ;;
+      aarch64|arm64) ARCH_TAG="aarch64" ;;
+      *) echo "unsupported arch: $ARCH" >&2; exit 1 ;;
+    esac
+    URL="https://github.com/rtci-dev/rtci/releases/download/${rtci_turn_version}/rtci-turn-${rtci_turn_version}-linux-$${ARCH_TAG}.tar.gz"
+    curl -fsSL "$URL" | tar -xz -C /usr/local/bin rtci-turn
+    chmod 0755 /usr/local/bin/rtci-turn
+  - |
+    # Populate public/private external-ip automatically on 1:1 NAT cloud hosts (IMDSv2)
+    TOKEN="$(curl -fsS -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60" || true)"
+    if [ -n "$TOKEN" ]; then
+      PUB_IP="$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/public-ipv4 || true)"
+      PRIV_IP="$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/local-ipv4 || true)"
+      if [ -n "$PUB_IP" ] && [ -n "$PRIV_IP" ] && [ "$PUB_IP" != "$PRIV_IP" ]; then
+        echo "external-ip=$${PUB_IP}/$${PRIV_IP}" >> /etc/rtci-turn/turnserver.conf
+      fi
+    fi
+  - |
+    if [ ! -f /etc/rtci-turn/secret ]; then
+      umask 077
+      openssl rand -hex 32 > /etc/rtci-turn/secret
+      chown root:rtci /etc/rtci-turn/secret
+      chmod 0640 /etc/rtci-turn/secret
+    fi
+  - chown root:rtci /etc/rtci-turn/turnserver.conf && chmod 0640 /etc/rtci-turn/turnserver.conf
+  - systemctl daemon-reload
+  - systemctl enable --now rtci-turn.service

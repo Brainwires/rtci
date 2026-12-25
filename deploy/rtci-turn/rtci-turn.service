@@ -1,0 +1,67 @@
+# Hardened production systemd unit for rtci-turn (drop-in coturn replacement).
+#
+# Install:
+#   sudo install -m 0644 deploy/rtci-turn/rtci-turn.service /etc/systemd/system/rtci-turn.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now rtci-turn.service
+#
+# Zero-downtime TLS certificate reload (e.g. from certbot deploy-hook):
+#   sudo systemctl reload rtci-turn.service
+#
+# Zero-drop maintenance reboot:
+#   sudo /usr/local/sbin/rtci-turn-drain-reboot.sh
+
+[Unit]
+Description=rtci-turn pure-Rust RFC 8656 / RFC 6062 TURN & STUN Server
+Documentation=https://github.com/rtci-dev/rtci/blob/master/docs/turn-server.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rtci
+Group=rtci
+ExecStart=/usr/local/bin/rtci-turn \
+  --config /etc/rtci-turn/turnserver.conf \
+  --metrics-addr 127.0.0.1:9100 \
+  --drain-timeout 2700 \
+  --cert-reload-interval 300
+# Zero-downtime PEM certificate reload without dropping active TURN allocations.
+ExecReload=/bin/kill -HUP $MAINPID
+
+Restart=on-failure
+RestartSec=2s
+
+# High file-descriptor ceiling for concurrent UDP/TCP relay sockets and TLS listeners.
+LimitNOFILE=1048576
+# Must exceed --drain-timeout so SIGTERM waits for active calls to finish draining.
+TimeoutStopSec=3600
+KillSignal=SIGTERM
+SendSIGKILL=yes
+
+Environment=RUST_LOG=info
+EnvironmentFile=-/etc/rtci-turn/env
+
+# Allow binding privileged ports (e.g. 443 for TURNS) without running as root.
+# If enabling Linux eBPF XDP/TC offload (--offload auto), also add CAP_BPF and CAP_NET_ADMIN.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Filesystem & kernel sandboxing
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadOnlyPaths=/etc/rtci-turn
+
+[Install]
+WantedBy=multi-user.target

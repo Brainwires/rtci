@@ -1,0 +1,114 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/rtci-dev/rtci-sfu
+  tag: "1.4.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Host networking allows single-port UDP UfragMux multiplexing without kube-proxy NAT overhead.
+hostNetwork: true
+dnsPolicy: ClusterFirstWithHostNet
+
+# Long grace period lets graceful drain migrate subscribers before publishers finish.
+terminationGracePeriodSeconds: 3600
+
+ports:
+  http: 8080
+  mediaUdp: 5000
+  cascadeUdp: 5001
+  metrics: 9090
+
+sfu:
+  # Public IP advertised in ICE host candidates for the shared UDP UfragMux port
+  publicUdpAddr: "0.0.0.0:5000"
+  httpListenAddr: "0.0.0.0:8080"
+  metricsListenAddr: "127.0.0.1:9090"
+  # Number of pinned ShardPool worker threads (0 = auto-detect CPU cores)
+  shards: 0
+  # Optional WHIP/WHEP bearer token via existing Secret
+  auth:
+    existingSecret: ""
+    secretKey: "whip-token"
+  # STUN/TURN servers advertised via WHIP/WHEP Link headers
+  iceServers:
+    - "stun:turn-us.reachmy.dev:3478"
+  # Dynacast & Last-N video policy defaults
+  dynacast:
+    enabled: true
+    pauseDelaySeconds: 5
+  lastN:
+    enabled: true
+    maxActiveVideoTracks: 6
+
+federation:
+  enabled: true
+  region: "us-east"
+  nodeId: ""
+  maxActiveVideoLegsPerRoom: 4
+  healthProbeIntervalSeconds: 2
+  failoverTimeoutSeconds: 6
+  recoveryConsecutiveProbes: 3
+  # Peer regions for multi-region Dijkstra cascade routing
+  peers: []
+  # Example:
+  #   - region: "eu-west"
+  #     endpoint: "sfu-eu-west.example.org:5001"
+  #     baseRttMs: 75
+  #   - region: "ap-south"
+  #     endpoint: "sfu-ap-south.example.org:5001"
+  #     baseRttMs: 180
+
+preStopDrain:
+  enabled: true
+  adminAddr: "127.0.0.1:9090"
+  maxWaitSeconds: 2700
+  pollIntervalSeconds: 5
+  # Optional standby SFU node ID handed to migrating clients in RoomError::NodeDraining
+  targetNode: ""
+
+service:
+  type: ClusterIP
+  annotations: {}
+  metricsPortName: metrics
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+serviceMonitor:
+  enabled: true
+  namespace: ""
+  interval: 15s
+  scrapeTimeout: 10s
+  labels: {}
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  capabilities:
+    drop:
+      - ALL
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 256Mi
+  limits:
+    cpu: "8"
+    memory: 4Gi
+
+env:
+  RUST_LOG: info
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
+podLabels: {}

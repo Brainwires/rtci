@@ -10,10 +10,15 @@
 
 use bytes::BytesMut;
 use rtci::data_channel::RTCDataChannelInit;
+use rtci::media_stream::MediaStreamTrack;
+use rtci::peer_connection::configuration::interceptor_registry::{
+    Registry, register_default_interceptors,
+};
+use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::configuration::{
     RTCConfiguration, RTCConfigurationBuilder, RTCIceServer,
 };
-use rtci::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent};
+use rtci::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent, RTCTrackEvent};
 use rtci::peer_connection::message::{RTCMessage, TaggedRTCMessage};
 use rtci::peer_connection::sdp::RTCSessionDescription;
 use rtci::peer_connection::state::RTCPeerConnectionState;
@@ -21,8 +26,17 @@ use rtci::peer_connection::transport::{
     CandidateConfig, CandidateHostConfig, RTCIceCandidate, RTCIceCandidateInit,
 };
 use rtci::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
+use rtci::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use rtci::rtp::packet::Packet as RtpPacket;
+use rtci::rtp_transceiver::rtp_sender::{
+    RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+};
+use rtci::rtp_transceiver::{RTCRtpReceiverId, RTCRtpSenderId};
 use rtci::sansio::Protocol;
+use rtci::shared::marshal::{Marshal, Unmarshal};
 use rtci::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
+use rtci::statistics::StatsSelector;
+use rtci::statistics::report::{RTCStatsReport, RTCStatsReportEntry};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
 use std::net::{IpAddr, SocketAddr};
@@ -217,6 +231,26 @@ pub enum RtciSdpType {
     RtciSdpRollback = 3,
 }
 
+/// Media track kind for [`rtci_pc_add_track`].
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
+pub enum RtciMediaKind {
+    /// Audio media track (e.g. `"audio/opus"`, `"audio/PCMU"`, `"audio/G722"`).
+    RtciMediaAudio = 0,
+    /// Video media track (e.g. `"video/VP8"`, `"video/VP9"`, `"video/H264"`, `"video/AV1"`).
+    RtciMediaVideo = 1,
+}
+
+impl From<RtciMediaKind> for RtpCodecKind {
+    fn from(kind: RtciMediaKind) -> Self {
+        match kind {
+            RtciMediaKind::RtciMediaAudio => Self::Audio,
+            RtciMediaKind::RtciMediaVideo => Self::Video,
+        }
+    }
+}
+
 /// Overall peer connection state (aggregates ICE and DTLS transport states).
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -266,6 +300,16 @@ pub enum RtciEventKind {
     /// A local ICE candidate was surfaced (`data`/`len` holds the SDP candidate string, or empty
     /// string for end-of-candidates).
     RtciEventIceCandidate = 4,
+    /// An inbound RTP packet arrived (`channel_id` holds the packet's SSRC as `uint64_t`;
+    /// `data`/`len` holds the wire-format marshaled RTP packet bytes).
+    RtciEventRtpPacket = 5,
+    /// A remote media track opened (`channel_id` holds the receiver ID; `data`/`len` holds the
+    /// UTF-8 `track_id`).
+    RtciEventTrackOpen = 6,
+    /// A key-frame request (PLI / FIR) arrived for a local outbound stream (`channel_id` holds
+    /// the `sender_id` returned by [`rtci_pc_add_track`]; `data`/`len` holds the optional simulcast
+    /// RID when present).
+    RtciEventKeyFrameRequest = 7,
 }
 
 /// Tagged event returned by [`rtci_pc_poll_event`].
@@ -327,9 +371,29 @@ pub struct RtciPeerConnection {
     origin_us: u64,
     last_now: Instant,
     pending_write: Option<TaggedBytesMut>,
+    senders: Vec<RTCRtpSenderId>,
+    receivers: Vec<RTCRtpReceiverId>,
 }
 
 impl RtciPeerConnection {
+    fn register_sender(&mut self, id: RTCRtpSenderId) -> u64 {
+        if let Some(pos) = self.senders.iter().position(|&s| s == id) {
+            return pos as u64;
+        }
+        let pos = self.senders.len();
+        self.senders.push(id);
+        pos as u64
+    }
+
+    fn register_receiver(&mut self, id: RTCRtpReceiverId) -> u64 {
+        if let Some(pos) = self.receivers.iter().position(|&r| r == id) {
+            return pos as u64;
+        }
+        let pos = self.receivers.len();
+        self.receivers.push(id);
+        pos as u64
+    }
+
     fn advance_time(&mut self, now_us: u64) -> Instant {
         let delta_us = now_us.saturating_sub(self.origin_us);
         let inst = self.origin_instant + Duration::from_micros(delta_us);
@@ -436,8 +500,11 @@ pub extern "C" fn rtci_config_new() -> *mut RtciConfig {
     }))
 }
 
-/// Adds a STUN or TURN server URL (with optional credentials) to `cfg`.
+/// Adds one or more STUN, TURN, or TURNS server URLs (with optional credentials) to `cfg`.
 ///
+/// `url` may be a single URI (e.g. `"stun:stun.example.org:3478"`) or a comma-separated list of
+/// URIs sharing the same credentials (e.g.
+/// `"turn:turn.example.org:3478?transport=udp,turns:turn.example.org:5349?transport=tcp"`).
 /// `username` and `credential` may be `NULL` for STUN servers.
 ///
 /// # Safety
@@ -460,13 +527,19 @@ pub unsafe extern "C" fn rtci_config_add_ice_server(
         }
         // SAFETY: Caller guarantees `url` is a valid C string when non-null.
         let url_str = match unsafe { read_required_cstr(url, "url") } {
-            Ok(s) if !s.is_empty() => s,
-            Ok(_) => {
-                set_last_error("`url` must not be empty");
-                return RtciStatus::RtciErrInvalidArg;
-            }
+            Ok(s) => s,
             Err(status) => return status,
         };
+        let urls: Vec<String> = url_str
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if urls.is_empty() {
+            set_last_error("`url` must contain at least one non-empty ICE server URI");
+            return RtciStatus::RtciErrInvalidArg;
+        }
         // SAFETY: Caller guarantees `username` is a valid C string when non-null.
         let user_str = match unsafe { read_optional_cstr(username, "username") } {
             Ok(s) => s.unwrap_or_default(),
@@ -481,7 +554,7 @@ pub unsafe extern "C" fn rtci_config_add_ice_server(
         // SAFETY: `cfg` was checked non-null and caller guarantees exclusive access.
         let config = unsafe { &mut *cfg };
         config.ice_servers.push(RTCIceServer {
-            urls: vec![url_str.to_owned()],
+            urls,
             username: user_str.to_owned(),
             credential: cred_str.to_owned(),
         });
@@ -536,9 +609,24 @@ pub unsafe extern "C" fn rtci_pc_new(
                 .build()
         };
 
+        let mut media_engine = MediaEngine::default();
+        if let Err(e) = media_engine.register_default_codecs() {
+            set_last_error(format!("failed to register default codecs: {e}"));
+            return ptr::null_mut();
+        }
+        let registry = match register_default_interceptors(Registry::new(), &mut media_engine) {
+            Ok(r) => r,
+            Err(e) => {
+                set_last_error(format!("failed to register default interceptors: {e}"));
+                return ptr::null_mut();
+            }
+        };
+
         let origin_instant = base_instant();
         match RTCPeerConnectionBuilder::new()
             .with_configuration(rtc_cfg)
+            .with_media_engine(media_engine)
+            .with_interceptor_registry(registry)
             .build(origin_instant)
         {
             Ok(inner) => {
@@ -549,6 +637,8 @@ pub unsafe extern "C" fn rtci_pc_new(
                     origin_us: now_us,
                     last_now: origin_instant,
                     pending_write: None,
+                    senders: Vec::new(),
+                    receivers: Vec::new(),
                 }))
             }
             Err(e) => {
@@ -674,6 +764,386 @@ pub unsafe extern "C" fn rtci_pc_create_data_channel(
                 RtciStatus::RtciErrProtocol
             }
         }
+    })
+}
+
+/// Adds a local audio or video media track to `pc` and writes its connection-local sender handle
+/// to `*out_sender_id`.
+///
+/// - `kind`: [`RtciMediaKind::RtciMediaAudio`] or [`RtciMediaKind::RtciMediaVideo`].
+/// - `mime_type`: standard WebRTC codec MIME type (e.g. `"audio/opus"`, `"video/VP8"`,
+///   `"video/VP9"`, `"video/H264"`, `"video/AV1"`).
+/// - `clock_rate`: RTP clock rate in Hz (e.g. `48000` for Opus, `90000` for video).
+/// - `channels`: channel count (`2` for stereo Opus, `0` for video).
+/// - `ssrc`: outbound SSRC, or `0` to let `rtci` allocate an unused random SSRC automatically.
+/// - `track_id`: non-empty UTF-8 track identifier.
+/// - `stream_id`: optional UTF-8 media stream identifier (`NULL` or `""` for default).
+///
+/// # Safety
+///
+/// - `pc` must be a valid pointer returned by [`rtci_pc_new`].
+/// - `mime_type` and `track_id` must be valid NUL-terminated UTF-8 strings.
+/// - `stream_id`, if non-null, must be a valid NUL-terminated UTF-8 string.
+/// - `out_sender_id` must be a valid writable pointer to `uint64_t`.
+// SAFETY: Exported C ABI symbol with a unique `rtci_` prefix.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rtci_pc_add_track(
+    pc: *mut RtciPeerConnection,
+    kind: RtciMediaKind,
+    mime_type: *const c_char,
+    clock_rate: u32,
+    channels: u16,
+    ssrc: u32,
+    track_id: *const c_char,
+    stream_id: *const c_char,
+    out_sender_id: *mut u64,
+) -> RtciStatus {
+    run_ffi(|| {
+        if pc.is_null() || out_sender_id.is_null() {
+            set_last_error("null pointer for `pc` or `out_sender_id`");
+            return RtciStatus::RtciErrNull;
+        }
+        // SAFETY: Caller guarantees `mime_type` is a valid C string when non-null.
+        let mime_str = match unsafe { read_required_cstr(mime_type, "mime_type") } {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => {
+                set_last_error("`mime_type` must not be empty");
+                return RtciStatus::RtciErrInvalidArg;
+            }
+            Err(status) => return status,
+        };
+        if clock_rate == 0 {
+            set_last_error("`clock_rate` must be greater than zero");
+            return RtciStatus::RtciErrInvalidArg;
+        }
+        // SAFETY: Caller guarantees `track_id` is a valid C string when non-null.
+        let track_id_str = match unsafe { read_required_cstr(track_id, "track_id") } {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => {
+                set_last_error("`track_id` must not be empty");
+                return RtciStatus::RtciErrInvalidArg;
+            }
+            Err(status) => return status,
+        };
+        // SAFETY: Caller guarantees `stream_id` is a valid C string when non-null.
+        let stream_id_str = match unsafe { read_optional_cstr(stream_id, "stream_id") } {
+            Ok(s) => s.unwrap_or_default(),
+            Err(status) => return status,
+        };
+
+        let codec = RTCRtpCodec {
+            mime_type: mime_str.to_owned(),
+            clock_rate,
+            channels,
+            sdp_fmtp_line: String::new(),
+            rtcp_feedback: Vec::new(),
+        };
+        let track = MediaStreamTrack::new(
+            stream_id_str.to_owned(),
+            track_id_str.to_owned(),
+            track_id_str.to_owned(),
+            kind.into(),
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: (ssrc != 0).then_some(ssrc),
+                    ..Default::default()
+                },
+                codec,
+                ..Default::default()
+            }],
+        );
+
+        // SAFETY: `pc` was checked non-null and caller guarantees exclusive access.
+        let conn = unsafe { &mut *pc };
+        match conn.inner.add_track(track) {
+            Ok(sender_id) => {
+                let handle = conn.register_sender(sender_id);
+                // SAFETY: `out_sender_id` was checked non-null and caller guarantees writability.
+                unsafe { *out_sender_id = handle };
+                clear_last_error();
+                RtciStatus::RtciOk
+            }
+            Err(e) => {
+                set_last_error(format!("add_track failed: {e}"));
+                RtciStatus::RtciErrProtocol
+            }
+        }
+    })
+}
+
+/// Writes a marshaled RTP packet to the local media sender identified by `sender_id`.
+///
+/// `packet_bytes` must contain a valid wire-format RFC 3550 RTP packet (header + payload).
+///
+/// # Safety
+///
+/// - `pc` must be a valid pointer returned by [`rtci_pc_new`].
+/// - `packet_bytes` must be non-null and valid for reading `packet_len` bytes.
+// SAFETY: Exported C ABI symbol with a unique `rtci_` prefix.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rtci_pc_write_rtp(
+    pc: *mut RtciPeerConnection,
+    sender_id: u64,
+    packet_bytes: *const u8,
+    packet_len: usize,
+) -> RtciStatus {
+    run_ffi(|| {
+        if pc.is_null() || packet_bytes.is_null() {
+            set_last_error("null pointer for `pc` or `packet_bytes`");
+            return RtciStatus::RtciErrNull;
+        }
+        if packet_len == 0 {
+            set_last_error("`packet_len` must be greater than zero");
+            return RtciStatus::RtciErrInvalidArg;
+        }
+        let Ok(sender_idx) = usize::try_from(sender_id) else {
+            set_last_error("`sender_id` out of range");
+            return RtciStatus::RtciErrInvalidArg;
+        };
+
+        // SAFETY: `packet_bytes` is non-null and caller guarantees `packet_len` readable bytes.
+        let mut raw = unsafe { slice::from_raw_parts(packet_bytes, packet_len) };
+        let packet = match RtpPacket::unmarshal(&mut raw) {
+            Ok(p) => p,
+            Err(e) => {
+                set_last_error(format!("invalid RTP packet: {e}"));
+                return RtciStatus::RtciErrInvalidArg;
+            }
+        };
+
+        // SAFETY: `pc` was checked non-null and caller guarantees exclusive access.
+        let conn = unsafe { &mut *pc };
+        let now = conn.last_now;
+        let Some(&rtci_sender_id) = conn.senders.get(sender_idx) else {
+            set_last_error(format!("unknown RTP sender id {sender_id}"));
+            return RtciStatus::RtciErrInvalidArg;
+        };
+        let Some(mut sender) = conn.inner.rtp_sender(rtci_sender_id) else {
+            set_last_error(format!("unknown RTP sender id {sender_id}"));
+            return RtciStatus::RtciErrInvalidArg;
+        };
+
+        match sender.write_rtp(now, packet) {
+            Ok(()) => {
+                clear_last_error();
+                RtciStatus::RtciOk
+            }
+            Err(e) => {
+                set_last_error(format!("write_rtp failed: {e}"));
+                RtciStatus::RtciErrProtocol
+            }
+        }
+    })
+}
+
+/// Sends an RFC 4585 Picture Loss Indication (PLI) RTCP feedback packet requesting a key frame
+/// for the remote media stream with SSRC `media_ssrc`.
+///
+/// # Safety
+///
+/// `pc` must be a valid pointer returned by [`rtci_pc_new`].
+// SAFETY: Exported C ABI symbol with a unique `rtci_` prefix.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rtci_pc_send_pli(
+    pc: *mut RtciPeerConnection,
+    media_ssrc: u32,
+) -> RtciStatus {
+    run_ffi(|| {
+        if pc.is_null() {
+            set_last_error("null pointer for `pc`");
+            return RtciStatus::RtciErrNull;
+        }
+        // SAFETY: `pc` was checked non-null and caller guarantees exclusive access.
+        let conn = unsafe { &mut *pc };
+        let now = conn.last_now;
+        let receiver_ids: Vec<_> = conn.inner.get_receivers().collect();
+
+        // Prefer the receiver whose remote track owns `media_ssrc`, then fall back to the first
+        // video receiver, then any receiver.
+        let mut target_receiver = None;
+        let mut first_video = None;
+        for &rid in &receiver_ids {
+            if let Some(rx) = conn.inner.rtp_receiver(rid) {
+                let track = rx.track();
+                if track.ssrcs().any(|s| s == media_ssrc) {
+                    target_receiver = Some(rid);
+                    break;
+                }
+                if first_video.is_none() && track.kind() == RtpCodecKind::Video {
+                    first_video = Some(rid);
+                }
+            }
+        }
+        let Some(rid) = target_receiver
+            .or(first_video)
+            .or_else(|| receiver_ids.first().copied())
+        else {
+            set_last_error("no RTP receiver available to send PLI");
+            return RtciStatus::RtciErrInvalidArg;
+        };
+
+        let Some(mut receiver) = conn.inner.rtp_receiver(rid) else {
+            set_last_error("RTP receiver no longer exists");
+            return RtciStatus::RtciErrProtocol;
+        };
+        let pli = Box::new(PictureLossIndication {
+            sender_ssrc: 0,
+            media_ssrc,
+        });
+        match receiver.write_rtcp(now, vec![pli]) {
+            Ok(()) => {
+                clear_last_error();
+                RtciStatus::RtciOk
+            }
+            Err(e) => {
+                set_last_error(format!("send_pli failed: {e}"));
+                RtciStatus::RtciErrProtocol
+            }
+        }
+    })
+}
+
+/// Marks the connection for an ICE restart so the next call to [`rtci_pc_create_offer`] generates
+/// fresh ICE credentials (`ice-ufrag` / `ice-pwd`) per W3C `RTCPeerConnection.restartIce()`.
+///
+/// # Safety
+///
+/// `pc` must be a valid pointer returned by [`rtci_pc_new`].
+// SAFETY: Exported C ABI symbol with a unique `rtci_` prefix.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rtci_pc_restart_ice(pc: *mut RtciPeerConnection) -> RtciStatus {
+    run_ffi(|| {
+        if pc.is_null() {
+            set_last_error("null pointer for `pc`");
+            return RtciStatus::RtciErrNull;
+        }
+        // SAFETY: `pc` was checked non-null and caller guarantees exclusive access.
+        let conn = unsafe { &mut *pc };
+        conn.inner.restart_ice();
+        clear_last_error();
+        RtciStatus::RtciOk
+    })
+}
+
+/// Copies the 32-byte RFC 9266 `tls-exporter` DTLS channel binding (`EXPORTER-Channel-Binding`)
+/// into `out_buf_32`.
+///
+/// Returns [`RtciStatus::RtciErrNoEvent`] if the DTLS handshake has not yet completed or the
+/// transport is closed/failed.
+///
+/// # Safety
+///
+/// - `pc` must be a valid pointer returned by [`rtci_pc_new`].
+/// - `out_buf_32` must be non-null and valid for writing at least 32 bytes.
+// SAFETY: Exported C ABI symbol with a unique `rtci_` prefix.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rtci_pc_channel_binding(
+    pc: *const RtciPeerConnection,
+    out_buf_32: *mut u8,
+) -> RtciStatus {
+    run_ffi(|| {
+        if pc.is_null() || out_buf_32.is_null() {
+            set_last_error("null pointer for `pc` or `out_buf_32`");
+            return RtciStatus::RtciErrNull;
+        }
+        // SAFETY: `pc` was checked non-null and caller guarantees valid shared access.
+        let conn = unsafe { &*pc };
+        match conn.inner.channel_binding() {
+            Some(binding) => {
+                // SAFETY: `out_buf_32` was checked non-null and caller guarantees 32 writable bytes.
+                unsafe {
+                    ptr::copy_nonoverlapping(binding.as_ptr(), out_buf_32, binding.len());
+                }
+                clear_last_error();
+                RtciStatus::RtciOk
+            }
+            None => {
+                set_last_error(
+                    "DTLS channel binding is not available (handshake incomplete or closed)",
+                );
+                RtciStatus::RtciErrNoEvent
+            }
+        }
+    })
+}
+
+fn serialize_stats_report_json(report: &RTCStatsReport) -> Result<String, serde_json::Error> {
+    let mut map = serde_json::Map::with_capacity(report.len());
+    for entry in report.iter() {
+        let id = entry.id().to_owned();
+        let mut val = match entry {
+            RTCStatsReportEntry::PeerConnection(s) => serde_json::to_value(s)?,
+            RTCStatsReportEntry::Transport(s) => serde_json::to_value(s)?,
+            RTCStatsReportEntry::IceCandidatePair(s) => serde_json::to_value(s)?,
+            RTCStatsReportEntry::LocalCandidate(s) => serde_json::to_value(s)?,
+            RTCStatsReportEntry::RemoteCandidate(s) => serde_json::to_value(s)?,
+            RTCStatsReportEntry::Certificate(s) => serde_json::to_value(s)?,
+            RTCStatsReportEntry::Codec(s) => serde_json::to_value(s)?,
+            RTCStatsReportEntry::DataChannel(s) => serde_json::to_value(s)?,
+            RTCStatsReportEntry::InboundRtp(s) => serde_json::to_value(s)?,
+            RTCStatsReportEntry::OutboundRtp(s) => serde_json::to_value(s)?,
+            RTCStatsReportEntry::RemoteInboundRtp(s) => serde_json::to_value(s)?,
+            RTCStatsReportEntry::RemoteOutboundRtp(s) => serde_json::to_value(s)?,
+            RTCStatsReportEntry::AudioSource(s) => serde_json::to_value(s)?,
+            RTCStatsReportEntry::VideoSource(s) => serde_json::to_value(s)?,
+            RTCStatsReportEntry::AudioPlayout(s) => serde_json::to_value(s)?,
+            _ => continue,
+        };
+        if let RTCStatsReportEntry::Transport(_) = entry
+            && let Some(group) = report.tls_group(&id)
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert(
+                "tlsGroup".to_owned(),
+                serde_json::Value::String(group.to_owned()),
+            );
+        }
+        map.insert(id, val);
+    }
+    serde_json::to_string(&serde_json::Value::Object(map))
+}
+
+/// Serializes a live W3C `RTCStatsReport` snapshot as UTF-8 JSON into `out_buf`.
+///
+/// The JSON object maps each stats dictionary `id` to its W3C stats object (including transport
+/// `tlsGroup` when negotiated). `*out_len` always receives the JSON byte length excluding the
+/// trailing NUL byte. If `out_buf` is `NULL` or `cap < *out_len + 1`, returns
+/// [`RtciStatus::RtciErrBufferTooSmall`].
+///
+/// # Safety
+///
+/// - `pc` must be a valid pointer returned by [`rtci_pc_new`].
+/// - If `out_buf` is non-null, it must have at least `cap` writable bytes.
+/// - If `out_len` is non-null, it must be valid for writing a `size_t`.
+// SAFETY: Exported C ABI symbol with a unique `rtci_` prefix.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rtci_pc_get_stats_json(
+    pc: *mut RtciPeerConnection,
+    out_buf: *mut c_char,
+    cap: usize,
+    out_len: *mut usize,
+) -> RtciStatus {
+    run_ffi(|| {
+        if pc.is_null() {
+            set_last_error("null pointer for `pc`");
+            return RtciStatus::RtciErrNull;
+        }
+        // SAFETY: `pc` was checked non-null and caller guarantees exclusive access.
+        let conn = unsafe { &mut *pc };
+        let report = conn.inner.get_stats(conn.last_now, StatsSelector::None);
+        let json = match serialize_stats_report_json(&report) {
+            Ok(j) => j,
+            Err(e) => {
+                set_last_error(format!("failed to serialize stats JSON: {e}"));
+                return RtciStatus::RtciErrProtocol;
+            }
+        };
+        // SAFETY: Caller guarantees `out_buf`/`cap`/`out_len` validity.
+        let status = unsafe { write_cstr_buf(&json, out_buf, cap, out_len) };
+        if status == RtciStatus::RtciOk {
+            clear_last_error();
+        }
+        status
     })
 }
 
@@ -1465,6 +1935,31 @@ pub unsafe extern "C" fn rtci_pc_poll_event(
                         ..Default::default()
                     })
                 }
+                RTCPeerConnectionEvent::OnTrack(RTCTrackEvent::OnOpen(init)) => {
+                    let handle = conn.register_receiver(init.receiver_id);
+                    let (data, len) = alloc_owned_bytes(init.track_id.as_bytes());
+                    Some(RtciEvent {
+                        kind: RtciEventKind::RtciEventTrackOpen,
+                        channel_id: handle,
+                        data,
+                        len,
+                        ..Default::default()
+                    })
+                }
+                RTCPeerConnectionEvent::OnKeyFrameRequest { sender, rid } => {
+                    let handle = conn.register_sender(sender);
+                    let (data, len) = match rid {
+                        Some(r) if !r.is_empty() => alloc_owned_bytes(r.as_bytes()),
+                        _ => (ptr::null_mut(), 0),
+                    };
+                    Some(RtciEvent {
+                        kind: RtciEventKind::RtciEventKeyFrameRequest,
+                        channel_id: handle,
+                        data,
+                        len,
+                        ..Default::default()
+                    })
+                }
                 _ => None,
             };
 
@@ -1477,20 +1972,40 @@ pub unsafe extern "C" fn rtci_pc_poll_event(
         }
 
         while let Some(TaggedRTCMessage { message, .. }) = conn.inner.poll_read() {
-            if let RTCMessage::DataChannelMessage(channel_id, dc_msg) = message {
-                let (data, len) = alloc_owned_bytes(&dc_msg.data);
-                let ev = RtciEvent {
-                    kind: RtciEventKind::RtciEventDataChannelMessage,
-                    channel_id: channel_id as u64,
-                    is_string: dc_msg.is_string,
-                    data,
-                    len,
-                    ..Default::default()
-                };
-                // SAFETY: `out_event` was checked non-null and caller guarantees writability.
-                unsafe { *out_event = ev };
-                clear_last_error();
-                return RtciStatus::RtciOk;
+            match message {
+                RTCMessage::DataChannelMessage(channel_id, dc_msg) => {
+                    let (data, len) = alloc_owned_bytes(&dc_msg.data);
+                    let ev = RtciEvent {
+                        kind: RtciEventKind::RtciEventDataChannelMessage,
+                        channel_id: channel_id as u64,
+                        is_string: dc_msg.is_string,
+                        data,
+                        len,
+                        ..Default::default()
+                    };
+                    // SAFETY: `out_event` was checked non-null and caller guarantees writability.
+                    unsafe { *out_event = ev };
+                    clear_last_error();
+                    return RtciStatus::RtciOk;
+                }
+                RTCMessage::RtpPacket(_track_id, rtp_packet) => {
+                    let Ok(raw) = rtp_packet.marshal() else {
+                        continue;
+                    };
+                    let (data, len) = alloc_owned_bytes(&raw);
+                    let ev = RtciEvent {
+                        kind: RtciEventKind::RtciEventRtpPacket,
+                        channel_id: u64::from(rtp_packet.header.ssrc),
+                        data,
+                        len,
+                        ..Default::default()
+                    };
+                    // SAFETY: `out_event` was checked non-null and caller guarantees writability.
+                    unsafe { *out_event = ev };
+                    clear_last_error();
+                    return RtciStatus::RtciOk;
+                }
+                _ => {}
             }
         }
 
@@ -1803,6 +2318,394 @@ mod tests {
             assert!(a_open, "data channel never opened on A");
             assert!(got_text_echo, "did not receive text echo");
             assert!(got_bin_echo, "did not receive binary echo");
+
+            assert_eq!(rtci_pc_close(pc_a), RtciStatus::RtciOk);
+            assert_eq!(rtci_pc_close(pc_b), RtciStatus::RtciOk);
+            rtci_pc_free(pc_a);
+            rtci_pc_free(pc_b);
+        }
+    }
+
+    #[test]
+    fn config_add_ice_server_supports_csv_turn_urls() {
+        let cfg = rtci_config_new();
+        assert!(!cfg.is_null());
+        let csv = cstr(
+            "stun:stun.example.org:3478, turn:turn.example.org:3478?transport=udp , turns:turn.example.org:5349?transport=tcp",
+        );
+        let user = cstr("1893456000:alice");
+        let cred = cstr("hmac-secret-token");
+        let only_commas = cstr(" , , ");
+        // SAFETY: All pointers are valid for the duration of the calls.
+        unsafe {
+            assert_eq!(
+                rtci_config_add_ice_server(cfg, csv.as_ptr(), user.as_ptr(), cred.as_ptr()),
+                RtciStatus::RtciOk
+            );
+            assert_eq!(
+                rtci_config_add_ice_server(cfg, only_commas.as_ptr(), ptr::null(), ptr::null()),
+                RtciStatus::RtciErrInvalidArg
+            );
+            let inner = &*cfg;
+            assert_eq!(inner.ice_servers.len(), 1);
+            assert_eq!(
+                inner.ice_servers[0].urls,
+                vec![
+                    "stun:stun.example.org:3478",
+                    "turn:turn.example.org:3478?transport=udp",
+                    "turns:turn.example.org:5349?transport=tcp",
+                ]
+            );
+            assert_eq!(inner.ice_servers[0].username, "1893456000:alice");
+            assert_eq!(inner.ice_servers[0].credential, "hmac-secret-token");
+            rtci_config_free(cfg);
+        }
+    }
+
+    fn extract_ice_ufrag(sdp: &str) -> Option<String> {
+        sdp.lines()
+            .find_map(|line| line.strip_prefix("a=ice-ufrag:").map(str::to_owned))
+    }
+
+    #[test]
+    fn two_peer_media_rtp_pli_stats_channel_binding_and_ice_restart() {
+        let mut now_us: u64 = 2_000_000;
+        let ip = cstr("127.0.0.1");
+        let port_a: u16 = 51001;
+        let port_b: u16 = 51002;
+        let video_ssrc: u32 = 0x1122_3344;
+
+        // SAFETY: All pointers are created and freed according to the C API contract.
+        unsafe {
+            let pc_a = rtci_pc_new(ptr::null(), now_us);
+            let pc_b = rtci_pc_new(ptr::null(), now_us);
+            assert!(!pc_a.is_null());
+            assert!(!pc_b.is_null());
+
+            // Before handshake, channel_binding returns RTCI_ERR_NO_EVENT.
+            let mut binding_a = [0u8; 32];
+            assert_eq!(
+                rtci_pc_channel_binding(pc_a, binding_a.as_mut_ptr()),
+                RtciStatus::RtciErrNoEvent
+            );
+            assert_eq!(
+                rtci_pc_channel_binding(ptr::null(), binding_a.as_mut_ptr()),
+                RtciStatus::RtciErrNull
+            );
+
+            // Add VP8 video track on A.
+            let mime = cstr("video/VP8");
+            let track_id = cstr("cam-0");
+            let stream_id = cstr("stream-main");
+            let mut sender_id: u64 = u64::MAX;
+            assert_eq!(
+                rtci_pc_add_track(
+                    pc_a,
+                    RtciMediaKind::RtciMediaVideo,
+                    mime.as_ptr(),
+                    90000,
+                    0,
+                    video_ssrc,
+                    track_id.as_ptr(),
+                    stream_id.as_ptr(),
+                    &mut sender_id,
+                ),
+                RtciStatus::RtciOk
+            );
+            assert_ne!(sender_id, u64::MAX);
+
+            assert_eq!(
+                rtci_pc_add_local_host_candidate(pc_a, ip.as_ptr(), port_a),
+                RtciStatus::RtciOk
+            );
+            assert_eq!(
+                rtci_pc_add_local_candidate(pc_a, ptr::null(), ptr::null(), -1),
+                RtciStatus::RtciOk
+            );
+
+            // Offer / answer negotiation.
+            let mut offer_len: usize = 0;
+            assert_eq!(
+                rtci_pc_create_offer(pc_a, ptr::null_mut(), 0, &mut offer_len),
+                RtciStatus::RtciErrBufferTooSmall
+            );
+            let mut offer_buf = vec![0 as c_char; offer_len + 1];
+            assert_eq!(
+                rtci_pc_create_offer(
+                    pc_a,
+                    offer_buf.as_mut_ptr(),
+                    offer_buf.len(),
+                    &mut offer_len
+                ),
+                RtciStatus::RtciOk
+            );
+            let initial_offer_str = CStr::from_ptr(offer_buf.as_ptr())
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let initial_ufrag = extract_ice_ufrag(&initial_offer_str).expect("offer has ice-ufrag");
+
+            assert_eq!(
+                rtci_pc_set_local_description(pc_a, RtciSdpType::RtciSdpOffer, offer_buf.as_ptr()),
+                RtciStatus::RtciOk
+            );
+            assert_eq!(
+                rtci_pc_set_remote_description(pc_b, RtciSdpType::RtciSdpOffer, offer_buf.as_ptr()),
+                RtciStatus::RtciOk
+            );
+
+            assert_eq!(
+                rtci_pc_add_local_host_candidate(pc_b, ip.as_ptr(), port_b),
+                RtciStatus::RtciOk
+            );
+            assert_eq!(
+                rtci_pc_add_local_candidate(pc_b, ptr::null(), ptr::null(), -1),
+                RtciStatus::RtciOk
+            );
+
+            let mut answer_len: usize = 0;
+            assert_eq!(
+                rtci_pc_create_answer(pc_b, ptr::null_mut(), 0, &mut answer_len),
+                RtciStatus::RtciErrBufferTooSmall
+            );
+            let mut answer_buf = vec![0 as c_char; answer_len + 1];
+            assert_eq!(
+                rtci_pc_create_answer(
+                    pc_b,
+                    answer_buf.as_mut_ptr(),
+                    answer_buf.len(),
+                    &mut answer_len
+                ),
+                RtciStatus::RtciOk
+            );
+            assert_eq!(
+                rtci_pc_set_local_description(
+                    pc_b,
+                    RtciSdpType::RtciSdpAnswer,
+                    answer_buf.as_ptr()
+                ),
+                RtciStatus::RtciOk
+            );
+            assert_eq!(
+                rtci_pc_set_remote_description(
+                    pc_a,
+                    RtciSdpType::RtciSdpAnswer,
+                    answer_buf.as_ptr()
+                ),
+                RtciStatus::RtciOk
+            );
+
+            let mut a_connected = false;
+            let mut b_connected = false;
+            let mut b_track_opened = false;
+            let mut b_received_rtp = false;
+            let mut sent_rtp = false;
+            let mut sent_pli = false;
+            let mut a_got_kfr = false;
+
+            let mut pkt_buf = vec![0u8; 65536];
+            let mut dst_ip_buf = vec![0 as c_char; 64];
+
+            for _step in 0..400 {
+                for (src_pc, dst_pc, src_port, dst_port) in
+                    [(pc_a, pc_b, port_a, port_b), (pc_b, pc_a, port_b, port_a)]
+                {
+                    loop {
+                        let mut pkt_len: usize = 0;
+                        let mut out_port: u16 = 0;
+                        let st = rtci_pc_poll_write(
+                            src_pc,
+                            pkt_buf.as_mut_ptr(),
+                            pkt_buf.len(),
+                            &mut pkt_len,
+                            dst_ip_buf.as_mut_ptr(),
+                            dst_ip_buf.len(),
+                            &mut out_port,
+                        );
+                        if st == RtciStatus::RtciErrNoTransmit {
+                            break;
+                        }
+                        assert_eq!(st, RtciStatus::RtciOk);
+                        assert_eq!(out_port, dst_port);
+                        assert_eq!(
+                            rtci_pc_handle_read(
+                                dst_pc,
+                                now_us,
+                                pkt_buf.as_ptr(),
+                                pkt_len,
+                                ip.as_ptr(),
+                                src_port,
+                                dst_ip_buf.as_ptr(),
+                                dst_port,
+                            ),
+                            RtciStatus::RtciOk
+                        );
+                    }
+                }
+
+                let mut ev = RtciEvent::default();
+                while rtci_pc_poll_event(pc_a, &mut ev) == RtciStatus::RtciOk {
+                    match ev.kind {
+                        RtciEventKind::RtciEventConnectionState
+                            if ev.connection_state
+                                == RtciConnectionState::RtciConnStateConnected =>
+                        {
+                            a_connected = true;
+                        }
+                        RtciEventKind::RtciEventKeyFrameRequest => {
+                            assert_eq!(ev.channel_id, sender_id);
+                            a_got_kfr = true;
+                        }
+                        _ => {}
+                    }
+                    rtci_event_free_payload(&mut ev);
+                }
+
+                while rtci_pc_poll_event(pc_b, &mut ev) == RtciStatus::RtciOk {
+                    match ev.kind {
+                        RtciEventKind::RtciEventConnectionState
+                            if ev.connection_state
+                                == RtciConnectionState::RtciConnStateConnected =>
+                        {
+                            b_connected = true;
+                        }
+                        RtciEventKind::RtciEventTrackOpen => {
+                            let tid = CStr::from_ptr(ev.data.cast::<c_char>()).to_str().unwrap();
+                            assert!(!tid.is_empty());
+                            b_track_opened = true;
+                        }
+                        RtciEventKind::RtciEventRtpPacket => {
+                            assert_eq!(ev.channel_id, u64::from(video_ssrc));
+                            assert!(ev.len >= 12);
+                            let mut raw = slice::from_raw_parts(ev.data, ev.len);
+                            let parsed = RtpPacket::unmarshal(&mut raw).expect("valid RTP packet");
+                            assert_eq!(parsed.header.ssrc, video_ssrc);
+                            assert_eq!(parsed.header.sequence_number, 42);
+                            assert_eq!(parsed.payload.as_ref(), &[0x10, 0x01, 0x02, 0x03]);
+                            b_received_rtp = true;
+                        }
+                        _ => {}
+                    }
+                    rtci_event_free_payload(&mut ev);
+                }
+
+                if a_connected && b_connected && !sent_rtp {
+                    let rtp = RtpPacket {
+                        header: rtci::rtp::header::Header {
+                            version: 2,
+                            payload_type: 96,
+                            sequence_number: 42,
+                            timestamp: 90000,
+                            ssrc: video_ssrc,
+                            marker: true,
+                            ..Default::default()
+                        },
+                        payload: bytes::Bytes::from_static(&[0x10, 0x01, 0x02, 0x03]),
+                    };
+                    let raw = rtp.marshal().expect("marshal test RTP");
+                    assert_eq!(
+                        rtci_pc_write_rtp(pc_a, sender_id, raw.as_ptr(), raw.len()),
+                        RtciStatus::RtciOk
+                    );
+                    sent_rtp = true;
+                }
+
+                if b_received_rtp && !sent_pli {
+                    assert_eq!(rtci_pc_send_pli(pc_b, video_ssrc), RtciStatus::RtciOk);
+                    sent_pli = true;
+                }
+
+                if b_received_rtp && a_got_kfr {
+                    break;
+                }
+
+                let mut next_us = now_us + 20_000;
+                for peer in [pc_a, pc_b] {
+                    let mut t: u64 = 0;
+                    if rtci_pc_poll_timeout(peer, &mut t) == RtciStatus::RtciOk && t < next_us {
+                        next_us = t;
+                    }
+                }
+                now_us = next_us.max(now_us + 5_000);
+                assert_eq!(rtci_pc_handle_timeout(pc_a, now_us), RtciStatus::RtciOk);
+                assert_eq!(rtci_pc_handle_timeout(pc_b, now_us), RtciStatus::RtciOk);
+            }
+
+            assert!(a_connected && b_connected, "peers never connected");
+            assert!(b_track_opened, "remote track never opened on B");
+            assert!(b_received_rtp, "B never received RTP packet");
+            assert!(a_got_kfr, "A never received PLI key-frame request from B");
+
+            // Verify RFC 9266 DTLS channel binding matches on both connected peers.
+            let mut binding_b = [0u8; 32];
+            assert_eq!(
+                rtci_pc_channel_binding(pc_a, binding_a.as_mut_ptr()),
+                RtciStatus::RtciOk
+            );
+            assert_eq!(
+                rtci_pc_channel_binding(pc_b, binding_b.as_mut_ptr()),
+                RtciStatus::RtciOk
+            );
+            assert_eq!(binding_a, binding_b);
+            assert_ne!(binding_a, [0u8; 32]);
+
+            // Verify W3C getStats() JSON serialization (size-probe + fetch).
+            let mut stats_len: usize = 0;
+            assert_eq!(
+                rtci_pc_get_stats_json(pc_a, ptr::null_mut(), 0, &mut stats_len),
+                RtciStatus::RtciErrBufferTooSmall
+            );
+            assert!(stats_len > 2);
+            let mut stats_buf = vec![0 as c_char; stats_len + 1];
+            assert_eq!(
+                rtci_pc_get_stats_json(
+                    pc_a,
+                    stats_buf.as_mut_ptr(),
+                    stats_buf.len(),
+                    &mut stats_len
+                ),
+                RtciStatus::RtciOk
+            );
+            let stats_json = CStr::from_ptr(stats_buf.as_ptr()).to_str().unwrap();
+            let parsed_stats: serde_json::Value =
+                serde_json::from_str(stats_json).expect("valid stats JSON");
+            let obj = parsed_stats.as_object().expect("stats JSON is an object");
+            assert!(!obj.is_empty());
+            assert!(
+                obj.values()
+                    .any(|v| v.get("type").and_then(|t| t.as_str()) == Some("outbound-rtp")),
+                "expected outbound-rtp entry in stats JSON: {stats_json}"
+            );
+            assert!(
+                obj.values()
+                    .any(|v| v.get("type").and_then(|t| t.as_str()) == Some("transport")),
+                "expected transport entry in stats JSON: {stats_json}"
+            );
+
+            // Verify ICE restart rotates a=ice-ufrag in the next offer.
+            assert_eq!(rtci_pc_restart_ice(pc_a), RtciStatus::RtciOk);
+            let mut restart_len: usize = 0;
+            assert_eq!(
+                rtci_pc_create_offer(pc_a, ptr::null_mut(), 0, &mut restart_len),
+                RtciStatus::RtciErrBufferTooSmall
+            );
+            let mut restart_buf = vec![0 as c_char; restart_len + 1];
+            assert_eq!(
+                rtci_pc_create_offer(
+                    pc_a,
+                    restart_buf.as_mut_ptr(),
+                    restart_buf.len(),
+                    &mut restart_len
+                ),
+                RtciStatus::RtciOk
+            );
+            let restart_offer_str = CStr::from_ptr(restart_buf.as_ptr()).to_str().unwrap();
+            let restarted_ufrag =
+                extract_ice_ufrag(restart_offer_str).expect("restarted offer has ice-ufrag");
+            assert_ne!(
+                initial_ufrag, restarted_ufrag,
+                "restart_ice must rotate ice-ufrag"
+            );
 
             assert_eq!(rtci_pc_close(pc_a), RtciStatus::RtciOk);
             assert_eq!(rtci_pc_close(pc_b), RtciStatus::RtciOk);

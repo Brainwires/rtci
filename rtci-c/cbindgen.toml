@@ -21,6 +21,7 @@ include = [
   "RTCI_ABI_VERSION",
   "RtciStatus",
   "RtciSdpType",
+  "RtciMediaKind",
   "RtciConnectionState",
   "RtciEventKind",
   "RtciEvent",

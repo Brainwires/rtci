@@ -61,6 +61,7 @@ cc -std=c11 my_app.c $(pkg-config --cflags --libs rtci) -o my_app
 ## Examples
 
 - [`examples/c_datachannel_loopback.c`](examples/c_datachannel_loopback.c): C11 two-peer UDP loopback DataChannel echo (text + binary) over POSIX sockets.
+- [`examples/c_media_loopback.c`](examples/c_media_loopback.c): C11 two-peer UDP loopback RTP media + PLI key-frame request + W3C `getStats()` JSON + RFC 9266 DTLS channel binding + ICE restart test.
 - [`examples/cpp_datachannel_loopback.cpp`](examples/cpp_datachannel_loopback.cpp): C++17 RAII wrapper + two-peer UDP loopback DataChannel echo.
 - [`examples/c_browser_peer.c`](examples/c_browser_peer.c): C11 HTTP-signaled DataChannel echo server for real browser interop (`POST /offer` -> SDP answer).
 
