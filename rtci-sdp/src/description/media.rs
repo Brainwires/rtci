@@ -286,6 +286,18 @@ impl MediaDescription {
         self.with_property_attribute(e.marshal())
     }
 
+    /// Parses all RFC 4568 SRTP-SDES `a=crypto:` attributes on this media description.
+    pub fn sdes_crypto_attributes(
+        &self,
+    ) -> crate::error::Result<Vec<crate::sdes::SdesCryptoAttribute>> {
+        self.typed_all()
+    }
+
+    /// Appends an RFC 4568 SRTP-SDES `a=crypto:` attribute to this media description.
+    pub fn with_sdes_crypto(self, crypto: &crate::sdes::SdesCryptoAttribute) -> Self {
+        self.with_typed(crypto)
+    }
+
     /// with_transport_cc_extmap adds an extmap to the media description
     pub fn with_transport_cc_extmap(self) -> Self {
         let uri = {

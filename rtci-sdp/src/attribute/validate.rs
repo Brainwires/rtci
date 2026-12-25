@@ -76,6 +76,7 @@ fn check_value(name: &str, value: Option<&str>) -> Result<()> {
         "ice-options" => check::<IceOptions>(value),
         "ice-pacing" => check::<IcePacing>(value),
         "fingerprint" => check::<Fingerprint>(value),
+        "crypto" => check::<crate::sdes::SdesCryptoAttribute>(value),
         "setup" => check::<Setup>(value),
         "tls-id" => check::<TlsId>(value),
         "identity" => check::<Identity>(value),
