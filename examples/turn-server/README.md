@@ -82,6 +82,10 @@ of the `--config` file; the command line is read after the file and wins.
 | `no-software-attribute` / `software` | `rtci` | the SOFTWARE attribute of responses |
 | `max-connections`, `idle-timeout` | 4096, 600 | open TCP/TLS connections, and seconds one may stay idle |
 | `metrics-interval` | 60 | seconds between metrics lines in the log |
+| `metrics-addr` | | loopback HTTP address (e.g. `127.0.0.1:9641`) serving `GET /metrics` (Prometheus), `GET /admin/status`, `POST /admin/drain`, and `POST /admin/undrain` |
+| `alternate-server` | | `IP:PORT` returned in RFC 5389 `300 Try Alternate` (`ALTERNATE-SERVER`) responses to new `Allocate` requests while draining |
+| `drain-timeout` | 0 | seconds to drain active allocations on `SIGTERM`/`SIGINT` before exiting (0 exits immediately) |
+| `cert-reload-interval` | 300 | seconds between TLS PEM certificate `mtime` hot-reload checks (0 disables periodic polling; `SIGHUP` still reloads on Unix) |
 
 coturn options that describe what this server always does (`lt-cred-mech`, `fingerprint`,
 `no-multicast-peers`, `no-loopback-peers`, `no-cli`, `no-dtls`, `no-rfc5780`, ...) are accepted

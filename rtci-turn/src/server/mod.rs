@@ -99,11 +99,12 @@ pub use shared::TransportProtocol;
 pub use stun::Error as StreamError;
 #[cfg(feature = "tls")]
 pub use tls::{
-    DEFAULT_CERT_RELOAD_INTERVAL, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_OUTBOUND_QUEUE_CAPACITY,
-    DEFAULT_STREAM_IDLE_TIMEOUT, DEFAULT_TLS_PORT, ReloadableCertResolver, TURN_TLS_ALPN, TlsError,
-    TlsServerConfig, TurnStreamEvent, TurnTlsAcceptor, TurnTlsHandle, TurnTlsListeners,
-    default_rustls_crypto_provider, drive_turn_stream, read_turn_frame, spawn_cert_reloader,
-    spawn_turn_stream,
+    DEFAULT_CERT_RELOAD_INTERVAL, DEFAULT_HANDSHAKE_MAX_SOURCES, DEFAULT_HANDSHAKE_RATE_BURST,
+    DEFAULT_HANDSHAKE_RATE_PER_SECOND, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_TLS_CONNECTIONS,
+    DEFAULT_OUTBOUND_QUEUE_CAPACITY, DEFAULT_STREAM_IDLE_TIMEOUT, DEFAULT_TLS_PORT,
+    ReloadableCertResolver, TURN_TLS_ALPN, TlsError, TlsServerConfig, TurnStreamEvent,
+    TurnTlsAcceptor, TurnTlsHandle, TurnTlsListeners, default_rustls_crypto_provider,
+    drive_turn_stream, read_turn_frame, spawn_cert_reloader, spawn_turn_stream,
 };
 
 use std::collections::{HashMap, VecDeque};
@@ -114,6 +115,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::error::{Error, Result};
 use crypto::{HmacAlgorithm, RTCCryptoProvider, SecretVec, constant_time_eq};
+use stun::addr::AlternateServer;
 use stun::attributes::*;
 use stun::error_code::*;
 use stun::fingerprint::FINGERPRINT;
@@ -125,7 +127,7 @@ use stun::nonce_cookie::SecurityFeatures;
 use stun::password_algorithm::{
     PASSWORD_ALGORITHM_MD5, PASSWORD_ALGORITHM_SHA256, PasswordAlgorithm, PasswordAlgorithms,
 };
-use stun::server::{BindingServer, PerSourceRateLimiter};
+use stun::server::{BindingServer, PerSourceRateLimiter, RateLimiter};
 use stun::textattrs::TextAttribute;
 use stun::userhash::Userhash;
 use stun::validated::{Rejection, ValidatedMessage, Validator, unknown_attributes_response};
@@ -163,10 +165,19 @@ pub const CHANNEL_LIFETIME: Duration = Duration::from_secs(600);
 pub const DEFAULT_NONCE_LIFETIME: Duration = Duration::from_secs(600);
 /// The default cap on permissions per allocation.
 pub const DEFAULT_MAX_PERMISSIONS: usize = 1024;
+/// Default burst of unauthenticated UDP TURN challenge/error responses per source (`/32` IPv4
+/// or `/64` IPv6) before dropping requests to prevent 401 amplification.
+pub const DEFAULT_UNAUTH_BURST: u32 = 10;
+/// Default sustained rate (requests/second) of unauthenticated UDP TURN challenge/error
+/// responses per source (`/32` IPv4 or `/64` IPv6).
+pub const DEFAULT_UNAUTH_RATE: u32 = 5;
 /// The longest message [`stream_frame_len`] needs to accept for any TURN message: a STUN
 /// message of the largest length a STUN header can say, or a padded ChannelData message of
 /// the largest.
 pub const MAX_STREAM_FRAME: usize = MESSAGE_HEADER_SIZE + 65_532;
+
+/// STUN error code returned to new `Allocate` requests while draining without an alternate server.
+const CODE_SERVICE_UNAVAILABLE: ErrorCode = ErrorCode(503);
 
 /// How often the timer sweeps expired allocations, permissions and channels.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
@@ -190,6 +201,7 @@ const NONCE_MAC_BYTES: usize = 12;
 pub struct Credentials {
     users: HashMap<String, UserSecret>,
     rest_secret: Option<SecretVec>,
+    previous_rest_secret: Option<SecretVec>,
     rest_separator: Option<char>,
 }
 
@@ -206,6 +218,10 @@ impl fmt::Debug for Credentials {
             .field(
                 "rest_secret",
                 &self.rest_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "previous_rest_secret",
+                &self.previous_rest_secret.as_ref().map(|_| "[REDACTED]"),
             )
             .field("rest_separator", &self.separator())
             .finish()
@@ -267,6 +283,12 @@ impl Credentials {
     #[must_use]
     pub fn has_rest_secret(&self) -> bool {
         self.rest_secret.is_some()
+    }
+
+    /// Whether a previous REST secret is currently active during dual-secret rotation.
+    #[must_use]
+    pub fn has_previous_rest_secret(&self) -> bool {
+        self.previous_rest_secret.is_some()
     }
 
     fn separator(&self) -> char {
@@ -598,6 +620,122 @@ pub struct Metrics {
     pub tcp_connections_failed: u64,
     /// RFC 8656 ICMP Data indications forwarded to clients.
     pub icmp_indications: u64,
+    /// Unauthenticated UDP TURN requests dropped by the per-source rate limiter.
+    pub unauth_rate_limited: u64,
+    /// New `Allocate` requests rejected because the server is in draining mode.
+    pub drain_rejected_allocates: u64,
+    /// Whether the server is currently in draining mode.
+    pub draining: bool,
+}
+
+impl Metrics {
+    /// Renders these metrics in Prometheus text exposition format (`text/plain; version=0.0.4`),
+    /// including `rtci_turn_active_allocations` and `rtci_turn_draining` gauges.
+    #[must_use]
+    pub fn to_prometheus(&self, active_allocations: usize, draining: bool) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::with_capacity(2048);
+        let draining_val = u8::from(draining);
+        let _ = writeln!(
+            out,
+            "# HELP rtci_turn_active_allocations Currently active TURN allocations.\n\
+             # TYPE rtci_turn_active_allocations gauge\n\
+             rtci_turn_active_allocations {active_allocations}\n\
+             # HELP rtci_turn_draining Whether the TURN server is draining new allocations (1=draining, 0=active).\n\
+             # TYPE rtci_turn_draining gauge\n\
+             rtci_turn_draining {draining_val}\n\
+             # HELP rtci_turn_allocations_created_total Total TURN allocations created.\n\
+             # TYPE rtci_turn_allocations_created_total counter\n\
+             rtci_turn_allocations_created_total {}\n\
+             # HELP rtci_turn_allocations_deleted_total Total TURN allocations ended.\n\
+             # TYPE rtci_turn_allocations_deleted_total counter\n\
+             rtci_turn_allocations_deleted_total {}\n\
+             # HELP rtci_turn_challenges_total Total 401 authentication challenges issued.\n\
+             # TYPE rtci_turn_challenges_total counter\n\
+             rtci_turn_challenges_total {}\n\
+             # HELP rtci_turn_auth_failures_total Total failed authentication attempts.\n\
+             # TYPE rtci_turn_auth_failures_total counter\n\
+             rtci_turn_auth_failures_total {}\n\
+             # HELP rtci_turn_stale_nonces_total Total 438 stale-nonce responses issued.\n\
+             # TYPE rtci_turn_stale_nonces_total counter\n\
+             rtci_turn_stale_nonces_total {}\n\
+             # HELP rtci_turn_peers_denied_total Total 403 forbidden peer denials.\n\
+             # TYPE rtci_turn_peers_denied_total counter\n\
+             rtci_turn_peers_denied_total {}\n\
+             # HELP rtci_turn_quota_refusals_total Total 486 allocation quota refusals.\n\
+             # TYPE rtci_turn_quota_refusals_total counter\n\
+             rtci_turn_quota_refusals_total {}\n\
+             # HELP rtci_turn_error_responses_total Total TURN/STUN error responses sent.\n\
+             # TYPE rtci_turn_error_responses_total counter\n\
+             rtci_turn_error_responses_total {}\n\
+             # HELP rtci_turn_bindings_total Total STUN Binding requests answered.\n\
+             # TYPE rtci_turn_bindings_total counter\n\
+             rtci_turn_bindings_total {}\n\
+             # HELP rtci_turn_packets_to_peers_total Total packets relayed from clients to peers.\n\
+             # TYPE rtci_turn_packets_to_peers_total counter\n\
+             rtci_turn_packets_to_peers_total {}\n\
+             # HELP rtci_turn_bytes_to_peers_total Total payload bytes relayed from clients to peers.\n\
+             # TYPE rtci_turn_bytes_to_peers_total counter\n\
+             rtci_turn_bytes_to_peers_total {}\n\
+             # HELP rtci_turn_packets_to_clients_total Total packets relayed from peers to clients.\n\
+             # TYPE rtci_turn_packets_to_clients_total counter\n\
+             rtci_turn_packets_to_clients_total {}\n\
+             # HELP rtci_turn_bytes_to_clients_total Total payload bytes relayed from peers to clients.\n\
+             # TYPE rtci_turn_bytes_to_clients_total counter\n\
+             rtci_turn_bytes_to_clients_total {}\n\
+             # HELP rtci_turn_bandwidth_drops_total Total payloads dropped by per-allocation bandwidth limits.\n\
+             # TYPE rtci_turn_bandwidth_drops_total counter\n\
+             rtci_turn_bandwidth_drops_total {}\n\
+             # HELP rtci_turn_permission_drops_total Total payloads dropped without an active permission or channel.\n\
+             # TYPE rtci_turn_permission_drops_total counter\n\
+             rtci_turn_permission_drops_total {}\n\
+             # HELP rtci_turn_loop_drops_total Total payloads dropped by relay loop prevention.\n\
+             # TYPE rtci_turn_loop_drops_total counter\n\
+             rtci_turn_loop_drops_total {}\n\
+             # HELP rtci_turn_malformed_total Total malformed or unexpected packets dropped.\n\
+             # TYPE rtci_turn_malformed_total counter\n\
+             rtci_turn_malformed_total {}\n\
+             # HELP rtci_turn_tcp_connections_created_total Total RFC 6062 TCP peer connections bound.\n\
+             # TYPE rtci_turn_tcp_connections_created_total counter\n\
+             rtci_turn_tcp_connections_created_total {}\n\
+             # HELP rtci_turn_tcp_connections_failed_total Total RFC 6062 TCP peer connection failures.\n\
+             # TYPE rtci_turn_tcp_connections_failed_total counter\n\
+             rtci_turn_tcp_connections_failed_total {}\n\
+             # HELP rtci_turn_icmp_indications_total Total RFC 8656 ICMP Data indications forwarded.\n\
+             # TYPE rtci_turn_icmp_indications_total counter\n\
+             rtci_turn_icmp_indications_total {}\n\
+             # HELP rtci_turn_unauth_rate_limited_total Total unauthenticated UDP TURN requests dropped by rate limiting.\n\
+             # TYPE rtci_turn_unauth_rate_limited_total counter\n\
+             rtci_turn_unauth_rate_limited_total {}\n\
+             # HELP rtci_turn_drain_rejected_allocates_total Total new Allocate requests rejected while draining.\n\
+             # TYPE rtci_turn_drain_rejected_allocates_total counter\n\
+             rtci_turn_drain_rejected_allocates_total {}",
+            self.allocations_created,
+            self.allocations_deleted,
+            self.challenges,
+            self.auth_failures,
+            self.stale_nonces,
+            self.peers_denied,
+            self.quota_refusals,
+            self.error_responses,
+            self.bindings,
+            self.packets_to_peers,
+            self.bytes_to_peers,
+            self.packets_to_clients,
+            self.bytes_to_clients,
+            self.bandwidth_drops,
+            self.permission_drops,
+            self.loop_drops,
+            self.malformed,
+            self.tcp_connections_created,
+            self.tcp_connections_failed,
+            self.icmp_indications,
+            self.unauth_rate_limited,
+            self.drain_rejected_allocates,
+        );
+        out
+    }
 }
 
 /// A token bucket of bytes.
@@ -861,6 +999,7 @@ pub struct Server {
     userhash_to_user: HashMap<[u8; 32], String>,
     binding: BindingServer,
     binding_limiter: PerSourceRateLimiter,
+    unauth_limiter: PerSourceRateLimiter,
     nonce_key: SecretVec,
     start: Instant,
     unix_anchor: (Instant, SystemTime),
@@ -880,6 +1019,8 @@ pub struct Server {
     dont_fragment: bool,
     max_tcp_per_allocation: usize,
     max_tcp_total: usize,
+    draining: bool,
+    alternate_server: Option<SocketAddr>,
 }
 
 impl fmt::Debug for Server {
@@ -887,6 +1028,8 @@ impl fmt::Debug for Server {
         f.debug_struct("Server")
             .field("realm", &self.config.realm)
             .field("allocations", &self.allocations.len())
+            .field("draining", &self.draining)
+            .field("alternate_server", &self.alternate_server)
             .field("metrics", &self.metrics)
             .finish_non_exhaustive()
     }
@@ -977,6 +1120,11 @@ impl Server {
             config.binding_rate,
             PerSourceRateLimiter::DEFAULT_MAX_SOURCES,
         );
+        let unauth_limiter = PerSourceRateLimiter::new(
+            DEFAULT_UNAUTH_BURST,
+            DEFAULT_UNAUTH_RATE,
+            PerSourceRateLimiter::DEFAULT_MAX_SOURCES,
+        );
         Ok(Self {
             config,
             provider,
@@ -985,6 +1133,7 @@ impl Server {
             userhash_to_user,
             binding,
             binding_limiter,
+            unauth_limiter,
             nonce_key,
             start: now,
             unix_anchor: (now, unix_time),
@@ -1004,6 +1153,8 @@ impl Server {
             dont_fragment: true,
             max_tcp_per_allocation: DEFAULT_MAX_TCP_PER_ALLOCATION,
             max_tcp_total: DEFAULT_MAX_TCP_TOTAL,
+            draining: false,
+            alternate_server: None,
         })
     }
 
@@ -1052,6 +1203,101 @@ impl Server {
         self.max_tcp_per_allocation = per_allocation.max(1);
         self.max_tcp_total = total.max(1);
         self
+    }
+
+    /// Overrides the per-source (`/32` IPv4, `/64` IPv6) rate limit applied before emitting
+    /// unauthenticated UDP TURN challenge/error responses (`401`, `438`, unauthenticated `400`).
+    ///
+    /// Defaults to [`DEFAULT_UNAUTH_BURST`] (`10`) burst and [`DEFAULT_UNAUTH_RATE`] (`5`/s)
+    /// with [`PerSourceRateLimiter::DEFAULT_MAX_SOURCES`] tracked sources.
+    #[must_use]
+    pub fn with_unauth_rate_limit(mut self, burst: u32, per_second: u32) -> Self {
+        self.unauth_limiter =
+            PerSourceRateLimiter::new(burst, per_second, PerSourceRateLimiter::DEFAULT_MAX_SOURCES);
+        self
+    }
+
+    /// Overrides the per-source unauthenticated UDP TURN rate limit including the maximum number
+    /// of simultaneously tracked source buckets.
+    #[must_use]
+    pub fn with_unauth_rate_limit_sources(
+        mut self,
+        burst: u32,
+        per_second: u32,
+        max_sources: usize,
+    ) -> Self {
+        self.unauth_limiter = PerSourceRateLimiter::new(burst, per_second, max_sources.max(1));
+        self
+    }
+
+    /// Configures an RFC 5389 / RFC 8489 `ALTERNATE-SERVER` address returned with `300 Try
+    /// Alternate` to new `Allocate` requests while the server is draining.
+    #[must_use]
+    pub fn with_alternate_server(mut self, addr: SocketAddr) -> Self {
+        self.alternate_server = Some(addr);
+        self
+    }
+
+    /// Updates or clears the `ALTERNATE-SERVER` address returned to new `Allocate` requests
+    /// while draining.
+    pub fn set_alternate_server(&mut self, addr: Option<SocketAddr>) {
+        self.alternate_server = addr;
+    }
+
+    /// Returns the configured `ALTERNATE-SERVER` redirect target, if any.
+    #[must_use]
+    pub fn alternate_server(&self) -> Option<SocketAddr> {
+        self.alternate_server
+    }
+
+    /// Enables or disables zero-interruption draining mode.
+    ///
+    /// While draining, new `Allocate` requests are rejected with `300 Try Alternate` (when an
+    /// alternate server is configured via [`Self::set_alternate_server`]
+    /// or [`Self::with_alternate_server`]) or `503 Server Draining`,
+    /// while all existing allocations, `Refresh`, `CreatePermission`, `ChannelBind`, `Send`,
+    /// `Data`, `ChannelData`, and RFC 6062 TCP relays continue uninterrupted.
+    pub fn set_draining(&mut self, draining: bool) {
+        self.draining = draining;
+        self.metrics.draining = draining;
+    }
+
+    /// Returns whether the server is currently in draining mode.
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        self.draining
+    }
+
+    /// Rotates the REST authentication shared secret without interrupting in-flight credentials.
+    ///
+    /// Moves the current primary REST secret (if any) into the previous-secret slot and installs
+    /// `new_secret` as the new primary secret. Until [`Self::clear_previous_rest_secret`] is
+    /// called, REST credentials signed with either the new or previous secret authenticate
+    /// cleanly.
+    pub fn rotate_rest_secret(&mut self, new_secret: String) {
+        let prev = self.config.credentials.rest_secret.take();
+        self.config.credentials.previous_rest_secret = prev;
+        self.config.credentials.rest_secret = Some(SecretVec::new(new_secret.into_bytes()));
+    }
+
+    /// Drops and zeroizes the previous REST secret retained by [`Self::rotate_rest_secret`],
+    /// completing the rollover window.
+    pub fn clear_previous_rest_secret(&mut self) {
+        self.config.credentials.previous_rest_secret = None;
+    }
+
+    /// Hot-updates per-user and total allocation quotas (`0` means unlimited) without dropping
+    /// any currently active allocations.
+    pub fn set_quotas(&mut self, user_quota: u32, total_quota: u32) {
+        self.config.user_quota = user_quota;
+        self.config.total_quota = total_quota;
+    }
+
+    /// Hot-updates the peer address allow/deny policy without dropping any currently active
+    /// allocations. Subsequent `CreatePermission`, `ChannelBind`, and `Connect` requests are
+    /// evaluated against `policy`.
+    pub fn set_peer_policy(&mut self, policy: PeerPolicy) {
+        self.config.peer_policy = policy;
     }
 
     /// The configuration.
@@ -1774,7 +2020,24 @@ impl Server {
 
     fn has_sha256_capable_credentials(&self) -> bool {
         self.config.credentials.has_rest_secret()
+            || self.config.credentials.has_previous_rest_secret()
             || self.user_keys.values().any(|k| k.sha256.is_some())
+    }
+
+    /// Enforces per-source (`/32` IPv4, `/64` IPv6) rate limiting before emitting any
+    /// unauthenticated UDP TURN response (`401`, `438`, or unauthenticated `400`).
+    /// Stream transports (TCP/TLS) require a completed handshake and are not subject to UDP
+    /// reflection amplification.
+    fn allow_unauth_response(&mut self, now: Instant, tuple: FiveTuple) -> bool {
+        if tuple.is_stream() {
+            return true;
+        }
+        if self.unauth_limiter.allow(tuple.client, now) {
+            true
+        } else {
+            self.metrics.unauth_rate_limited += 1;
+            false
+        }
     }
 
     /// RFC 8489 section 9.2.4, in its order. `Err` holds the answer (or `None` to drop).
@@ -1792,6 +2055,9 @@ impl Server {
         if !message.contains(ATTR_MESSAGE_INTEGRITY)
             && !message.contains(ATTR_MESSAGE_INTEGRITY_SHA256)
         {
+            if !self.allow_unauth_response(now, tuple) {
+                return Err(None);
+            }
             self.metrics.challenges += 1;
             return Err(self.challenge(now, tuple, message, CODE_UNAUTHORIZED));
         }
@@ -1799,36 +2065,59 @@ impl Server {
         let has_userhash = covered.contains(ATTR_USER_HASH);
         if has_username == has_userhash {
             // RFC 8489 §9.2.4: exactly one of USERNAME or USERHASH must be present.
+            if !self.allow_unauth_response(now, tuple) {
+                return Err(None);
+            }
             return Err(self.error(message, CODE_BAD_REQUEST, None));
         }
         let (Ok(realm), Ok(nonce)) = (
             TextAttribute::get_from_as(&covered, ATTR_REALM),
             TextAttribute::get_from_as(&covered, ATTR_NONCE),
         ) else {
+            if !self.allow_unauth_response(now, tuple) {
+                return Err(None);
+            }
             return Err(self.error(message, CODE_BAD_REQUEST, None));
         };
         if !self.nonce_valid(now, tuple, &nonce.text) {
+            if !self.allow_unauth_response(now, tuple) {
+                return Err(None);
+            }
             self.metrics.stale_nonces += 1;
             return Err(self.challenge(now, tuple, message, CODE_STALE_NONCE));
         }
         // RFC 8489 §9.2.4: verify REALM matches the server's configured realm.
         if realm.text != self.config.realm {
+            if !self.allow_unauth_response(now, tuple) {
+                return Err(None);
+            }
             self.metrics.auth_failures += 1;
             return Err(self.challenge(now, tuple, message, CODE_UNAUTHORIZED));
         }
         let username = if has_username {
             match TextAttribute::get_from_as(&covered, ATTR_USERNAME) {
                 Ok(u) => u.text,
-                Err(_) => return Err(self.error(message, CODE_BAD_REQUEST, None)),
+                Err(_) => {
+                    if !self.allow_unauth_response(now, tuple) {
+                        return Err(None);
+                    }
+                    return Err(self.error(message, CODE_BAD_REQUEST, None));
+                }
             }
         } else {
             let mut uh = Userhash::default();
             if uh.get_from(&covered).is_err() {
+                if !self.allow_unauth_response(now, tuple) {
+                    return Err(None);
+                }
                 return Err(self.error(message, CODE_BAD_REQUEST, None));
             }
             match self.userhash_to_user.get(&uh.0).cloned() {
                 Some(name) => name,
                 None => {
+                    if !self.allow_unauth_response(now, tuple) {
+                        return Err(None);
+                    }
                     self.metrics.auth_failures += 1;
                     return Err(self.challenge(now, tuple, message, CODE_UNAUTHORIZED));
                 }
@@ -1837,36 +2126,64 @@ impl Server {
         let password_alg = if covered.contains(ATTR_PASSWORD_ALGORITHM) {
             let mut pa = PasswordAlgorithm::default();
             if pa.get_from(&covered).is_err() || !pa.parameters.is_empty() {
+                if !self.allow_unauth_response(now, tuple) {
+                    return Err(None);
+                }
                 return Err(self.error(message, CODE_BAD_REQUEST, None));
             }
             if pa.algorithm != PASSWORD_ALGORITHM_MD5 && pa.algorithm != PASSWORD_ALGORITHM_SHA256 {
+                if !self.allow_unauth_response(now, tuple) {
+                    return Err(None);
+                }
                 return Err(self.error(message, CODE_BAD_REQUEST, None));
             }
             pa.algorithm
         } else {
             PASSWORD_ALGORITHM_MD5
         };
-        let Some((key, quota_key)) = self.key_for(now, &username, password_alg) else {
+        let Some((key, quota_key, is_rest)) = self.key_for(now, &username, password_alg) else {
+            if !self.allow_unauth_response(now, tuple) {
+                return Err(None);
+            }
             self.metrics.auth_failures += 1;
             return Err(self.challenge(now, tuple, message, CODE_UNAUTHORIZED));
         };
         let crypto = self.provider.crypto();
-        match Validator::new().known_attributes(&self.known).authenticate(
+        let primary_res = Validator::new().known_attributes(&self.known).authenticate(
             message,
             key.as_ref(),
             crypto,
-        ) {
+        );
+        let (active_key, auth_res) = match primary_res {
+            Err(Rejection::IntegrityMismatch) if is_rest => {
+                if let Some(prev_key) = self.previous_rest_key_for(&username, password_alg) {
+                    let prev_res = Validator::new().known_attributes(&self.known).authenticate(
+                        message,
+                        prev_key.as_ref(),
+                        crypto,
+                    );
+                    (prev_key, prev_res)
+                } else {
+                    (key, Err(Rejection::IntegrityMismatch))
+                }
+            }
+            other => (key, other),
+        };
+        match auth_res {
             Ok(request) => {
                 let integrity = request.integrity().unwrap_or(IntegrityAlgorithm::Sha1);
                 Ok(Authenticated {
                     request,
                     username,
                     quota_key,
-                    key,
+                    key: active_key,
                     integrity,
                 })
             }
             Err(Rejection::IntegrityMismatch | Rejection::IntegrityMissing) => {
+                if !self.allow_unauth_response(now, tuple) {
+                    return Err(None);
+                }
                 self.metrics.auth_failures += 1;
                 Err(self.challenge(now, tuple, message, CODE_UNAUTHORIZED))
             }
@@ -1879,7 +2196,7 @@ impl Server {
                 };
                 self.metrics.error_responses += 1;
                 let then = [
-                    integrity_setter(algorithm, key.as_ref(), self.provider.as_ref()),
+                    integrity_setter(algorithm, active_key.as_ref(), self.provider.as_ref()),
                     Box::new(FINGERPRINT) as Box<dyn Setter>,
                 ];
                 Err(unknown_attributes_response(message, &unknown, &then)
@@ -1893,22 +2210,43 @@ impl Server {
         }
     }
 
-    /// The long-term key of `username` for `password_alg` and the name its quota is counted under,
-    /// or `None` for an unknown user, unsupported algorithm for a precomputed MD5-only key, or
-    /// expired REST username.
+    /// Derives the long-term key for a REST `username` under `secret`.
+    fn derive_rest_key(
+        &self,
+        secret: &SecretVec,
+        username: &str,
+        password_alg: u16,
+    ) -> Option<SecretVec> {
+        let crypto = self.provider.crypto();
+        let password = rest_password(secret.as_ref(), username, crypto).ok()?;
+        let password = std::str::from_utf8(password.as_ref()).ok()?;
+        let key =
+            long_term_key(password_alg, username, &self.config.realm, password, crypto).ok()?;
+        Some(SecretVec::new(key))
+    }
+
+    /// Derives the fallback REST long-term key from `previous_rest_secret`, if rotation is active.
+    fn previous_rest_key_for(&self, username: &str, password_alg: u16) -> Option<SecretVec> {
+        let secret = self.config.credentials.previous_rest_secret.as_ref()?;
+        self.derive_rest_key(secret, username, password_alg)
+    }
+
+    /// The long-term key of `username` for `password_alg`, the name its quota is counted under,
+    /// and whether the credential came from REST auth, or `None` for an unknown user,
+    /// unsupported algorithm for a precomputed MD5-only key, or expired REST username.
     fn key_for(
         &self,
         now: Instant,
         username: &str,
         password_alg: u16,
-    ) -> Option<(SecretVec, String)> {
+    ) -> Option<(SecretVec, String, bool)> {
         if let Some(keys) = self.user_keys.get(username) {
             let key = match password_alg {
                 PASSWORD_ALGORITHM_MD5 => keys.md5.clone(),
                 PASSWORD_ALGORITHM_SHA256 => keys.sha256.clone()?,
                 _ => return None,
             };
-            return Some((key, username.to_owned()));
+            return Some((key, username.to_owned(), false));
         }
         let secret = self.config.credentials.rest_secret.as_ref()?;
         let separator = self.config.credentials.separator();
@@ -1916,16 +2254,12 @@ impl Server {
         if expiry <= self.unix_now(now) {
             return None;
         }
-        let crypto = self.provider.crypto();
-        let password = rest_password(secret.as_ref(), username, crypto).ok()?;
-        let password = std::str::from_utf8(password.as_ref()).ok()?;
-        let key =
-            long_term_key(password_alg, username, &self.config.realm, password, crypto).ok()?;
+        let key = self.derive_rest_key(secret, username, password_alg)?;
         let quota_key = username
             .split_once(separator)
             .map_or(username, |(_, id)| id)
             .to_owned();
-        Some((SecretVec::new(key), quota_key))
+        Some((key, quota_key, true))
     }
 
     /// A 401 or 438 with REALM, a fresh NONCE (carrying RFC 8489 security feature cookie when
@@ -2191,6 +2525,32 @@ impl Server {
             } else {
                 self.signed_error(tuple, &auth, CODE_ALLOC_MISMATCH);
             }
+            return;
+        }
+        if self.draining {
+            self.metrics.drain_rejected_allocates += 1;
+            self.metrics.error_responses += 1;
+            let attrs: Vec<Box<dyn Setter + '_>> = match self.alternate_server {
+                Some(alt) => vec![
+                    Box::new(CODE_TRY_ALTERNATE),
+                    Box::new(AlternateServer {
+                        ip: alt.ip(),
+                        port: alt.port(),
+                    }),
+                ],
+                None => vec![Box::new(ErrorCodeAttribute {
+                    code: CODE_SERVICE_UNAVAILABLE,
+                    reason: b"Server Draining".to_vec(),
+                })],
+            };
+            let response = self.build(
+                METHOD_ALLOCATE,
+                CLASS_ERROR_RESPONSE,
+                auth.request.transaction_id,
+                attrs,
+                Some((auth.key.as_ref(), auth.integrity)),
+            );
+            self.send(tuple, response);
             return;
         }
         let mut req_transport = RequestedTransport::default();

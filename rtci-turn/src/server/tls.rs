@@ -24,10 +24,12 @@
 //!   simultaneously), runs the zero-downtime cert reload watcher, and spawns framed accept loops
 //!   feeding [`TurnStreamEvent`] directly into the caller's [`crate::server::Server`] event loop.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -41,7 +43,7 @@ use rustls::sign::CertifiedKey;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
@@ -68,6 +70,21 @@ pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Default bounded per-client outbound frame queue depth (evicts slow readers).
 pub const DEFAULT_OUTBOUND_QUEUE_CAPACITY: usize = 256;
+
+/// Default maximum number of concurrent TLS connections accepted by [`TurnTlsListeners`].
+pub const DEFAULT_MAX_TLS_CONNECTIONS: usize = 4096;
+
+/// Default per-source (`/32` IPv4, `/64` IPv6) TLS handshake burst allowed by [`TurnTlsListeners`].
+pub const DEFAULT_HANDSHAKE_RATE_BURST: u32 = 20;
+
+/// Default per-source (`/32` IPv4, `/64` IPv6) sustained TLS handshake rate (handshakes/second).
+pub const DEFAULT_HANDSHAKE_RATE_PER_SECOND: u32 = 10;
+
+/// Default maximum number of distinct source prefixes tracked by the TLS handshake rate limiter.
+pub const DEFAULT_HANDSHAKE_MAX_SOURCES: usize = 65_536;
+
+/// Tick granularity for the monotonic millisecond clock driving [`HandshakeRateLimiter`].
+const HANDSHAKE_CLOCK_TICK_MS: u64 = 100;
 
 /// Errors returned by native TURN-over-TLS configuration, certificate loading/reloading,
 /// listener binding, handshakes, and stream framing.
@@ -188,6 +205,10 @@ pub struct TlsServerConfig {
     pub idle_timeout: Duration,
     /// Bounded outbound frame queue depth per accepted client connection.
     pub outbound_queue_capacity: usize,
+    max_connections: usize,
+    handshake_rate_burst: u32,
+    handshake_rate_per_second: u32,
+    handshake_max_sources: usize,
     crypto_provider: Option<Arc<CryptoProvider>>,
 }
 
@@ -203,6 +224,10 @@ impl fmt::Debug for TlsServerConfig {
             .field("handshake_timeout", &self.handshake_timeout)
             .field("idle_timeout", &self.idle_timeout)
             .field("outbound_queue_capacity", &self.outbound_queue_capacity)
+            .field("max_connections", &self.max_connections)
+            .field("handshake_rate_burst", &self.handshake_rate_burst)
+            .field("handshake_rate_per_second", &self.handshake_rate_per_second)
+            .field("handshake_max_sources", &self.handshake_max_sources)
             .field(
                 "has_custom_crypto_provider",
                 &self.crypto_provider.is_some(),
@@ -214,7 +239,8 @@ impl fmt::Debug for TlsServerConfig {
 impl TlsServerConfig {
     /// Creates a new [`TlsServerConfig`] pointing to PEM certificate chain and private key paths
     /// with production defaults (ALPN `stun.turn`, 5-minute mtime reload, Unix `SIGHUP` reload,
-    /// 10 s handshake timeout, 600 s idle timeout, 256-frame outbound queue).
+    /// 10 s handshake timeout, 600 s idle timeout, 256-frame outbound queue, 4096 max concurrent
+    /// connections, and 20-burst / 10 req/s per-source handshake rate limit).
     #[must_use]
     pub fn new(cert_path: impl Into<PathBuf>, key_path: impl Into<PathBuf>) -> Self {
         Self {
@@ -227,6 +253,10 @@ impl TlsServerConfig {
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
             outbound_queue_capacity: DEFAULT_OUTBOUND_QUEUE_CAPACITY,
+            max_connections: DEFAULT_MAX_TLS_CONNECTIONS,
+            handshake_rate_burst: DEFAULT_HANDSHAKE_RATE_BURST,
+            handshake_rate_per_second: DEFAULT_HANDSHAKE_RATE_PER_SECOND,
+            handshake_max_sources: DEFAULT_HANDSHAKE_MAX_SOURCES,
             crypto_provider: None,
         }
     }
@@ -285,6 +315,45 @@ impl TlsServerConfig {
     pub fn with_outbound_queue_capacity(mut self, capacity: usize) -> Self {
         self.outbound_queue_capacity = capacity.max(1);
         self
+    }
+
+    /// Caps the maximum number of concurrent accepted TLS connections (handshaking + active)
+    /// across all listeners in a [`TurnTlsListeners`] set. Defaults to
+    /// [`DEFAULT_MAX_TLS_CONNECTIONS`] (`4096`).
+    #[must_use]
+    pub fn with_max_connections(mut self, max_connections: usize) -> Self {
+        self.max_connections = max_connections.max(1);
+        self
+    }
+
+    /// Returns the configured maximum number of concurrent TLS connections.
+    #[must_use]
+    pub fn max_connections(&self) -> usize {
+        self.max_connections
+    }
+
+    /// Sets the per-source (`/32` IPv4, `/64` IPv6) TLS handshake rate limit enforced by
+    /// [`TurnTlsListeners::spawn`]. Defaults to [`DEFAULT_HANDSHAKE_RATE_BURST`] (`20`) burst
+    /// and [`DEFAULT_HANDSHAKE_RATE_PER_SECOND`] (`10`/s).
+    #[must_use]
+    pub fn with_handshake_rate_limit(mut self, burst: u32, per_second: u32) -> Self {
+        self.handshake_rate_burst = burst;
+        self.handshake_rate_per_second = per_second;
+        self
+    }
+
+    /// Sets the maximum number of distinct source prefixes tracked by the TLS handshake rate
+    /// limiter. Defaults to [`DEFAULT_HANDSHAKE_MAX_SOURCES`] (`65_536`).
+    #[must_use]
+    pub fn with_handshake_max_sources(mut self, max_sources: usize) -> Self {
+        self.handshake_max_sources = max_sources.max(1);
+        self
+    }
+
+    /// Returns the configured per-source TLS handshake `(burst, per_second)` rate limit.
+    #[must_use]
+    pub fn handshake_rate_limit(&self) -> (u32, u32) {
+        (self.handshake_rate_burst, self.handshake_rate_per_second)
     }
 
     /// Supplies a custom [`rustls::crypto::CryptoProvider`] instead of the crate's feature-selected
@@ -830,8 +899,119 @@ where
     (outbound_tx, handle)
 }
 
+/// Deterministic per-source (`/32` IPv4, `/64` IPv6) token-bucket rate limiter for TLS
+/// handshakes, keyed on monotonic millisecond timestamps so it never performs ambient clock reads.
+#[derive(Debug)]
+struct HandshakeRateLimiter {
+    buckets: HashMap<IpAddr, HandshakeBucket>,
+    burst: u32,
+    per_second: u32,
+    max_sources: usize,
+    next_sweep_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HandshakeBucket {
+    tokens: f64,
+    burst: f64,
+    per_second: f64,
+    last_ms: u64,
+}
+
+impl HandshakeBucket {
+    fn new(burst: u32, per_second: u32, now_ms: u64) -> Self {
+        let burst = f64::from(burst);
+        Self {
+            tokens: burst,
+            burst,
+            per_second: f64::from(per_second),
+            last_ms: now_ms,
+        }
+    }
+
+    fn refill(&mut self, now_ms: u64) {
+        let elapsed_ms = now_ms.saturating_sub(self.last_ms);
+        if elapsed_ms > 0 {
+            let added = (elapsed_ms as f64 / 1000.0) * self.per_second;
+            self.tokens = (self.tokens + added).min(self.burst);
+            self.last_ms = now_ms;
+        }
+    }
+
+    fn try_take(&mut self, now_ms: u64) -> bool {
+        self.refill(now_ms);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_full(&self, now_ms: u64) -> bool {
+        let mut probe = *self;
+        probe.refill(now_ms);
+        probe.tokens >= probe.burst
+    }
+}
+
+impl HandshakeRateLimiter {
+    fn new(burst: u32, per_second: u32, max_sources: usize) -> Self {
+        Self {
+            buckets: HashMap::new(),
+            burst,
+            per_second,
+            max_sources: max_sources.max(1),
+            next_sweep_ms: None,
+        }
+    }
+
+    fn key(ip: IpAddr) -> IpAddr {
+        let canonical = match ip {
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => IpAddr::V4(v4),
+                None => IpAddr::V6(v6),
+            },
+            v4 => v4,
+        };
+        match canonical {
+            IpAddr::V6(v6) => {
+                let mut octets = v6.octets();
+                octets[8..].fill(0);
+                IpAddr::V6(Ipv6Addr::from(octets))
+            }
+            v4 => v4,
+        }
+    }
+
+    fn sweep(&mut self, now_ms: u64) {
+        if self.next_sweep_ms.is_some_and(|at| now_ms < at) {
+            return;
+        }
+        self.buckets.retain(|_, bucket| !bucket.is_full(now_ms));
+        self.next_sweep_ms = Some(now_ms.saturating_add(1000));
+    }
+
+    fn allow(&mut self, ip: IpAddr, now_ms: u64) -> bool {
+        let key = Self::key(ip);
+        if let Some(bucket) = self.buckets.get_mut(&key) {
+            return bucket.try_take(now_ms);
+        }
+        if self.buckets.len() >= self.max_sources {
+            self.sweep(now_ms);
+            if self.buckets.len() >= self.max_sources {
+                return false;
+            }
+        }
+        let mut bucket = HandshakeBucket::new(self.burst, self.per_second, now_ms);
+        let allowed = bucket.try_take(now_ms);
+        self.buckets.insert(key, bucket);
+        allowed
+    }
+}
+
 /// Multi-port native TURN-over-TLS listener set (`5349`, `443`, etc.) with zero-downtime
-/// certificate hot-reload.
+/// certificate hot-reload, bounded concurrent connections, and per-source handshake rate limiting.
 pub struct TurnTlsListeners {
     acceptor: TurnTlsAcceptor,
     listeners: Vec<(TcpListener, SocketAddr)>,
@@ -839,6 +1019,10 @@ pub struct TurnTlsListeners {
     reload_on_sighup: bool,
     idle_timeout: Duration,
     outbound_queue_capacity: usize,
+    max_connections: usize,
+    handshake_rate_burst: u32,
+    handshake_rate_per_second: u32,
+    handshake_max_sources: usize,
 }
 
 impl fmt::Debug for TurnTlsListeners {
@@ -849,6 +1033,10 @@ impl fmt::Debug for TurnTlsListeners {
             .field("reload_on_sighup", &self.reload_on_sighup)
             .field("idle_timeout", &self.idle_timeout)
             .field("outbound_queue_capacity", &self.outbound_queue_capacity)
+            .field("max_connections", &self.max_connections)
+            .field("handshake_rate_burst", &self.handshake_rate_burst)
+            .field("handshake_rate_per_second", &self.handshake_rate_per_second)
+            .field("handshake_max_sources", &self.handshake_max_sources)
             .finish()
     }
 }
@@ -882,6 +1070,10 @@ impl TurnTlsListeners {
             reload_on_sighup: config.reload_on_sighup,
             idle_timeout: config.idle_timeout,
             outbound_queue_capacity: config.outbound_queue_capacity,
+            max_connections: config.max_connections,
+            handshake_rate_burst: config.handshake_rate_burst,
+            handshake_rate_per_second: config.handshake_rate_per_second,
+            handshake_max_sources: config.handshake_max_sources,
         })
     }
 
@@ -908,13 +1100,14 @@ impl TurnTlsListeners {
     /// RFC 8656 §12.5 stream framing loops for every bound TLS port, forwarding
     /// [`TurnStreamEvent`]s into `events_tx`.
     ///
-    /// TLS handshakes execute in per-connection tasks bounded by
-    /// [`TlsServerConfig::handshake_timeout`] so a slow client never stalls accepting other
-    /// connections.
+    /// Accepted connections are bounded by [`TlsServerConfig::max_connections`] via a shared
+    /// [`Semaphore`], per-source (`/32` IPv4, `/64` IPv6) TLS handshake rate limiting, and
+    /// [`TlsServerConfig::handshake_timeout`], so neither connection floods nor stalled
+    /// handshakes can exhaust tasks or stall accepting other clients.
     pub fn spawn(self, events_tx: mpsc::Sender<TurnStreamEvent>) -> TurnTlsHandle {
         let local_addrs = self.local_addrs();
         let resolver = Arc::clone(self.acceptor.resolver());
-        let mut tasks = Vec::with_capacity(self.listeners.len() + 1);
+        let mut tasks = Vec::with_capacity(self.listeners.len() + 2);
 
         if self.cert_reload_interval.is_some() || (cfg!(unix) && self.reload_on_sighup) {
             tasks.push(spawn_cert_reloader(
@@ -924,11 +1117,35 @@ impl TurnTlsListeners {
             ));
         }
 
+        let connections = Arc::new(Semaphore::new(self.max_connections.max(1)));
+        let handshake_limiter = Arc::new(Mutex::new(HandshakeRateLimiter::new(
+            self.handshake_rate_burst,
+            self.handshake_rate_per_second,
+            self.handshake_max_sources,
+        )));
+        let clock_ms = Arc::new(AtomicU64::new(0));
+        {
+            let tick_clock = Arc::clone(&clock_ms);
+            tasks.push(tokio::spawn(async move {
+                let mut ticker =
+                    tokio::time::interval(Duration::from_millis(HANDSHAKE_CLOCK_TICK_MS));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    tick_clock.fetch_add(HANDSHAKE_CLOCK_TICK_MS, Ordering::Relaxed);
+                }
+            }));
+        }
+
         let idle_timeout = self.idle_timeout;
         let outbound_cap = self.outbound_queue_capacity;
         for (listener, server_addr) in self.listeners {
             let acceptor = self.acceptor.clone();
             let tx = events_tx.clone();
+            let connections = Arc::clone(&connections);
+            let handshake_limiter = Arc::clone(&handshake_limiter);
+            let clock_ms = Arc::clone(&clock_ms);
             tasks.push(tokio::spawn(async move {
                 info!("TURN TLS listener ready on {server_addr}");
                 loop {
@@ -940,9 +1157,31 @@ impl TurnTlsListeners {
                         }
                     };
 
+                    let now_ms = clock_ms.load(Ordering::Relaxed);
+                    let allowed = handshake_limiter
+                        .lock()
+                        .map(|mut lim| lim.allow(client_addr.ip(), now_ms))
+                        .unwrap_or(true);
+                    if !allowed {
+                        debug!(
+                            "TURN TLS handshake rate-limited for {client_addr} on {server_addr}"
+                        );
+                        drop(tcp_stream);
+                        continue;
+                    }
+
+                    let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
+                        debug!(
+                            "TURN TLS connection cap reached; rejecting {client_addr} on {server_addr}"
+                        );
+                        drop(tcp_stream);
+                        continue;
+                    };
+
                     let conn_acceptor = acceptor.clone();
                     let conn_tx = tx.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let tls_stream = match conn_acceptor.accept(tcp_stream).await {
                             Ok(s) => s,
                             Err(e) => {
@@ -1020,5 +1259,53 @@ impl TurnTlsHandle {
         for task in self.tasks {
             task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn handshake_rate_limiter_buckets_ipv4_32_ipv4_mapped_and_ipv6_64() {
+        let mut lim = HandshakeRateLimiter::new(2, 1, 16);
+        let v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        let v4_mapped = IpAddr::V6("::ffff:192.0.2.10".parse().unwrap());
+        let other_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11));
+
+        // IPv4 and its IPv4-mapped IPv6 form share one /32 bucket.
+        assert!(lim.allow(v4, 0));
+        assert!(lim.allow(v4_mapped, 0));
+        assert!(!lim.allow(v4, 0));
+        assert!(lim.allow(other_v4, 0));
+
+        // IPv6 addresses in the same /64 share one bucket; a different /64 has its own.
+        let v6_a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:1:2::ffff".parse().unwrap();
+        let v6_other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert!(lim.allow(v6_a, 0));
+        assert!(lim.allow(v6_b, 0));
+        assert!(!lim.allow(v6_a, 0));
+        assert!(lim.allow(v6_other, 0));
+
+        // Advancing 1000 ms refills 1 token.
+        assert!(lim.allow(v4, 1000));
+        assert!(!lim.allow(v4, 1000));
+    }
+
+    #[test]
+    fn handshake_rate_limiter_bounds_tracked_sources_and_sweeps_refilled() {
+        let mut lim = HandshakeRateLimiter::new(1, 1, 2);
+        let ip1 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let ip3 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3));
+
+        assert!(lim.allow(ip1, 0));
+        assert!(lim.allow(ip2, 0));
+        // Table is full at t=0: new source rejected.
+        assert!(!lim.allow(ip3, 0));
+        // After 1000 ms, old buckets are full and swept, making room for ip3.
+        assert!(lim.allow(ip3, 1000));
     }
 }
