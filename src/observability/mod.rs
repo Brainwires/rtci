@@ -23,6 +23,19 @@
 //!   every record the event log would hold (fields `kind`, `transport`, `state`), whether or
 //!   not the log is on. The engine's other diagnostics stay on the `log` crate.
 //!
+//! - **Flight recorder & deterministic replayer** ([`flight_recorder`]): [`FlightRecorder`]
+//!   keeps a bounded-memory ring buffer with a pinned prefix (`SessionHeader` + initial SDP)
+//!   and optional RFC 7983 payload scrubbing in the integrity-checked `RTCIFLT1` binary format;
+//!   [`FlightReplayer`] summarizes traces, detects anomalies, and replays them into an
+//!   [`RTCPeerConnection`](crate::peer_connection::RTCPeerConnection) deterministically offline.
+//! - **Chrome `webrtc-internals` exporter** ([`webrtc_internals`]):
+//!   [`WebRtcInternalsExporter`] exports [`RTCEventLog`], timestamped
+//!   [`RTCStatsReport`](crate::statistics::report::RTCStatsReport) snapshots, and optional
+//!   [`FlightTrace`]s into Chrome's `chrome://webrtc-internals` JSON dump schema.
+//! - **Wireshark `SSLKEYLOGFILE` formatter** ([`keylog`]): [`KeyLogWriter`],
+//!   [`format_tls13_keylog_line`], and [`format_dtls12_keylog_line`] emit NSS keylog lines
+//!   for standalone keylog files or PCAPNG Decryption Secrets Blocks (`0x0000000A` / `TLSK`).
+//!
 //! [`RTCPeerConnection::enable_event_log`]: crate::peer_connection::RTCPeerConnection::enable_event_log
 //! [`RTCPeerConnection::poll_event_log`]: crate::peer_connection::RTCPeerConnection::poll_event_log
 //! [`RTCPeerConnection::enable_plaintext_capture`]: crate::peer_connection::RTCPeerConnection::enable_plaintext_capture
@@ -30,6 +43,9 @@
 
 pub mod capture;
 pub mod event_log;
+pub mod flight_recorder;
+pub mod keylog;
+pub mod webrtc_internals;
 
 pub use capture::{RTCCaptureDirection, RTCCapturedKind, RTCCapturedPacket};
 pub use event_log::{
@@ -37,6 +53,19 @@ pub use event_log::{
     RTCEventLogCandidatePair, RTCEventLogError, RTCEventLogEvent, RTCEventLogHeader,
     RTCEventLogKeyFrameOrigin, RTCEventLogPairChange, RTCEventLogReader, RTCEventLogRecord,
     encode_event_log_header,
+};
+pub use flight_recorder::{
+    ApiCallKind, FLIGHT_RECORD_MAGIC, FLIGHT_RECORD_VERSION, FlightAnomaly, FlightAnomalyKind,
+    FlightRecord, FlightRecordFormat, FlightRecorder, FlightRecorderConfig, FlightRecorderError,
+    FlightReplayer, FlightRole, FlightSummary, FlightTrace, ReplayOptions, ReplayReport,
+    ReplayStepError, SessionHeader, StateTransition, scrub_datagram_payload,
+};
+pub use keylog::{
+    KeyLogLabel, KeyLogWriter, format_dtls12_keylog_line, format_keylog_line,
+    format_tls13_keylog_line,
+};
+pub use webrtc_internals::{
+    RTCEventLog, WebRtcInternalsConfig, WebRtcInternalsExporter, export_webrtc_internals_json,
 };
 
 use capture::CaptureQueue;
