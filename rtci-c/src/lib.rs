@@ -352,6 +352,74 @@ pub struct RtciConfig {
     ice_servers: Vec<RTCIceServer>,
 }
 
+enum QueuedEvent {
+    ConnectionState(RtciConnectionState),
+    DataChannelOpen {
+        channel_id: u64,
+        label: Vec<u8>,
+    },
+    DataChannelMessage {
+        channel_id: u64,
+        is_string: bool,
+        data: Vec<u8>,
+    },
+    DataChannelClose {
+        channel_id: u64,
+    },
+    IceCandidate(Vec<u8>),
+}
+
+impl QueuedEvent {
+    fn into_ffi(self) -> RtciEvent {
+        match self {
+            Self::ConnectionState(connection_state) => RtciEvent {
+                kind: RtciEventKind::RtciEventConnectionState,
+                connection_state,
+                ..Default::default()
+            },
+            Self::DataChannelOpen { channel_id, label } => {
+                let (data, len) = alloc_owned_bytes(&label);
+                RtciEvent {
+                    kind: RtciEventKind::RtciEventDataChannelOpen,
+                    channel_id,
+                    data,
+                    len,
+                    ..Default::default()
+                }
+            }
+            Self::DataChannelMessage {
+                channel_id,
+                is_string,
+                data: payload,
+            } => {
+                let (data, len) = alloc_owned_bytes(&payload);
+                RtciEvent {
+                    kind: RtciEventKind::RtciEventDataChannelMessage,
+                    channel_id,
+                    is_string,
+                    data,
+                    len,
+                    ..Default::default()
+                }
+            }
+            Self::DataChannelClose { channel_id } => RtciEvent {
+                kind: RtciEventKind::RtciEventDataChannelClose,
+                channel_id,
+                ..Default::default()
+            },
+            Self::IceCandidate(cand) => {
+                let (data, len) = alloc_owned_bytes(&cand);
+                RtciEvent {
+                    kind: RtciEventKind::RtciEventIceCandidate,
+                    data,
+                    len,
+                    ..Default::default()
+                }
+            }
+        }
+    }
+}
+
 /// Opaque sans-I/O WebRTC peer connection handle.
 ///
 /// Not thread-safe: a single [`RtciPeerConnection`] must be driven from one thread at a time
@@ -363,18 +431,9 @@ pub struct RtciPeerConnection {
     last_now: Instant,
     pending_write: Option<TaggedBytesMut>,
     senders: Vec<RTCRtpSenderId>,
-    pending_events: VecDeque<RtciEvent>,
+    pending_events: VecDeque<QueuedEvent>,
     pending_rtp: VecDeque<(u32, Vec<u8>)>,
     pending_kfr: VecDeque<u64>,
-}
-
-impl Drop for RtciPeerConnection {
-    fn drop(&mut self) {
-        while let Some(mut ev) = self.pending_events.pop_front() {
-            // SAFETY: Every queued `RtciEvent` payload was allocated by `alloc_owned_bytes`.
-            unsafe { rtci_event_free_payload(&mut ev) };
-        }
-    }
 }
 
 impl RtciPeerConnection {
@@ -391,34 +450,26 @@ impl RtciPeerConnection {
         while let Some(event) = self.inner.poll_event() {
             match event {
                 RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => {
-                    self.pending_events.push_back(RtciEvent {
-                        kind: RtciEventKind::RtciEventConnectionState,
-                        connection_state: state.into(),
-                        ..Default::default()
-                    });
+                    self.pending_events
+                        .push_back(QueuedEvent::ConnectionState(state.into()));
                 }
                 RTCPeerConnectionEvent::OnDataChannel(dc_event) => match dc_event {
                     RTCDataChannelEvent::OnOpen(channel_id) => {
                         let label = self
                             .inner
                             .data_channel(channel_id)
-                            .map(|dc| dc.label().to_owned())
+                            .map(|dc| dc.label().as_bytes().to_vec())
                             .unwrap_or_default();
-                        let (data, len) = alloc_owned_bytes(label.as_bytes());
-                        self.pending_events.push_back(RtciEvent {
-                            kind: RtciEventKind::RtciEventDataChannelOpen,
+                        self.pending_events.push_back(QueuedEvent::DataChannelOpen {
                             channel_id: channel_id as u64,
-                            data,
-                            len,
-                            ..Default::default()
+                            label,
                         });
                     }
                     RTCDataChannelEvent::OnClose(channel_id) => {
-                        self.pending_events.push_back(RtciEvent {
-                            kind: RtciEventKind::RtciEventDataChannelClose,
-                            channel_id: channel_id as u64,
-                            ..Default::default()
-                        });
+                        self.pending_events
+                            .push_back(QueuedEvent::DataChannelClose {
+                                channel_id: channel_id as u64,
+                            });
                     }
                     _ => {}
                 },
@@ -428,13 +479,8 @@ impl RtciPeerConnection {
                         Some(c) => c.to_json().map(|init| init.candidate).unwrap_or_default(),
                         None => String::new(),
                     };
-                    let (data, len) = alloc_owned_bytes(candidate_str.as_bytes());
-                    self.pending_events.push_back(RtciEvent {
-                        kind: RtciEventKind::RtciEventIceCandidate,
-                        data,
-                        len,
-                        ..Default::default()
-                    });
+                    self.pending_events
+                        .push_back(QueuedEvent::IceCandidate(candidate_str.into_bytes()));
                 }
                 RTCPeerConnectionEvent::OnKeyFrameRequest { sender, .. } => {
                     let handle = self.register_sender(sender);
@@ -449,15 +495,12 @@ impl RtciPeerConnection {
         while let Some(TaggedRTCMessage { message, .. }) = self.inner.poll_read() {
             match message {
                 RTCMessage::DataChannelMessage(channel_id, dc_msg) => {
-                    let (data, len) = alloc_owned_bytes(&dc_msg.data);
-                    self.pending_events.push_back(RtciEvent {
-                        kind: RtciEventKind::RtciEventDataChannelMessage,
-                        channel_id: channel_id as u64,
-                        is_string: dc_msg.is_string,
-                        data,
-                        len,
-                        ..Default::default()
-                    });
+                    self.pending_events
+                        .push_back(QueuedEvent::DataChannelMessage {
+                            channel_id: channel_id as u64,
+                            is_string: dc_msg.is_string,
+                            data: dc_msg.data.to_vec(),
+                        });
                 }
                 RTCMessage::RtpPacket(_track_id, rtp_packet) => {
                     if let Ok(raw) = rtp_packet.marshal() {
@@ -2073,8 +2116,9 @@ pub unsafe extern "C" fn rtci_pc_poll_event(
             conn.pump_inner_reads();
         }
         if let Some(ev) = conn.pending_events.pop_front() {
+            let ffi_ev = ev.into_ffi();
             // SAFETY: `out_event` was checked non-null and caller guarantees writability.
-            unsafe { *out_event = ev };
+            unsafe { *out_event = ffi_ev };
             clear_last_error();
             return RtciStatus::RtciOk;
         }
@@ -2093,6 +2137,10 @@ mod tests {
 
     #[test]
     fn version_and_error_handling() {
+        fn assert_send<T: Send>() {}
+        assert_send::<RtciPeerConnection>();
+        assert_send::<RtciConfig>();
+
         let ver_ptr = rtci_version();
         assert!(!ver_ptr.is_null());
         // SAFETY: `rtci_version` returns a static NUL-terminated string.
