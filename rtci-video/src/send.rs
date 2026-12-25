@@ -62,10 +62,13 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use rtp::packetizer::Payloader;
+use shared::marshal::{Marshal, MarshalSize};
 
 use crate::VIDEO_CLOCK_RATE;
 use crate::encoder::{EncodeError, EncoderFactory, VideoEncoder};
-use crate::picture::{I420, I420Buffer, scale_into};
+use crate::picture::{
+    I420, I420Buffer, I444, P010, VideoColorSpace, i444_to_i420, p010_to_i420, scale_into,
+};
 
 /// The round trip assumed while none is known (RFC 7728 section 8.1, the same AVPF family's
 /// rule for pause and resume: "RTP stream receivers that lack an RTT estimate to the sender
@@ -375,6 +378,7 @@ pub struct SendPipeline {
     scaled: I420Buffer,
     accounted_until: Option<Instant>,
     stats: SendStats,
+    color_space: Option<(VideoColorSpace, u8)>,
 }
 
 impl SendPipeline {
@@ -416,7 +420,25 @@ impl SendPipeline {
                 framerate,
                 ..SendStats::default()
             },
+            color_space: None,
         }
+    }
+
+    /// Configures a [`VideoColorSpace`] to propagate in the RTP `color-space` header extension
+    /// (`http://www.webrtc.org/experiments/rtp-hdrext/color-space`) using negotiated extension
+    /// ID `extension_id` on keyframes.
+    ///
+    /// Pass `None` to stop attaching the header extension. When HDR mastering metadata is
+    /// present (28-byte payload), RFC 8285 two-byte header extensions (`0x1000`) are selected
+    /// automatically.
+    pub fn set_color_space(&mut self, color_space: Option<(VideoColorSpace, u8)>) {
+        self.color_space = color_space;
+    }
+
+    /// Currently configured RTP color-space metadata and extension ID, if any.
+    #[must_use]
+    pub fn color_space(&self) -> Option<(VideoColorSpace, u8)> {
+        self.color_space
     }
 
     /// The settings.
@@ -636,19 +658,282 @@ impl SendPipeline {
             .map_err(|e| EncodeError::Failed(format!("payloader: {e}")))?;
         let count = payloads.len();
         let mut packets = Vec::with_capacity(count);
+        let cs_ext = if encoded.keyframe {
+            self.color_space.and_then(|(cs, id)| {
+                let ext = cs.to_rtp_extension();
+                let mut raw = vec![0u8; ext.marshal_size()];
+                ext.marshal_to(&mut raw).ok()?;
+                Some((id, Bytes::from(raw), ext.hdr_metadata.is_some()))
+            })
+        } else {
+            None
+        };
         for (i, payload) in payloads.into_iter().enumerate() {
-            packets.push(rtp::Packet {
-                header: rtp::header::Header {
-                    version: 2,
-                    marker: i + 1 == count,
-                    payload_type: self.rtp.payload_type,
-                    sequence_number: self.sequence_number,
-                    timestamp,
-                    ssrc: self.rtp.ssrc,
-                    ..Default::default()
-                },
-                payload,
-            });
+            let mut header = rtp::header::Header {
+                version: 2,
+                marker: i + 1 == count,
+                payload_type: self.rtp.payload_type,
+                sequence_number: self.sequence_number,
+                timestamp,
+                ssrc: self.rtp.ssrc,
+                ..Default::default()
+            };
+            if let Some((ext_id, ref raw, is_hdr_28)) = cs_ext {
+                header.extension = true;
+                header.extension_profile = if is_hdr_28 { 0x1000 } else { 0xBEDE };
+                let _ = header.set_extension(ext_id, raw.clone());
+            }
+            packets.push(rtp::Packet { header, payload });
+            self.sequence_number = self.sequence_number.wrapping_add(1);
+        }
+        self.stats.packets_sent += count as u64;
+        Ok(FrameOutcome::Sent(SentFrame {
+            packets,
+            keyframe: encoded.keyframe,
+            octets,
+            width: w,
+            height: h,
+            timestamp,
+            capture: picture_capture,
+        }))
+    }
+
+    /// Encodes and packetizes a 10-bit `P010` HDR picture without 8-bit truncation whenever
+    /// the encoder supports native `P010` input and no resolution scaling is active.
+    ///
+    /// Automatically falls back to rounded `I420` when the active encoder only supports 8-bit
+    /// input or bandwidth degradation downscales the picture.
+    ///
+    /// # Errors
+    ///
+    /// What the encoder, encoder factory, or payloader reports.
+    pub fn send_p010_frame(
+        &mut self,
+        now: Instant,
+        capture: Instant,
+        picture: &P010<'_>,
+    ) -> Result<FrameOutcome, EncodeError> {
+        let top = self
+            .top_resolution
+            .unwrap_or((picture.width, picture.height));
+        let (target_w, target_h) = self.current_format().map_or(top, |(w, h, _)| (w, h));
+        if (target_w, target_h) == (picture.width, picture.height) {
+            self.account(now);
+            self.stats.frames_captured += 1;
+            if self.source != Some(top) {
+                self.set_source(now, top.0, top.1);
+            }
+            if self.paused {
+                self.stats.frames_dropped_paused += 1;
+                self.last_capture = Some(capture);
+                return Ok(FrameOutcome::Dropped(DropReason::Paused));
+            }
+            let framerate = self.effective_framerate();
+            if let Some(last) = self.last_capture {
+                let dt = capture.saturating_duration_since(last).as_secs_f64();
+                self.budget = (self.budget + dt * framerate).min(1.5);
+            }
+            self.last_capture = Some(capture);
+            if self.budget < 0.999 {
+                self.stats.frames_dropped_framerate += 1;
+                return Ok(FrameOutcome::Dropped(DropReason::Framerate));
+            }
+            self.budget = (self.budget - 1.0).max(0.0);
+
+            let (w, h, fps) = self.current_format().unwrap_or((
+                picture.width,
+                picture.height,
+                self.config.max_framerate,
+            ));
+            if (w, h) == (picture.width, picture.height) {
+                if self
+                    .encoder
+                    .as_ref()
+                    .is_none_or(|e| (e.width, e.height) != (w, h))
+                {
+                    if self.encoder.is_some() {
+                        self.stats.quality_limitation_resolution_changes += 1;
+                    }
+                    let inner = self.factory.create(w, h, fps, self.encoder_rate())?;
+                    self.stats.encoder_implementation =
+                        Some(inner.implementation_name().to_owned());
+                    self.encoder = Some(Encoder {
+                        inner,
+                        width: w,
+                        height: h,
+                        pending: VecDeque::new(),
+                        next_index: 0,
+                    });
+                    self.apply_rates();
+                }
+                let encoder = self.encoder.as_mut().expect("made above");
+                encoder.pending.push_back((encoder.next_index, capture));
+                encoder.next_index += 1;
+                let Some(encoded) = encoder.inner.encode_p010(picture, self.key_pending)? else {
+                    self.stats.frames_dropped_encoder += 1;
+                    return Ok(FrameOutcome::Dropped(DropReason::Encoder));
+                };
+                return self.packetize_encoded(now, capture, w, h, encoded);
+            }
+        }
+        let i420 = p010_to_i420(picture);
+        self.send_frame(now, capture, &i420.view())
+    }
+
+    /// Encodes and packetizes an 8-bit 4:4:4 `I444` picture at full chroma resolution whenever
+    /// the encoder supports native `I444` input and no resolution scaling is active.
+    ///
+    /// # Errors
+    ///
+    /// What the encoder, encoder factory, or payloader reports.
+    pub fn send_i444_frame(
+        &mut self,
+        now: Instant,
+        capture: Instant,
+        picture: &I444<'_>,
+    ) -> Result<FrameOutcome, EncodeError> {
+        let top = self
+            .top_resolution
+            .unwrap_or((picture.width, picture.height));
+        let (target_w, target_h) = self.current_format().map_or(top, |(w, h, _)| (w, h));
+        if (target_w, target_h) == (picture.width, picture.height) {
+            self.account(now);
+            self.stats.frames_captured += 1;
+            if self.source != Some(top) {
+                self.set_source(now, top.0, top.1);
+            }
+            if self.paused {
+                self.stats.frames_dropped_paused += 1;
+                self.last_capture = Some(capture);
+                return Ok(FrameOutcome::Dropped(DropReason::Paused));
+            }
+            let framerate = self.effective_framerate();
+            if let Some(last) = self.last_capture {
+                let dt = capture.saturating_duration_since(last).as_secs_f64();
+                self.budget = (self.budget + dt * framerate).min(1.5);
+            }
+            self.last_capture = Some(capture);
+            if self.budget < 0.999 {
+                self.stats.frames_dropped_framerate += 1;
+                return Ok(FrameOutcome::Dropped(DropReason::Framerate));
+            }
+            self.budget = (self.budget - 1.0).max(0.0);
+
+            let (w, h, fps) = self.current_format().unwrap_or((
+                picture.width,
+                picture.height,
+                self.config.max_framerate,
+            ));
+            if (w, h) == (picture.width, picture.height) {
+                if self
+                    .encoder
+                    .as_ref()
+                    .is_none_or(|e| (e.width, e.height) != (w, h))
+                {
+                    if self.encoder.is_some() {
+                        self.stats.quality_limitation_resolution_changes += 1;
+                    }
+                    let inner = self.factory.create(w, h, fps, self.encoder_rate())?;
+                    self.stats.encoder_implementation =
+                        Some(inner.implementation_name().to_owned());
+                    self.encoder = Some(Encoder {
+                        inner,
+                        width: w,
+                        height: h,
+                        pending: VecDeque::new(),
+                        next_index: 0,
+                    });
+                    self.apply_rates();
+                }
+                let encoder = self.encoder.as_mut().expect("made above");
+                encoder.pending.push_back((encoder.next_index, capture));
+                encoder.next_index += 1;
+                let Some(encoded) = encoder.inner.encode_i444(picture, self.key_pending)? else {
+                    self.stats.frames_dropped_encoder += 1;
+                    return Ok(FrameOutcome::Dropped(DropReason::Encoder));
+                };
+                return self.packetize_encoded(now, capture, w, h, encoded);
+            }
+        }
+        let i420 = i444_to_i420(picture);
+        self.send_frame(now, capture, &i420.view())
+    }
+
+    fn packetize_encoded(
+        &mut self,
+        now: Instant,
+        capture: Instant,
+        w: u32,
+        h: u32,
+        encoded: crate::encoder::EncodedPicture,
+    ) -> Result<FrameOutcome, EncodeError> {
+        let encoder = self.encoder.as_mut().expect("encoder created");
+        let mut picture_capture = capture;
+        while let Some(&(index, at)) = encoder.pending.front() {
+            if index > encoded.source_index {
+                break;
+            }
+            encoder.pending.pop_front();
+            if index == encoded.source_index {
+                picture_capture = at;
+            }
+        }
+        if encoded.keyframe {
+            self.key_pending = false;
+            self.last_key_frame = Some(now);
+            self.stats.key_frames_encoded += 1;
+        }
+        self.stats.frames_encoded += 1;
+        self.stats.bytes_encoded += encoded.data.len() as u64;
+        self.stats.frame_size = Some((w, h));
+        if let Some(qp) = encoded.qp {
+            *self.stats.qp_sum.get_or_insert(0) += u64::from(qp);
+        }
+        let first = *self.first_capture.get_or_insert(picture_capture);
+        let ticks = picture_capture
+            .saturating_duration_since(first)
+            .as_secs_f64()
+            * f64::from(VIDEO_CLOCK_RATE);
+        let timestamp = self
+            .rtp
+            .first_timestamp
+            .wrapping_add((ticks.round() as u64) as u32);
+        let octets = encoded.data.len();
+        let payloads = self
+            .payloader
+            .payload(
+                self.rtp.mtu.saturating_sub(12).max(1),
+                &Bytes::from(encoded.data),
+            )
+            .map_err(|e| EncodeError::Failed(format!("payloader: {e}")))?;
+        let count = payloads.len();
+        let mut packets = Vec::with_capacity(count);
+        let cs_ext = if encoded.keyframe {
+            self.color_space.and_then(|(cs, id)| {
+                let ext = cs.to_rtp_extension();
+                let mut raw = vec![0u8; ext.marshal_size()];
+                ext.marshal_to(&mut raw).ok()?;
+                Some((id, Bytes::from(raw), ext.hdr_metadata.is_some()))
+            })
+        } else {
+            None
+        };
+        for (i, payload) in payloads.into_iter().enumerate() {
+            let mut header = rtp::header::Header {
+                version: 2,
+                marker: i + 1 == count,
+                payload_type: self.rtp.payload_type,
+                sequence_number: self.sequence_number,
+                timestamp,
+                ssrc: self.rtp.ssrc,
+                ..Default::default()
+            };
+            if let Some((ext_id, ref raw, is_hdr_28)) = cs_ext {
+                header.extension = true;
+                header.extension_profile = if is_hdr_28 { 0x1000 } else { 0xBEDE };
+                let _ = header.set_extension(ext_id, raw.clone());
+            }
+            packets.push(rtp::Packet { header, payload });
             self.sequence_number = self.sequence_number.wrapping_add(1);
         }
         self.stats.packets_sent += count as u64;

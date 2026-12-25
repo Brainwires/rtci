@@ -567,3 +567,256 @@ fn a_top_resolution_limits_what_is_encoded() {
     let own = b.sent();
     assert_eq!((own.width, own.height), (640, 360));
 }
+
+#[test]
+fn color_space_extension_propagates_hdr10_and_sdr_on_keyframes() {
+    use crate::picture::{MasteringDisplayMetadata, VideoColorSpace};
+    use rtp::extension::color_space_extension::ColorSpaceExtension;
+    use shared::marshal::Unmarshal;
+
+    let mut b = Bench::new(SendConfig::default(), 320, 180);
+    let hdr10 = VideoColorSpace::bt2020_hdr10(Some(MasteringDisplayMetadata::hdr10_1000_nits()));
+    b.pipeline.set_color_space(Some((hdr10, 7)));
+    assert_eq!(b.pipeline.color_space(), Some((hdr10, 7)));
+    b.target(1_000_000.0);
+
+    // First frame is a keyframe -> must carry 28-byte HDR10 ColorSpaceExtension with 0x1000 profile.
+    let kf = b.sent();
+    assert!(kf.keyframe);
+    let pkt = &kf.packets[0];
+    assert!(pkt.header.extension);
+    assert_eq!(pkt.header.extension_profile, 0x1000);
+    let raw = pkt.header.get_extension(7).expect("color-space ext id 7");
+    let mut slice = &raw[..];
+    let decoded = ColorSpaceExtension::unmarshal(&mut slice).expect("valid HDR10 ext");
+    assert_eq!(VideoColorSpace::from_rtp_extension(&decoded), hdr10);
+
+    // Next delta frame omits the extension.
+    let delta = b.sent();
+    assert!(!delta.keyframe);
+    assert!(delta.packets[0].header.get_extension(7).is_none());
+
+    // Switch to SDR (4-byte payload) and request keyframe -> uses 0xBEDE one-byte extension profile.
+    let sdr = VideoColorSpace::bt709_sdr();
+    b.pipeline.set_color_space(Some((sdr, 5)));
+    b.advance(Duration::from_secs(2));
+    b.pipeline.request_key_frame(b.now, KeyFrameTrigger::Pli);
+    let sdr_kf = b.sent();
+    assert!(sdr_kf.keyframe);
+    let pkt = &sdr_kf.packets[0];
+    assert_eq!(pkt.header.extension_profile, 0xBEDE);
+    let raw = pkt.header.get_extension(5).expect("SDR color-space ext");
+    let mut slice = &raw[..];
+    let decoded = ColorSpaceExtension::unmarshal(&mut slice).expect("valid SDR ext");
+    assert_eq!(VideoColorSpace::from_rtp_extension(&decoded), sdr);
+}
+
+#[test]
+fn synthetic_p010_and_i444_codec_roundtrip_without_truncation() {
+    use crate::decoder::{DecodeError, DecodedPicture, VideoDecoder};
+    use crate::encoder::{EncodeError, EncodedPicture, VideoEncoder};
+    use crate::frame::{Codec, EncodedFrame};
+    use crate::picture::{I420, I444, I444Buffer, P010, P010Buffer, PictureFrame, VideoColorSpace};
+
+    struct LosslessHighFidelityCodec {
+        last_p010: Option<P010Buffer>,
+        last_i444: Option<I444Buffer>,
+        frames: u64,
+    }
+
+    impl VideoEncoder for LosslessHighFidelityCodec {
+        fn encode(
+            &mut self,
+            _picture: &I420<'_>,
+            keyframe: bool,
+        ) -> Result<Option<EncodedPicture>, EncodeError> {
+            let idx = self.frames;
+            self.frames += 1;
+            Ok(Some(EncodedPicture {
+                data: vec![0],
+                keyframe: keyframe || idx == 0,
+                temporal_id: 0,
+                qp: None,
+                source_index: idx,
+            }))
+        }
+
+        fn supports_p010(&self) -> bool {
+            true
+        }
+
+        fn supports_i444(&self) -> bool {
+            true
+        }
+
+        fn encode_p010(
+            &mut self,
+            picture: &P010<'_>,
+            keyframe: bool,
+        ) -> Result<Option<EncodedPicture>, EncodeError> {
+            let idx = self.frames;
+            self.frames += 1;
+            let mut data = vec![10u8]; // tag: P010
+            data.extend_from_slice(&picture.width.to_le_bytes());
+            data.extend_from_slice(&picture.height.to_le_bytes());
+            for &y in picture.y {
+                data.extend_from_slice(&y.to_le_bytes());
+            }
+            for &uv in picture.uv {
+                data.extend_from_slice(&uv.to_le_bytes());
+            }
+            Ok(Some(EncodedPicture {
+                data,
+                keyframe: keyframe || idx == 0,
+                temporal_id: 0,
+                qp: None,
+                source_index: idx,
+            }))
+        }
+
+        fn encode_i444(
+            &mut self,
+            picture: &I444<'_>,
+            keyframe: bool,
+        ) -> Result<Option<EncodedPicture>, EncodeError> {
+            let idx = self.frames;
+            self.frames += 1;
+            let mut data = vec![44u8]; // tag: I444
+            data.extend_from_slice(&picture.width.to_le_bytes());
+            data.extend_from_slice(&picture.height.to_le_bytes());
+            data.extend_from_slice(picture.y);
+            data.extend_from_slice(picture.u);
+            data.extend_from_slice(picture.v);
+            Ok(Some(EncodedPicture {
+                data,
+                keyframe: keyframe || idx == 0,
+                temporal_id: 0,
+                qp: None,
+                source_index: idx,
+            }))
+        }
+
+        fn set_bitrate(&mut self, _bitrate_bps: u32) {}
+
+        fn implementation_name(&self) -> &str {
+            "synthetic-p010-i444"
+        }
+    }
+
+    impl VideoDecoder for LosslessHighFidelityCodec {
+        fn decode(&mut self, frame: &EncodedFrame) -> Result<Option<DecodedPicture>, DecodeError> {
+            let d = frame.data();
+            if d.len() < 9 {
+                return Err(DecodeError::Corrupt("short".into()));
+            }
+            let w = u32::from_le_bytes([d[1], d[2], d[3], d[4]]);
+            let h = u32::from_le_bytes([d[5], d[6], d[7], d[8]]);
+            match d[0] {
+                10 => {
+                    let y_len = (w * h) as usize;
+                    let mut buf = P010Buffer::new(w, h);
+                    for (i, dst) in buf.y.iter_mut().enumerate() {
+                        *dst = u16::from_le_bytes([d[9 + i * 2], d[9 + i * 2 + 1]]);
+                    }
+                    let uv_off = 9 + y_len * 2;
+                    for (i, dst) in buf.uv.iter_mut().enumerate() {
+                        *dst = u16::from_le_bytes([d[uv_off + i * 2], d[uv_off + i * 2 + 1]]);
+                    }
+                    self.last_p010 = Some(buf);
+                    self.last_i444 = None;
+                }
+                44 => {
+                    let mut buf = I444Buffer::new(w, h);
+                    buf.data.copy_from_slice(&d[9..]);
+                    self.last_i444 = Some(buf);
+                    self.last_p010 = None;
+                }
+                _ => return Err(DecodeError::Corrupt("unknown tag".into())),
+            }
+            Ok(Some(DecodedPicture {
+                width: w,
+                height: h,
+                qp: None,
+            }))
+        }
+
+        fn picture_p010(&self) -> Option<P010<'_>> {
+            self.last_p010.as_ref().map(P010Buffer::view)
+        }
+
+        fn picture_i444(&self) -> Option<I444<'_>> {
+            self.last_i444.as_ref().map(I444Buffer::view)
+        }
+
+        fn implementation_name(&self) -> &str {
+            "synthetic-p010-i444"
+        }
+    }
+
+    let mut codec = LosslessHighFidelityCodec {
+        last_p010: None,
+        last_i444: None,
+        frames: 0,
+    };
+
+    // 10-bit P010 round-trip via VideoEncoder::encode_p010 + VideoDecoder::decode_picture.
+    let mut p010 = P010Buffer::new(4, 2).with_color_space(VideoColorSpace::bt2020_hdr10(None));
+    for x in 0..4u32 {
+        p010.set_y_sample(x, 0, 512 + x as u16); // low 2 bits: 0, 1, 2, 3
+    }
+    let enc_p010 = codec.encode_p010(&p010.view(), true).unwrap().unwrap();
+    let ef_p010 = EncodedFrame {
+        id: 1,
+        unwrapped_timestamp: 90_000,
+        references: Vec::new(),
+        layer_ids: Vec::new(),
+        spatial_id: 0,
+        temporal_id: 0,
+        frame: crate::frame::AssembledFrame {
+            codec: Codec::H265,
+            payload_type: 98,
+            ssrc: 1,
+            rtp_timestamp: 90_000,
+            first_sequence: 1,
+            last_sequence: 1,
+            packet_count: 1,
+            first_arrival: Instant::now(),
+            last_arrival: Instant::now(),
+            retransmitted: false,
+            end_of_picture: true,
+            keyframe: true,
+            resolution: Some((4, 2)),
+            header: crate::frame::CodecHeader::None,
+            playout_delay_ms: None,
+            data: Bytes::from(enc_p010.data),
+        },
+    };
+    let (info, pic) = codec.decode_picture(&ef_p010).unwrap().unwrap();
+    assert_eq!((info.width, info.height), (4, 2));
+    assert_eq!(pic.bit_depth(), 10);
+    match pic {
+        PictureFrame::P010(buf) => {
+            for x in 0..4u32 {
+                assert_eq!(buf.y_sample(x, 0), 512 + x as u16);
+            }
+        }
+        other => panic!("expected P010, got {other:?}"),
+    }
+
+    // 4:4:4 I444 round-trip via VideoEncoder::encode_i444 + VideoDecoder::decode_picture.
+    let mut i444 = I444Buffer::new(4, 2);
+    i444.planes_mut()
+        .1
+        .copy_from_slice(&[10, 240, 10, 240, 240, 10, 240, 10]);
+    let enc_i444 = codec.encode_i444(&i444.view(), true).unwrap().unwrap();
+    let mut ef_i444 = ef_p010;
+    ef_i444.frame.data = Bytes::from(enc_i444.data);
+    let (_info, pic444) = codec.decode_picture(&ef_i444).unwrap().unwrap();
+    assert!(pic444.is_444());
+    match pic444 {
+        PictureFrame::I444(buf) => {
+            assert_eq!(buf.u_plane(), &[10, 240, 10, 240, 240, 10, 240, 10]);
+        }
+        other => panic!("expected I444, got {other:?}"),
+    }
+}

@@ -7,7 +7,7 @@
 //! The flow mirrors the ScreenCaptureKit Objective-C API:
 //! [`SCShareableContent`] enumerates displays (via an async completion handler we
 //! bridge to a channel), an [`SCContentFilter`] + [`SCStreamConfiguration`] drive
-//! an [`SCStream`], and a custom [`StreamOutput`] class (defined with
+//! an [`SCStream`], and a custom `StreamOutput` class (defined with
 //! [`define_class!`]) receives sample buffers on a `dispatch2` serial queue. Each
 //! sample's locked BGRA bytes are copied into a [`Frame`] and pushed to the sink.
 //!
@@ -15,8 +15,8 @@
 //! `docs/macos-permissions.md`); the first `start_capture` triggers the prompt.
 
 use crate::{
-    AudioSink, CaptureConfig, CaptureError, CaptureSession, DisplayInfo, Frame, FrameSink,
-    PixelFormat, TimestampClock,
+    AudioSink, CaptureConfig, CaptureError, CaptureHandle, CaptureSession, DisplayInfo, Frame,
+    FrameSink, PixelFormat, TimestampClock, WindowInfo,
 };
 use bytes::Bytes;
 use std::process::{Child, Command};
@@ -487,6 +487,156 @@ pub fn start_capture(
         config.height,
         config.fps
     );
+
+    Ok(Box::new(MacCaptureSession {
+        stream,
+        _output: output,
+        _queue: queue,
+        _wake: wake,
+    }))
+}
+
+/// Enumerate capturable windows via ScreenCaptureKit `SCShareableContent::windows`.
+pub fn list_windows() -> Result<Vec<WindowInfo>, CaptureError> {
+    let content = fetch_shareable_content().map_err(|e| CaptureError::Backend(e.to_string()))?;
+    // SAFETY: FFI accessors returning retained arrays of windows and displays.
+    let (windows, displays) = unsafe { (content.windows(), content.displays()) };
+    let display_frames: Vec<(u32, (f64, f64, f64, f64))> = displays
+        .to_vec()
+        .into_iter()
+        .enumerate()
+        .map(|(idx, d)| {
+            // SAFETY: FFI accessor returning `CGRect` in global display coordinates.
+            let r = unsafe { d.frame() };
+            (
+                idx as u32,
+                (r.origin.x, r.origin.y, r.size.width, r.size.height),
+            )
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    for win in windows.to_vec() {
+        // SAFETY: FFI accessors on a valid `SCWindow` snapshot.
+        let (id, rect, title, app_name) = unsafe {
+            let id = u64::from(win.windowID());
+            let rect = win.frame();
+            let title = win.title().map(|s| s.to_string()).unwrap_or_default();
+            let app_name = win
+                .owningApplication()
+                .map(|a| a.applicationName().to_string())
+                .unwrap_or_default();
+            (id, rect, title, app_name)
+        };
+        if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+            continue;
+        }
+        let cx = rect.origin.x + rect.size.width * 0.5;
+        let cy = rect.origin.y + rect.size.height * 0.5;
+        let display_id = display_frames
+            .iter()
+            .find(|(_, (x, y, w, h))| cx >= *x && cx < x + w && cy >= *y && cy < y + h)
+            .map(|(idx, _)| *idx);
+        out.push(WindowInfo {
+            id,
+            title,
+            app_name,
+            width: rect.size.width.round().max(1.0) as u32,
+            height: rect.size.height.round().max(1.0) as u32,
+            display_id,
+        });
+    }
+    Ok(out)
+}
+
+/// Start capturing a single macOS window identified by `window_id` (`CGWindowID`) via
+/// `SCContentFilter::initWithDesktopIndependentWindow`.
+pub fn start_window_capture(
+    config: CaptureConfig,
+    window_id: u64,
+    sink: FrameSink,
+) -> Result<CaptureHandle, CaptureError> {
+    let wake = DisplayWake::new();
+    let content = fetch_shareable_content().map_err(|e| CaptureError::Backend(e.to_string()))?;
+    // SAFETY: FFI accessor returning retained array of windows.
+    let windows = unsafe { content.windows() };
+    let window = windows
+        .to_vec()
+        .into_iter()
+        .find(|w| {
+            // SAFETY: FFI accessor reading `CGWindowID`.
+            u64::from(unsafe { w.windowID() }) == window_id
+        })
+        .ok_or(CaptureError::NoSuchWindow(window_id))?;
+
+    // SAFETY: FFI init; `window` is a valid `SCWindow` from `SCShareableContent`.
+    let filter = unsafe {
+        SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
+    };
+
+    // SAFETY: FFI accessor reading window geometry.
+    let rect = unsafe { window.frame() };
+    let w = if config.width > 0 {
+        config.width as usize
+    } else {
+        (rect.size.width.round() as usize).max(2)
+    };
+    let h = if config.height > 0 {
+        config.height as usize
+    } else {
+        (rect.size.height.round() as usize).max(2)
+    };
+
+    // SAFETY: FFI init + property setters on a freshly allocated `SCStreamConfiguration`.
+    let stream_config = unsafe {
+        let cfg = SCStreamConfiguration::init(SCStreamConfiguration::alloc());
+        cfg.setWidth(w);
+        cfg.setHeight(h);
+        let fps = config.fps.max(1) as i32;
+        cfg.setMinimumFrameInterval(CMTime::new(1, fps));
+        cfg.setPixelFormat(kCVPixelFormatType_32BGRA);
+        cfg.setShowsCursor(config.show_cursor);
+        cfg.setQueueDepth(QUEUE_DEPTH);
+        cfg
+    };
+
+    let output = StreamOutput::new(sink, config.clock.clone(), config.fps);
+    let delegate = ProtocolObject::from_ref(&*output);
+    let stream_output: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*output);
+
+    // SAFETY: FFI init with valid filter, config, and delegate.
+    let stream = unsafe {
+        SCStream::initWithFilter_configuration_delegate(
+            SCStream::alloc(),
+            &filter,
+            &stream_config,
+            Some(delegate),
+        )
+    };
+    let queue = DispatchQueue::new("com.rtci.window-capture", DispatchQueueAttr::SERIAL);
+
+    // SAFETY: FFI registration of our screen output callback on `queue`.
+    unsafe {
+        stream
+            .addStreamOutput_type_sampleHandlerQueue_error(
+                stream_output,
+                SCStreamOutputType::Screen,
+                Some(&queue),
+            )
+            .map_err(|e| CaptureError::Backend(format!("addStreamOutput(window): {e:?}")))?;
+    }
+
+    let start_handler = RcBlock::new(move |error: *mut NSError| {
+        // SAFETY: `error` is either null or a valid `NSError` pointer for this callback.
+        if let Some(error) = unsafe { error.as_ref() } {
+            log::warn!(
+                "window SCStream start failed: {}",
+                error.localizedDescription()
+            );
+        }
+    });
+    // SAFETY: FFI; handler retained for the duration of the call.
+    unsafe { stream.startCaptureWithCompletionHandler(Some(&start_handler)) };
 
     Ok(Box::new(MacCaptureSession {
         stream,

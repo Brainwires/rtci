@@ -31,7 +31,7 @@ use rtci::statistics::{EncoderStatsUpdate, QualityLimitationDurations};
 
 use crate::encoder::EncoderFactory;
 use crate::engine::Error;
-use crate::picture::I420;
+use crate::picture::{I420, I444, P010, VideoColorSpace};
 use crate::send::{
     FrameOutcome, KeyFrameDecision, KeyFrameTrigger, RtpStreamConfig, SendConfig, SendPipeline,
     SendStats,
@@ -58,6 +58,7 @@ pub struct VideoSender {
     sender: RTCRtpSenderId,
     ssrc: u32,
     pipeline: SendPipeline,
+    color_space_ext_id: Option<u8>,
     last_target: Option<f64>,
     key_frame_requests: u32,
     pacer_discards: u32,
@@ -83,14 +84,18 @@ impl VideoSender {
     ) -> Result<Self, Error> {
         let mut s = pc.rtp_sender(sender).ok_or(Error::NoReceiver)?;
         let ssrc = s.ssrcs().next().ok_or(Error::NoSsrc)?;
-        let codec = s
-            .get_parameters()
-            .rtp_parameters
+        let rtp_params = s.get_parameters().rtp_parameters.clone();
+        let codec = rtp_params
             .codecs
             .iter()
             .find(|c| crate::Codec::from_mime_type(&c.rtp_codec.mime_type).is_some())
             .cloned()
             .ok_or(Error::NoNegotiatedVideoCodec)?;
+        let color_space_ext_id = rtp_params
+            .header_extensions
+            .iter()
+            .find(|e| e.uri == rtci::rtp::extension::COLOR_SPACE_URI)
+            .and_then(|e| u8::try_from(e.id).ok());
         // The connection's packetization (its behaviour profile: VP8 partitions or not).
         let payloader = s.payloader(&codec.rtp_codec).map_err(Error::Engine)?;
         // RFC 7941 section 4.2.2: the payload leaves room for the header extensions (and the
@@ -113,10 +118,82 @@ impl VideoSender {
             sender,
             ssrc,
             pipeline,
+            color_space_ext_id,
             last_target: None,
             key_frame_requests: 0,
             pacer_discards: 0,
         })
+    }
+
+    /// Configures a [`VideoColorSpace`] to propagate via the negotiated RTP `color-space`
+    /// header extension (`http://www.webrtc.org/experiments/rtp-hdrext/color-space`).
+    ///
+    /// No-op if `color-space` was not negotiated in SDP.
+    pub fn set_color_space(&mut self, color_space: Option<VideoColorSpace>) {
+        match (color_space, self.color_space_ext_id) {
+            (Some(cs), Some(id)) => self.pipeline.set_color_space(Some((cs, id))),
+            _ => self.pipeline.set_color_space(None),
+        }
+    }
+
+    /// Encodes a 10-bit `P010` HDR picture and writes its packets to the sender.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::send_frame`].
+    pub fn send_p010_frame(
+        &mut self,
+        pc: &mut RTCPeerConnection,
+        now: Instant,
+        capture: Instant,
+        picture: &P010<'_>,
+    ) -> Result<FrameOutcome, Error> {
+        let size = (picture.width, picture.height);
+        let top = pc
+            .rtp_sender(self.sender)
+            .ok_or(Error::NoReceiver)?
+            .send_resolution(size.0, size.1)
+            .map_err(Error::Engine)?;
+        self.pipeline
+            .set_top_resolution((top != size).then_some(top));
+        let outcome = self.pipeline.send_p010_frame(now, capture, picture)?;
+        if let FrameOutcome::Sent(frame) = &outcome {
+            let mut s = pc.rtp_sender(self.sender).ok_or(Error::NoReceiver)?;
+            for packet in &frame.packets {
+                s.write_rtp(now, packet.clone()).map_err(Error::Engine)?;
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Encodes an 8-bit 4:4:4 `I444` picture and writes its packets to the sender.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::send_frame`].
+    pub fn send_i444_frame(
+        &mut self,
+        pc: &mut RTCPeerConnection,
+        now: Instant,
+        capture: Instant,
+        picture: &I444<'_>,
+    ) -> Result<FrameOutcome, Error> {
+        let size = (picture.width, picture.height);
+        let top = pc
+            .rtp_sender(self.sender)
+            .ok_or(Error::NoReceiver)?
+            .send_resolution(size.0, size.1)
+            .map_err(Error::Engine)?;
+        self.pipeline
+            .set_top_resolution((top != size).then_some(top));
+        let outcome = self.pipeline.send_i444_frame(now, capture, picture)?;
+        if let FrameOutcome::Sent(frame) = &outcome {
+            let mut s = pc.rtp_sender(self.sender).ok_or(Error::NoReceiver)?;
+            for packet in &frame.packets {
+                s.write_rtp(now, packet.clone()).map_err(Error::Engine)?;
+            }
+        }
+        Ok(outcome)
     }
 
     /// The SSRC sent.

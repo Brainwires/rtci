@@ -28,6 +28,9 @@ pub enum CaptureError {
     /// Requested display index is out of range.
     #[error("no display at index {0}")]
     NoSuchDisplay(usize),
+    /// Requested window identifier does not exist or is no longer capturable.
+    #[error("no window with id {0}")]
+    NoSuchWindow(u64),
     /// Platform backend returned an error.
     #[error("capture backend error: {0}")]
     Backend(String),

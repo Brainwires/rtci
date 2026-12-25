@@ -25,9 +25,9 @@ pub use scale::{CropRect, Scaler};
 #[cfg(feature = "synthetic")]
 pub use screen::SyntheticScreen;
 pub use screen::{
-    AudioSink, CaptureConfig, CaptureSession, CaptureSource, DisplayInfo, Frame, FrameSink,
-    MonitorRect, PixelFormat, TimestampClock, list_displays, primary_monitor_rect,
-    start_audio_capture, start_capture,
+    AudioSink, CaptureConfig, CaptureHandle, CaptureSession, CaptureSource, DisplayInfo, Frame,
+    FrameSink, MonitorRect, PixelFormat, TimestampClock, WindowInfo, list_displays, list_windows,
+    primary_monitor_rect, start_audio_capture, start_capture, start_window_capture,
 };
 pub use source::{DeviceInfo, LatestSlot, VideoFormat, VideoSource};
 #[cfg(feature = "synthetic")]

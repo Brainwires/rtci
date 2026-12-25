@@ -11,7 +11,7 @@
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
-/// Normalized crop rectangle in [0,1] over the source frame. `{0,0,1,1}` is the
+/// Normalized crop rectangle in `[0,1]` over the source frame. `{0,0,1,1}` is the
 /// identity (no zoom).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CropRect {
@@ -34,7 +34,7 @@ impl CropRect {
         h: 1.0,
     };
 
-    /// Sanitize a rect that arrived over the wire: clamp to [0,1] and keep it
+    /// Sanitize a rect that arrived over the wire: clamp to `[0,1]` and keep it
     /// on-screen. A degenerate or full rect collapses to [`CropRect::FULL`].
     pub fn sanitized(self) -> CropRect {
         let w = self.w.clamp(0.0, 1.0);

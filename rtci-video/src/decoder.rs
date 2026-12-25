@@ -42,6 +42,50 @@ pub trait VideoDecoder: Send {
         None
     }
 
+    /// The last decoded 10-bit `P010` HDR picture, when the decoder preserves full 10-bit
+    /// output without truncating through 8-bit `I420`.
+    fn picture_p010(&self) -> Option<crate::picture::P010<'_>> {
+        None
+    }
+
+    /// The last decoded 8-bit 4:4:4 `I444` picture, when the decoder outputs full-chroma 4:4:4.
+    fn picture_i444(&self) -> Option<crate::picture::I444<'_>> {
+        None
+    }
+
+    /// Decodes one picture and returns both its metadata and an owned [`crate::picture::PictureFrame`]
+    /// at the decoder's highest native fidelity (`P010` → `I444` → `I420`).
+    ///
+    /// Returns `Ok(None)` when the decoder produced no output picture or keeps no pixels (such as
+    /// [`ReferenceCheckingDecoder`]).
+    fn decode_picture(
+        &mut self,
+        frame: &EncodedFrame,
+    ) -> Result<Option<(DecodedPicture, crate::picture::PictureFrame)>, DecodeError> {
+        let Some(info) = self.decode(frame)? else {
+            return Ok(None);
+        };
+        if let Some(p010) = self.picture_p010() {
+            return Ok(Some((
+                info,
+                crate::picture::PictureFrame::P010(p010.to_buffer()),
+            )));
+        }
+        if let Some(i444) = self.picture_i444() {
+            return Ok(Some((
+                info,
+                crate::picture::PictureFrame::I444(i444.to_buffer()),
+            )));
+        }
+        if let Some(i420) = self.picture() {
+            return Ok(Some((
+                info,
+                crate::picture::PictureFrame::I420(i420.to_buffer()),
+            )));
+        }
+        Ok(None)
+    }
+
     /// The implementation's name (W3C `decoderImplementation`).
     fn implementation_name(&self) -> &str;
 

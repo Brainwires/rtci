@@ -29,6 +29,7 @@ use rtci::rtp::codec::dependency_descriptor::{
     DEPENDENCY_DESCRIPTOR_URI, DependencyDescriptorReader,
 };
 use rtci::rtp::extension::abs_capture_time_extension::AbsCaptureTimeExtension;
+use rtci::rtp::extension::color_space_extension::ColorSpaceExtension;
 use rtci::rtp::extension::video_orientation_extension::VideoOrientationExtension;
 use rtci::rtp_transceiver::RTCRtpReceiverId;
 use rtci::rtp_transceiver::rtp_sender::RTCRtpCodecParameters;
@@ -37,6 +38,7 @@ use shared::marshal::Unmarshal;
 
 use crate::frame::{Codec, VideoPacket};
 use crate::keyframe::KeyFrameReason;
+use crate::picture::VideoColorSpace;
 use crate::receive::{
     DecodeOutcome, DecodeRequest, DecodedPicture, ReceiveConfig, ReceivePipeline,
 };
@@ -81,6 +83,9 @@ struct Stream {
     /// The Coordination of Video Orientation element of the latest frames that carried one,
     /// by RTP timestamp, oldest first.
     orientations: VecDeque<(u32, VideoOrientationExtension)>,
+    /// Decoded `color-space` header extensions of the latest frames that carried one, by RTP
+    /// timestamp, oldest first.
+    color_spaces: VecDeque<(u32, VideoColorSpace)>,
 }
 
 /// The receive pipelines of one video `RTCRtpReceiver`: one per SSRC it receives.
@@ -97,6 +102,7 @@ pub struct VideoReceiver {
     playout_delay_id: Option<u8>,
     video_orientation_id: Option<u8>,
     abs_capture_time_id: Option<u8>,
+    color_space_id: Option<u8>,
     streams: HashMap<u32, Stream>,
     plis_sent: u32,
     rpsis_sent: u32,
@@ -147,6 +153,7 @@ impl VideoReceiver {
             playout_delay_id: ext(PLAYOUT_DELAY_URI),
             video_orientation_id: ext(rtci::rtp::extension::VIDEO_ORIENTATION_URI),
             abs_capture_time_id: ext(rtci::rtp::extension::ABS_CAPTURE_TIME_URI),
+            color_space_id: ext(rtci::rtp::extension::COLOR_SPACE_URI),
             streams: HashMap::new(),
             config,
             plis_sent: 0,
@@ -200,8 +207,28 @@ impl VideoReceiver {
                 descriptors: DependencyDescriptorReader::new(),
                 horizon_sent: None,
                 orientations: VecDeque::new(),
+                color_spaces: VecDeque::new(),
             }
         });
+        if let Some(cs_ext) = self
+            .color_space_id
+            .and_then(|id| h.get_extension(id))
+            .and_then(|b| ColorSpaceExtension::unmarshal(&mut b.as_ref()).ok())
+        {
+            let cs = VideoColorSpace::from_rtp_extension(&cs_ext);
+            if let Some(i) = stream
+                .color_spaces
+                .iter()
+                .rposition(|(ts, _)| *ts == h.timestamp)
+            {
+                stream.color_spaces[i].1 = cs;
+            } else {
+                if stream.color_spaces.len() == MAX_ORIENTATIONS {
+                    stream.color_spaces.pop_front();
+                }
+                stream.color_spaces.push_back((h.timestamp, cs));
+            }
+        }
         if let Some(orientation) = self
             .video_orientation_id
             .and_then(|id| h.get_extension(id))
@@ -289,6 +316,19 @@ impl VideoReceiver {
             .rev()
             .find(|(ts, _)| *ts == rtp_timestamp)
             .map(|(_, orientation)| *orientation)
+    }
+
+    /// Returns the decoded [`VideoColorSpace`] carried by the RTP `color-space` header
+    /// extension for `ssrc` at `rtp_timestamp`, if present.
+    #[must_use]
+    pub fn color_space(&self, ssrc: u32, rtp_timestamp: u32) -> Option<VideoColorSpace> {
+        self.streams
+            .get(&ssrc)?
+            .color_spaces
+            .iter()
+            .rev()
+            .find(|(ts, _)| *ts == rtp_timestamp)
+            .map(|(_, cs)| *cs)
     }
 
     /// Returns the correlated `abs-capture-time` metadata for `frame` on `ssrc`, when the

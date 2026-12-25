@@ -26,9 +26,10 @@ convert = ["dep:yuv", "dep:zune-jpeg"]
 scale = ["dep:fast_image_resize"]
 # Camera capture (`nokhwa`: AVFoundation, Media Foundation, V4L2).
 camera = ["dep:nokhwa", "dep:log", "convert"]
-# OS screen capture: macOS ScreenCaptureKit (video + desktop audio), Linux X11 + GNOME Mutter + Wayland Portal/PipeWire.
+# OS screen capture: macOS ScreenCaptureKit (video + desktop audio), Linux X11 + GNOME Mutter + Wayland Portal/PipeWire + PulseAudio/PipeWire audio, Windows GDI/User32 + WASAPI loopback.
 screen = [
     "dep:log",
+    "dep:libloading",
     "dep:objc2",
     "dep:objc2-foundation",
     "dep:objc2-screen-capture-kit",
@@ -59,7 +60,7 @@ nokhwa = { version = "0.10.11", default-features = false, features = ["input-nat
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6", optional = true }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSError"], optional = true }
-objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "block2", "dispatch2", "objc2-core-media", "SCStream", "SCShareableContent"], optional = true }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "block2", "dispatch2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "SCStream", "SCShareableContent"], optional = true }
 objc2-core-media = { version = "0.3", default-features = false, features = ["std", "objc2", "CMSampleBuffer", "CMTime", "CMBlockBuffer", "objc2-core-video", "objc2-core-audio-types"], optional = true }
 objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "objc2", "CoreAudioBaseTypes"], optional = true }
 objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"], optional = true }
@@ -74,3 +75,6 @@ libspa = { version = "0.10", optional = true }
 tokio = { workspace = true, optional = true }
 zbus = { version = "6", default-features = false, features = ["tokio", "proxy"], optional = true }
 futures-util = { version = "0.3", optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+libloading = { version = "0.9.1", optional = true }

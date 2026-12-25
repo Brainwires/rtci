@@ -9,6 +9,7 @@
 //! teardown on bitrate changes) and zero-reordering low-latency WebRTC output (Annex-B).
 
 use super::hw::{HevcProfile, HwCodec};
+use crate::picture::VideoColorSpace;
 
 /// Video codec supported by [`VideoToolboxEncoder`] and [`VideoToolboxDecoder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,6 +35,9 @@ pub enum VideoToolboxInputFormat {
     /// 32-bit BGRA (`kCVPixelFormatType_32BGRA`), letting Apple VideoToolbox convert to YUV in
     /// hardware (ideal for macOS ScreenCaptureKit frames).
     Bgra,
+    /// 10-bit 4:2:0 semi-planar HDR (`P010`, `kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange` /
+    /// `x420`) for zero-truncation 10-bit HEVC `Main10` / HDR10 / HLG encoding.
+    P010,
 }
 
 /// H.264 / AVC profile level requested from [`VideoToolboxEncoder`].
@@ -71,6 +75,11 @@ pub enum VideoToolboxHevcProfile {
     /// HEVC Main 4:2:2 10-bit Profile (`AutoLevel`, Apple Silicon Pro/Max/Ultra media engines),
     /// falling back to `Main10` → `Main` when unavailable.
     Main42210,
+    /// HEVC Main 4:4:4 8-bit Profile (`AutoLevel`), falling back to `Main` when unavailable.
+    Main444,
+    /// HEVC Main 4:4:4 10-bit Profile (`AutoLevel`), falling back to `Main42210` → `Main10` →
+    /// `Main` when unavailable.
+    Main44410,
 }
 
 impl From<HevcProfile> for VideoToolboxHevcProfile {
@@ -79,6 +88,8 @@ impl From<HevcProfile> for VideoToolboxHevcProfile {
             HevcProfile::Main => Self::Main,
             HevcProfile::Main10 => Self::Main10,
             HevcProfile::Main42210 => Self::Main42210,
+            HevcProfile::Main444 => Self::Main444,
+            HevcProfile::Main44410 => Self::Main44410,
         }
     }
 }
@@ -89,6 +100,8 @@ impl From<VideoToolboxHevcProfile> for HevcProfile {
             VideoToolboxHevcProfile::Main => Self::Main,
             VideoToolboxHevcProfile::Main10 => Self::Main10,
             VideoToolboxHevcProfile::Main42210 => Self::Main42210,
+            VideoToolboxHevcProfile::Main444 => Self::Main444,
+            VideoToolboxHevcProfile::Main44410 => Self::Main44410,
         }
     }
 }
@@ -124,6 +137,9 @@ pub struct VideoToolboxEncoderConfig {
     /// `Some(false)` prioritizes quality; `Some(true)` prioritizes speed; `None` leaves
     /// VideoToolbox's default untouched.
     pub prioritize_encoding_speed_over_quality: Option<bool>,
+    /// Optional color space / HDR10 / HLG metadata tagged on the VideoToolbox compression
+    /// session (`ColorPrimaries`, `TransferFunction`, `YCbCrMatrix`).
+    pub color_space: Option<VideoColorSpace>,
 }
 
 impl VideoToolboxEncoderConfig {
@@ -149,6 +165,7 @@ impl VideoToolboxEncoderConfig {
             max_frame_qp: None,
             quality: None,
             prioritize_encoding_speed_over_quality: None,
+            color_space: None,
         }
     }
 
@@ -195,6 +212,13 @@ impl VideoToolboxEncoderConfig {
         self.prioritize_encoding_speed_over_quality = Some(prioritize_speed);
         self
     }
+
+    /// Sets optional [`VideoColorSpace`] / HDR10 / HLG VUI tagging on the compression session.
+    #[must_use]
+    pub fn with_color_space(mut self, color_space: VideoColorSpace) -> Self {
+        self.color_space = Some(color_space);
+        self
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -206,13 +230,16 @@ mod mac {
     use libloading::Library;
 
     use super::{
-        VideoToolboxCodec, VideoToolboxEncoderConfig, VideoToolboxH264Profile,
+        HevcProfile, VideoToolboxCodec, VideoToolboxEncoderConfig, VideoToolboxH264Profile,
         VideoToolboxHevcProfile, VideoToolboxInputFormat,
     };
     use crate::decoder::{DecodeError, DecodedPicture, VideoDecoder};
     use crate::encoder::{EncodeError, EncodedPicture, VideoEncoder};
     use crate::frame::EncodedFrame;
-    use crate::picture::{I420, I420Buffer};
+    use crate::picture::{
+        ColorPrimaries, I420, I420Buffer, MatrixCoefficients, P010, P010Buffer,
+        TransferCharacteristics, p010_to_i420, pack_p010_into_bytes, unpack_p010_from_bytes,
+    };
 
     type OSStatus = i32;
     type CVReturn = i32;
@@ -239,6 +266,7 @@ mod mac {
     const K_CF_NUMBER_FLOAT32_TYPE: CFIndex = 5;
     const K_CF_NUMBER_FLOAT64_TYPE: CFIndex = 6;
     const K_CV_PIXEL_FORMAT_NV12: OSType = u32::from_be_bytes(*b"420v");
+    const K_CV_PIXEL_FORMAT_P010: OSType = u32::from_be_bytes(*b"x420");
     const K_CV_PIXEL_FORMAT_BGRA: OSType = u32::from_be_bytes(*b"BGRA");
     const K_CM_VIDEO_CODEC_H264: OSType = u32::from_be_bytes(*b"avc1");
     const K_CM_VIDEO_CODEC_HEVC: OSType = u32::from_be_bytes(*b"hvc1");
@@ -361,10 +389,19 @@ mod mac {
             unsafe extern "C" fn(pixel_buffer: CVPixelBufferRef, plane_index: usize) -> usize,
         CVPixelBufferGetWidth: unsafe extern "C" fn(pixel_buffer: CVPixelBufferRef) -> usize,
         CVPixelBufferGetHeight: unsafe extern "C" fn(pixel_buffer: CVPixelBufferRef) -> usize,
+        CVPixelBufferGetPixelFormatType:
+            unsafe extern "C" fn(pixel_buffer: CVPixelBufferRef) -> OSType,
         kCVPixelBufferPixelFormatTypeKey: CFStringRef,
         kCVPixelBufferWidthKey: CFStringRef,
         kCVPixelBufferHeightKey: CFStringRef,
         kCVPixelBufferIOSurfacePropertiesKey: CFStringRef,
+        kCVImageBufferColorPrimaries_ITU_R_709_2: Option<CFStringRef>,
+        kCVImageBufferColorPrimaries_ITU_R_2020: Option<CFStringRef>,
+        kCVImageBufferTransferFunction_ITU_R_709_2: Option<CFStringRef>,
+        kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ: Option<CFStringRef>,
+        kCVImageBufferTransferFunction_ITU_R_2100_HLG: Option<CFStringRef>,
+        kCVImageBufferYCbCrMatrix_ITU_R_709_2: Option<CFStringRef>,
+        kCVImageBufferYCbCrMatrix_ITU_R_2020: Option<CFStringRef>,
 
         // CoreMedia
         CMSampleBufferGetFormatDescription:
@@ -526,6 +563,11 @@ mod mac {
         kVTProfileLevel_HEVC_Main_AutoLevel: Option<CFStringRef>,
         kVTProfileLevel_HEVC_Main10_AutoLevel: Option<CFStringRef>,
         kVTProfileLevel_HEVC_Main42210_AutoLevel: Option<CFStringRef>,
+        kVTProfileLevel_HEVC_Main444_AutoLevel: Option<CFStringRef>,
+        kVTProfileLevel_HEVC_Main44410_AutoLevel: Option<CFStringRef>,
+        kVTCompressionPropertyKey_ColorPrimaries: Option<CFStringRef>,
+        kVTCompressionPropertyKey_TransferFunction: Option<CFStringRef>,
+        kVTCompressionPropertyKey_YCbCrMatrix: Option<CFStringRef>,
         kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef,
         kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: CFStringRef,
         kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder: CFStringRef,
@@ -627,6 +669,10 @@ mod mac {
                     )?,
                     CVPixelBufferGetWidth: sym(&cv, b"CVPixelBufferGetWidth\0")?,
                     CVPixelBufferGetHeight: sym(&cv, b"CVPixelBufferGetHeight\0")?,
+                    CVPixelBufferGetPixelFormatType: sym(
+                        &cv,
+                        b"CVPixelBufferGetPixelFormatType\0",
+                    )?,
                     kCVPixelBufferPixelFormatTypeKey: cf_const(
                         &cv,
                         b"kCVPixelBufferPixelFormatTypeKey\0",
@@ -637,6 +683,34 @@ mod mac {
                         &cv,
                         b"kCVPixelBufferIOSurfacePropertiesKey\0",
                     )?,
+                    kCVImageBufferColorPrimaries_ITU_R_709_2: cf_const_opt(
+                        &cv,
+                        b"kCVImageBufferColorPrimaries_ITU_R_709_2\0",
+                    ),
+                    kCVImageBufferColorPrimaries_ITU_R_2020: cf_const_opt(
+                        &cv,
+                        b"kCVImageBufferColorPrimaries_ITU_R_2020\0",
+                    ),
+                    kCVImageBufferTransferFunction_ITU_R_709_2: cf_const_opt(
+                        &cv,
+                        b"kCVImageBufferTransferFunction_ITU_R_709_2\0",
+                    ),
+                    kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ: cf_const_opt(
+                        &cv,
+                        b"kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ\0",
+                    ),
+                    kCVImageBufferTransferFunction_ITU_R_2100_HLG: cf_const_opt(
+                        &cv,
+                        b"kCVImageBufferTransferFunction_ITU_R_2100_HLG\0",
+                    ),
+                    kCVImageBufferYCbCrMatrix_ITU_R_709_2: cf_const_opt(
+                        &cv,
+                        b"kCVImageBufferYCbCrMatrix_ITU_R_709_2\0",
+                    ),
+                    kCVImageBufferYCbCrMatrix_ITU_R_2020: cf_const_opt(
+                        &cv,
+                        b"kCVImageBufferYCbCrMatrix_ITU_R_2020\0",
+                    ),
 
                     CMSampleBufferGetFormatDescription: sym(
                         &cm,
@@ -780,6 +854,26 @@ mod mac {
                     kVTProfileLevel_HEVC_Main42210_AutoLevel: cf_const_opt(
                         &vt,
                         b"kVTProfileLevel_HEVC_Main42210_AutoLevel\0",
+                    ),
+                    kVTProfileLevel_HEVC_Main444_AutoLevel: cf_const_opt(
+                        &vt,
+                        b"kVTProfileLevel_HEVC_Main444_AutoLevel\0",
+                    ),
+                    kVTProfileLevel_HEVC_Main44410_AutoLevel: cf_const_opt(
+                        &vt,
+                        b"kVTProfileLevel_HEVC_Main44410_AutoLevel\0",
+                    ),
+                    kVTCompressionPropertyKey_ColorPrimaries: cf_const_opt(
+                        &vt,
+                        b"kVTCompressionPropertyKey_ColorPrimaries\0",
+                    ),
+                    kVTCompressionPropertyKey_TransferFunction: cf_const_opt(
+                        &vt,
+                        b"kVTCompressionPropertyKey_TransferFunction\0",
+                    ),
+                    kVTCompressionPropertyKey_YCbCrMatrix: cf_const_opt(
+                        &vt,
+                        b"kVTCompressionPropertyKey_YCbCrMatrix\0",
                     ),
                     kVTEncodeFrameOptionKey_ForceKeyFrame: cf_const(
                         &vt,
@@ -1164,6 +1258,7 @@ mod mac {
             let pixel_fmt = match input_format {
                 VideoToolboxInputFormat::I420 => K_CV_PIXEL_FORMAT_NV12,
                 VideoToolboxInputFormat::Bgra => K_CV_PIXEL_FORMAT_BGRA,
+                VideoToolboxInputFormat::P010 => K_CV_PIXEL_FORMAT_P010,
             };
 
             let mut cb_state = Box::new(Mutex::new(EncCallbackState {
@@ -1282,6 +1377,16 @@ mod mac {
                                 VideoToolboxHevcProfile::Main10,
                                 VideoToolboxHevcProfile::Main,
                             ],
+                            VideoToolboxHevcProfile::Main444 => &[
+                                VideoToolboxHevcProfile::Main444,
+                                VideoToolboxHevcProfile::Main,
+                            ],
+                            VideoToolboxHevcProfile::Main44410 => &[
+                                VideoToolboxHevcProfile::Main44410,
+                                VideoToolboxHevcProfile::Main42210,
+                                VideoToolboxHevcProfile::Main10,
+                                VideoToolboxHevcProfile::Main,
+                            ],
                         };
                         let mut chosen = VideoToolboxHevcProfile::Main;
                         for &cand in candidates {
@@ -1294,6 +1399,12 @@ mod mac {
                                 }
                                 VideoToolboxHevcProfile::Main42210 => {
                                     api.kVTProfileLevel_HEVC_Main42210_AutoLevel
+                                }
+                                VideoToolboxHevcProfile::Main444 => {
+                                    api.kVTProfileLevel_HEVC_Main444_AutoLevel
+                                }
+                                VideoToolboxHevcProfile::Main44410 => {
+                                    api.kVTProfileLevel_HEVC_Main44410_AutoLevel
                                 }
                             };
                             if let Some(p) = sym
@@ -1323,6 +1434,42 @@ mod mac {
                 {
                     let cf_q = cf_f32(api, quality.clamp(0.0, 1.0));
                     let _ = (api.VTSessionSetProperty)(session, key, cf_q.ptr);
+                }
+                if let Some(cs) = cfg.color_space {
+                    if let Some(key) = api.kVTCompressionPropertyKey_ColorPrimaries {
+                        let val = match cs.primaries {
+                            ColorPrimaries::Bt2020 => api.kCVImageBufferColorPrimaries_ITU_R_2020,
+                            _ => api.kCVImageBufferColorPrimaries_ITU_R_709_2,
+                        };
+                        if let Some(v) = val {
+                            let _ = (api.VTSessionSetProperty)(session, key, v);
+                        }
+                    }
+                    if let Some(key) = api.kVTCompressionPropertyKey_TransferFunction {
+                        let val = match cs.transfer {
+                            TransferCharacteristics::Pq => {
+                                api.kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
+                            }
+                            TransferCharacteristics::Hlg => {
+                                api.kCVImageBufferTransferFunction_ITU_R_2100_HLG
+                            }
+                            _ => api.kCVImageBufferTransferFunction_ITU_R_709_2,
+                        };
+                        if let Some(v) = val {
+                            let _ = (api.VTSessionSetProperty)(session, key, v);
+                        }
+                    }
+                    if let Some(key) = api.kVTCompressionPropertyKey_YCbCrMatrix {
+                        let val = match cs.matrix {
+                            MatrixCoefficients::Bt2020Ncl => {
+                                api.kCVImageBufferYCbCrMatrix_ITU_R_2020
+                            }
+                            _ => api.kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                        };
+                        if let Some(v) = val {
+                            let _ = (api.VTSessionSetProperty)(session, key, v);
+                        }
+                    }
                 }
 
                 let force_kf_dict = CfOwned::new(api, make_dict(api, 1));
@@ -1492,6 +1639,7 @@ mod mac {
                     let fmt = match self.input_format {
                         VideoToolboxInputFormat::I420 => K_CV_PIXEL_FORMAT_NV12,
                         VideoToolboxInputFormat::Bgra => K_CV_PIXEL_FORMAT_BGRA,
+                        VideoToolboxInputFormat::P010 => K_CV_PIXEL_FORMAT_P010,
                     };
                     (self.api.CVPixelBufferCreate)(
                         null(),
@@ -1505,6 +1653,38 @@ mod mac {
                 if rc != 0 || pb.is_null() {
                     return Err(EncodeError::Failed(format!(
                         "CVPixelBuffer allocation failed: {rc}"
+                    )));
+                }
+                Ok(CfOwned::new(self.api, pb.cast()))
+            }
+        }
+
+        fn acquire_p010_pixel_buffer(&self) -> Result<CfOwned, EncodeError> {
+            if self.input_format == VideoToolboxInputFormat::P010 {
+                return self.acquire_pixel_buffer();
+            }
+            // SAFETY: Allocates a 10-bit bi-planar P010 (`x420`) `CVPixelBuffer` backed by an
+            // IOSurface so VideoToolbox ingests all 10 bits directly without 8-bit truncation.
+            unsafe {
+                let attrs = CfOwned::new(self.api, make_dict(self.api, 1));
+                let io_props = CfOwned::new(self.api, make_dict(self.api, 0));
+                (self.api.CFDictionarySetValue)(
+                    attrs.ptr as CFMutableDictionaryRef,
+                    self.api.kCVPixelBufferIOSurfacePropertiesKey,
+                    io_props.ptr,
+                );
+                let mut pb: CVPixelBufferRef = null_mut();
+                let rc = (self.api.CVPixelBufferCreate)(
+                    null(),
+                    self.width as usize,
+                    self.height as usize,
+                    K_CV_PIXEL_FORMAT_P010,
+                    attrs.ptr,
+                    &mut pb,
+                );
+                if rc != 0 || pb.is_null() {
+                    return Err(EncodeError::Failed(format!(
+                        "CVPixelBufferCreate(x420/P010) failed: {rc}"
                     )));
                 }
                 Ok(CfOwned::new(self.api, pb.cast()))
@@ -1647,6 +1827,64 @@ mod mac {
             self.submit_pixel_buffer(pb, None, keyframe)
         }
 
+        fn encode_p010(
+            &mut self,
+            picture: &P010<'_>,
+            keyframe: bool,
+        ) -> Result<Option<EncodedPicture>, EncodeError> {
+            if !self.supports_p010() {
+                let i420 = p010_to_i420(picture);
+                return self.encode(&i420.view(), keyframe);
+            }
+            if picture.width != self.width || picture.height != self.height || !picture.is_valid() {
+                return Err(EncodeError::InvalidPicture(format!(
+                    "{}x{} P010 for a {}x{} VideoToolbox encoder",
+                    picture.width, picture.height, self.width, self.height
+                )));
+            }
+            let pb = self.acquire_p010_pixel_buffer()?;
+            let h = self.height as usize;
+            let ch = picture.chroma_height() as usize;
+
+            // SAFETY: `pb` is a valid 10-bit bi-planar P010 (`x420`) `CVPixelBufferRef` with
+            // plane 0 = 16-bit LE Y samples and plane 1 = interleaved 16-bit LE UV samples.
+            unsafe {
+                let lock = (self.api.CVPixelBufferLockBaseAddress)(pb.ptr as CVPixelBufferRef, 0);
+                if lock != 0 {
+                    return Err(EncodeError::Failed(format!(
+                        "CVPixelBufferLockBaseAddress(P010) failed: {lock}"
+                    )));
+                }
+                let y_ptr =
+                    (self.api.CVPixelBufferGetBaseAddressOfPlane)(pb.ptr as CVPixelBufferRef, 0)
+                        .cast::<u8>();
+                let uv_ptr =
+                    (self.api.CVPixelBufferGetBaseAddressOfPlane)(pb.ptr as CVPixelBufferRef, 1)
+                        .cast::<u8>();
+                let y_stride =
+                    (self.api.CVPixelBufferGetBytesPerRowOfPlane)(pb.ptr as CVPixelBufferRef, 0);
+                let uv_stride =
+                    (self.api.CVPixelBufferGetBytesPerRowOfPlane)(pb.ptr as CVPixelBufferRef, 1);
+                let min_y = (self.width as usize) * 2;
+                let min_uv = (picture.chroma_width() as usize) * 4;
+                if !y_ptr.is_null() && !uv_ptr.is_null() && y_stride >= min_y && uv_stride >= min_uv
+                {
+                    let dst_y = std::slice::from_raw_parts_mut(y_ptr, y_stride * h);
+                    let dst_uv = std::slice::from_raw_parts_mut(uv_ptr, uv_stride * ch);
+                    pack_p010_into_bytes(picture, dst_y, y_stride, dst_uv, uv_stride);
+                }
+                (self.api.CVPixelBufferUnlockBaseAddress)(pb.ptr as CVPixelBufferRef, 0);
+            }
+            self.submit_pixel_buffer(pb, None, keyframe)
+        }
+
+        fn supports_p010(&self) -> bool {
+            self.input_format == VideoToolboxInputFormat::P010
+                || self
+                    .active_hevc_profile
+                    .is_some_and(|p| HevcProfile::from(p).bit_depth() >= 10)
+        }
+
         fn set_bitrate(&mut self, bitrate_bps: u32) {
             let bps = bitrate_bps.max(30_000) as i32;
             // SAFETY: Live VideoToolbox property updates require no session restart.
@@ -1767,6 +2005,8 @@ mod mac {
     struct DecCallbackState {
         api: &'static VtApi,
         last: I420Buffer,
+        last_p010: P010Buffer,
+        has_p010: bool,
         has_picture: bool,
         error: Option<DecodeError>,
     }
@@ -1811,6 +2051,7 @@ mod mac {
             }
             let w = (api.CVPixelBufferGetWidth)(image_buffer);
             let h = (api.CVPixelBufferGetHeight)(image_buffer);
+            let fmt = (api.CVPixelBufferGetPixelFormatType)(image_buffer);
             let y_ptr = (api.CVPixelBufferGetBaseAddressOfPlane)(image_buffer, 0).cast::<u8>();
             let uv_ptr = (api.CVPixelBufferGetBaseAddressOfPlane)(image_buffer, 1).cast::<u8>();
             let y_stride = (api.CVPixelBufferGetBytesPerRowOfPlane)(image_buffer, 0);
@@ -1819,33 +2060,50 @@ mod mac {
             if !y_ptr.is_null() && !uv_ptr.is_null() && w > 0 && h > 0 {
                 let cw = w.div_ceil(2);
                 let ch = h.div_ceil(2);
-                let y_len = w * h;
-                let c_len = cw * ch;
-                state.last.width = w as u32;
-                state.last.height = h as u32;
-                state.last.data.resize(y_len + 2 * c_len, 0);
-                let (y_dst, rest) = state.last.data.split_at_mut(y_len);
-                let (u_dst, v_dst) = rest.split_at_mut(c_len);
-
-                if y_stride == w {
-                    std::ptr::copy_nonoverlapping(y_ptr, y_dst.as_mut_ptr(), y_len);
+                if fmt == K_CV_PIXEL_FORMAT_P010 && y_stride >= w * 2 && uv_stride >= cw * 4 {
+                    let src_y = std::slice::from_raw_parts(y_ptr, y_stride * h);
+                    let src_uv = std::slice::from_raw_parts(uv_ptr, uv_stride * ch);
+                    unpack_p010_from_bytes(
+                        src_y,
+                        y_stride,
+                        src_uv,
+                        uv_stride,
+                        w as u32,
+                        h as u32,
+                        &mut state.last_p010,
+                    );
+                    state.last = p010_to_i420(&state.last_p010.view());
+                    state.has_p010 = true;
                 } else {
-                    for r in 0..h {
-                        std::ptr::copy_nonoverlapping(
-                            y_ptr.add(r * y_stride),
-                            y_dst.as_mut_ptr().add(r * w),
-                            w,
-                        );
+                    let y_len = w * h;
+                    let c_len = cw * ch;
+                    state.last.width = w as u32;
+                    state.last.height = h as u32;
+                    state.last.data.resize(y_len + 2 * c_len, 0);
+                    let (y_dst, rest) = state.last.data.split_at_mut(y_len);
+                    let (u_dst, v_dst) = rest.split_at_mut(c_len);
+
+                    if y_stride == w {
+                        std::ptr::copy_nonoverlapping(y_ptr, y_dst.as_mut_ptr(), y_len);
+                    } else {
+                        for r in 0..h {
+                            std::ptr::copy_nonoverlapping(
+                                y_ptr.add(r * y_stride),
+                                y_dst.as_mut_ptr().add(r * w),
+                                w,
+                            );
+                        }
                     }
-                }
-                for r in 0..ch {
-                    let src_row = std::slice::from_raw_parts(uv_ptr.add(r * uv_stride), cw * 2);
-                    let u_row = &mut u_dst[r * cw..(r + 1) * cw];
-                    let v_row = &mut v_dst[r * cw..(r + 1) * cw];
-                    for c in 0..cw {
-                        u_row[c] = src_row[c * 2];
-                        v_row[c] = src_row[c * 2 + 1];
+                    for r in 0..ch {
+                        let src_row = std::slice::from_raw_parts(uv_ptr.add(r * uv_stride), cw * 2);
+                        let u_row = &mut u_dst[r * cw..(r + 1) * cw];
+                        let v_row = &mut v_dst[r * cw..(r + 1) * cw];
+                        for c in 0..cw {
+                            u_row[c] = src_row[c * 2];
+                            v_row[c] = src_row[c * 2 + 1];
+                        }
                     }
+                    state.has_p010 = false;
                 }
                 state.has_picture = true;
                 state.error = None;
@@ -1854,14 +2112,17 @@ mod mac {
         }
     }
 
-    /// Hardware-accelerated Apple VideoToolbox decoder (H.264 / HEVC, Annex-B input → I420).
+    /// Hardware-accelerated Apple VideoToolbox decoder (H.264 / HEVC, Annex-B input → I420 / P010).
     pub struct VideoToolboxDecoder {
         api: &'static VtApi,
         codec: VideoToolboxCodec,
+        output_p010: bool,
         format_desc: CMFormatDescriptionRef,
         session: VTDecompressionSessionRef,
         cb_state: Box<Mutex<DecCallbackState>>,
         last_view: I420Buffer,
+        last_p010_view: P010Buffer,
+        has_p010: bool,
         has_picture: bool,
         vps: Vec<u8>,
         sps: Vec<u8>,
@@ -1881,6 +2142,20 @@ mod mac {
         ///
         /// [`DecodeError::Corrupt`] if Apple's VideoToolbox frameworks cannot be loaded.
         pub fn new(codec: VideoToolboxCodec) -> Result<Self, DecodeError> {
+            Self::new_inner(codec, false)
+        }
+
+        /// Creates a 10-bit `P010` (`x420`) VideoToolbox decoder for HDR10 / HLG HEVC streams,
+        /// exposing true 10-bit output via [`VideoDecoder::picture_p010`] without 8-bit truncation.
+        ///
+        /// # Errors
+        ///
+        /// [`DecodeError::Corrupt`] if Apple's VideoToolbox frameworks cannot be loaded.
+        pub fn new_p010(codec: VideoToolboxCodec) -> Result<Self, DecodeError> {
+            Self::new_inner(codec, true)
+        }
+
+        fn new_inner(codec: VideoToolboxCodec, output_p010: bool) -> Result<Self, DecodeError> {
             if codec == VideoToolboxCodec::Av1 {
                 return Err(DecodeError::Corrupt(
                     "VideoToolbox AV1 hardware decode is not wired for raw OBU streams; fall back to dav1d".into(),
@@ -1890,15 +2165,20 @@ mod mac {
             Ok(Self {
                 api,
                 codec,
+                output_p010,
                 format_desc: null(),
                 session: null_mut(),
                 cb_state: Box::new(Mutex::new(DecCallbackState {
                     api,
                     last: I420Buffer::default(),
+                    last_p010: P010Buffer::default(),
+                    has_p010: false,
                     has_picture: false,
                     error: None,
                 })),
                 last_view: I420Buffer::default(),
+                last_p010_view: P010Buffer::default(),
+                has_p010: false,
                 has_picture: false,
                 vps: Vec::new(),
                 sps: Vec::new(),
@@ -1974,7 +2254,12 @@ mod mac {
                 );
 
                 let dst_attrs = CfOwned::new(api, make_dict(api, 2));
-                let cf_fmt = cf_i32(api, K_CV_PIXEL_FORMAT_NV12 as i32);
+                let dst_fmt = if self.output_p010 {
+                    K_CV_PIXEL_FORMAT_P010
+                } else {
+                    K_CV_PIXEL_FORMAT_NV12
+                };
+                let cf_fmt = cf_i32(api, dst_fmt as i32);
                 let io_props = CfOwned::new(api, make_dict(api, 0));
                 (api.CFDictionarySetValue)(
                     dst_attrs.ptr as CFMutableDictionaryRef,
@@ -2190,6 +2475,12 @@ mod mac {
             }
             if st.has_picture {
                 std::mem::swap(&mut self.last_view, &mut st.last);
+                if st.has_p010 {
+                    std::mem::swap(&mut self.last_p010_view, &mut st.last_p010);
+                    self.has_p010 = true;
+                } else {
+                    self.has_p010 = false;
+                }
                 self.has_picture = true;
                 Ok(Some(DecodedPicture {
                     width: self.last_view.width,
@@ -2209,6 +2500,10 @@ mod mac {
 
         fn picture(&self) -> Option<I420<'_>> {
             self.has_picture.then(|| self.last_view.view())
+        }
+
+        fn picture_p010(&self) -> Option<P010<'_>> {
+            (self.has_picture && self.has_p010).then(|| self.last_p010_view.view())
         }
 
         fn implementation_name(&self) -> &str {
@@ -2429,6 +2724,13 @@ mod stub {
     impl VideoToolboxDecoder {
         /// Unavailable on non-macOS targets.
         pub fn new(_codec: VideoToolboxCodec) -> Result<Self, DecodeError> {
+            Err(DecodeError::Corrupt(
+                "VideoToolbox is only available on macOS".into(),
+            ))
+        }
+
+        /// Unavailable on non-macOS targets.
+        pub fn new_p010(_codec: VideoToolboxCodec) -> Result<Self, DecodeError> {
             Err(DecodeError::Corrupt(
                 "VideoToolbox is only available on macOS".into(),
             ))
@@ -3076,5 +3378,48 @@ mod tests {
             VideoToolboxDecoder::new(VideoToolboxCodec::Av1),
             Err(crate::decoder::DecodeError::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn videotoolbox_hevc_main10_true_p010_roundtrip() {
+        use crate::picture::{MasteringDisplayMetadata, P010Buffer, VideoColorSpace, psnr_p010};
+
+        let cs = VideoColorSpace::bt2020_hdr10(Some(MasteringDisplayMetadata::hdr10_1000_nits()));
+        let cfg = VideoToolboxEncoderConfig::new(VideoToolboxCodec::Hevc, 320, 240, 30, 2_000_000)
+            .with_input_format(VideoToolboxInputFormat::P010)
+            .with_hevc_profile(VideoToolboxHevcProfile::Main10)
+            .with_color_space(cs);
+        let mut enc =
+            VideoToolboxEncoder::with_config(cfg).expect("create VT HEVC Main10 P010 encoder");
+        assert!(enc.supports_p010());
+        let mut dec = VideoToolboxDecoder::new_p010(VideoToolboxCodec::Hevc)
+            .expect("create VT HEVC P010 decoder");
+
+        let mut p010 = P010Buffer::new(320, 240).with_color_space(cs);
+        for y in 0..240u32 {
+            for x in 0..320u32 {
+                // Smooth 10-bit gradient spanning limited range 64..=940 with all low-2-bit values.
+                let val10 = 64 + ((x * 876) / 319) as u16;
+                p010.set_y_sample(x, y, val10);
+            }
+        }
+        let encoded = enc
+            .encode_p010(&p010.view(), true)
+            .expect("encode P010")
+            .expect("keyframe emitted");
+        assert!(encoded.keyframe);
+        assert!(!encoded.data.is_empty());
+
+        let decoded = dec
+            .decode_bytes(&encoded.data)
+            .expect("decode P010 HEVC")
+            .expect("picture decoded");
+        assert_eq!((decoded.width, decoded.height), (320, 240));
+        let dec_p010 = dec.picture_p010().expect("10-bit P010 decoded surface");
+        let q10 = psnr_p010(&p010.view(), &dec_p010).expect("10-bit PSNR");
+        assert!(
+            q10 > 32.0,
+            "expected 10-bit HEVC P010 PSNR > 32 dB, got {q10:.1} dB"
+        );
     }
 }

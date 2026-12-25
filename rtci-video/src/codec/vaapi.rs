@@ -87,9 +87,18 @@ const VA_PROFILE_HEVC_MAIN10: i32 = 18;
 /// `VAProfileHEVCMain422_10` (`va.h`).
 #[allow(dead_code)]
 const VA_PROFILE_HEVC_MAIN422_10: i32 = 24;
+/// `VAProfileHEVCMain444` (`va.h`).
+#[allow(dead_code)]
+const VA_PROFILE_HEVC_MAIN444: i32 = 27;
+/// `VAProfileHEVCMain444_10` (`va.h`).
+#[allow(dead_code)]
+const VA_PROFILE_HEVC_MAIN444_10: i32 = 28;
 /// `VAProfileAV1Profile0` (`va.h`).
 #[allow(dead_code)]
 const VA_PROFILE_AV1_PROFILE0: i32 = 32;
+/// `VA_FOURCC_P010` (`va.h`, 10-bit semi-planar HDR surface format).
+#[allow(dead_code)]
+pub(crate) const VA_FOURCC_P010: u32 = 0x3031_3050;
 
 /// Maps an [`HevcProfile`] onto its libva `VAProfile` integer constant (`va.h`).
 #[must_use]
@@ -99,6 +108,8 @@ pub(crate) const fn va_profile_for_hevc(profile: HevcProfile) -> i32 {
         HevcProfile::Main => VA_PROFILE_HEVC_MAIN,
         HevcProfile::Main10 => VA_PROFILE_HEVC_MAIN10,
         HevcProfile::Main42210 => VA_PROFILE_HEVC_MAIN422_10,
+        HevcProfile::Main444 => VA_PROFILE_HEVC_MAIN444,
+        HevcProfile::Main44410 => VA_PROFILE_HEVC_MAIN444_10,
     }
 }
 
@@ -128,11 +139,14 @@ mod linux {
     use libloading::Library;
 
     use super::{
-        HevcProfile, HwCodec, VA_PROFILE_AV1_PROFILE0, VA_PROFILE_H264_CONSTRAINED_BASELINE,
-        VaApiCodec, VaApiEncoderConfig, select_va_hevc_profile, va_profile_for_hevc,
+        HevcProfile, HwCodec, VA_FOURCC_P010, VA_PROFILE_AV1_PROFILE0,
+        VA_PROFILE_H264_CONSTRAINED_BASELINE, VaApiCodec, VaApiEncoderConfig,
+        select_va_hevc_profile, va_profile_for_hevc,
     };
+    use crate::decoder::{DecodeError, DecodedPicture, VideoDecoder};
     use crate::encoder::{EncodeError, EncodedPicture, VideoEncoder};
-    use crate::picture::I420;
+    use crate::frame::EncodedFrame;
+    use crate::picture::{I420, P010, pack_p010_into_bytes};
 
     type VaDisplay = *mut c_void;
     type VaStatus = c_int;
@@ -152,6 +166,8 @@ mod linux {
     const VA_CONFIG_ATTRIB_ENC_PACKED_HEADERS: i32 = 10;
 
     const VA_RT_FORMAT_YUV420: u32 = 0x1;
+    #[allow(dead_code)]
+    const VA_RT_FORMAT_YUV420_10: u32 = 0x0000_0100;
     const VA_RC_CBR: u32 = 0x2;
     const VA_RC_CQP: u32 = 0x10;
     const VA_FOURCC_NV12: u32 = 0x3231_564E;
@@ -991,6 +1007,84 @@ mod linux {
                 Ok(())
             }
         }
+
+        /// Uploads a 10-bit `P010` picture into a `VA_FOURCC_P010` surface without 8-bit truncation.
+        #[allow(dead_code)]
+        fn upload_p010_surface(&self, picture: &P010<'_>) -> Result<(), EncodeError> {
+            // SAFETY: Maps `self.input_surface` as `VA_FOURCC_P010` via `vaDeriveImage` or
+            // `vaCreateImage` + `vaPutImage`, copying all 10-bit samples losslessly.
+            unsafe {
+                let mut img = VaImage::default();
+                let derived = (self.api.derive_image)(self.dpy, self.input_surface, &mut img)
+                    == VA_STATUS_SUCCESS
+                    && img.format.fourcc == VA_FOURCC_P010;
+                if !derived {
+                    if img.image_id != 0 {
+                        let _ = (self.api.destroy_image)(self.dpy, img.image_id);
+                        img = VaImage::default();
+                    }
+                    let mut fmt = VaImageFormat {
+                        fourcc: VA_FOURCC_P010,
+                        ..Default::default()
+                    };
+                    let st = (self.api.create_image)(
+                        self.dpy,
+                        &mut fmt,
+                        self.width as c_int,
+                        self.height as c_int,
+                        &mut img,
+                    );
+                    if st != VA_STATUS_SUCCESS {
+                        return Err(EncodeError::Failed(format!(
+                            "vaCreateImage(P010) failed: {st}"
+                        )));
+                    }
+                }
+                let mut raw: *mut c_void = null_mut();
+                let st = (self.api.map_buffer)(self.dpy, img.buf, &mut raw);
+                if st != VA_STATUS_SUCCESS || raw.is_null() {
+                    let _ = (self.api.destroy_image)(self.dpy, img.image_id);
+                    return Err(EncodeError::Failed(format!(
+                        "vaMapBuffer(P010) failed: {st}"
+                    )));
+                }
+                let dst = raw.cast::<u8>();
+                let h = self.height as usize;
+                let ch = picture.chroma_height() as usize;
+                let y_off = img.offsets[0] as usize;
+                let y_pitch = (img.pitches[0] as usize).max((self.width as usize) * 2);
+                let uv_off = img.offsets[1] as usize;
+                let uv_pitch = (img.pitches[1] as usize).max((picture.chroma_width() as usize) * 4);
+                let dst_y = std::slice::from_raw_parts_mut(dst.add(y_off), y_pitch * h);
+                let dst_uv = std::slice::from_raw_parts_mut(dst.add(uv_off), uv_pitch * ch);
+                pack_p010_into_bytes(picture, dst_y, y_pitch, dst_uv, uv_pitch);
+                let _ = (self.api.unmap_buffer)(self.dpy, img.buf);
+                if !derived {
+                    let st = (self.api.put_image)(
+                        self.dpy,
+                        self.input_surface,
+                        img.image_id,
+                        0,
+                        0,
+                        self.width,
+                        self.height,
+                        0,
+                        0,
+                        self.width,
+                        self.height,
+                    );
+                    let _ = (self.api.destroy_image)(self.dpy, img.image_id);
+                    if st != VA_STATUS_SUCCESS {
+                        return Err(EncodeError::Failed(format!(
+                            "vaPutImage(P010) failed: {st}"
+                        )));
+                    }
+                } else {
+                    let _ = (self.api.destroy_image)(self.dpy, img.image_id);
+                }
+                Ok(())
+            }
+        }
     }
 
     impl VideoEncoder for VaApiEncoder {
@@ -1346,6 +1440,128 @@ mod linux {
         }
     }
 
+    /// Linux VA-API (`libva.so.2` + `libva-drm.so.2`) hardware video decoder probing and session
+    /// holder for H.264, HEVC, and AV1 (`VAEntrypointVLD`).
+    pub struct VaApiDecoder {
+        api: &'static VaApi,
+        codec: VaApiCodec,
+        _drm_file: File,
+        dpy: VaDisplay,
+        config_id: VaConfigId,
+    }
+
+    // SAFETY: `VaApiDecoder` exclusively owns its DRM fd, `VADisplay`, and `VAConfigID`.
+    unsafe impl Send for VaApiDecoder {}
+
+    impl VaApiDecoder {
+        /// Opens a Linux VA-API VLD hardware decoder session on the first accessible DRM render
+        /// node (`/dev/dri/renderD128`..`renderD135`) advertising `VAEntrypointVLD` for `codec`.
+        ///
+        /// # Errors
+        ///
+        /// [`DecodeError::Corrupt`] if `libva.so.2` is absent, no DRM render node is accessible,
+        /// or the GPU lacks VLD decode support for `codec`.
+        pub fn new(codec: VaApiCodec) -> Result<Self, DecodeError> {
+            let api = load_api().map_err(DecodeError::Corrupt)?;
+            let profile = match codec {
+                VaApiCodec::H264 => VA_PROFILE_H264_CONSTRAINED_BASELINE,
+                VaApiCodec::Hevc => va_profile_for_hevc(HevcProfile::Main),
+                VaApiCodec::Av1 => VA_PROFILE_AV1_PROFILE0,
+            };
+
+            let mut last_err = "no /dev/dri/renderD* GPU node available".to_string();
+            for node in 128u32..136u32 {
+                let path = format!("/dev/dri/renderD{node}");
+                let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+                    continue;
+                };
+                // SAFETY: Initializes `VADisplay` on `file`, queries VLD entrypoints for
+                // `profile`, and creates a `VAConfig` on success (terminating on failure).
+                unsafe {
+                    let dpy = (api.get_display_drm)(file.as_raw_fd());
+                    if dpy.is_null() {
+                        last_err = format!("{path}: vaGetDisplayDRM returned null");
+                        continue;
+                    }
+                    let mut major = 0;
+                    let mut minor = 0;
+                    if (api.initialize)(dpy, &mut major, &mut minor) != VA_STATUS_SUCCESS {
+                        let _ = (api.terminate)(dpy);
+                        last_err = format!("{path}: vaInitialize failed");
+                        continue;
+                    }
+                    let mut eps = [0i32; 16];
+                    let mut num_eps = 0;
+                    let st = (api.query_entrypoints)(dpy, profile, eps.as_mut_ptr(), &mut num_eps);
+                    if st != VA_STATUS_SUCCESS
+                        || num_eps <= 0
+                        || !eps[..(num_eps as usize).min(eps.len())].contains(&VA_ENTRYPOINT_VLD)
+                    {
+                        let _ = (api.terminate)(dpy);
+                        last_err = format!("{path}: VAEntrypointVLD unsupported for {codec:?}");
+                        continue;
+                    }
+                    let mut attrib = VaConfigAttrib {
+                        attrib_type: VA_CONFIG_ATTRIB_RT_FORMAT,
+                        value: VA_RT_FORMAT_YUV420,
+                    };
+                    let mut config_id: VaConfigId = VA_INVALID_ID;
+                    let st = (api.create_config)(
+                        dpy,
+                        profile,
+                        VA_ENTRYPOINT_VLD,
+                        &mut attrib,
+                        1,
+                        &mut config_id,
+                    );
+                    if st != VA_STATUS_SUCCESS {
+                        let _ = (api.terminate)(dpy);
+                        last_err = format!("{path}: vaCreateConfig(VLD) failed: {st}");
+                        continue;
+                    }
+                    return Ok(Self {
+                        api,
+                        codec,
+                        _drm_file: file,
+                        dpy,
+                        config_id,
+                    });
+                }
+            }
+            Err(DecodeError::Corrupt(last_err))
+        }
+    }
+
+    impl VideoDecoder for VaApiDecoder {
+        fn decode(&mut self, _frame: &EncodedFrame) -> Result<Option<DecodedPicture>, DecodeError> {
+            Err(DecodeError::Corrupt(
+                "VA-API raw bitstream slice parsing requires container-extracted slice parameters; fall back to NVDEC or software decoder".into(),
+            ))
+        }
+
+        fn implementation_name(&self) -> &str {
+            match self.codec {
+                VaApiCodec::H264 => "VA-API H.264 (HW)",
+                VaApiCodec::Hevc => "VA-API HEVC (HW)",
+                VaApiCodec::Av1 => "VA-API AV1 (HW)",
+            }
+        }
+
+        fn is_hardware(&self) -> bool {
+            true
+        }
+    }
+
+    impl Drop for VaApiDecoder {
+        fn drop(&mut self) {
+            // SAFETY: Releases owned `VAConfigID` and terminates `VADisplay`.
+            unsafe {
+                let _ = (self.api.destroy_config)(self.dpy, self.config_id);
+                let _ = (self.api.terminate)(self.dpy);
+            }
+        }
+    }
+
     pub(crate) fn probe_capabilities() -> (Vec<HwCodec>, Vec<HwCodec>, Vec<HevcProfile>) {
         let Ok(api) = load_api() else {
             return (Vec::new(), Vec::new(), Vec::new());
@@ -1429,7 +1645,9 @@ mod linux {
 #[cfg(not(target_os = "linux"))]
 mod stub {
     use super::{HevcProfile, HwCodec, VaApiCodec, VaApiEncoderConfig};
+    use crate::decoder::{DecodeError, DecodedPicture, VideoDecoder};
     use crate::encoder::{EncodeError, EncodedPicture, VideoEncoder};
+    use crate::frame::EncodedFrame;
     use crate::picture::I420;
 
     /// Linux VA-API encoder stub on non-Linux targets.
@@ -1493,19 +1711,47 @@ mod stub {
         }
     }
 
+    /// Linux VA-API decoder stub on non-Linux targets.
+    pub struct VaApiDecoder {
+        _private: (),
+    }
+
+    impl VaApiDecoder {
+        /// Unavailable on non-Linux targets.
+        ///
+        /// # Errors
+        ///
+        /// Always returns [`DecodeError::Corrupt`].
+        pub fn new(_codec: VaApiCodec) -> Result<Self, DecodeError> {
+            Err(DecodeError::Corrupt(
+                "VA-API is only available on Linux".into(),
+            ))
+        }
+    }
+
+    impl VideoDecoder for VaApiDecoder {
+        fn decode(&mut self, _frame: &EncodedFrame) -> Result<Option<DecodedPicture>, DecodeError> {
+            Err(DecodeError::Corrupt("VA-API unavailable".into()))
+        }
+
+        fn implementation_name(&self) -> &str {
+            "VA-API (unavailable)"
+        }
+    }
+
     pub(crate) fn probe_capabilities() -> (Vec<HwCodec>, Vec<HwCodec>, Vec<HevcProfile>) {
         (Vec::new(), Vec::new(), Vec::new())
     }
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::VaApiEncoder;
-#[cfg(target_os = "linux")]
 pub(crate) use linux::probe_capabilities;
-#[cfg(not(target_os = "linux"))]
-pub use stub::VaApiEncoder;
+#[cfg(target_os = "linux")]
+pub use linux::{VaApiDecoder, VaApiEncoder};
 #[cfg(not(target_os = "linux"))]
 pub(crate) use stub::probe_capabilities;
+#[cfg(not(target_os = "linux"))]
+pub use stub::{VaApiDecoder, VaApiEncoder};
 
 #[cfg(test)]
 mod tests {

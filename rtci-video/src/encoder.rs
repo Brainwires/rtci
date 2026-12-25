@@ -2,7 +2,7 @@
 //! ([`crate::send`]) drives. Layers and per-layer rates (simulcast, SVC) are not in it yet
 //! (docs/video-pipeline.md section 3, phase 3).
 
-use crate::picture::I420;
+use crate::picture::{I420, I444, P010, i444_to_i420, p010_to_i420};
 
 /// One encoded picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +48,43 @@ pub trait VideoEncoder: Send {
         picture: &I420<'_>,
         keyframe: bool,
     ) -> Result<Option<EncodedPicture>, EncodeError>;
+
+    /// Encodes a 10-bit `P010` HDR picture without truncating through 8-bit `I420` when
+    /// supported by the backend ([`Self::supports_p010`]).
+    ///
+    /// The default implementation rounds `P010` to 8-bit `I420` and delegates to
+    /// [`Self::encode`] for backward compatibility with 8-bit-only encoders.
+    fn encode_p010(
+        &mut self,
+        picture: &P010<'_>,
+        keyframe: bool,
+    ) -> Result<Option<EncodedPicture>, EncodeError> {
+        let i420 = p010_to_i420(picture);
+        self.encode(&i420.view(), keyframe)
+    }
+
+    /// Encodes an 8-bit 4:4:4 `I444` picture at full chroma resolution when supported by the
+    /// backend ([`Self::supports_i444`]).
+    ///
+    /// The default implementation downsamples `I444` to `I420` and delegates to [`Self::encode`].
+    fn encode_i444(
+        &mut self,
+        picture: &I444<'_>,
+        keyframe: bool,
+    ) -> Result<Option<EncodedPicture>, EncodeError> {
+        let i420 = i444_to_i420(picture);
+        self.encode(&i420.view(), keyframe)
+    }
+
+    /// Whether [`Self::encode_p010`] ingests true 10-bit `P010` samples without 8-bit truncation.
+    fn supports_p010(&self) -> bool {
+        false
+    }
+
+    /// Whether [`Self::encode_i444`] encodes native 4:4:4 chroma without 4:2:0 downsampling.
+    fn supports_i444(&self) -> bool {
+        false
+    }
 
     /// The target bitrate from now on, in bits per second.
     fn set_bitrate(&mut self, bitrate_bps: u32);
