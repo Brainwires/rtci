@@ -43,6 +43,9 @@ use crate::speaker::SpeakerChange;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RegionId(String);
 
+/// Alias for [`RegionId`] identifying a federated SFU node in drain and routing APIs.
+pub type NodeId = RegionId;
+
 impl RegionId {
     /// Creates a new [`RegionId`] from any string-like value.
     #[must_use]
@@ -1020,6 +1023,7 @@ pub struct FederationRouter {
     local_region: RegionId,
     config: FederationConfig,
     topology: FederationTopology,
+    draining_nodes: HashSet<RegionId>,
     tracks: BTreeMap<FederatedTrackId, TrackEntry>,
     room_track_index: BTreeMap<(RoomId, TrackId), FederatedTrackId>,
     active_speakers: BTreeMap<RoomId, Vec<TrackId>>,
@@ -1040,6 +1044,7 @@ impl FederationRouter {
             local_region,
             config,
             topology,
+            draining_nodes: HashSet::new(),
             tracks: BTreeMap::new(),
             room_track_index: BTreeMap::new(),
             active_speakers: BTreeMap::new(),
@@ -1247,6 +1252,39 @@ impl FederationRouter {
     }
 
     // -------------------------------------------------------------------------
+    // Graceful Node Drain & Cascade Rerouting
+    // -------------------------------------------------------------------------
+
+    /// Marks `node_id` as draining so Dijkstra routing refuses to open new cascade legs
+    /// through it and actively reroutes existing cascade legs onto healthy alternate paths
+    /// (emitting [`FederationAction::RequestKeyframe`] for video legs so rooms stay live).
+    pub fn begin_node_drain(&mut self, node_id: &NodeId) -> Vec<FederationAction> {
+        self.draining_nodes.insert(node_id.clone());
+        self.reconcile_all()
+    }
+
+    /// Cancels a pending drain on `node_id`, re-enabling it for Dijkstra cascade routing and
+    /// reconciling active routes.
+    pub fn cancel_node_drain(&mut self, node_id: &NodeId) -> Vec<FederationAction> {
+        self.draining_nodes.remove(node_id);
+        self.reconcile_all()
+    }
+
+    /// Returns `true` if `node_id` is currently marked as draining.
+    #[must_use]
+    pub fn is_node_draining(&self, node_id: &NodeId) -> bool {
+        self.draining_nodes.contains(node_id)
+    }
+
+    /// Returns all nodes currently marked as draining in deterministic lexical order.
+    #[must_use]
+    pub fn draining_nodes(&self) -> Vec<NodeId> {
+        let mut nodes: Vec<NodeId> = self.draining_nodes.iter().cloned().collect();
+        nodes.sort();
+        nodes
+    }
+
+    // -------------------------------------------------------------------------
     // Track Announcements & Split-Horizon Propagation
     // -------------------------------------------------------------------------
 
@@ -1300,15 +1338,17 @@ impl FederationRouter {
             .insert((track.room_id.clone(), track.track_id.clone()), track);
     }
 
-    /// Returns all reachable (non-`Down`) direct neighbor regions that do not appear in
-    /// `hop_path`, suitable for loop-free split-horizon track announcement propagation.
+    /// Returns all reachable (non-`Down`, non-draining) direct neighbor regions that do not
+    /// appear in `hop_path`, suitable for loop-free split-horizon track announcement propagation.
     #[must_use]
     pub fn announcement_targets(&self, hop_path: &HopPath) -> Vec<RegionId> {
         self.topology
             .neighbors(&self.local_region)
             .into_iter()
             .filter(|(peer, health)| {
-                health.state != RegionHealthState::Down && !hop_path.contains(peer)
+                health.state != RegionHealthState::Down
+                    && !self.draining_nodes.contains(*peer)
+                    && !hop_path.contains(peer)
             })
             .map(|(peer, _)| peer.clone())
             .collect()
@@ -1411,7 +1451,10 @@ impl FederationRouter {
         downstream_region: RegionId,
         track: &FederatedTrackId,
     ) -> Vec<FederationAction> {
-        if downstream_region == self.local_region || downstream_region == track.origin_region {
+        if downstream_region == self.local_region
+            || downstream_region == track.origin_region
+            || self.draining_nodes.contains(&self.local_region)
+        {
             return Vec::new();
         }
         let Some(entry) = self.tracks.get_mut(track) else {
@@ -1778,8 +1821,18 @@ impl FederationRouter {
 
     fn select_route(&self, track: &FederatedTrackId, entry: &TrackEntry) -> Option<RouteEntry> {
         // Control-plane split-horizon: never route upstream through a region that is currently
-        // pulling this exact track downstream from us.
-        let excluded: HashSet<RegionId> = entry.downstream_regions.iter().cloned().collect();
+        // pulling this exact track downstream from us, and never open or transit legs through a
+        // draining node.
+        let mut excluded: HashSet<RegionId> = entry.downstream_regions.iter().cloned().collect();
+        for draining in &self.draining_nodes {
+            // Keep an already-open direct leg to a draining origin alive while its publisher
+            // finishes migrating so active rooms are never dropped mid-drain; still refuse to
+            // open *new* legs to a draining origin or transit through any draining node.
+            if draining == &track.origin_region && entry.active_upstream.is_some() {
+                continue;
+            }
+            excluded.insert(draining.clone());
+        }
         let best = self.topology.shortest_path_avoiding(
             &self.local_region,
             &track.origin_region,
@@ -2592,5 +2645,97 @@ mod tests {
             FederationAction::OpenCascadeLeg { track, .. } if track == &t2
         )));
         assert_eq!(ap.active_upstream_leg(&t2), Some(&r("us-east")));
+    }
+
+    #[test]
+    fn node_drain_reroutes_active_legs_and_refuses_new_legs_through_draining_node() {
+        let t0 = Instant::now();
+        // Diamond topology anchored at ap-south reaching origin us-east via:
+        //   primary transit: ap-south <-> eu-west (40ms) <-> us-east (40ms) = 80ms + 10ms hops
+        //   backup transit:  ap-south <-> us-west (70ms) <-> us-east (60ms) = 130ms + 10ms hops
+        let mut ap = FederationRouter::new(r("ap-south"), FederationConfig::default());
+        ap.upsert_bidirectional_link(r("ap-south"), r("eu-west"), 40.0, t0);
+        ap.upsert_bidirectional_link(r("eu-west"), r("us-east"), 40.0, t0);
+        ap.upsert_bidirectional_link(r("ap-south"), r("us-west"), 70.0, t0);
+        ap.upsert_bidirectional_link(r("us-west"), r("us-east"), 60.0, t0);
+
+        let track1 = FederatedTrackId::new("us-east", "room-1", "cam-alice");
+        let track2 = FederatedTrackId::new("us-east", "room-2", "cam-bob");
+        ap.register_remote_track(track1.clone(), RtpCodecKind::Video);
+        ap.register_remote_track(track2.clone(), RtpCodecKind::Video);
+
+        // Initially track1 routes through lower-RTT eu-west.
+        let open = ap.subscribe_local("room-1", "cam-alice");
+        assert!(open.iter().any(|a| matches!(
+            a,
+            FederationAction::OpenCascadeLeg { next_hop, track }
+                if next_hop == &r("eu-west") && track == &track1
+        )));
+        assert_eq!(ap.active_upstream_leg(&track1), Some(&r("eu-west")));
+
+        // Begin draining eu-west: active leg must migrate onto backup us-west with RequestKeyframe!
+        let drain_actions = ap.begin_node_drain(&r("eu-west"));
+        assert!(ap.is_node_draining(&r("eu-west")));
+        assert_eq!(ap.draining_nodes(), vec![r("eu-west")]);
+        assert_eq!(
+            drain_actions,
+            vec![
+                FederationAction::CloseCascadeLeg {
+                    next_hop: r("eu-west"),
+                    track: track1.clone(),
+                },
+                FederationAction::OpenCascadeLeg {
+                    next_hop: r("us-west"),
+                    track: track1.clone(),
+                },
+                FederationAction::RequestKeyframe {
+                    next_hop: r("us-west"),
+                    track: track1.clone(),
+                },
+                FederationAction::RouteChanged {
+                    track: track1.clone(),
+                    old_next_hop: Some(r("eu-west")),
+                    new_next_hop: Some(r("us-west")),
+                },
+            ]
+        );
+        assert_eq!(ap.active_upstream_leg(&track1), Some(&r("us-west")));
+        assert_eq!(ap.stats().failovers, 1);
+
+        // New subscription to track2 MUST avoid draining eu-west and use us-west.
+        let open2 = ap.subscribe_local("room-2", "cam-bob");
+        assert!(open2.iter().any(|a| matches!(
+            a,
+            FederationAction::OpenCascadeLeg { next_hop, track }
+                if next_hop == &r("us-west") && track == &track2
+        )));
+        assert_eq!(ap.active_upstream_leg(&track2), Some(&r("us-west")));
+
+        // Also verify refusing a new leg when the ONLY path passes through a draining node.
+        let isolated_origin = r("sa-east");
+        ap.upsert_bidirectional_link(r("eu-west"), isolated_origin.clone(), 30.0, t0);
+        let isolated_track = FederatedTrackId::new("sa-east", "room-3", "cam-carol");
+        ap.register_remote_track(isolated_track.clone(), RtpCodecKind::Video);
+        assert!(ap.subscribe_local("room-3", "cam-carol").is_empty());
+        assert_eq!(ap.active_upstream_leg(&isolated_track), None);
+
+        // Cancel drain on eu-west: isolated_track immediately opens via eu-west and primary paths
+        // smoothly recover (since 90ms + 10ms margin < 140ms).
+        let cancel_actions = ap.cancel_node_drain(&r("eu-west"));
+        assert!(!ap.is_node_draining(&r("eu-west")));
+        assert_eq!(ap.active_upstream_leg(&isolated_track), Some(&r("eu-west")));
+        assert_eq!(ap.active_upstream_leg(&track1), Some(&r("eu-west")));
+        assert!(cancel_actions.iter().any(|a| matches!(
+            a,
+            FederationAction::OpenCascadeLeg { next_hop, track }
+                if next_hop == &r("eu-west") && track == &isolated_track
+        )));
+
+        // Draining the local node itself rejects new downstream transit legs.
+        let _ = ap.begin_node_drain(&r("ap-south"));
+        assert!(
+            ap.handle_downstream_leg_open(r("us-west"), &track1)
+                .is_empty()
+        );
     }
 }

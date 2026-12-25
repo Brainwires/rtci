@@ -37,6 +37,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -48,6 +49,9 @@ pub enum ShardError {
     /// The shard reactor thread has stopped.
     #[error("shard stopped")]
     Stopped,
+    /// The shard is draining and no longer accepts new peers.
+    #[error("shard draining")]
+    Draining,
     /// Referenced shared socket ID does not exist on this shard.
     #[error("unknown shared socket id")]
     UnknownSharedSocket,
@@ -240,9 +244,11 @@ impl ShardPool {
             let poll = Poll::new()?;
             let waker = Arc::new(Waker::new(poll.registry(), WAKER_TOKEN)?);
             let (tx, rx) = mpsc::channel();
+            let draining = Arc::new(AtomicBool::new(false));
             let handle = ShardHandle {
                 tx,
                 waker: Arc::clone(&waker),
+                draining,
             };
             let ready_clone = Arc::clone(&ready);
             let thread = thread::Builder::new()
@@ -276,6 +282,38 @@ impl ShardPool {
     pub fn shard(&self, index: usize) -> &ShardHandle {
         &self.handles[index % self.handles.len()]
     }
+
+    /// Marks every shard as draining so new peers are rejected with [`ShardError::Draining`]
+    /// while existing peers continue running until removed or shut down.
+    pub fn begin_drain(&self) {
+        for h in &self.handles {
+            let _ = h.begin_drain();
+        }
+    }
+
+    /// Returns `true` if draining has been initiated on this pool.
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        self.handles.iter().any(ShardHandle::is_draining)
+    }
+
+    /// Gracefully drains and shuts down all shards in the pool.
+    ///
+    /// Signals each shard to stop accepting new peers ([`ShardError::Draining`]), closes all
+    /// active peer connections so queued outbound packets, RTCP BYEs, and DTLS/SCTP/TURN
+    /// shutdown handshakes flush up to `linger`, invokes [`ShardHandler::on_removed`] for any
+    /// remaining peers, and joins every worker thread cleanly.
+    pub fn drain_and_shutdown(&mut self, linger: Duration) {
+        let deadline = Instant::now() + linger;
+        for h in &self.handles {
+            h.draining.store(true, Ordering::Release);
+            let _ = h.tx.send(ShardCmd::DrainAndShutdown { deadline });
+            let _ = h.waker.wake();
+        }
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
 }
 
 impl Drop for ShardPool {
@@ -295,9 +333,30 @@ impl Drop for ShardPool {
 pub struct ShardHandle {
     tx: Sender<ShardCmd>,
     waker: Arc<Waker>,
+    draining: Arc<AtomicBool>,
 }
 
 impl ShardHandle {
+    /// Signals this shard to stop accepting new peers ([`ShardError::Draining`]) while
+    /// keeping existing peers active.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the shard thread has exited.
+    pub fn begin_drain(&self) -> io::Result<()> {
+        self.draining.store(true, Ordering::Release);
+        self.tx
+            .send(ShardCmd::BeginDrain)
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "shard stopped"))?;
+        let _ = self.waker.wake();
+        Ok(())
+    }
+
+    /// Returns `true` if this shard has begun draining.
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
     /// Registers a pre-bound non-blocking UDP socket as a shared port on this shard,
     /// demultiplexing inbound datagrams across peers via ICE `ufrag` and learned peer addresses.
     ///
@@ -545,6 +604,10 @@ enum ShardCmd {
     },
     Run(Box<dyn FnOnce(&mut ShardContext<'_>) + Send + 'static>),
     RemovePeer(ShardPeerId),
+    BeginDrain,
+    DrainAndShutdown {
+        deadline: Instant,
+    },
     Stop,
 }
 
@@ -636,6 +699,8 @@ struct ShardInner {
     slab: RecvSlab,
     io_state: BatchIoState,
     send_buf: Vec<QueuedDatagram>,
+    draining: bool,
+    shutdown_deadline: Option<Instant>,
     stop: bool,
 }
 
@@ -765,6 +830,8 @@ impl ShardInner {
             },
             io_state: BatchIoState::new(),
             send_buf: Vec::with_capacity(MAX_BATCH),
+            draining: false,
+            shutdown_deadline: None,
             stop: false,
         }
     }
@@ -820,6 +887,31 @@ impl ShardInner {
 
             self.fire_due_timers(now);
             self.flush_dirty(now);
+
+            if let Some(deadline) = self.shutdown_deadline {
+                let has_waiting_sends = self
+                    .shared_sockets
+                    .iter()
+                    .any(|s| !s.sock.waiting.is_empty())
+                    || self
+                        .peers
+                        .iter()
+                        .flatten()
+                        .any(|p| p.sockets.iter().any(|s| !s.waiting.is_empty()));
+                let has_pending_timers = self
+                    .peers
+                    .iter()
+                    .flatten()
+                    .any(|p| p.next_timeout.is_some());
+                if now >= deadline || (!has_waiting_sends && !has_pending_timers) {
+                    for idx in 0..self.peers.len() {
+                        if self.peers[idx].is_some() {
+                            self.remove_peer(ShardPeerId(idx));
+                        }
+                    }
+                    self.stop = true;
+                }
+            }
         }
         self.events = events;
     }
@@ -880,7 +972,7 @@ impl ShardInner {
     }
 
     fn next_poll_timeout(&mut self, now: Instant) -> Option<Duration> {
-        if self.use_inline_timers() {
+        let base = if self.use_inline_timers() {
             let mut earliest: Option<Instant> = None;
             for slot in self.peers.iter().flatten() {
                 if let Some(at) = slot.next_timeout {
@@ -895,16 +987,24 @@ impl ShardInner {
                     }
                 }
             }
-            return earliest.map(|at| at.saturating_duration_since(now));
-        }
-        while let Some(&Reverse(top)) = self.timers.peek() {
-            if !self.is_timer_live(top) {
-                self.timers.pop();
-                continue;
+            earliest.map(|at| at.saturating_duration_since(now))
+        } else {
+            let mut found = None;
+            while let Some(&Reverse(top)) = self.timers.peek() {
+                if !self.is_timer_live(top) {
+                    self.timers.pop();
+                    continue;
+                }
+                found = Some(top.at.saturating_duration_since(now));
+                break;
             }
-            return Some(top.at.saturating_duration_since(now));
+            found
+        };
+        match (base, self.shutdown_deadline) {
+            (Some(d), Some(deadline)) => Some(d.min(deadline.saturating_duration_since(now))),
+            (None, Some(deadline)) => Some(deadline.saturating_duration_since(now)),
+            (base, None) => base,
         }
-        None
     }
 
     fn is_timer_live(&self, entry: TimerEntry) -> bool {
@@ -940,11 +1040,37 @@ impl ShardInner {
                     f(&mut ctx);
                 }
                 ShardCmd::RemovePeer(id) => self.remove_peer(id),
+                ShardCmd::BeginDrain => {
+                    self.draining = true;
+                }
+                ShardCmd::DrainAndShutdown { deadline } => {
+                    self.draining = true;
+                    self.shutdown_deadline = Some(match self.shutdown_deadline {
+                        Some(existing) => existing.min(deadline),
+                        None => deadline,
+                    });
+                    self.initiate_graceful_shutdown();
+                }
                 ShardCmd::Stop => {
                     self.stop = true;
                     break;
                 }
             }
+        }
+    }
+
+    fn initiate_graceful_shutdown(&mut self) {
+        let active_ids: Vec<ShardPeerId> = self
+            .peers
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| slot.as_ref().map(|_| ShardPeerId(idx)))
+            .collect();
+        for id in active_ids {
+            if let Some(slot) = self.peers.get_mut(id.0).and_then(|s| s.as_mut()) {
+                let _ = slot.pc.close();
+            }
+            self.mark_dirty(id);
         }
     }
 
@@ -1022,6 +1148,9 @@ impl ShardInner {
         handler: Box<dyn ShardHandler>,
         now: Instant,
     ) -> Result<ShardPeerId> {
+        if self.draining {
+            return Err(ShardError::Draining);
+        }
         let shared_id = match &shared {
             Some((sid, _)) => {
                 if sid.0 >= self.shared_sockets.len() {
