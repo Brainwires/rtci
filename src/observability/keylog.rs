@@ -99,9 +99,9 @@ pub fn format_tls13_keylog_line(
 
 /// Formats a DTLS 1.2 / TLS 1.2 `CLIENT_RANDOM` keylog line (without trailing newline).
 ///
-/// Per RFC 5246 §8.1, the client random is 32 bytes and the master secret is 48 bytes.
-pub fn format_dtls12_keylog_line(client_random: &[u8; 32], master_secret: &[u8; 48]) -> String {
-    format_keylog_line(KeyLogLabel::ClientRandom, client_random, master_secret)
+/// Per RFC 5246 §8.1, the client random is 32 bytes and the session secret is 48 bytes.
+pub fn format_dtls12_keylog_line(client_random: &[u8; 32], secret: &[u8; 48]) -> String {
+    format_keylog_line(KeyLogLabel::ClientRandom, client_random, secret)
 }
 
 /// Pure-Rust writer emitting NSS `SSLKEYLOGFILE` records to any [`std::io::Write`] sink.
@@ -164,13 +164,13 @@ impl<W: Write> KeyLogWriter<W> {
         Ok(())
     }
 
-    /// Writes a DTLS 1.2 / TLS 1.2 `CLIENT_RANDOM` master-secret entry.
-    pub fn write_dtls12_master_secret(
+    /// Writes a DTLS 1.2 / TLS 1.2 `CLIENT_RANDOM` secret entry (48-byte RFC 5246 §8.1 secret).
+    pub fn write_dtls12_secret(
         &mut self,
         client_random: &[u8; 32],
-        master_secret: &[u8; 48],
+        secret: &[u8; 48],
     ) -> io::Result<()> {
-        let line = format_dtls12_keylog_line(client_random, master_secret);
+        let line = format_dtls12_keylog_line(client_random, secret);
         self.out.write_all(line.as_bytes())?;
         self.out.write_all(b"\n")?;
         self.entries_written += 1;
@@ -287,7 +287,7 @@ mod tests {
         writer
             .write_tls13_secret(KeyLogLabel::ExporterSecret, &cr, &sec_hs)
             .unwrap();
-        writer.write_dtls12_master_secret(&cr, &master).unwrap();
+        writer.write_dtls12_secret(&cr, &master).unwrap();
 
         assert_eq!(writer.entries_written(), 4);
         let text = writer.as_str().to_owned();
