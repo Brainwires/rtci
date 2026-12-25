@@ -43,22 +43,6 @@ typedef enum RtciEventKind {
    string for end-of-candidates).
    */
   RTCI_EVENT_ICE_CANDIDATE = 4,
-  /*
-   An inbound RTP packet arrived (`channel_id` holds the packet's SSRC as `uint64_t`;
-   `data`/`len` holds the wire-format marshaled RTP packet bytes).
-   */
-  RTCI_EVENT_RTP_PACKET = 5,
-  /*
-   A remote media track opened (`channel_id` holds the receiver ID; `data`/`len` holds the
-   UTF-8 `track_id`).
-   */
-  RTCI_EVENT_TRACK_OPEN = 6,
-  /*
-   A key-frame request (PLI / FIR) arrived for a local outbound stream (`channel_id` holds
-   the `sender_id` returned by [`rtci_pc_add_track`]; `data`/`len` holds the optional simulcast
-   RID when present).
-   */
-  RTCI_EVENT_KEY_FRAME_REQUEST = 7,
 } RtciEventKind;
 
 /*
@@ -467,6 +451,42 @@ enum RtciStatus rtci_pc_get_stats_json(struct RtciPeerConnection *pc,
                                        char *out_buf,
                                        size_t cap,
                                        size_t *out_len);
+
+/*
+ Polls the next inbound RTP packet received by `pc` into caller-supplied buffer `buf`.
+
+ Writes the packet's SSRC to `*out_ssrc` (if non-null) and the wire-format RTP byte length to
+ `*out_len`. Returns [`RtciStatus::RtciErrNoEvent`] when no inbound RTP packet is queued.
+
+ If `buf` is `NULL` or `cap < *out_len`, the packet is retained internally and
+ [`RtciStatus::RtciErrBufferTooSmall`] is returned so the caller can retry with a larger buffer.
+
+ # Safety
+
+ - `pc` must be a valid pointer returned by [`rtci_pc_new`].
+ - `out_len` must be a valid writable pointer to `size_t`.
+ - If `out_ssrc` is non-null, it must be valid for writing a `uint32_t`.
+ - If `buf` is non-null, it must have at least `cap` writable bytes.
+ */
+enum RtciStatus rtci_pc_poll_rtp(struct RtciPeerConnection *pc,
+                                 uint32_t *out_ssrc,
+                                 uint8_t *buf,
+                                 size_t cap,
+                                 size_t *out_len);
+
+/*
+ Polls the next pending key-frame request (PLI / FIR) for a local outbound media sender.
+
+ Writes the `sender_id` handle (as returned by [`rtci_pc_add_track`]) to `*out_sender_id` and
+ returns [`RtciStatus::RtciOk`], or returns [`RtciStatus::RtciErrNoEvent`] when none is queued.
+
+ # Safety
+
+ - `pc` must be a valid pointer returned by [`rtci_pc_new`].
+ - `out_sender_id` must be a valid writable pointer to `uint64_t`.
+ */
+enum RtciStatus rtci_pc_poll_key_frame_request(struct RtciPeerConnection *pc,
+                                               uint64_t *out_sender_id);
 
 /*
  Generates an SDP offer and writes the NUL-terminated SDP text into `buf`.

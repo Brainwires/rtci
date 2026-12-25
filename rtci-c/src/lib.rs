@@ -18,7 +18,7 @@ use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::configuration::{
     RTCConfiguration, RTCConfigurationBuilder, RTCIceServer,
 };
-use rtci::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent, RTCTrackEvent};
+use rtci::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent};
 use rtci::peer_connection::message::{RTCMessage, TaggedRTCMessage};
 use rtci::peer_connection::sdp::RTCSessionDescription;
 use rtci::peer_connection::state::RTCPeerConnectionState;
@@ -28,16 +28,17 @@ use rtci::peer_connection::transport::{
 use rtci::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtci::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtci::rtp::packet::Packet as RtpPacket;
+use rtci::rtp_transceiver::RTCRtpSenderId;
 use rtci::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
-use rtci::rtp_transceiver::{RTCRtpReceiverId, RTCRtpSenderId};
 use rtci::sansio::Protocol;
 use rtci::shared::marshal::{Marshal, Unmarshal};
 use rtci::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
 use rtci::statistics::StatsSelector;
 use rtci::statistics::report::{RTCStatsReport, RTCStatsReportEntry};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char};
 use std::net::{IpAddr, SocketAddr};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -300,16 +301,6 @@ pub enum RtciEventKind {
     /// A local ICE candidate was surfaced (`data`/`len` holds the SDP candidate string, or empty
     /// string for end-of-candidates).
     RtciEventIceCandidate = 4,
-    /// An inbound RTP packet arrived (`channel_id` holds the packet's SSRC as `uint64_t`;
-    /// `data`/`len` holds the wire-format marshaled RTP packet bytes).
-    RtciEventRtpPacket = 5,
-    /// A remote media track opened (`channel_id` holds the receiver ID; `data`/`len` holds the
-    /// UTF-8 `track_id`).
-    RtciEventTrackOpen = 6,
-    /// A key-frame request (PLI / FIR) arrived for a local outbound stream (`channel_id` holds
-    /// the `sender_id` returned by [`rtci_pc_add_track`]; `data`/`len` holds the optional simulcast
-    /// RID when present).
-    RtciEventKeyFrameRequest = 7,
 }
 
 /// Tagged event returned by [`rtci_pc_poll_event`].
@@ -372,7 +363,18 @@ pub struct RtciPeerConnection {
     last_now: Instant,
     pending_write: Option<TaggedBytesMut>,
     senders: Vec<RTCRtpSenderId>,
-    receivers: Vec<RTCRtpReceiverId>,
+    pending_events: VecDeque<RtciEvent>,
+    pending_rtp: VecDeque<(u32, Vec<u8>)>,
+    pending_kfr: VecDeque<u64>,
+}
+
+impl Drop for RtciPeerConnection {
+    fn drop(&mut self) {
+        while let Some(mut ev) = self.pending_events.pop_front() {
+            // SAFETY: Every queued `RtciEvent` payload was allocated by `alloc_owned_bytes`.
+            unsafe { rtci_event_free_payload(&mut ev) };
+        }
+    }
 }
 
 impl RtciPeerConnection {
@@ -385,13 +387,87 @@ impl RtciPeerConnection {
         pos as u64
     }
 
-    fn register_receiver(&mut self, id: RTCRtpReceiverId) -> u64 {
-        if let Some(pos) = self.receivers.iter().position(|&r| r == id) {
-            return pos as u64;
+    fn pump_inner_events(&mut self) {
+        while let Some(event) = self.inner.poll_event() {
+            match event {
+                RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => {
+                    self.pending_events.push_back(RtciEvent {
+                        kind: RtciEventKind::RtciEventConnectionState,
+                        connection_state: state.into(),
+                        ..Default::default()
+                    });
+                }
+                RTCPeerConnectionEvent::OnDataChannel(dc_event) => match dc_event {
+                    RTCDataChannelEvent::OnOpen(channel_id) => {
+                        let label = self
+                            .inner
+                            .data_channel(channel_id)
+                            .map(|dc| dc.label().to_owned())
+                            .unwrap_or_default();
+                        let (data, len) = alloc_owned_bytes(label.as_bytes());
+                        self.pending_events.push_back(RtciEvent {
+                            kind: RtciEventKind::RtciEventDataChannelOpen,
+                            channel_id: channel_id as u64,
+                            data,
+                            len,
+                            ..Default::default()
+                        });
+                    }
+                    RTCDataChannelEvent::OnClose(channel_id) => {
+                        self.pending_events.push_back(RtciEvent {
+                            kind: RtciEventKind::RtciEventDataChannelClose,
+                            channel_id: channel_id as u64,
+                            ..Default::default()
+                        });
+                    }
+                    _ => {}
+                },
+                RTCPeerConnectionEvent::OnIceCandidateEvent(ice_event) => {
+                    let candidate_str = match ice_event.candidate {
+                        Some(c) if c.end_of_candidates => String::new(),
+                        Some(c) => c.to_json().map(|init| init.candidate).unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    let (data, len) = alloc_owned_bytes(candidate_str.as_bytes());
+                    self.pending_events.push_back(RtciEvent {
+                        kind: RtciEventKind::RtciEventIceCandidate,
+                        data,
+                        len,
+                        ..Default::default()
+                    });
+                }
+                RTCPeerConnectionEvent::OnKeyFrameRequest { sender, .. } => {
+                    let handle = self.register_sender(sender);
+                    self.pending_kfr.push_back(handle);
+                }
+                _ => {}
+            }
         }
-        let pos = self.receivers.len();
-        self.receivers.push(id);
-        pos as u64
+    }
+
+    fn pump_inner_reads(&mut self) {
+        while let Some(TaggedRTCMessage { message, .. }) = self.inner.poll_read() {
+            match message {
+                RTCMessage::DataChannelMessage(channel_id, dc_msg) => {
+                    let (data, len) = alloc_owned_bytes(&dc_msg.data);
+                    self.pending_events.push_back(RtciEvent {
+                        kind: RtciEventKind::RtciEventDataChannelMessage,
+                        channel_id: channel_id as u64,
+                        is_string: dc_msg.is_string,
+                        data,
+                        len,
+                        ..Default::default()
+                    });
+                }
+                RTCMessage::RtpPacket(_track_id, rtp_packet) => {
+                    if let Ok(raw) = rtp_packet.marshal() {
+                        self.pending_rtp
+                            .push_back((rtp_packet.header.ssrc, raw.to_vec()));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn advance_time(&mut self, now_us: u64) -> Instant {
@@ -638,7 +714,9 @@ pub unsafe extern "C" fn rtci_pc_new(
                     last_now: origin_instant,
                     pending_write: None,
                     senders: Vec::new(),
-                    receivers: Vec::new(),
+                    pending_events: VecDeque::new(),
+                    pending_rtp: VecDeque::new(),
+                    pending_kfr: VecDeque::new(),
                 }))
             }
             Err(e) => {
@@ -1144,6 +1222,103 @@ pub unsafe extern "C" fn rtci_pc_get_stats_json(
             clear_last_error();
         }
         status
+    })
+}
+
+/// Polls the next inbound RTP packet received by `pc` into caller-supplied buffer `buf`.
+///
+/// Writes the packet's SSRC to `*out_ssrc` (if non-null) and the wire-format RTP byte length to
+/// `*out_len`. Returns [`RtciStatus::RtciErrNoEvent`] when no inbound RTP packet is queued.
+///
+/// If `buf` is `NULL` or `cap < *out_len`, the packet is retained internally and
+/// [`RtciStatus::RtciErrBufferTooSmall`] is returned so the caller can retry with a larger buffer.
+///
+/// # Safety
+///
+/// - `pc` must be a valid pointer returned by [`rtci_pc_new`].
+/// - `out_len` must be a valid writable pointer to `size_t`.
+/// - If `out_ssrc` is non-null, it must be valid for writing a `uint32_t`.
+/// - If `buf` is non-null, it must have at least `cap` writable bytes.
+// SAFETY: Exported C ABI symbol with a unique `rtci_` prefix.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rtci_pc_poll_rtp(
+    pc: *mut RtciPeerConnection,
+    out_ssrc: *mut u32,
+    buf: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> RtciStatus {
+    run_ffi(|| {
+        if pc.is_null() || out_len.is_null() {
+            set_last_error("null pointer for `pc` or `out_len`");
+            return RtciStatus::RtciErrNull;
+        }
+        // SAFETY: `pc` was checked non-null and caller guarantees exclusive access.
+        let conn = unsafe { &mut *pc };
+        if conn.pending_rtp.is_empty() {
+            conn.pump_inner_reads();
+        }
+        let Some(&(ssrc, ref raw)) = conn.pending_rtp.front() else {
+            return RtciStatus::RtciErrNoEvent;
+        };
+
+        let pkt_len = raw.len();
+        // SAFETY: `out_len` was checked non-null and caller guarantees writability.
+        unsafe { *out_len = pkt_len };
+        if !out_ssrc.is_null() {
+            // SAFETY: Caller guarantees `out_ssrc` is valid for writes when non-null.
+            unsafe { *out_ssrc = ssrc };
+        }
+        if buf.is_null() || cap < pkt_len {
+            set_last_error(format!(
+                "RTP buffer too small: need {pkt_len} bytes, got {cap}"
+            ));
+            return RtciStatus::RtciErrBufferTooSmall;
+        }
+        // SAFETY: `buf` is non-null and has capacity >= `pkt_len`.
+        unsafe {
+            if pkt_len > 0 {
+                ptr::copy_nonoverlapping(raw.as_ptr(), buf, pkt_len);
+            }
+        }
+        conn.pending_rtp.pop_front();
+        clear_last_error();
+        RtciStatus::RtciOk
+    })
+}
+
+/// Polls the next pending key-frame request (PLI / FIR) for a local outbound media sender.
+///
+/// Writes the `sender_id` handle (as returned by [`rtci_pc_add_track`]) to `*out_sender_id` and
+/// returns [`RtciStatus::RtciOk`], or returns [`RtciStatus::RtciErrNoEvent`] when none is queued.
+///
+/// # Safety
+///
+/// - `pc` must be a valid pointer returned by [`rtci_pc_new`].
+/// - `out_sender_id` must be a valid writable pointer to `uint64_t`.
+// SAFETY: Exported C ABI symbol with a unique `rtci_` prefix.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rtci_pc_poll_key_frame_request(
+    pc: *mut RtciPeerConnection,
+    out_sender_id: *mut u64,
+) -> RtciStatus {
+    run_ffi(|| {
+        if pc.is_null() || out_sender_id.is_null() {
+            set_last_error("null pointer for `pc` or `out_sender_id`");
+            return RtciStatus::RtciErrNull;
+        }
+        // SAFETY: `pc` was checked non-null and caller guarantees exclusive access.
+        let conn = unsafe { &mut *pc };
+        if conn.pending_kfr.is_empty() {
+            conn.pump_inner_events();
+        }
+        let Some(sender_id) = conn.pending_kfr.pop_front() else {
+            return RtciStatus::RtciErrNoEvent;
+        };
+        // SAFETY: `out_sender_id` was checked non-null and caller guarantees writability.
+        unsafe { *out_sender_id = sender_id };
+        clear_last_error();
+        RtciStatus::RtciOk
     })
 }
 
@@ -1891,122 +2066,17 @@ pub unsafe extern "C" fn rtci_pc_poll_event(
         // SAFETY: `pc` was checked non-null and caller guarantees exclusive access.
         let conn = unsafe { &mut *pc };
 
-        while let Some(event) = conn.inner.poll_event() {
-            let mapped = match event {
-                RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => Some(RtciEvent {
-                    kind: RtciEventKind::RtciEventConnectionState,
-                    connection_state: state.into(),
-                    ..Default::default()
-                }),
-                RTCPeerConnectionEvent::OnDataChannel(dc_event) => match dc_event {
-                    RTCDataChannelEvent::OnOpen(channel_id) => {
-                        let label = conn
-                            .inner
-                            .data_channel(channel_id)
-                            .map(|dc| dc.label().to_owned())
-                            .unwrap_or_default();
-                        let (data, len) = alloc_owned_bytes(label.as_bytes());
-                        Some(RtciEvent {
-                            kind: RtciEventKind::RtciEventDataChannelOpen,
-                            channel_id: channel_id as u64,
-                            data,
-                            len,
-                            ..Default::default()
-                        })
-                    }
-                    RTCDataChannelEvent::OnClose(channel_id) => Some(RtciEvent {
-                        kind: RtciEventKind::RtciEventDataChannelClose,
-                        channel_id: channel_id as u64,
-                        ..Default::default()
-                    }),
-                    _ => None,
-                },
-                RTCPeerConnectionEvent::OnIceCandidateEvent(ice_event) => {
-                    let candidate_str = match ice_event.candidate {
-                        Some(c) if c.end_of_candidates => String::new(),
-                        Some(c) => c.to_json().map(|init| init.candidate).unwrap_or_default(),
-                        None => String::new(),
-                    };
-                    let (data, len) = alloc_owned_bytes(candidate_str.as_bytes());
-                    Some(RtciEvent {
-                        kind: RtciEventKind::RtciEventIceCandidate,
-                        data,
-                        len,
-                        ..Default::default()
-                    })
-                }
-                RTCPeerConnectionEvent::OnTrack(RTCTrackEvent::OnOpen(init)) => {
-                    let handle = conn.register_receiver(init.receiver_id);
-                    let (data, len) = alloc_owned_bytes(init.track_id.as_bytes());
-                    Some(RtciEvent {
-                        kind: RtciEventKind::RtciEventTrackOpen,
-                        channel_id: handle,
-                        data,
-                        len,
-                        ..Default::default()
-                    })
-                }
-                RTCPeerConnectionEvent::OnKeyFrameRequest { sender, rid } => {
-                    let handle = conn.register_sender(sender);
-                    let (data, len) = match rid {
-                        Some(r) if !r.is_empty() => alloc_owned_bytes(r.as_bytes()),
-                        _ => (ptr::null_mut(), 0),
-                    };
-                    Some(RtciEvent {
-                        kind: RtciEventKind::RtciEventKeyFrameRequest,
-                        channel_id: handle,
-                        data,
-                        len,
-                        ..Default::default()
-                    })
-                }
-                _ => None,
-            };
-
-            if let Some(ev) = mapped {
-                // SAFETY: `out_event` was checked non-null and caller guarantees writability.
-                unsafe { *out_event = ev };
-                clear_last_error();
-                return RtciStatus::RtciOk;
-            }
+        if conn.pending_events.is_empty() {
+            conn.pump_inner_events();
         }
-
-        while let Some(TaggedRTCMessage { message, .. }) = conn.inner.poll_read() {
-            match message {
-                RTCMessage::DataChannelMessage(channel_id, dc_msg) => {
-                    let (data, len) = alloc_owned_bytes(&dc_msg.data);
-                    let ev = RtciEvent {
-                        kind: RtciEventKind::RtciEventDataChannelMessage,
-                        channel_id: channel_id as u64,
-                        is_string: dc_msg.is_string,
-                        data,
-                        len,
-                        ..Default::default()
-                    };
-                    // SAFETY: `out_event` was checked non-null and caller guarantees writability.
-                    unsafe { *out_event = ev };
-                    clear_last_error();
-                    return RtciStatus::RtciOk;
-                }
-                RTCMessage::RtpPacket(_track_id, rtp_packet) => {
-                    let Ok(raw) = rtp_packet.marshal() else {
-                        continue;
-                    };
-                    let (data, len) = alloc_owned_bytes(&raw);
-                    let ev = RtciEvent {
-                        kind: RtciEventKind::RtciEventRtpPacket,
-                        channel_id: u64::from(rtp_packet.header.ssrc),
-                        data,
-                        len,
-                        ..Default::default()
-                    };
-                    // SAFETY: `out_event` was checked non-null and caller guarantees writability.
-                    unsafe { *out_event = ev };
-                    clear_last_error();
-                    return RtciStatus::RtciOk;
-                }
-                _ => {}
-            }
+        if conn.pending_events.is_empty() {
+            conn.pump_inner_reads();
+        }
+        if let Some(ev) = conn.pending_events.pop_front() {
+            // SAFETY: `out_event` was checked non-null and caller guarantees writability.
+            unsafe { *out_event = ev };
+            clear_last_error();
+            return RtciStatus::RtciOk;
         }
 
         RtciStatus::RtciErrNoEvent
@@ -2497,13 +2567,13 @@ mod tests {
 
             let mut a_connected = false;
             let mut b_connected = false;
-            let mut b_track_opened = false;
             let mut b_received_rtp = false;
             let mut sent_rtp = false;
             let mut sent_pli = false;
             let mut a_got_kfr = false;
 
             let mut pkt_buf = vec![0u8; 65536];
+            let mut rtp_buf = vec![0u8; 2048];
             let mut dst_ip_buf = vec![0 as c_char; 64];
 
             for _step in 0..400 {
@@ -2545,48 +2615,47 @@ mod tests {
 
                 let mut ev = RtciEvent::default();
                 while rtci_pc_poll_event(pc_a, &mut ev) == RtciStatus::RtciOk {
-                    match ev.kind {
-                        RtciEventKind::RtciEventConnectionState
-                            if ev.connection_state
-                                == RtciConnectionState::RtciConnStateConnected =>
-                        {
-                            a_connected = true;
-                        }
-                        RtciEventKind::RtciEventKeyFrameRequest => {
-                            assert_eq!(ev.channel_id, sender_id);
-                            a_got_kfr = true;
-                        }
-                        _ => {}
+                    if ev.kind == RtciEventKind::RtciEventConnectionState
+                        && ev.connection_state == RtciConnectionState::RtciConnStateConnected
+                    {
+                        a_connected = true;
                     }
                     rtci_event_free_payload(&mut ev);
                 }
 
+                let mut kfr_sender: u64 = u64::MAX;
+                while rtci_pc_poll_key_frame_request(pc_a, &mut kfr_sender) == RtciStatus::RtciOk {
+                    assert_eq!(kfr_sender, sender_id);
+                    a_got_kfr = true;
+                }
+
                 while rtci_pc_poll_event(pc_b, &mut ev) == RtciStatus::RtciOk {
-                    match ev.kind {
-                        RtciEventKind::RtciEventConnectionState
-                            if ev.connection_state
-                                == RtciConnectionState::RtciConnStateConnected =>
-                        {
-                            b_connected = true;
-                        }
-                        RtciEventKind::RtciEventTrackOpen => {
-                            let tid = CStr::from_ptr(ev.data.cast::<c_char>()).to_str().unwrap();
-                            assert!(!tid.is_empty());
-                            b_track_opened = true;
-                        }
-                        RtciEventKind::RtciEventRtpPacket => {
-                            assert_eq!(ev.channel_id, u64::from(video_ssrc));
-                            assert!(ev.len >= 12);
-                            let mut raw = slice::from_raw_parts(ev.data, ev.len);
-                            let parsed = RtpPacket::unmarshal(&mut raw).expect("valid RTP packet");
-                            assert_eq!(parsed.header.ssrc, video_ssrc);
-                            assert_eq!(parsed.header.sequence_number, 42);
-                            assert_eq!(parsed.payload.as_ref(), &[0x10, 0x01, 0x02, 0x03]);
-                            b_received_rtp = true;
-                        }
-                        _ => {}
+                    if ev.kind == RtciEventKind::RtciEventConnectionState
+                        && ev.connection_state == RtciConnectionState::RtciConnStateConnected
+                    {
+                        b_connected = true;
                     }
                     rtci_event_free_payload(&mut ev);
+                }
+
+                let mut rx_ssrc: u32 = 0;
+                let mut rx_len: usize = 0;
+                while rtci_pc_poll_rtp(
+                    pc_b,
+                    &mut rx_ssrc,
+                    rtp_buf.as_mut_ptr(),
+                    rtp_buf.len(),
+                    &mut rx_len,
+                ) == RtciStatus::RtciOk
+                {
+                    assert_eq!(rx_ssrc, video_ssrc);
+                    assert!(rx_len >= 12);
+                    let mut raw = &rtp_buf[..rx_len];
+                    let parsed = RtpPacket::unmarshal(&mut raw).expect("valid RTP packet");
+                    assert_eq!(parsed.header.ssrc, video_ssrc);
+                    assert_eq!(parsed.header.sequence_number, 42);
+                    assert_eq!(parsed.payload.as_ref(), &[0x10, 0x01, 0x02, 0x03]);
+                    b_received_rtp = true;
                 }
 
                 if a_connected && b_connected && !sent_rtp {
@@ -2632,7 +2701,6 @@ mod tests {
             }
 
             assert!(a_connected && b_connected, "peers never connected");
-            assert!(b_track_opened, "remote track never opened on B");
             assert!(b_received_rtp, "B never received RTP packet");
             assert!(a_got_kfr, "A never received PLI key-frame request from B");
 

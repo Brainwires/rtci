@@ -37,7 +37,7 @@ and a large C++ memory-safety attack surface.
 | `AddIceCandidate` | `rtci_pc_add_remote_candidate` (and `rtci_pc_add_local_host_candidate` for local sockets) |
 | `RestartIce()` | `rtci_pc_restart_ice(pc)` |
 | `GetStats(callback)` | `rtci_pc_get_stats_json(pc, buf, cap, &len)` (W3C `RTCStatsReport` JSON) |
-| Custom `RtpTransport` / `PacketTransport` | `rtci_pc_write_rtp`, `rtci_pc_send_pli`, `RTCI_EVENT_RTP_PACKET`, `RTCI_EVENT_KEY_FRAME_REQUEST` |
+| Custom `RtpTransport` / `PacketTransport` | `rtci_pc_write_rtp`, `rtci_pc_send_pli`, `rtci_pc_poll_rtp`, `rtci_pc_poll_key_frame_request` |
 | DTLS exporter binding (not exposed directly) | `rtci_pc_channel_binding(pc, out_buf_32)` (32-byte RFC 9266 `tls-exporter`) |
 
 ## C11 Full-Media Snippet (`rtci.h`)
@@ -74,16 +74,16 @@ rtci_pc_add_track(
 rtci_pc_write_rtp(pc, video_sender, rtp_bytes, rtp_len);
 rtci_pc_send_pli(pc, remote_video_ssrc);
 
-// 4. Poll inbound RTP packets, tracks, DataChannels, and key-frame requests
-RtciEvent ev;
-while (rtci_pc_poll_event(pc, &ev) == RTCI_OK) {
-    if (ev.kind == RTCI_EVENT_RTP_PACKET) {
-        uint32_t ssrc = (uint32_t)ev.channel_id;
-        feed_decoder(ssrc, ev.data, ev.len);
-    } else if (ev.kind == RTCI_EVENT_KEY_FRAME_REQUEST) {
-        force_encoder_keyframe(ev.channel_id);
-    }
-    rtci_event_free_payload(&ev);
+// 4. Poll inbound RTP packets and remote key-frame requests (PLI / FIR)
+uint8_t rtp_buf[2048];
+uint32_t rx_ssrc = 0;
+size_t rx_len = 0;
+while (rtci_pc_poll_rtp(pc, &rx_ssrc, rtp_buf, sizeof(rtp_buf), &rx_len) == RTCI_OK) {
+    feed_decoder(rx_ssrc, rtp_buf, rx_len);
+}
+uint64_t kfr_sender = 0;
+while (rtci_pc_poll_key_frame_request(pc, &kfr_sender) == RTCI_OK) {
+    force_encoder_keyframe(kfr_sender);
 }
 
 // 5. Export RFC 9266 DTLS channel binding & W3C getStats() JSON

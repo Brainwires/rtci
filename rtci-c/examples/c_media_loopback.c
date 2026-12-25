@@ -290,26 +290,34 @@ int main(void) {
             if (ev.kind == RTCI_EVENT_CONNECTION_STATE &&
                 ev.connection_state == RTCI_CONN_STATE_CONNECTED) {
                 a_connected = true;
-            } else if (ev.kind == RTCI_EVENT_KEY_FRAME_REQUEST) {
-                if (ev.channel_id == sender_id) {
-                    got_kfr = true;
-                }
             }
             rtci_event_free_payload(&ev);
+        }
+
+        uint64_t kfr_sender = 0;
+        while (rtci_pc_poll_key_frame_request(pc_a, &kfr_sender) == RTCI_OK) {
+            if (kfr_sender == sender_id) {
+                got_kfr = true;
+            }
         }
 
         while (rtci_pc_poll_event(pc_b, &ev) == RTCI_OK) {
             if (ev.kind == RTCI_EVENT_CONNECTION_STATE &&
                 ev.connection_state == RTCI_CONN_STATE_CONNECTED) {
                 b_connected = true;
-            } else if (ev.kind == RTCI_EVENT_RTP_PACKET) {
-                if (ev.channel_id == (uint64_t)video_ssrc && ev.len >= 16 &&
-                    ev.data[ev.len - 3] == 0xaa && ev.data[ev.len - 2] == 0xbb &&
-                    ev.data[ev.len - 1] == 0xcc) {
-                    got_rtp = true;
-                }
             }
             rtci_event_free_payload(&ev);
+        }
+
+        uint8_t rx_rtp[2048];
+        uint32_t rx_ssrc = 0;
+        size_t rx_len = 0;
+        while (rtci_pc_poll_rtp(pc_b, &rx_ssrc, rx_rtp, sizeof(rx_rtp), &rx_len) == RTCI_OK) {
+            if (rx_ssrc == video_ssrc && rx_len >= 16 &&
+                rx_rtp[rx_len - 3] == 0xaa && rx_rtp[rx_len - 2] == 0xbb &&
+                rx_rtp[rx_len - 1] == 0xcc) {
+                got_rtp = true;
+            }
         }
 
         if (a_connected && b_connected && !sent_rtp) {

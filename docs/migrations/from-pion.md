@@ -25,7 +25,7 @@ You have two clean migration paths:
 | `pc.CreateDataChannel("chat", opts)` | `pc.create_data_channel("chat", Some(init))?` | `rtci_pc_create_data_channel(pc, "chat", true, -1, &dc_id)` |
 | `pc.RestartIce()` | `pc.restart_ice()` | `rtci_pc_restart_ice(pc)` |
 | `pc.GetStats()` | `pc.get_stats(now, StatsSelector::None)` | `rtci_pc_get_stats_json(pc, buf, cap, &len)` |
-| `pc.OnTrack` / `track.ReadRTP()` | `RTCPeerConnectionEvent::OnTrack` + `RTCMessage::RtpPacket` | `RTCI_EVENT_TRACK_OPEN` + `RTCI_EVENT_RTP_PACKET` via `rtci_pc_poll_event` |
+| `pc.OnTrack` / `track.ReadRTP()` | `RTCPeerConnectionEvent::OnTrack` + `RTCMessage::RtpPacket` | `rtci_pc_poll_rtp(pc, &ssrc, buf, cap, &len)` |
 | `pc.Close()` | `pc.close()?` | `rtci_pc_close(pc); rtci_pc_free(pc);` |
 
 ## Go `cgo` Integration Example (`rtci-c`)
