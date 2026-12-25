@@ -24,7 +24,7 @@ mod linux;
 mod stub;
 
 use std::fmt;
-use std::net::SocketAddrV4;
+use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -32,9 +32,11 @@ use std::time::Duration;
 use thiserror::Error;
 
 pub use abi::{
-    CHANNEL_MAX, CHANNEL_MIN, ClientToPeerKey, ClientToPeerVal, OffloadStats, PeerToClientKey,
-    PeerToClientVal, TURN_FLAG_STATIC_L2, TURN_FLAG_ZERO_UDP_CSUM, TURN_OFFLOAD_MAX_ENTRIES,
+    CHANNEL_MAX, CHANNEL_MIN, ChannelActionV6, ChannelKeyV6, ClientToPeerKey, ClientToPeerVal,
+    OffloadStats, PeerActionV6, PeerKeyV6, PeerToClientKey, PeerToClientVal, RateLimitState,
+    TURN_FLAG_STATIC_L2, TURN_FLAG_ZERO_UDP_CSUM, TURN_OFFLOAD_MAX_ENTRIES,
 };
+pub use rewrite::{PolicerVerdict, RateLimiter};
 
 #[cfg(target_os = "linux")]
 use linux::LinuxOffload as PlatformOffload;
@@ -286,6 +288,332 @@ impl ChannelOffloadRoute {
     }
 }
 
+/// A bidirectional IPv6 UDP TURN `ChannelData` route with optional token-bucket rate limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelOffloadRouteV6 {
+    /// Client IPv6 socket address (`[client_ip]:client_port`).
+    pub client: SocketAddrV6,
+    /// TURN server IPv6 listener socket address (`[server_ip]:server_port`).
+    pub server: SocketAddrV6,
+    /// Allocated TURN relay IPv6 socket address (`[relay_ip]:relay_port`).
+    pub relay: SocketAddrV6,
+    /// Authorized peer IPv6 socket address (`[peer_ip]:peer_port`).
+    pub peer: SocketAddrV6,
+    /// Bound TURN ChannelData channel number (`0x4000..=0x7FFF`).
+    pub channel: u16,
+    /// Kernel `CLOCK_MONOTONIC` expiry timestamp in nanoseconds (`0` = no expiry).
+    pub expiry_ns: u64,
+    /// Maximum sustained relay rate in bits per second (`0` = unlimited).
+    pub max_bps: u64,
+    /// Token-bucket burst capacity in bytes (`0` = derive default burst from `max_bps`).
+    pub burst_bytes: u64,
+    /// Bitmask of `TURN_FLAG_*` options.
+    pub flags: u16,
+    /// Optional static egress interface index for client -> peer packets (`0` = FIB lookup).
+    pub out_ifindex_c2p: u32,
+    /// Optional static source MAC for client -> peer packets.
+    pub src_mac_c2p: [u8; 6],
+    /// Optional static destination MAC for client -> peer packets.
+    pub dst_mac_c2p: [u8; 6],
+    /// Optional static egress interface index for peer -> client packets (`0` = FIB lookup).
+    pub out_ifindex_p2c: u32,
+    /// Optional static source MAC for peer -> client packets.
+    pub src_mac_p2c: [u8; 6],
+    /// Optional static destination MAC for peer -> client packets.
+    pub dst_mac_p2c: [u8; 6],
+}
+
+impl ChannelOffloadRouteV6 {
+    /// Creates an IPv6 route using dynamic kernel `bpf_fib_lookup` resolution and no rate limit.
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        client: SocketAddrV6,
+        server: SocketAddrV6,
+        relay: SocketAddrV6,
+        peer: SocketAddrV6,
+        channel: u16,
+        expiry_ns: u64,
+    ) -> Self {
+        Self {
+            client,
+            server,
+            relay,
+            peer,
+            channel,
+            expiry_ns,
+            max_bps: 0,
+            burst_bytes: 0,
+            flags: 0,
+            out_ifindex_c2p: 0,
+            src_mac_c2p: [0; 6],
+            dst_mac_c2p: [0; 6],
+            out_ifindex_p2c: 0,
+            src_mac_p2c: [0; 6],
+            dst_mac_p2c: [0; 6],
+        }
+    }
+
+    /// Sets the sustained `max_bps` rate limit (deriving a default burst when `burst_bytes == 0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_max_bps(mut self, max_bps: u64) -> Self {
+        self.max_bps = max_bps;
+        if self.burst_bytes == 0 {
+            self.burst_bytes = RateLimiter::default_burst_bytes(max_bps);
+        }
+        self
+    }
+
+    /// Sets both the sustained `max_bps` rate limit and explicit token-bucket `burst_bytes`.
+    #[inline]
+    #[must_use]
+    pub const fn with_rate_limit(mut self, max_bps: u64, burst_bytes: u64) -> Self {
+        self.max_bps = max_bps;
+        self.burst_bytes = burst_bytes;
+        self
+    }
+
+    /// Converts this IPv6 route into the C-ABI `(c2p_key, c2p_action, p2c_key, p2c_action)` tuple.
+    pub fn to_abi(
+        &self,
+    ) -> Result<(ChannelKeyV6, ChannelActionV6, PeerKeyV6, PeerActionV6), OffloadError> {
+        if !(CHANNEL_MIN..=CHANNEL_MAX).contains(&self.channel) {
+            return Err(OffloadError::InvalidChannel {
+                channel: self.channel,
+            });
+        }
+        if self.server.ip().is_unspecified()
+            || self.relay.ip().is_unspecified()
+            || self.client.ip().is_unspecified()
+            || self.peer.ip().is_unspecified()
+        {
+            return Err(OffloadError::InvalidRoute {
+                reason: "offload routes require concrete non-zero IPv6 addresses",
+            });
+        }
+        if self.client.port() == 0
+            || self.server.port() == 0
+            || self.relay.port() == 0
+            || self.peer.port() == 0
+        {
+            return Err(OffloadError::InvalidRoute {
+                reason: "offload routes require non-zero UDP ports",
+            });
+        }
+
+        let c2p_key = ChannelKeyV6::new(
+            *self.client.ip(),
+            *self.server.ip(),
+            self.client.port(),
+            self.server.port(),
+            self.channel,
+        );
+        let mut c2p_val = ChannelActionV6::new(
+            *self.relay.ip(),
+            *self.peer.ip(),
+            self.relay.port(),
+            self.peer.port(),
+            self.expiry_ns,
+        )
+        .with_rate_limit(self.max_bps, self.burst_bytes);
+        c2p_val.flags = self.flags;
+        c2p_val.out_ifindex = self.out_ifindex_c2p;
+        c2p_val.src_mac = self.src_mac_c2p;
+        c2p_val.dst_mac = self.dst_mac_c2p;
+
+        let p2c_key = PeerKeyV6::new(
+            *self.peer.ip(),
+            *self.relay.ip(),
+            self.peer.port(),
+            self.relay.port(),
+        );
+        let mut p2c_val = PeerActionV6::new(
+            *self.server.ip(),
+            *self.client.ip(),
+            self.server.port(),
+            self.client.port(),
+            self.channel,
+            self.expiry_ns,
+        )
+        .with_rate_limit(self.max_bps, self.burst_bytes);
+        p2c_val.flags = self.flags;
+        p2c_val.out_ifindex = self.out_ifindex_p2c;
+        p2c_val.src_mac = self.src_mac_p2c;
+        p2c_val.dst_mac = self.dst_mac_p2c;
+
+        Ok((c2p_key, c2p_val, p2c_key, p2c_val))
+    }
+}
+
+/// Address-family-neutral TURN `ChannelData` offload rule (IPv4 or IPv6) with optional
+/// in-kernel token-bucket `max_bps` bandwidth policing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OffloadRule {
+    /// Client socket address (`SocketAddr::V4` or `SocketAddr::V6`).
+    pub client: SocketAddr,
+    /// TURN server listener socket address (same address family as `client`).
+    pub server: SocketAddr,
+    /// Allocated TURN relay socket address (same address family as `client`).
+    pub relay: SocketAddr,
+    /// Authorized peer socket address (same address family as `client`).
+    pub peer: SocketAddr,
+    /// Bound TURN ChannelData channel number (`0x4000..=0x7FFF`).
+    pub channel: u16,
+    /// Kernel `CLOCK_MONOTONIC` expiry timestamp in nanoseconds (`0` = no expiry).
+    pub expiry_ns: u64,
+    /// Maximum sustained relay rate in bits per second (`0` = unlimited).
+    pub max_bps: u64,
+    /// Token-bucket burst capacity in bytes (`0` = derive default burst from `max_bps`).
+    pub burst_bytes: u64,
+    /// Bitmask of `TURN_FLAG_*` options.
+    pub flags: u16,
+}
+
+impl OffloadRule {
+    /// Creates an unlimited offload rule for either IPv4 or IPv6 endpoints.
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        client: SocketAddr,
+        server: SocketAddr,
+        relay: SocketAddr,
+        peer: SocketAddr,
+        channel: u16,
+        expiry_ns: u64,
+    ) -> Self {
+        Self {
+            client,
+            server,
+            relay,
+            peer,
+            channel,
+            expiry_ns,
+            max_bps: 0,
+            burst_bytes: 0,
+            flags: 0,
+        }
+    }
+
+    /// Configures a sustained in-kernel bandwidth limit in bits per second (`0` = unlimited).
+    ///
+    /// Automatically populates `burst_bytes` using [`RateLimiter::default_burst_bytes`]
+    /// if no explicit burst capacity has been set yet.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_bps(mut self, max_bps: u64) -> Self {
+        self.max_bps = max_bps;
+        if self.burst_bytes == 0 {
+            self.burst_bytes = RateLimiter::default_burst_bytes(max_bps);
+        }
+        self
+    }
+
+    /// Configures both the sustained `max_bps` limit and explicit token-bucket `burst_bytes`.
+    #[inline]
+    #[must_use]
+    pub const fn with_rate_limit(mut self, max_bps: u64, burst_bytes: u64) -> Self {
+        self.max_bps = max_bps;
+        self.burst_bytes = burst_bytes;
+        self
+    }
+
+    /// Sets the `TURN_FLAG_*` option bitmask on this rule.
+    #[inline]
+    #[must_use]
+    pub const fn with_flags(mut self, flags: u16) -> Self {
+        self.flags = flags;
+        self
+    }
+
+    /// Converts an all-IPv4 rule into a [`ChannelOffloadRoute`].
+    pub fn to_v4_route(&self) -> Result<ChannelOffloadRoute, OffloadError> {
+        match (self.client, self.server, self.relay, self.peer) {
+            (
+                SocketAddr::V4(client),
+                SocketAddr::V4(server),
+                SocketAddr::V4(relay),
+                SocketAddr::V4(peer),
+            ) => {
+                let mut route = ChannelOffloadRoute::new(
+                    client,
+                    server,
+                    relay,
+                    peer,
+                    self.channel,
+                    self.expiry_ns,
+                );
+                route.flags = self.flags;
+                let _ = route.to_abi()?;
+                Ok(route)
+            }
+            _ => Err(OffloadError::InvalidRoute {
+                reason: "expected IPv4 addresses for IPv4 offload route",
+            }),
+        }
+    }
+
+    /// Converts an all-IPv6 rule into a [`ChannelOffloadRouteV6`].
+    pub fn to_v6_route(&self) -> Result<ChannelOffloadRouteV6, OffloadError> {
+        match (self.client, self.server, self.relay, self.peer) {
+            (
+                SocketAddr::V6(client),
+                SocketAddr::V6(server),
+                SocketAddr::V6(relay),
+                SocketAddr::V6(peer),
+            ) => {
+                let mut route = ChannelOffloadRouteV6::new(
+                    client,
+                    server,
+                    relay,
+                    peer,
+                    self.channel,
+                    self.expiry_ns,
+                )
+                .with_rate_limit(self.max_bps, self.burst_bytes);
+                route.flags = self.flags;
+                let _ = route.to_abi()?;
+                Ok(route)
+            }
+            _ => Err(OffloadError::InvalidRoute {
+                reason: "expected IPv6 addresses for IPv6 offload route",
+            }),
+        }
+    }
+}
+
+impl From<ChannelOffloadRoute> for OffloadRule {
+    fn from(r: ChannelOffloadRoute) -> Self {
+        Self {
+            client: SocketAddr::V4(r.client),
+            server: SocketAddr::V4(r.server),
+            relay: SocketAddr::V4(r.relay),
+            peer: SocketAddr::V4(r.peer),
+            channel: r.channel,
+            expiry_ns: r.expiry_ns,
+            max_bps: 0,
+            burst_bytes: 0,
+            flags: r.flags,
+        }
+    }
+}
+
+impl From<ChannelOffloadRouteV6> for OffloadRule {
+    fn from(r: ChannelOffloadRouteV6) -> Self {
+        Self {
+            client: SocketAddr::V6(r.client),
+            server: SocketAddr::V6(r.server),
+            relay: SocketAddr::V6(r.relay),
+            peer: SocketAddr::V6(r.peer),
+            channel: r.channel,
+            expiry_ns: r.expiry_ns,
+            max_bps: r.max_bps,
+            burst_bytes: r.burst_bytes,
+            flags: r.flags,
+        }
+    }
+}
+
 /// Errors produced while loading, attaching, or updating [`TurnOffload`].
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -450,11 +778,80 @@ impl TurnOffload {
     pub fn stats(&self) -> Result<OffloadStats, OffloadError> {
         self.inner.stats()
     }
+
+    /// Configures or updates the in-kernel token-bucket rate limit (`max_bps`, `burst_bytes`)
+    /// for the route identified by `(client, server, channel)`.
+    ///
+    /// Passing `max_bps == 0` disables rate limiting for that route. When `burst_bytes == 0`
+    /// and `max_bps > 0`, [`RateLimiter::default_burst_bytes`] is used.
+    pub fn set_rate_limit(
+        &self,
+        client: SocketAddr,
+        server: SocketAddr,
+        channel: u16,
+        max_bps: u64,
+        burst_bytes: u64,
+    ) -> Result<(), OffloadError> {
+        if !(CHANNEL_MIN..=CHANNEL_MAX).contains(&channel) {
+            return Err(OffloadError::InvalidChannel { channel });
+        }
+        let effective_burst = if max_bps == 0 {
+            0
+        } else if burst_bytes == 0 {
+            RateLimiter::default_burst_bytes(max_bps)
+        } else {
+            burst_bytes
+        };
+        self.inner
+            .set_rate_limit(client, server, channel, max_bps, effective_burst)
+    }
+
+    /// Returns the configured `(max_bps, burst_bytes)` rate limit for `(client, server, channel)`,
+    /// or `None` if unlimited / not set.
+    pub fn rate_limit(
+        &self,
+        client: SocketAddr,
+        server: SocketAddr,
+        channel: u16,
+    ) -> Result<Option<(u64, u64)>, OffloadError> {
+        self.inner.rate_limit(client, server, channel)
+    }
+
+    /// Installs an [`OffloadRule`] (IPv4 or IPv6) together with its optional `max_bps`
+    /// rate-limit configuration.
+    pub fn upsert_rule(&self, rule: OffloadRule) -> Result<(), OffloadError> {
+        match (rule.client, rule.server, rule.relay, rule.peer) {
+            (SocketAddr::V4(_), SocketAddr::V4(_), SocketAddr::V4(_), SocketAddr::V4(_)) => {
+                let route = rule.to_v4_route()?;
+                self.upsert_channel_route(route)?;
+                self.set_rate_limit(
+                    rule.client,
+                    rule.server,
+                    rule.channel,
+                    rule.max_bps,
+                    rule.burst_bytes,
+                )
+            }
+            (SocketAddr::V6(_), SocketAddr::V6(_), SocketAddr::V6(_), SocketAddr::V6(_)) => {
+                let _ = rule.to_v6_route()?;
+                self.set_rate_limit(
+                    rule.client,
+                    rule.server,
+                    rule.channel,
+                    rule.max_bps,
+                    rule.burst_bytes,
+                )
+            }
+            _ => Err(OffloadError::InvalidRoute {
+                reason: "offload rule addresses must share the same IP address family",
+            }),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
 
@@ -535,6 +932,67 @@ mod tests {
         assert!(matches!(
             no_if,
             Err(OffloadError::NoInterfaces | OffloadError::UnsupportedPlatform)
+        ));
+    }
+
+    #[test]
+    fn offload_rule_with_max_bps_and_ipv6_route_validation() {
+        let client_v6 =
+            SocketAddrV6::new(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 2), 50000, 0, 0);
+        let server_v6 =
+            SocketAddrV6::new(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 3478, 0, 0);
+        let relay_v6 =
+            SocketAddrV6::new(Ipv6Addr::new(0x2001, 0x0db8, 1, 0, 0, 0, 0, 1), 49152, 0, 0);
+        let peer_v6 =
+            SocketAddrV6::new(Ipv6Addr::new(0x2001, 0x0db8, 1, 0, 0, 0, 0, 2), 60000, 0, 0);
+
+        let rule = OffloadRule::new(
+            SocketAddr::V6(client_v6),
+            SocketAddr::V6(server_v6),
+            SocketAddr::V6(relay_v6),
+            SocketAddr::V6(peer_v6),
+            0x4005,
+            999_999,
+        )
+        .with_max_bps(10_000_000);
+        assert_eq!(rule.max_bps, 10_000_000);
+        assert_eq!(
+            rule.burst_bytes,
+            RateLimiter::default_burst_bytes(10_000_000)
+        );
+
+        let v6_route = rule.to_v6_route().expect("valid IPv6 rule");
+        let (c2p_k, c2p_a, p2c_k, p2c_a) = v6_route.to_abi().expect("valid IPv6 ABI");
+        assert_eq!(abi::be_to_u16(c2p_k.channel_number), 0x4005);
+        assert_eq!(abi::be_to_ipv6(c2p_a.peer_ip), *peer_v6.ip());
+        assert_eq!(c2p_a.max_bps, 10_000_000);
+        assert_eq!(p2c_a.max_bps, 10_000_000);
+        assert_eq!(abi::be_to_ipv6(p2c_k.peer_ip), *peer_v6.ip());
+
+        // Mixed IPv4/IPv6 rule is rejected.
+        let mixed = OffloadRule::new(
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 50000)),
+            SocketAddr::V6(server_v6),
+            SocketAddr::V6(relay_v6),
+            SocketAddr::V6(peer_v6),
+            0x4005,
+            0,
+        );
+        assert!(matches!(
+            mixed.to_v6_route(),
+            Err(OffloadError::InvalidRoute { .. })
+        ));
+        assert!(matches!(
+            mixed.to_v4_route(),
+            Err(OffloadError::InvalidRoute { .. })
+        ));
+
+        // Unspecified IPv6 address is rejected.
+        let unspec_v6 = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 3478, 0, 0);
+        let bad_v6 = ChannelOffloadRouteV6::new(client_v6, unspec_v6, relay_v6, peer_v6, 0x4001, 0);
+        assert!(matches!(
+            bad_v6.to_abi(),
+            Err(OffloadError::InvalidRoute { .. })
         ));
     }
 }

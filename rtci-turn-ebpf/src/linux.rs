@@ -1,7 +1,7 @@
 //! Linux eBPF loader and map controller backed by `aya`.
 
 use std::collections::HashMap as StdHashMap;
-use std::net::SocketAddrV4;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -76,6 +76,7 @@ struct LinuxInner {
     p2c: BpfHashMap<MapData, PeerToClientKey, PeerToClientVal>,
     stats: PerCpuArray<MapData, OffloadStats>,
     routes: StdHashMap<(SocketAddrV4, SocketAddrV4, u16), InstalledRoute>,
+    rate_limits: StdHashMap<(SocketAddr, SocketAddr, u16), (u64, u64)>,
 }
 
 /// Active Linux eBPF TURN ChannelData offload controller.
@@ -251,6 +252,7 @@ fn build_inner(mut ebpf: Ebpf) -> Result<LinuxInner, OffloadError> {
         p2c,
         stats,
         routes: StdHashMap::new(),
+        rate_limits: StdHashMap::new(),
     })
 }
 
@@ -501,5 +503,33 @@ impl LinuxOffload {
             total.saturating_add_assign(cpu);
         }
         Ok(total)
+    }
+
+    pub fn set_rate_limit(
+        &self,
+        client: SocketAddr,
+        server: SocketAddr,
+        channel: u16,
+        max_bps: u64,
+        burst_bytes: u64,
+    ) -> Result<(), OffloadError> {
+        let mut inner = self.inner.lock().map_err(|_| OffloadError::LockPoisoned)?;
+        let key = (client, server, channel);
+        if max_bps == 0 {
+            inner.rate_limits.remove(&key);
+        } else {
+            inner.rate_limits.insert(key, (max_bps, burst_bytes));
+        }
+        Ok(())
+    }
+
+    pub fn rate_limit(
+        &self,
+        client: SocketAddr,
+        server: SocketAddr,
+        channel: u16,
+    ) -> Result<Option<(u64, u64)>, OffloadError> {
+        let inner = self.inner.lock().map_err(|_| OffloadError::LockPoisoned)?;
+        Ok(inner.rate_limits.get(&(client, server, channel)).copied())
     }
 }

@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![warn(rust_2018_idioms)]
@@ -24,9 +25,15 @@
 //! * [`relay`] — Sans-I/O [`MoqRelay`] and [`MoqSession`] pub/sub fan-out engine with namespace
 //!   prefix routing, priority + [`GroupOrder`] scheduling, congestion group-drop backpressure,
 //!   and [`RelayStats`] telemetry.
-//! * [`bridge`] — WebRTC RTP <-> MoQ Object bridge ([`RtpToMoqPacketizer`] and
-//!   [`MoqToRtpDepacketizer`]) enabling direct fan-out of `rtci` WebRTC / WHIP ingest streams
-//!   over MoQ Transport.
+//! * `bridge` *(requires feature `rtp`, enabled by default)* — WebRTC RTP <-> MoQ Object
+//!   bridge (`RtpToMoqPacketizer` and `MoqToRtpDepacketizer`) enabling direct fan-out of
+//!   `rtci` WebRTC / WHIP ingest streams over MoQ Transport.
+//!
+//! # Embedded `#![no_std]` + `alloc` Support
+//!
+//! Disable default features (`default-features = false`) to build the full MoQT varint codec,
+//! control/data wire framing, [`GroupCache`], and [`MoqRelay`] engine in `#![no_std]` + `alloc`
+//! environments (such as embedded microcontrollers and `wasm32-unknown-unknown`).
 //!
 //! # Quick Start
 //!
@@ -84,15 +91,19 @@
 //! assert_eq!(delivered.payload, Bytes::from_static(b"keyframe"));
 //! ```
 
+extern crate alloc;
+
+#[cfg(feature = "rtp")]
 pub mod bridge;
 pub mod cache;
 pub mod error;
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod lean_oracle_test;
 pub mod relay;
 pub mod varint;
 pub mod wire;
 
+#[cfg(feature = "rtp")]
 pub use bridge::{
     BridgeCodec, MoqRtpMetadata, MoqToRtpDepacketizer, RtpBridgeConfig, RtpToMoqPacketizer,
     decode_rtp_metadata, detect_keyframe,

@@ -5,7 +5,8 @@
 //! historical range queries (`FilterType::AbsoluteStart`, `FilterType::AbsoluteRange`, `FETCH`)
 //! while strictly bounding memory usage by evicting the oldest complete groups first.
 
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 use crate::error::{MoqError, Result};
 use crate::wire::MoqObject;
@@ -332,6 +333,7 @@ impl GroupCache {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
     use bytes::Bytes;
 
     use super::*;

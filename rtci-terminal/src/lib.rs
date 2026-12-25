@@ -20,6 +20,7 @@ mod lean_oracle_test;
 pub mod moq_fanout;
 pub mod protocol;
 pub mod surface_manager;
+pub mod telemetry;
 pub mod trust;
 pub mod ui;
 
@@ -41,6 +42,17 @@ pub use protocol::{
     UI_CHANNEL_LABEL, UiMessage, decode_envelope, encode_envelope,
 };
 pub use surface_manager::{HandoffOutcome, SurfaceManager};
+pub use telemetry::{
+    Attitude, CDR_LE_HEADER, CdrDecoder, CdrEncoder, CommandLong, CompressedImageHeader,
+    GlobalPositionInt, Heartbeat, Imu, MAVLINK_CRC_EXTRA_ATTITUDE, MAVLINK_CRC_EXTRA_COMMAND_LONG,
+    MAVLINK_CRC_EXTRA_GLOBAL_POSITION_INT, MAVLINK_CRC_EXTRA_HEARTBEAT,
+    MAVLINK_CRC_EXTRA_MANUAL_CONTROL, MAVLINK_IFLAG_SIGNED, MAVLINK_MSG_ID_ATTITUDE,
+    MAVLINK_MSG_ID_COMMAND_LONG, MAVLINK_MSG_ID_GLOBAL_POSITION_INT, MAVLINK_MSG_ID_HEARTBEAT,
+    MAVLINK_MSG_ID_MANUAL_CONTROL, MAVLINK_V2_STX, ManualControl, MavlinkMessage, MavlinkV2Frame,
+    PoseStamped, Quaternion, RosHeader, RosTime, TELEMETRY_CHANNEL_LABEL, TELEMETRY_MAGIC,
+    TELEMETRY_PROTOCOL_VERSION, TelemetryError, TelemetryPacket, TelemetryPayload, Twist, Vector3,
+    crc16_mcrf4xx, crc16_mcrf4xx_accumulate, mavlink_crc_extra,
+};
 pub use trust::{
     AuthDecision, PendingAction, RejectAllVerifier, StepUpTranscript, StepUpVerifier, TrustConfig,
     TrustGate,

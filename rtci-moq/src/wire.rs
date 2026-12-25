@@ -12,8 +12,11 @@
 //! Every decoder validates declared lengths, UTF-8 validity, namespace tuple bounds, and
 //! maximum payload sizes so untrusted peer bytes never cause panics or unbounded allocations.
 
-use std::collections::BTreeSet;
-use std::fmt;
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeSet;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
 
 use bytes::Bytes;
 
@@ -272,7 +275,7 @@ impl fmt::Display for TrackNamespace {
             if idx > 0 {
                 f.write_str("/")?;
             }
-            match std::str::from_utf8(elem) {
+            match core::str::from_utf8(elem) {
                 Ok(s) => f.write_str(s)?,
                 Err(_) => {
                     f.write_str("0x")?;
@@ -334,7 +337,7 @@ impl FullTrackName {
 impl fmt::Display for FullTrackName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:", self.namespace)?;
-        match std::str::from_utf8(&self.name) {
+        match core::str::from_utf8(&self.name) {
             Ok(s) => f.write_str(s),
             Err(_) => {
                 f.write_str("0x")?;
@@ -1690,8 +1693,8 @@ impl ControlMessage {
                             role = Some(Role::from_u64(r)?);
                         }
                         setup_param::PATH => {
-                            let s =
-                                std::str::from_utf8(&p.value).map_err(|_| MoqError::InvalidUtf8)?;
+                            let s = core::str::from_utf8(&p.value)
+                                .map_err(|_| MoqError::InvalidUtf8)?;
                             path = Some(s.to_owned());
                         }
                         setup_param::MAX_SUBSCRIBE_ID => {
@@ -2457,13 +2460,15 @@ fn decode_version_params(cursor: &mut &[u8]) -> Result<Vec<VersionSpecificParame
 
 fn decode_utf8(cursor: &mut &[u8]) -> Result<String> {
     let bytes = decode_bytes(cursor, MAX_CONTROL_FIELD_BYTES)?;
-    let s = std::str::from_utf8(bytes).map_err(|_| MoqError::InvalidUtf8)?;
+    let s = core::str::from_utf8(bytes).map_err(|_| MoqError::InvalidUtf8)?;
     Ok(s.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::ToString;
+    use alloc::vec;
 
     fn sample_namespace() -> TrackNamespace {
         TrackNamespace::from_parts(["live", "broadcast", "room-42"]).unwrap()
