@@ -195,6 +195,20 @@ pub enum IngestError {
         /// Configured upper bound in bytes.
         limit: usize,
     },
+
+    /// SRT key exchange (KMREQ/KMRSP), key wrap, or AES-CTR cipher error.
+    #[error("SRT cryptography error: {reason}")]
+    SrtCrypto {
+        /// Description of the SRT cryptographic failure.
+        reason: &'static str,
+    },
+
+    /// RTSP HTTP Digest authentication challenge could not be parsed or satisfied.
+    #[error("RTSP Digest authentication error: {reason}")]
+    RtspDigestAuth {
+        /// Description of the Digest challenge error.
+        reason: &'static str,
+    },
 }
 
 /// Convenience result alias using [`IngestError`].

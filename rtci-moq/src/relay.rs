@@ -18,8 +18,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::cache::{GroupCache, GroupCacheConfig};
 use crate::error::{MoqError, Result};
 use crate::wire::{
-    AnnounceError, AnnounceOk, ControlMessage, FilterType, FullTrackName, GroupOrder, MoqObject,
-    Role, ServerSetup, SetupVersion, SubscribeDone, SubscribeError, SubscribeOk, TrackNamespace,
+    Announce, AnnounceError, AnnounceOk, ControlMessage, FetchError, FetchOk, FilterType,
+    FullTrackName, GroupOrder, MoqObject, Role, ServerSetup, SetupVersion, SubscribeAnnouncesError,
+    SubscribeAnnouncesOk, SubscribeDone, SubscribeError, SubscribeOk, TrackNamespace, TrackStatus,
+    TrackStatusCode, Unannounce,
 };
 
 /// Opaque identifier assigned by the caller to each connected MoQ peer session.
@@ -58,6 +60,7 @@ impl Default for RelayConfig {
     fn default() -> Self {
         Self {
             supported_versions: vec![
+                SetupVersion::DRAFT_12,
                 SetupVersion::DRAFT_11,
                 SetupVersion::DRAFT_10,
                 SetupVersion::DRAFT_08,
@@ -167,6 +170,7 @@ pub struct MoqSession {
     peer_role: Option<Role>,
     max_subscribe_id: u64,
     announced_namespaces: BTreeSet<TrackNamespace>,
+    subscribed_announce_prefixes: BTreeSet<TrackNamespace>,
     active_subscribe_ids: BTreeSet<u64>,
     outbound_control: VecDeque<ControlMessage>,
     outbound_objects: Vec<QueuedObject>,
@@ -185,6 +189,7 @@ impl MoqSession {
             peer_role: None,
             max_subscribe_id,
             announced_namespaces: BTreeSet::new(),
+            subscribed_announce_prefixes: BTreeSet::new(),
             active_subscribe_ids: BTreeSet::new(),
             outbound_control: VecDeque::new(),
             outbound_objects: Vec::new(),
@@ -438,6 +443,7 @@ impl MoqRelay {
             if self.announcements.get(&ns) == Some(&session_id) {
                 self.announcements.remove(&ns);
                 self.notify_namespace_withdrawn(&ns, "publisher disconnected");
+                self.notify_announce_subscribers(&ns, session_id, false);
             }
         }
 
@@ -534,8 +540,9 @@ impl MoqRelay {
                 session
                     .outbound_control
                     .push_back(ControlMessage::AnnounceOk(AnnounceOk::new(
-                        announce.namespace,
+                        announce.namespace.clone(),
                     )));
+                self.notify_announce_subscribers(&announce.namespace, session_id, true);
                 Ok(())
             }
             ControlMessage::Unannounce(unannounce) => {
@@ -548,6 +555,7 @@ impl MoqRelay {
                     session.announced_namespaces.remove(&unannounce.namespace);
                 }
                 self.notify_namespace_withdrawn(&unannounce.namespace, "namespace unannounced");
+                self.notify_announce_subscribers(&unannounce.namespace, session_id, false);
                 Ok(())
             }
             ControlMessage::Subscribe(sub) => {
@@ -675,6 +683,20 @@ impl MoqRelay {
             }
             ControlMessage::Fetch(fetch) => {
                 self.require_established(session_id)?;
+                if let Some(role) = self.sessions[&session_id].peer_role
+                    && !role.can_subscribe()
+                {
+                    self.sessions
+                        .get_mut(&session_id)
+                        .expect("checked")
+                        .outbound_control
+                        .push_back(ControlMessage::FetchError(FetchError::new(
+                            fetch.subscribe_id,
+                            0x01,
+                            "session role does not allow fetching",
+                        )));
+                    return Ok(());
+                }
                 let max_id = self.sessions[&session_id].max_subscribe_id;
                 if fetch.subscribe_id >= max_id {
                     return Err(MoqError::SubscribeIdExceeded {
@@ -682,6 +704,22 @@ impl MoqRelay {
                         max_subscribe_id: max_id,
                     });
                 }
+
+                let has_source = self.find_publisher_for(&fetch.track.namespace).is_some()
+                    || self.caches.contains_key(&fetch.track);
+                if !has_source {
+                    self.sessions
+                        .get_mut(&session_id)
+                        .expect("checked")
+                        .outbound_control
+                        .push_back(ControlMessage::FetchError(FetchError::new(
+                            fetch.subscribe_id,
+                            0x04,
+                            "track not found",
+                        )));
+                    return Ok(());
+                }
+
                 let end_obj = if fetch.end_object == 0 {
                     None
                 } else {
@@ -700,7 +738,28 @@ impl MoqRelay {
                     })
                     .unwrap_or_default();
 
+                let (largest_g, largest_o) = objects
+                    .last()
+                    .map(|o| (o.group_id, o.object_id))
+                    .or_else(|| {
+                        self.caches
+                            .get(&fetch.track)
+                            .and_then(GroupCache::largest_location)
+                    })
+                    .unwrap_or((0, 0));
+                let end_of_track = self.find_publisher_for(&fetch.track.namespace).is_none();
+
                 let sub_session = self.sessions.get_mut(&session_id).expect("checked");
+                sub_session
+                    .outbound_control
+                    .push_back(ControlMessage::FetchOk(FetchOk::new(
+                        fetch.subscribe_id,
+                        fetch.group_order,
+                        end_of_track,
+                        largest_g,
+                        largest_o,
+                    )));
+
                 for obj in objects {
                     let rewritten = obj.with_track_alias(fetch.subscribe_id);
                     let payload_len = rewritten.payload.len() as u64;
@@ -713,6 +772,144 @@ impl MoqRelay {
                     self.objects_dropped_backpressure += dropped_o;
                     self.groups_dropped_backpressure += dropped_g;
                 }
+                Ok(())
+            }
+            ControlMessage::FetchCancel(cancel) => {
+                self.require_established(session_id)?;
+                if let Some(session) = self.sessions.get_mut(&session_id) {
+                    session
+                        .outbound_objects
+                        .retain(|q| q.object.track_alias != cancel.subscribe_id);
+                }
+                Ok(())
+            }
+            ControlMessage::SubscribeUpdate(upd) => {
+                self.require_established(session_id)?;
+                let mut found = false;
+                let new_filter = if upd.end_group == 0 {
+                    FilterType::AbsoluteStart {
+                        start_group: upd.start_group,
+                        start_object: upd.start_object,
+                    }
+                } else {
+                    FilterType::AbsoluteRange {
+                        start_group: upd.start_group,
+                        start_object: upd.start_object,
+                        end_group: upd.end_group,
+                    }
+                };
+                for subs in self.subscriptions.values_mut() {
+                    for sub in subs.iter_mut() {
+                        if sub.subscriber == session_id && sub.subscribe_id == upd.subscribe_id {
+                            sub.filter = new_filter;
+                            sub.subscriber_priority = upd.subscriber_priority;
+                            found = true;
+                        }
+                    }
+                }
+                if !found {
+                    return Err(MoqError::UnknownSubscription(upd.subscribe_id));
+                }
+                Ok(())
+            }
+            ControlMessage::SubscribeAnnounces(sa) => {
+                self.require_established(session_id)?;
+                if let Some(role) = self.sessions[&session_id].peer_role
+                    && !role.can_subscribe()
+                {
+                    self.sessions
+                        .get_mut(&session_id)
+                        .expect("checked")
+                        .outbound_control
+                        .push_back(ControlMessage::SubscribeAnnouncesError(
+                            SubscribeAnnouncesError::new(
+                                sa.namespace_prefix,
+                                0x01,
+                                "session role does not allow subscribing to announcements",
+                            ),
+                        ));
+                    return Ok(());
+                }
+
+                let already = self.sessions[&session_id]
+                    .subscribed_announce_prefixes
+                    .contains(&sa.namespace_prefix);
+                if already {
+                    self.sessions
+                        .get_mut(&session_id)
+                        .expect("checked")
+                        .outbound_control
+                        .push_back(ControlMessage::SubscribeAnnouncesError(
+                            SubscribeAnnouncesError::new(
+                                sa.namespace_prefix,
+                                0x02,
+                                "namespace prefix already subscribed",
+                            ),
+                        ));
+                    return Ok(());
+                }
+
+                let matching: Vec<TrackNamespace> = self
+                    .announcements
+                    .keys()
+                    .filter(|ns| ns.starts_with(&sa.namespace_prefix))
+                    .cloned()
+                    .collect();
+
+                let session = self.sessions.get_mut(&session_id).expect("checked");
+                session
+                    .subscribed_announce_prefixes
+                    .insert(sa.namespace_prefix.clone());
+                session
+                    .outbound_control
+                    .push_back(ControlMessage::SubscribeAnnouncesOk(
+                        SubscribeAnnouncesOk::new(sa.namespace_prefix),
+                    ));
+                for ns in matching {
+                    session
+                        .outbound_control
+                        .push_back(ControlMessage::Announce(Announce::new(ns)));
+                }
+                Ok(())
+            }
+            ControlMessage::UnsubscribeAnnounces(ua) => {
+                self.require_established(session_id)?;
+                let removed = self
+                    .sessions
+                    .get_mut(&session_id)
+                    .expect("checked")
+                    .subscribed_announce_prefixes
+                    .remove(&ua.namespace_prefix);
+                if !removed {
+                    return Err(MoqError::NamespaceNotAnnounced);
+                }
+                Ok(())
+            }
+            ControlMessage::TrackStatusRequest(req) => {
+                self.require_established(session_id)?;
+                let has_pub = self.find_publisher_for(&req.track.namespace).is_some();
+                let largest = self
+                    .caches
+                    .get(&req.track)
+                    .and_then(GroupCache::largest_location);
+
+                let (status_code, last_g, last_o) = match (has_pub, largest) {
+                    (true, Some((g, o))) => (TrackStatusCode::InProgress, g, o),
+                    (true, None) => (TrackStatusCode::NotYetBegun, 0, 0),
+                    (false, Some((g, o))) => (TrackStatusCode::Finished, g, o),
+                    (false, None) => (TrackStatusCode::DoesNotExist, 0, 0),
+                };
+
+                self.sessions
+                    .get_mut(&session_id)
+                    .expect("checked")
+                    .outbound_control
+                    .push_back(ControlMessage::TrackStatus(TrackStatus::new(
+                        req.track,
+                        status_code,
+                        last_g,
+                        last_o,
+                    )));
                 Ok(())
             }
             ControlMessage::MaxSubscribeId(max_msg) => {
@@ -734,7 +931,12 @@ impl MoqRelay {
             | ControlMessage::SubscribeError(_)
             | ControlMessage::AnnounceOk(_)
             | ControlMessage::AnnounceError(_)
-            | ControlMessage::SubscribeDone(_) => {
+            | ControlMessage::SubscribeDone(_)
+            | ControlMessage::FetchOk(_)
+            | ControlMessage::FetchError(_)
+            | ControlMessage::SubscribeAnnouncesOk(_)
+            | ControlMessage::SubscribeAnnouncesError(_)
+            | ControlMessage::TrackStatus(_) => {
                 // Server-to-client responses are no-ops when echoed back to a relay.
                 Ok(())
             }
@@ -878,6 +1080,37 @@ impl MoqRelay {
                 start_object,
                 end_group,
             } => cache.objects_in_range(start_group, start_object, end_group, None),
+        }
+    }
+
+    fn notify_announce_subscribers(
+        &mut self,
+        namespace: &TrackNamespace,
+        publisher_id: SessionId,
+        is_announce: bool,
+    ) {
+        let targets: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|&(&sid, sess)| {
+                sid != publisher_id
+                    && sess
+                        .subscribed_announce_prefixes
+                        .iter()
+                        .any(|prefix| namespace.starts_with(prefix))
+            })
+            .map(|(&sid, _)| sid)
+            .collect();
+
+        for sid in targets {
+            if let Some(sess) = self.sessions.get_mut(&sid) {
+                let msg = if is_announce {
+                    ControlMessage::Announce(Announce::new(namespace.clone()))
+                } else {
+                    ControlMessage::Unannounce(Unannounce::new(namespace.clone()))
+                };
+                sess.outbound_control.push_back(msg);
+            }
         }
     }
 
@@ -1203,5 +1436,215 @@ mod tests {
             .handle_control(sub_id, ControlMessage::Unsubscribe(Unsubscribe::new(11)))
             .unwrap();
         assert_eq!(relay.stats().active_subscriptions, 0);
+    }
+
+    #[test]
+    fn draft12_subscribe_update_subscribe_announces_track_status_and_fetch_responses() {
+        use crate::wire::{
+            FetchCancel, SubscribeAnnounces, SubscribeUpdate, TrackStatusRequest,
+            UnsubscribeAnnounces,
+        };
+
+        let mut relay = MoqRelay::new(RelayConfig::new()).unwrap();
+        let pub_id = SessionId(1);
+        let sub_id = SessionId(2);
+
+        // Negotiate DRAFT_12!
+        for (id, role) in [(pub_id, Role::Publisher), (sub_id, Role::Subscriber)] {
+            relay.add_session(id).unwrap();
+            relay
+                .handle_control(
+                    id,
+                    ControlMessage::ClientSetup(ClientSetup::new(
+                        vec![SetupVersion::DRAFT_12, SetupVersion::DRAFT_11],
+                        role,
+                    )),
+                )
+                .unwrap();
+            match relay.poll_outbound_control(id) {
+                Some(ControlMessage::ServerSetup(ss)) => {
+                    assert_eq!(ss.selected_version, SetupVersion::DRAFT_12);
+                }
+                other => panic!("expected DRAFT_12 ServerSetup, got {other:?}"),
+            }
+        }
+
+        let prefix = TrackNamespace::from_parts(["live"]).unwrap();
+        let room_ns = TrackNamespace::from_parts(["live", "studio-a"]).unwrap();
+        let track = FullTrackName::new(room_ns.clone(), b"video");
+
+        // 1. SUBSCRIBE_ANNOUNCES on ["live"] -> SubscribeAnnouncesOk, then publisher announces ["live", "studio-a"].
+        relay
+            .handle_control(
+                sub_id,
+                ControlMessage::SubscribeAnnounces(SubscribeAnnounces::new(prefix.clone())),
+            )
+            .unwrap();
+        assert_eq!(
+            relay.poll_outbound_control(sub_id),
+            Some(ControlMessage::SubscribeAnnouncesOk(
+                SubscribeAnnouncesOk::new(prefix.clone())
+            ))
+        );
+
+        // Duplicate SUBSCRIBE_ANNOUNCES on same prefix yields SubscribeAnnouncesError.
+        relay
+            .handle_control(
+                sub_id,
+                ControlMessage::SubscribeAnnounces(SubscribeAnnounces::new(prefix.clone())),
+            )
+            .unwrap();
+        assert!(matches!(
+            relay.poll_outbound_control(sub_id),
+            Some(ControlMessage::SubscribeAnnouncesError(_))
+        ));
+
+        relay
+            .handle_control(
+                pub_id,
+                ControlMessage::Announce(Announce::new(room_ns.clone())),
+            )
+            .unwrap();
+        assert!(matches!(
+            relay.poll_outbound_control(pub_id),
+            Some(ControlMessage::AnnounceOk(_))
+        ));
+        // Subscriber receives forwarded Announce for matching namespace!
+        assert_eq!(
+            relay.poll_outbound_control(sub_id),
+            Some(ControlMessage::Announce(Announce::new(room_ns.clone())))
+        );
+
+        // 2. TRACK_STATUS_REQUEST before any objects -> NotYetBegun; after publish -> InProgress; unknown -> DoesNotExist.
+        relay
+            .handle_control(
+                sub_id,
+                ControlMessage::TrackStatusRequest(TrackStatusRequest::new(track.clone())),
+            )
+            .unwrap();
+        assert_eq!(
+            relay.poll_outbound_control(sub_id),
+            Some(ControlMessage::TrackStatus(TrackStatus::new(
+                track.clone(),
+                TrackStatusCode::NotYetBegun,
+                0,
+                0
+            )))
+        );
+
+        let missing = FullTrackName::from_str_parts(["nope"], b"v").unwrap();
+        relay
+            .handle_control(
+                sub_id,
+                ControlMessage::TrackStatusRequest(TrackStatusRequest::new(missing.clone())),
+            )
+            .unwrap();
+        assert_eq!(
+            relay.poll_outbound_control(sub_id),
+            Some(ControlMessage::TrackStatus(TrackStatus::new(
+                missing.clone(),
+                TrackStatusCode::DoesNotExist,
+                0,
+                0
+            )))
+        );
+
+        // 3. SUBSCRIBE + SUBSCRIBE_UPDATE changing end_group & priority.
+        relay
+            .handle_control(
+                sub_id,
+                ControlMessage::Subscribe(
+                    Subscribe::new(1, 10, track.clone()).with_filter(FilterType::LatestGroup),
+                ),
+            )
+            .unwrap();
+        let _ = relay.poll_outbound_control(sub_id); // SubscribeOk
+
+        relay
+            .handle_control(
+                sub_id,
+                ControlMessage::SubscribeUpdate(SubscribeUpdate::new(1, 2, 0, 2, 4)),
+            )
+            .unwrap();
+
+        // Group 1 is below updated start_group=2 -> filtered out; Group 2 delivered; Group 3 filtered out!
+        for g in 1..=3 {
+            relay
+                .publish_object(
+                    pub_id,
+                    &track,
+                    MoqObject::new(1, g, 0, 0, 64, Bytes::from(vec![g as u8])),
+                )
+                .unwrap();
+        }
+        let delivered = relay.poll_outbound_object(sub_id).unwrap();
+        assert_eq!(delivered.group_id, 2);
+        assert!(relay.poll_outbound_object(sub_id).is_none());
+
+        // TRACK_STATUS_REQUEST now reports InProgress with largest=(3, 0).
+        relay
+            .handle_control(
+                sub_id,
+                ControlMessage::TrackStatusRequest(TrackStatusRequest::new(track.clone())),
+            )
+            .unwrap();
+        assert_eq!(
+            relay.poll_outbound_control(sub_id),
+            Some(ControlMessage::TrackStatus(TrackStatus::new(
+                track.clone(),
+                TrackStatusCode::InProgress,
+                3,
+                0
+            )))
+        );
+
+        // 4. FETCH on missing track -> FetchError; FETCH on live track -> FetchOk + FetchCancel drains queued objects.
+        relay
+            .handle_control(
+                sub_id,
+                ControlMessage::Fetch(Fetch::new(20, missing, 0, 0, 1, 0)),
+            )
+            .unwrap();
+        assert!(matches!(
+            relay.poll_outbound_control(sub_id),
+            Some(ControlMessage::FetchError(e)) if e.subscribe_id == 20
+        ));
+
+        relay
+            .handle_control(
+                sub_id,
+                ControlMessage::Fetch(Fetch::new(21, track, 1, 0, 3, 0)),
+            )
+            .unwrap();
+        assert!(matches!(
+            relay.poll_outbound_control(sub_id),
+            Some(ControlMessage::FetchOk(ok)) if ok.subscribe_id == 21 && ok.largest_group_id == 3
+        ));
+        assert_eq!(relay.session(sub_id).unwrap().pending_object_count(), 3);
+
+        // FETCH_CANCEL clears remaining queued fetched objects for subscribe_id 21.
+        relay
+            .handle_control(sub_id, ControlMessage::FetchCancel(FetchCancel::new(21)))
+            .unwrap();
+        assert_eq!(relay.session(sub_id).unwrap().pending_object_count(), 0);
+
+        // 5. UNSUBSCRIBE_ANNOUNCES stops future Unannounce forwarding.
+        relay
+            .handle_control(
+                sub_id,
+                ControlMessage::UnsubscribeAnnounces(UnsubscribeAnnounces::new(prefix)),
+            )
+            .unwrap();
+        relay
+            .handle_control(pub_id, ControlMessage::Unannounce(Unannounce::new(room_ns)))
+            .unwrap();
+        // Subscriber still receives SubscribeDone for its active track subscription, not Unannounce.
+        let mut saw_unannounce = false;
+        while let Some(c) = relay.poll_outbound_control(sub_id) {
+            if matches!(c, ControlMessage::Unannounce(_)) {
+                saw_unannounce = true;
+            }
+        }
+        assert!(!saw_unannounce);
     }
 }

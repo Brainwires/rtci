@@ -5,13 +5,14 @@
 //! decoding, Keepalive / ACK / Shutdown control handling, bounded in-order data packet delivery,
 //! and integrated [`MpegTsDemuxer`] feeding into [`IngestEvent::RtpPacket`]s.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::IngestEvent;
 use crate::error::{IngestError, Result};
 use crate::mpegts::MpegTsDemuxer;
+use crate::srt_crypto::{SrtCipherContext, SrtKeyLength};
 
 /// Fixed SRT packet header size in bytes.
 pub const SRT_HEADER_SIZE: usize = 16;
@@ -40,6 +41,8 @@ pub const SRT_CTRL_NAK: u16 = 0x0003;
 pub const SRT_CTRL_SHUTDOWN: u16 = 0x0005;
 /// Control packet type: ACKACK (`0x0006`).
 pub const SRT_CTRL_ACKACK: u16 = 0x0006;
+/// Control packet type: Drop Request (`0x0007`, TLPKTDROP).
+pub const SRT_CTRL_DROPREQ: u16 = 0x0007;
 
 /// Handshake extension type: SRT Handshake Request (`HSREQ`).
 pub const SRT_CMD_HSREQ: u16 = 1;
@@ -53,7 +56,10 @@ pub const SRT_CMD_KMRSP: u16 = 4;
 pub const SRT_CMD_SID: u16 = 5;
 
 /// SRT 31-bit sequence number bitmask.
-const SEQ_MASK: u32 = 0x7FFF_FFFF;
+pub(crate) const SEQ_MASK: u32 = 0x7FFF_FFFF;
+
+/// Maximum expanded sequence numbers accepted from a single untrusted NAK CIF.
+const MAX_NAK_EXPANDED_SEQS: usize = 2048;
 
 /// Maximum out-of-order data packets buffered while waiting for a missing sequence number.
 const MAX_REORDER_PACKETS: usize = 1024;
@@ -392,7 +398,89 @@ pub enum SrtState {
     Closed,
 }
 
-/// Sans-I/O SRT ingest receiver with integrated MPEG-TS -> WebRTC RTP demuxing.
+/// Encodes a list of lost 31-bit SRT packet sequence numbers into an SRT NAK Control
+/// Information Field (`draft-sharabayko-srt` §3.2.4), compacting contiguous runs into
+/// `[0x8000_0000 | first, last]` range pairs.
+pub fn encode_nak_loss_list(seqs: &[u32]) -> Bytes {
+    if seqs.is_empty() {
+        return Bytes::new();
+    }
+    let mut out = BytesMut::with_capacity(seqs.len() * 4);
+    let mut i = 0usize;
+    while i < seqs.len() {
+        let start = seqs[i] & SEQ_MASK;
+        let mut end = start;
+        while i + 1 < seqs.len() && ((end + 1) & SEQ_MASK) == (seqs[i + 1] & SEQ_MASK) {
+            i += 1;
+            end = seqs[i] & SEQ_MASK;
+        }
+        if start == end {
+            out.put_u32(start);
+        } else {
+            out.put_u32(0x8000_0000 | start);
+            out.put_u32(end);
+        }
+        i += 1;
+    }
+    out.freeze()
+}
+
+/// Decodes an SRT NAK Control Information Field back into individual lost 31-bit packet
+/// sequence numbers (expanding contiguous `[first..=last]` range pairs safely up to a
+/// bounded cap).
+pub fn decode_nak_loss_list(cif: &[u8]) -> Result<Vec<u32>> {
+    if !cif.len().is_multiple_of(4) {
+        return Err(IngestError::SrtMalformedPacket {
+            reason: "SRT NAK CIF length is not a multiple of 4 bytes",
+        });
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < cif.len() {
+        let w = u32::from_be_bytes([cif[pos], cif[pos + 1], cif[pos + 2], cif[pos + 3]]);
+        pos += 4;
+        if (w & 0x8000_0000) != 0 {
+            if pos + 4 > cif.len() {
+                return Err(IngestError::SrtMalformedPacket {
+                    reason: "truncated SRT NAK sequence range",
+                });
+            }
+            let first = w & SEQ_MASK;
+            let last =
+                u32::from_be_bytes([cif[pos], cif[pos + 1], cif[pos + 2], cif[pos + 3]]) & SEQ_MASK;
+            pos += 4;
+            let span = seq_distance(first, last);
+            if span < 0 {
+                return Err(IngestError::SrtMalformedPacket {
+                    reason: "invalid descending SRT NAK sequence range",
+                });
+            }
+            let mut cur = first;
+            for _ in 0..=(span as usize) {
+                if out.len() >= MAX_NAK_EXPANDED_SEQS {
+                    break;
+                }
+                out.push(cur);
+                cur = (cur + 1) & SEQ_MASK;
+            }
+        } else {
+            if out.len() < MAX_NAK_EXPANDED_SEQS {
+                out.push(w & SEQ_MASK);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Buffered SRT packet waiting in the reorder / TSBPD playout queue.
+#[derive(Debug, Clone)]
+struct BufferedRecvPacket {
+    timestamp: u32,
+    payload: Bytes,
+}
+
+/// Sans-I/O SRT ingest receiver with integrated MPEG-TS -> WebRTC RTP demuxing, optional
+/// AES-128/256-CTR decryption (KMREQ/KMRSP), NAK loss reporting, DROPREQ, and TSBPD playout.
 #[derive(Debug)]
 pub struct SrtIngest {
     state: SrtState,
@@ -400,9 +488,19 @@ pub struct SrtIngest {
     peer_socket_id: Option<u32>,
     syn_cookie: u32,
     stream_id: Option<String>,
+    passphrase: Option<String>,
+    expected_key_length: Option<SrtKeyLength>,
+    cipher: Option<SrtCipherContext>,
     next_expected_seq: u32,
+    highest_received_seq: Option<u32>,
     ack_seq_num: u32,
-    reorder_buf: BTreeMap<u32, Bytes>,
+    reorder_buf: BTreeMap<u32, BufferedRecvPacket>,
+    loss_list: BTreeSet<u32>,
+    nak_on_gap: bool,
+    tsbpd_latency_us: Option<u64>,
+    tsbpd_base_local_us: Option<u64>,
+    tsbpd_base_pkt_ts: Option<u32>,
+    dropped_too_late: u64,
     mpegts: MpegTsDemuxer,
     transmit_queue: VecDeque<Bytes>,
     events: VecDeque<IngestEvent>,
@@ -423,9 +521,19 @@ impl SrtIngest {
             peer_socket_id: None,
             syn_cookie: 0xC00B_1E55,
             stream_id: None,
+            passphrase: None,
+            expected_key_length: None,
+            cipher: None,
             next_expected_seq: 0,
+            highest_received_seq: None,
             ack_seq_num: 1,
             reorder_buf: BTreeMap::new(),
+            loss_list: BTreeSet::new(),
+            nak_on_gap: false,
+            tsbpd_latency_us: None,
+            tsbpd_base_local_us: None,
+            tsbpd_base_pkt_ts: None,
+            dropped_too_late: 0,
             mpegts: MpegTsDemuxer::new(),
             transmit_queue: VecDeque::new(),
             events: VecDeque::new(),
@@ -442,6 +550,54 @@ impl SrtIngest {
     pub fn with_socket_id(mut self, socket_id: u32) -> Self {
         self.local_socket_id = socket_id;
         self
+    }
+
+    /// Enables AES-128/192/256-CTR decryption using `passphrase` during `KMREQ`/`KMRSP` handshake.
+    ///
+    /// When `expected_key_length` is `Some`, handshakes proposing a different key length are rejected.
+    pub fn with_passphrase(
+        mut self,
+        passphrase: impl Into<String>,
+        expected_key_length: Option<SrtKeyLength>,
+    ) -> Self {
+        self.passphrase = Some(passphrase.into());
+        self.expected_key_length = expected_key_length;
+        self
+    }
+
+    /// Enables or disables immediate `SRT_CTRL_NAK` packet emission when an out-of-order gap is detected.
+    pub fn with_nak_on_gap(mut self, enabled: bool) -> Self {
+        self.nak_on_gap = enabled;
+        self
+    }
+
+    /// Enables TSBPD (Time-Stamp Based Packet Delivery) playout scheduling with `latency_ms`
+    /// receiver latency (and automatic NAK emission on packet loss gaps).
+    ///
+    /// Call [`Self::feed_datagram_at`] and [`Self::handle_timeout`] with monotonic caller
+    /// timestamps in microseconds to schedule playout and trigger receiver-side TLPKTDROP.
+    pub fn with_tsbpd_latency_ms(mut self, latency_ms: u32) -> Self {
+        self.tsbpd_latency_us = Some(u64::from(latency_ms) * 1_000);
+        self.nak_on_gap = true;
+        self
+    }
+
+    /// Returns the current list of missing sequence numbers awaiting retransmission.
+    #[must_use]
+    pub fn loss_list(&self) -> Vec<u32> {
+        self.loss_list.iter().copied().collect()
+    }
+
+    /// Returns the number of missing packets skipped via `DROPREQ` or TSBPD TLPKTDROP.
+    #[must_use]
+    pub const fn dropped_too_late_packets(&self) -> u64 {
+        self.dropped_too_late
+    }
+
+    /// Returns `true` if AES-CTR payload encryption was negotiated during handshake.
+    #[must_use]
+    pub const fn is_encrypted(&self) -> bool {
+        self.cipher.is_some()
     }
 
     /// Returns the current SRT connection state.
@@ -476,6 +632,12 @@ impl SrtIngest {
 
     /// Feeds one incoming UDP datagram into the SRT ingest receiver.
     pub fn feed_datagram(&mut self, datagram: &[u8]) -> Result<()> {
+        self.feed_datagram_at(datagram, 0)
+    }
+
+    /// Feeds one incoming UDP datagram with a caller-supplied monotonic timestamp `now_us`
+    /// (in microseconds) for deterministic TSBPD playout scheduling.
+    pub fn feed_datagram_at(&mut self, datagram: &[u8], now_us: u64) -> Result<()> {
         if self.state == SrtState::Closed {
             return Ok(());
         }
@@ -483,8 +645,24 @@ impl SrtIngest {
         let packet = SrtPacket::parse(datagram)?;
         match packet {
             SrtPacket::Control(ctrl) => self.handle_control(ctrl),
-            SrtPacket::Data(data) => self.handle_data(data),
+            SrtPacket::Data(data) => self.handle_data(data, now_us),
         }
+    }
+
+    /// Advances deterministic receiver timers at `now_us` (microseconds):
+    ///
+    /// 1. Emits an `SRT_CTRL_NAK` packet if any sequence numbers remain in the loss list.
+    /// 2. When TSBPD is enabled, delivers buffered packets whose playout deadline has arrived
+    ///    and skips missing gaps whose TSBPD deadline has expired (receiver-side TLPKTDROP).
+    pub fn handle_timeout(&mut self, now_us: u64) -> Result<()> {
+        if self.state != SrtState::Connected {
+            return Ok(());
+        }
+        if !self.loss_list.is_empty() {
+            self.enqueue_nak((now_us & 0xFFFF_FFFF) as u32);
+        }
+        self.drain_tsbpd_ready(now_us)?;
+        Ok(())
     }
 
     /// Returns the next outbound SRT UDP datagram ready to transmit.
@@ -542,9 +720,48 @@ impl SrtIngest {
                 self.events.push_back(IngestEvent::Closed);
                 Ok(())
             }
+            SRT_CTRL_DROPREQ => self.handle_dropreq(&ctrl),
             SRT_CTRL_NAK | SRT_CTRL_ACKACK => Ok(()),
             _ => Ok(()),
         }
+    }
+
+    fn handle_dropreq(&mut self, ctrl: &SrtControlPacket) -> Result<()> {
+        if ctrl.cif.len() < 8 {
+            return Err(IngestError::SrtMalformedPacket {
+                reason: "SRT DROPREQ CIF shorter than 8 bytes",
+            });
+        }
+        let first_seq =
+            u32::from_be_bytes([ctrl.cif[0], ctrl.cif[1], ctrl.cif[2], ctrl.cif[3]]) & SEQ_MASK;
+        let last_seq =
+            u32::from_be_bytes([ctrl.cif[4], ctrl.cif[5], ctrl.cif[6], ctrl.cif[7]]) & SEQ_MASK;
+        let advance_to = (last_seq + 1) & SEQ_MASK;
+
+        if seq_distance(self.next_expected_seq, advance_to) > 0 {
+            let skipped = seq_distance(self.next_expected_seq, advance_to) as u64;
+            let mut s = first_seq;
+            let span = seq_distance(first_seq, last_seq).max(0) as usize;
+            for _ in 0..=span.min(MAX_REORDER_PACKETS) {
+                self.loss_list.remove(&s);
+                self.reorder_buf.remove(&s);
+                s = (s + 1) & SEQ_MASK;
+            }
+            self.next_expected_seq = advance_to;
+            self.dropped_too_late = self.dropped_too_late.saturating_add(skipped);
+            self.loss_list
+                .retain(|&seq| seq_distance(self.next_expected_seq, seq) >= 0);
+
+            // Drain any contiguous buffered packets now unblocked (when TSBPD is off).
+            if self.tsbpd_latency_us.is_none() {
+                while let Some(buffered) = self.reorder_buf.remove(&self.next_expected_seq) {
+                    self.deliver_payload(&buffered.payload)?;
+                    self.next_expected_seq = (self.next_expected_seq + 1) & SEQ_MASK;
+                }
+            }
+            self.send_ack(ctrl.timestamp);
+        }
+        Ok(())
     }
 
     fn handle_handshake(&mut self, ctrl: &SrtControlPacket) -> Result<()> {
@@ -606,29 +823,77 @@ impl SrtIngest {
 
                 self.peer_socket_id = Some(hs.srt_socket_id);
                 self.next_expected_seq = hs.initial_packet_seq_num & SEQ_MASK;
+                self.highest_received_seq = None;
+                self.loss_list.clear();
 
-                // Extract SRT_CMD_SID extension if provided by the caller.
+                // Extract SRT_CMD_SID and SRT_CMD_KMREQ extensions if provided by the caller.
+                let mut kmrsp_data: Option<Bytes> = None;
+                let mut enc_field_resp: u16 = 0;
+
                 for ext in &hs.extensions {
-                    if ext.ext_type == SRT_CMD_SID {
-                        let sid = decode_srt_stream_id(&ext.data)?;
-                        let (app, stream_key) = parse_stream_id_resource(&sid);
-                        self.stream_id = Some(sid);
-                        self.events
-                            .push_back(IngestEvent::StreamPublished { app, stream_key });
+                    match ext.ext_type {
+                        SRT_CMD_SID => {
+                            let sid = decode_srt_stream_id(&ext.data)?;
+                            let (app, stream_key) = parse_stream_id_resource(&sid);
+                            self.stream_id = Some(sid);
+                            self.events
+                                .push_back(IngestEvent::StreamPublished { app, stream_key });
+                        }
+                        SRT_CMD_KMREQ => {
+                            let Some(pass) = self.passphrase.as_deref() else {
+                                return Err(IngestError::SrtHandshakeRejected {
+                                    reason: "peer sent KMREQ but receiver has no passphrase configured",
+                                });
+                            };
+                            let ctx = SrtCipherContext::from_km_message(&ext.data, pass)?;
+                            if let Some(expected_len) = self.expected_key_length
+                                && ctx.key_length() != expected_len
+                            {
+                                return Err(IngestError::SrtHandshakeRejected {
+                                    reason: "peer KMREQ AES key length does not match configured length",
+                                });
+                            }
+                            enc_field_resp = ctx.key_length().handshake_field();
+                            kmrsp_data = Some(ext.data.clone());
+                            self.cipher = Some(ctx);
+                        }
+                        _ => {}
                     }
                 }
 
-                // Build HSRSP extension (12 bytes = 3 words): version, flags, recv/send latency (120 ms).
+                if self.passphrase.is_some() && self.cipher.is_none() {
+                    return Err(IngestError::SrtHandshakeRejected {
+                        reason: "receiver requires encryption but peer omitted KMREQ",
+                    });
+                }
+
+                // Build HSRSP extension (12 bytes = 3 words): version, flags, recv/send latency.
+                let latency_ms = self
+                    .tsbpd_latency_us
+                    .map_or(120u16, |us| (us / 1_000).min(u64::from(u16::MAX)) as u16);
                 let mut hsrsp = BytesMut::with_capacity(12);
                 hsrsp.put_u32(SRT_LOCAL_VERSION);
                 hsrsp.put_u32(SRT_LOCAL_FLAGS);
-                hsrsp.put_u16(120);
-                hsrsp.put_u16(120);
+                hsrsp.put_u16(latency_ms);
+                hsrsp.put_u16(latency_ms);
+
+                let mut resp_exts = vec![SrtHandshakeExtension {
+                    ext_type: SRT_CMD_HSRSP,
+                    data: hsrsp.freeze(),
+                }];
+                let mut ext_field = 0x0001u16; // HSRSP present
+                if let Some(kmrsp) = kmrsp_data {
+                    resp_exts.push(SrtHandshakeExtension {
+                        ext_type: SRT_CMD_KMRSP,
+                        data: kmrsp,
+                    });
+                    ext_field |= 0x0002; // KMRSP present
+                }
 
                 let resp_hs = SrtHandshake {
                     version: 5,
-                    encryption_field: 0,
-                    extension_field: 0x0001, // HSRSP present
+                    encryption_field: enc_field_resp,
+                    extension_field: ext_field,
                     initial_packet_seq_num: hs.initial_packet_seq_num,
                     max_transmission_unit: hs.max_transmission_unit.clamp(576, 1500),
                     max_flow_window_size: hs.max_flow_window_size.max(256),
@@ -636,10 +901,7 @@ impl SrtIngest {
                     srt_socket_id: self.local_socket_id,
                     syn_cookie: self.syn_cookie,
                     peer_ip: hs.peer_ip,
-                    extensions: vec![SrtHandshakeExtension {
-                        ext_type: SRT_CMD_HSRSP,
-                        data: hsrsp.freeze(),
-                    }],
+                    extensions: resp_exts,
                 };
 
                 let pkt = SrtPacket::Control(SrtControlPacket {
@@ -660,7 +922,7 @@ impl SrtIngest {
         }
     }
 
-    fn handle_data(&mut self, data: SrtDataPacket) -> Result<()> {
+    fn handle_data(&mut self, data: SrtDataPacket, now_us: u64) -> Result<()> {
         if self.state != SrtState::Connected {
             return Err(IngestError::InvalidState {
                 expected: "Connected",
@@ -674,15 +936,83 @@ impl SrtIngest {
         }
 
         let seq = data.sequence_number & SEQ_MASK;
+        let payload = if data.encryption != 0 {
+            let Some(ref cipher) = self.cipher else {
+                return Err(IngestError::SrtCrypto {
+                    reason: "received encrypted SRT data packet without negotiated key",
+                });
+            };
+            let mut plain = data.payload.to_vec();
+            cipher.apply_ctr(seq, &mut plain);
+            Bytes::from(plain)
+        } else if self.cipher.is_some() {
+            return Err(IngestError::SrtCrypto {
+                reason: "received plaintext SRT data packet on encrypted session",
+            });
+        } else {
+            data.payload
+        };
+
+        if self.tsbpd_base_local_us.is_none() {
+            self.tsbpd_base_local_us = Some(now_us);
+            self.tsbpd_base_pkt_ts = Some(data.timestamp);
+        }
+
+        // Update loss_list for newly observed sequence gaps.
+        self.loss_list.remove(&seq);
+        let mut newly_lost = Vec::new();
+        let gap_start = match self.highest_received_seq {
+            Some(prev_high) if seq_distance(prev_high, seq) > 1 => Some((prev_high + 1) & SEQ_MASK),
+            None if seq_distance(self.next_expected_seq, seq) > 0 => Some(self.next_expected_seq),
+            _ => None,
+        };
+        if let Some(mut s) = gap_start {
+            let gap_len = seq_distance(s, seq).clamp(0, MAX_REORDER_PACKETS as i32) as usize;
+            for _ in 0..gap_len {
+                if self.loss_list.insert(s) {
+                    newly_lost.push(s);
+                }
+                s = (s + 1) & SEQ_MASK;
+            }
+        }
+        if self
+            .highest_received_seq
+            .is_none_or(|prev| seq_distance(prev, seq) > 0)
+        {
+            self.highest_received_seq = Some(seq);
+        }
+
+        if self.nak_on_gap && !newly_lost.is_empty() {
+            self.enqueue_nak_for(&newly_lost, data.timestamp);
+        }
+
         let dist = seq_distance(self.next_expected_seq, seq);
 
+        if self.tsbpd_latency_us.is_some() {
+            // Buffer into TSBPD playout queue and drain any packets whose playout time arrived.
+            if dist >= 0
+                && (dist as usize) <= MAX_REORDER_PACKETS
+                && self.reorder_buf.len() < MAX_REORDER_PACKETS
+            {
+                self.reorder_buf.entry(seq).or_insert(BufferedRecvPacket {
+                    timestamp: data.timestamp,
+                    payload,
+                });
+            }
+            self.drain_tsbpd_ready(now_us)?;
+            if dist == 0 {
+                self.send_ack(data.timestamp);
+            }
+            return Ok(());
+        }
+
         if dist == 0 {
-            self.deliver_payload(&data.payload)?;
+            self.deliver_payload(&payload)?;
             self.next_expected_seq = (self.next_expected_seq + 1) & SEQ_MASK;
 
             // Drain any contiguous out-of-order packets now unblocked.
             while let Some(buffered) = self.reorder_buf.remove(&self.next_expected_seq) {
-                self.deliver_payload(&buffered)?;
+                self.deliver_payload(&buffered.payload)?;
                 self.next_expected_seq = (self.next_expected_seq + 1) & SEQ_MASK;
             }
 
@@ -691,11 +1021,90 @@ impl SrtIngest {
             && (dist as usize) <= MAX_REORDER_PACKETS
             && self.reorder_buf.len() < MAX_REORDER_PACKETS
         {
-            self.reorder_buf.entry(seq).or_insert(data.payload);
+            self.reorder_buf.entry(seq).or_insert(BufferedRecvPacket {
+                timestamp: data.timestamp,
+                payload,
+            });
         }
         // Duplicate or already-delivered sequence numbers (dist < 0) are ignored.
 
         Ok(())
+    }
+
+    fn drain_tsbpd_ready(&mut self, now_us: u64) -> Result<()> {
+        let (Some(latency_us), Some(base_local), Some(base_pkt_ts)) = (
+            self.tsbpd_latency_us,
+            self.tsbpd_base_local_us,
+            self.tsbpd_base_pkt_ts,
+        ) else {
+            return Ok(());
+        };
+
+        loop {
+            if let Some(pkt) = self.reorder_buf.get(&self.next_expected_seq) {
+                let pkt_rel_us = u64::from(pkt.timestamp.wrapping_sub(base_pkt_ts));
+                let playout_us = base_local
+                    .saturating_add(pkt_rel_us)
+                    .saturating_add(latency_us);
+                if now_us >= playout_us {
+                    let pkt = self.reorder_buf.remove(&self.next_expected_seq).unwrap();
+                    self.deliver_payload(&pkt.payload)?;
+                    self.next_expected_seq = (self.next_expected_seq + 1) & SEQ_MASK;
+                    continue;
+                }
+                break;
+            }
+
+            // Missing `next_expected_seq`: check if the earliest buffered future packet is already
+            // past its TSBPD playout deadline — if so, drop the missing gap (TLPKTDROP)!
+            let next_future = self
+                .reorder_buf
+                .iter()
+                .filter(|&(&seq, _)| seq_distance(self.next_expected_seq, seq) > 0)
+                .min_by_key(|&(&seq, _)| seq_distance(self.next_expected_seq, seq))
+                .map(|(&seq, pkt)| (seq, pkt.timestamp));
+
+            if let Some((future_seq, future_ts)) = next_future {
+                let rel_us = u64::from(future_ts.wrapping_sub(base_pkt_ts));
+                let playout_us = base_local.saturating_add(rel_us).saturating_add(latency_us);
+                if now_us >= playout_us {
+                    let skipped = seq_distance(self.next_expected_seq, future_seq) as u64;
+                    let mut s = self.next_expected_seq;
+                    for _ in 0..skipped.min(MAX_REORDER_PACKETS as u64) {
+                        self.loss_list.remove(&s);
+                        s = (s + 1) & SEQ_MASK;
+                    }
+                    self.dropped_too_late = self.dropped_too_late.saturating_add(skipped);
+                    self.next_expected_seq = future_seq;
+                    continue;
+                }
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    fn enqueue_nak(&mut self, timestamp: u32) {
+        let seqs: Vec<u32> = self.loss_list.iter().copied().collect();
+        self.enqueue_nak_for(&seqs, timestamp);
+    }
+
+    fn enqueue_nak_for(&mut self, seqs: &[u32], timestamp: u32) {
+        let Some(peer_id) = self.peer_socket_id else {
+            return;
+        };
+        if seqs.is_empty() {
+            return;
+        }
+        let nak = SrtPacket::Control(SrtControlPacket {
+            control_type: SRT_CTRL_NAK,
+            subtype: 0,
+            type_specific_info: 0,
+            timestamp,
+            dest_socket_id: peer_id,
+            cif: encode_nak_loss_list(seqs),
+        });
+        self.transmit_queue.push_back(nak.serialize());
     }
 
     fn deliver_payload(&mut self, payload: &[u8]) -> Result<()> {
@@ -734,7 +1143,7 @@ impl SrtIngest {
 }
 
 /// Signed modular distance `target - base` in 31-bit SRT sequence number space.
-fn seq_distance(base: u32, target: u32) -> i32 {
+pub(crate) fn seq_distance(base: u32, target: u32) -> i32 {
     let diff = target.wrapping_sub(base) & SEQ_MASK;
     if diff & 0x4000_0000 != 0 {
         (diff | 0x8000_0000) as i32

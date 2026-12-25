@@ -56,10 +56,12 @@
 //! assert_eq!(&segment.data[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
 //! ```
 
+pub mod captions;
 pub mod compliance;
 pub mod ebml;
 pub mod error;
 pub mod fmp4;
+pub mod hls;
 #[cfg(test)]
 mod lean_oracle_test;
 pub mod multitrack;
@@ -67,12 +69,25 @@ pub mod recorder;
 pub mod sync;
 pub mod webm;
 
+pub use captions::{
+    ATSC_USER_DATA_TYPE_CC_DATA, ATSC_USER_IDENTIFIER_GA94, CaptionMessage, CeaCcTriplet,
+    CeaCcType, ITU_T_T35_COUNTRY_CODE_US, ITU_T_T35_PROVIDER_CODE_ATSC, WebVttCue, WebVttWriter,
+    build_cea_sei_nalu_h264, build_cea_sei_nalu_hevc, cea608_decode_text, cea608_encode_text,
+    cea608_odd_parity, extract_cea_from_annex_b_h264, extract_cea_from_annex_b_hevc,
+    extract_cea_sei_h264, extract_cea_sei_hevc, format_vtt_timestamp, inject_cea_into_annex_b_h264,
+    inject_cea_into_annex_b_hevc, parse_vtt_timestamp, parse_webvtt,
+};
 pub use compliance::{
     AuditEntry, AuditError, AuditEventKind, ComplianceAuditLog, GENESIS_HASH, Sha256,
     hex_decode_32, hex_encode_32, sha256,
 };
 pub use error::{RecordError, Result};
 pub use fmp4::{Fmp4Config, Fmp4Muxer};
+pub use hls::{
+    DEFAULT_HLS_PART_TARGET_SECS, DEFAULT_HLS_TARGET_DURATION_SECS, DEFAULT_HLS_WINDOW_SEGMENTS,
+    HlsConfig, HlsOutput, HlsPart, HlsSegment, HlsVariant, LlHlsPackager, render_master_playlist,
+    rfc6381_codecs_string,
+};
 pub use multitrack::{
     ManifestParticipantEntry, ManifestSegmentEntry, MultiTrackConfig, MultiTrackRecorder,
     NTP_UNIX_EPOCH_OFFSET_SECS, ParticipantConfig, ParticipantSegment, SessionManifest,

@@ -105,8 +105,10 @@ pub use varint::{
     decode_varint_cursor, encode_varint, encode_varint_to_slice, encoded_len,
 };
 pub use wire::{
-    Announce, AnnounceError, AnnounceOk, ClientSetup, ControlMessage, Fetch, FilterType,
-    FullTrackName, GoAway, GroupOrder, MaxSubscribeId, MoqObject, ObjectHeader, ObjectStatus, Role,
-    ServerSetup, SetupParameter, SetupVersion, SubgroupHeader, Subscribe, SubscribeDone,
-    SubscribeError, SubscribeOk, TrackNamespace, Unannounce, Unsubscribe, VersionSpecificParameter,
+    Announce, AnnounceError, AnnounceOk, ClientSetup, ControlMessage, Fetch, FetchCancel,
+    FetchError, FetchOk, FilterType, FullTrackName, GoAway, GroupOrder, MaxSubscribeId, MoqObject,
+    ObjectHeader, ObjectStatus, Role, ServerSetup, SetupParameter, SetupVersion, SubgroupHeader,
+    Subscribe, SubscribeAnnounces, SubscribeAnnouncesError, SubscribeAnnouncesOk, SubscribeDone,
+    SubscribeError, SubscribeOk, SubscribeUpdate, TrackNamespace, TrackStatus, TrackStatusCode,
+    TrackStatusRequest, Unannounce, Unsubscribe, UnsubscribeAnnounces, VersionSpecificParameter,
 };

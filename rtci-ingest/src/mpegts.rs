@@ -612,6 +612,334 @@ fn strip_mpegts_opus_au_header(data: &[u8]) -> &[u8] {
     }
 }
 
+/// Default PMT PID used by [`MpegTsMuxer`].
+pub const DEFAULT_PMT_PID: u16 = 0x0100;
+
+/// Default video elementary stream PID used by [`MpegTsMuxer`].
+pub const DEFAULT_VIDEO_PID: u16 = 0x0101;
+
+/// Default audio elementary stream PID used by [`MpegTsMuxer`].
+pub const DEFAULT_AUDIO_PID: u16 = 0x0102;
+
+/// Sans-I/O ISO/IEC 13818-1 188-byte MPEG-TS muxer emitting PAT, PMT (with MPEG-2 CRC-32),
+/// and PES-packetized video/audio elementary streams.
+#[derive(Debug, Clone)]
+pub struct MpegTsMuxer {
+    pmt_pid: u16,
+    video_codec: Option<IngestCodec>,
+    audio_codec: Option<IngestCodec>,
+    video_pid: u16,
+    audio_pid: u16,
+    pat_cc: u8,
+    pmt_cc: u8,
+    video_cc: u8,
+    audio_cc: u8,
+    psi_emitted: bool,
+}
+
+impl MpegTsMuxer {
+    /// Creates a new [`MpegTsMuxer`] for the configured optional video (`H264`, `H265`) and
+    /// audio (`Opus`, `Aac`) codecs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IngestError::MpegTsMalformedPacket`] if no tracks are configured or an
+    /// unsupported codec is selected.
+    pub fn new(video: Option<IngestCodec>, audio: Option<IngestCodec>) -> Result<Self> {
+        if video.is_none() && audio.is_none() {
+            return Err(IngestError::MpegTsMalformedPacket {
+                reason: "MpegTsMuxer requires at least one video or audio track",
+            });
+        }
+        if let Some(v) = video
+            && !matches!(v, IngestCodec::H264 | IngestCodec::H265)
+        {
+            return Err(IngestError::MpegTsMalformedPacket {
+                reason: "MpegTsMuxer video codec must be H264 or H265",
+            });
+        }
+        if let Some(a) = audio
+            && !matches!(a, IngestCodec::Opus | IngestCodec::Aac)
+        {
+            return Err(IngestError::MpegTsMalformedPacket {
+                reason: "MpegTsMuxer audio codec must be Opus or Aac",
+            });
+        }
+
+        Ok(Self {
+            pmt_pid: DEFAULT_PMT_PID,
+            video_codec: video,
+            audio_codec: audio,
+            video_pid: DEFAULT_VIDEO_PID,
+            audio_pid: DEFAULT_AUDIO_PID,
+            pat_cc: 0,
+            pmt_cc: 0,
+            video_cc: 0,
+            audio_cc: 0,
+            psi_emitted: false,
+        })
+    }
+
+    /// Returns the PMT PID.
+    #[must_use]
+    pub const fn pmt_pid(&self) -> u16 {
+        self.pmt_pid
+    }
+
+    /// Returns the video elementary stream PID, if configured.
+    #[must_use]
+    pub const fn video_pid(&self) -> Option<u16> {
+        if self.video_codec.is_some() {
+            Some(self.video_pid)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the audio elementary stream PID, if configured.
+    #[must_use]
+    pub const fn audio_pid(&self) -> Option<u16> {
+        if self.audio_codec.is_some() {
+            Some(self.audio_pid)
+        } else {
+            None
+        }
+    }
+
+    /// Emits a PAT + PMT pair (2 × 188 = 376 bytes) with valid MPEG-2 CRC-32 checksums.
+    pub fn emit_pat_pmt(&mut self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(TS_PACKET_SIZE * 2);
+        let pat = self.build_pat_ts();
+        let pmt = self.build_pmt_ts();
+        out.extend_from_slice(&pat);
+        out.extend_from_slice(&pmt);
+        self.psi_emitted = true;
+        out
+    }
+
+    /// Packetizes a video frame (Annex-B H.264/H.265) into 188-byte MPEG-TS packets.
+    ///
+    /// Automatically prepends PAT + PMT before the first packet and before every keyframe
+    /// so broadcast/SRT late joiners can tune in at any GOP boundary.
+    pub fn write_video(
+        &mut self,
+        pts_90k: u64,
+        dts_90k: Option<u64>,
+        is_keyframe: bool,
+        annex_b_payload: &[u8],
+    ) -> Result<Vec<u8>> {
+        if self.video_codec.is_none() {
+            return Err(IngestError::MpegTsMalformedPacket {
+                reason: "MpegTsMuxer has no video track configured",
+            });
+        }
+        if annex_b_payload.is_empty() {
+            return Err(IngestError::MpegTsMalformedPacket {
+                reason: "MPEG-TS video payload cannot be empty",
+            });
+        }
+
+        let mut out = Vec::new();
+        if !self.psi_emitted || is_keyframe {
+            out.extend_from_slice(&self.emit_pat_pmt());
+        }
+
+        let pes = build_pes_bytes(0xE0, pts_90k, dts_90k, annex_b_payload, false);
+        packetize_pes_into_ts(&pes, self.video_pid, &mut self.video_cc, &mut out);
+        Ok(out)
+    }
+
+    /// Packetizes an audio frame (Opus or ADTS AAC) into 188-byte MPEG-TS packets.
+    pub fn write_audio(&mut self, pts_90k: u64, payload: &[u8]) -> Result<Vec<u8>> {
+        let Some(audio_codec) = self.audio_codec else {
+            return Err(IngestError::MpegTsMalformedPacket {
+                reason: "MpegTsMuxer has no audio track configured",
+            });
+        };
+        if payload.is_empty() {
+            return Err(IngestError::MpegTsMalformedPacket {
+                reason: "MPEG-TS audio payload cannot be empty",
+            });
+        }
+
+        let mut out = Vec::new();
+        if !self.psi_emitted {
+            out.extend_from_slice(&self.emit_pat_pmt());
+        }
+
+        let stream_id = match audio_codec {
+            IngestCodec::Opus => 0xBD, // private_stream_1
+            _ => 0xC0,                 // ISO/IEC 13818-3 / AAC audio stream
+        };
+        let pes = build_pes_bytes(stream_id, pts_90k, None, payload, true);
+        packetize_pes_into_ts(&pes, self.audio_pid, &mut self.audio_cc, &mut out);
+        Ok(out)
+    }
+
+    fn build_pat_ts(&mut self) -> [u8; TS_PACKET_SIZE] {
+        let mut section = Vec::with_capacity(16);
+        section.push(0x00); // table_id = PAT
+        let section_len: u16 = 5 + 4 + 4;
+        section.push(0xB0 | ((section_len >> 8) as u8));
+        section.push((section_len & 0xFF) as u8);
+        section.extend_from_slice(&[0x00, 0x01, 0xC1, 0x00, 0x00]); // tsid=1, ver=0, cur=1
+        section.extend_from_slice(&[0x00, 0x01]); // program_number = 1
+        section.push(0xE0 | (((self.pmt_pid >> 8) as u8) & 0x1F));
+        section.push((self.pmt_pid & 0xFF) as u8);
+        let crc = mpeg2_crc32(&section);
+        section.extend_from_slice(&crc.to_be_bytes());
+
+        let mut payload = Vec::with_capacity(1 + section.len());
+        payload.push(0x00); // pointer_field
+        payload.extend_from_slice(&section);
+
+        let cc = self.pat_cc;
+        self.pat_cc = (self.pat_cc + 1) & 0x0F;
+        pack_ts_packet(PAT_PID, true, cc, &payload)
+    }
+
+    fn build_pmt_ts(&mut self) -> [u8; TS_PACKET_SIZE] {
+        let mut es_entries = Vec::new();
+        if let Some(v) = self.video_codec {
+            let st = match v {
+                IngestCodec::H264 => STREAM_TYPE_H264,
+                IngestCodec::H265 => STREAM_TYPE_H265,
+                _ => STREAM_TYPE_H264,
+            };
+            es_entries.push(st);
+            es_entries.push(0xE0 | (((self.video_pid >> 8) as u8) & 0x1F));
+            es_entries.push((self.video_pid & 0xFF) as u8);
+            es_entries.extend_from_slice(&[0xF0, 0x00]); // ES_info_length = 0
+        }
+        if let Some(a) = self.audio_codec {
+            let (st, desc): (u8, &[u8]) = match a {
+                IngestCodec::Opus => (
+                    STREAM_TYPE_PRIVATE_DATA,
+                    &[0x05, 0x04, b'O', b'p', b'u', b's'],
+                ),
+                _ => (STREAM_TYPE_AAC_ADTS, &[]),
+            };
+            es_entries.push(st);
+            es_entries.push(0xE0 | (((self.audio_pid >> 8) as u8) & 0x1F));
+            es_entries.push((self.audio_pid & 0xFF) as u8);
+            es_entries.push(0xF0 | (((desc.len() >> 8) as u8) & 0x0F));
+            es_entries.push((desc.len() & 0xFF) as u8);
+            es_entries.extend_from_slice(desc);
+        }
+
+        let pcr_pid = if self.video_codec.is_some() {
+            self.video_pid
+        } else {
+            self.audio_pid
+        };
+
+        let mut section = Vec::with_capacity(24 + es_entries.len());
+        section.push(0x02); // table_id = PMT
+        let section_len = (5 + 4 + es_entries.len() + 4) as u16;
+        section.push(0xB0 | ((section_len >> 8) as u8));
+        section.push((section_len & 0xFF) as u8);
+        section.extend_from_slice(&[0x00, 0x01, 0xC1, 0x00, 0x00]); // program_number=1
+        section.push(0xE0 | (((pcr_pid >> 8) as u8) & 0x1F));
+        section.push((pcr_pid & 0xFF) as u8);
+        section.extend_from_slice(&[0xF0, 0x00]); // program_info_length = 0
+        section.extend_from_slice(&es_entries);
+        let crc = mpeg2_crc32(&section);
+        section.extend_from_slice(&crc.to_be_bytes());
+
+        let mut payload = Vec::with_capacity(1 + section.len());
+        payload.push(0x00); // pointer_field
+        payload.extend_from_slice(&section);
+
+        let cc = self.pmt_cc;
+        self.pmt_cc = (self.pmt_cc + 1) & 0x0F;
+        pack_ts_packet(self.pmt_pid, true, cc, &payload)
+    }
+}
+
+fn build_pes_bytes(
+    stream_id: u8,
+    pts_90k: u64,
+    dts_90k: Option<u64>,
+    payload: &[u8],
+    set_explicit_len: bool,
+) -> Vec<u8> {
+    let header_data_len: usize = if dts_90k.is_some() { 10 } else { 5 };
+    let pes_packet_len: u16 = if set_explicit_len {
+        let total = 3 + header_data_len + payload.len();
+        u16::try_from(total).unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut pes = Vec::with_capacity(9 + header_data_len + payload.len());
+    pes.extend_from_slice(&[0x00, 0x00, 0x01, stream_id]);
+    pes.extend_from_slice(&pes_packet_len.to_be_bytes());
+    pes.push(0x80); // '10' marker
+    if let Some(dts) = dts_90k {
+        pes.push(0xC0); // PTS + DTS
+        pes.push(10);
+        pes.extend_from_slice(&encode_pes_timestamp(0b0011, pts_90k));
+        pes.extend_from_slice(&encode_pes_timestamp(0b0001, dts));
+    } else {
+        pes.push(0x80); // PTS only
+        pes.push(5);
+        pes.extend_from_slice(&encode_pes_timestamp(0b0010, pts_90k));
+    }
+    pes.extend_from_slice(payload);
+    pes
+}
+
+fn packetize_pes_into_ts(pes: &[u8], pid: u16, cc: &mut u8, out: &mut Vec<u8>) {
+    let max_chunk = TS_PACKET_SIZE - 4;
+    for (idx, chunk) in pes.chunks(max_chunk).enumerate() {
+        let pkt = pack_ts_packet(pid, idx == 0, *cc, chunk);
+        *cc = (*cc + 1) & 0x0F;
+        out.extend_from_slice(&pkt);
+    }
+}
+
+fn pack_ts_packet(pid: u16, pusi: bool, cc: u8, payload: &[u8]) -> [u8; TS_PACKET_SIZE] {
+    let mut pkt = [0xFFu8; TS_PACKET_SIZE];
+    pkt[0] = TS_SYNC_BYTE;
+    pkt[1] = (if pusi { 0x40 } else { 0 }) | (((pid >> 8) as u8) & 0x1F);
+    pkt[2] = (pid & 0xFF) as u8;
+
+    let max_payload = TS_PACKET_SIZE - 4;
+    if payload.len() >= max_payload {
+        pkt[3] = 0x10 | (cc & 0x0F);
+        pkt[4..].copy_from_slice(&payload[..max_payload]);
+    } else {
+        let stuff_total = max_payload - payload.len();
+        pkt[3] = 0x30 | (cc & 0x0F);
+        if stuff_total == 1 {
+            pkt[4] = 0;
+            pkt[5..5 + payload.len()].copy_from_slice(payload);
+        } else {
+            let af_len = stuff_total - 1;
+            pkt[4] = af_len as u8;
+            pkt[5] = 0x00;
+            pkt[5 + af_len..5 + af_len + payload.len()].copy_from_slice(payload);
+        }
+    }
+    pkt
+}
+
+/// ISO/IEC 13818-1 MPEG-2 CRC-32 (`0x04C1_1DB7`, MSB-first, init `0xFFFF_FFFF`, no final XOR).
+fn mpeg2_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            if (crc & 0x8000_0000) != 0 {
+                crc = (crc << 1) ^ 0x04C1_1DB7;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
 #[cfg(test)]
 pub(crate) mod test_helpers {
     use super::*;
@@ -895,5 +1223,48 @@ mod tests {
             demux.feed(&bad_af),
             Err(IngestError::MpegTsMalformedPacket { .. })
         ));
+    }
+
+    #[test]
+    fn mpegts_muxer_to_demuxer_roundtrip_h264_and_opus() {
+        let mut muxer = MpegTsMuxer::new(Some(IngestCodec::H264), Some(IngestCodec::Opus)).unwrap();
+        let mut demuxer = MpegTsDemuxer::new();
+
+        let annex_b = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1F, // SPS
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80, // PPS
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, // IDR
+        ];
+        let v_ts = muxer
+            .write_video(540_000, Some(537_000), true, &annex_b)
+            .unwrap();
+        assert_eq!(v_ts.len() % TS_PACKET_SIZE, 0);
+        let a_ts = muxer.write_audio(90_000, &[0xFC, 0xAA, 0xBB]).unwrap();
+        assert_eq!(a_ts.len() % TS_PACKET_SIZE, 0);
+
+        demuxer.feed(&v_ts).unwrap();
+        demuxer.feed(&a_ts).unwrap();
+        demuxer.flush().unwrap();
+
+        let events: Vec<_> = std::iter::from_fn(|| demuxer.poll_event()).collect();
+        assert_eq!(demuxer.tracks().len(), 2);
+        assert_eq!(demuxer.tracks()[0].codec, IngestCodec::H264);
+        assert_eq!(demuxer.tracks()[1].codec, IngestCodec::Opus);
+
+        let video_count = events
+            .iter()
+            .filter(|e| matches!(e, IngestEvent::RtpPacket { track_id: 0, packet } if packet.header.timestamp == 540_000))
+            .count();
+        assert_eq!(video_count, 3);
+
+        let opus = events.iter().find_map(|e| match e {
+            IngestEvent::RtpPacket {
+                track_id: 1,
+                packet,
+            } => Some(packet),
+            _ => None,
+        });
+        assert_eq!(opus.unwrap().payload.as_ref(), &[0xFC, 0xAA, 0xBB]);
+        assert_eq!(opus.unwrap().header.timestamp, 48_000);
     }
 }
