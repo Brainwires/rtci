@@ -30,7 +30,12 @@ use stun::integrity::*;
 use stun::message::*;
 use stun::xoraddr::XorMappedAddress;
 
-use crate::attributes::{control::*, nomination::nomination_of, priority::*, use_candidate::*};
+use crate::attributes::{
+    control::*,
+    nomination::{NominationAttr, nomination_of},
+    priority::*,
+    use_candidate::*,
+};
 use crate::candidate::candidate_peer_reflexive::CandidatePeerReflexiveConfig;
 use crate::candidate::{candidate_pair::*, *};
 use crate::state::ConnectionState;
@@ -52,6 +57,10 @@ pub enum TransportError {
 /// RFC 6544 Section 12: "an ICE agent SHOULD NOT have more than 5 outstanding TCP connection
 /// attempts with the same peer to the same IP address."
 pub(crate) const MAX_TCP_CONNECTION_ATTEMPTS_PER_ADDRESS: usize = 5;
+
+/// Maximum 24-bit value emitted in the `NOMINATION` (`0xC001`) attribute during continuous
+/// nomination (draft-thatcher-ice-renomination).
+pub(crate) const MAX_NOMINATION_COUNTER: u32 = 0x00FF_FFFF;
 
 /// The state of the checklist (RFC 8445 Section 6.1.2.1). With one checklist it is also the
 /// state of the ICE session (Section 6.1.3).
@@ -277,6 +286,9 @@ impl Agent {
         if self.failure_held().is_some() {
             self.update_connection_state(Some(self.clock), ConnectionState::Checking);
             self.request_connectivity_check();
+        } else if self.continuous_nomination && self.is_controlling && self.selected_pair.is_some()
+        {
+            self.request_connectivity_check();
         }
     }
 
@@ -501,10 +513,11 @@ impl Agent {
         self.enqueue_triggered(pair_index);
     }
 
-    /// Whether ordinary checks are performed: the checklist is Running, and the agent is not a
-    /// lite one answering a full agent (Section 6.2: no checks).
+    /// Whether ordinary checks are performed: the checklist is Running, or the controlling
+    /// agent has continuous nomination enabled so newly added and backup pairs keep being
+    /// checked, and the agent is not a lite one answering a full agent (Section 6.2: no checks).
     fn ordinary_checks_allowed(&self) -> bool {
-        self.selected_pair.is_none()
+        (self.selected_pair.is_none() || (self.continuous_nomination && self.is_controlling))
             // (Nor a lite one with a lite peer, Section 6.1.1: "no connectivity checks are
             // ever sent".)
             && !(self.lite && (!self.is_controlling || self.remote_lite))
@@ -747,6 +760,14 @@ impl Agent {
             )?;
             if use_candidate {
                 super::apply_setter(&mut msg, &UseCandidateAttr)?;
+                if self.is_controlling && self.continuous_nomination {
+                    let nomination_value = if pair.local_nomination > 0 {
+                        pair.local_nomination
+                    } else {
+                        self.nomination_counter.max(1)
+                    };
+                    super::apply_setter(&mut msg, &NominationAttr(nomination_value))?;
+                }
             }
             // Section 7.1.3.
             if self.is_controlling {
@@ -1057,7 +1078,11 @@ impl Agent {
         };
         failed(&mut self.candidate_pairs[pair_index]);
         if self.nominated_pair == Some(pair_index) {
-            self.nominated_pair = None;
+            self.nominated_pair = if self.continuous_nomination {
+                self.selected_pair
+            } else {
+                None
+            };
         }
         // The pairs whose check produced this valid pair go with it.
         for index in 0..self.candidate_pairs.len() {
@@ -1320,6 +1345,13 @@ impl Agent {
             self.candidate_pairs[valid].nominate = false;
             self.candidate_pairs[checked].nominate = false;
             if self.selected_pair.is_none() {
+                self.set_selected_pair(Some(now), Some(valid));
+                self.conclude();
+            } else if self.continuous_nomination && self.selected_pair != Some(valid) {
+                if let Some(old) = self.selected_pair {
+                    self.candidate_pairs[old].nominated = false;
+                }
+                self.nominated_pair = Some(valid);
                 self.set_selected_pair(Some(now), Some(valid));
                 self.conclude();
             }
@@ -2019,17 +2051,95 @@ impl Agent {
         self.enqueue_triggered(selected);
     }
 
-    /// Controlling agent, regular nomination (Section 8.1.1): once its best valid pair with
-    /// consent (`best_pair_to_nominate`) has waited long enough for its type, that pair is put on the triggered-check queue for a
-    /// check with USE-CANDIDATE. One nomination is in flight at a time; when it fails the
-    /// next valid pair is nominated.
+    /// Advances and returns the strictly monotonic 24-bit `NOMINATION` counter
+    /// (`1..=0x00FF_FFFF`) for continuous nomination.
+    fn next_nomination_counter(&mut self) -> u32 {
+        if self.nomination_counter < MAX_NOMINATION_COUNTER {
+            self.nomination_counter += 1;
+        }
+        self.nomination_counter
+    }
+
+    /// Controlling agent, regular nomination (Section 8.1.1) and, when
+    /// [`Agent::with_continuous_nomination`] is enabled, continuous renomination: once the
+    /// best valid pair with consent (`best_pair_to_nominate`) has waited long enough for its
+    /// type, that pair is put on the triggered-check queue for a check with `USE-CANDIDATE`
+    /// (and `NOMINATION` when continuous nomination is on). One nomination is in flight at a
+    /// time; when it fails the next valid pair is nominated.
     pub(crate) fn maybe_nominate(&mut self, now: Instant) {
-        if !self.is_controlling || self.selected_pair.is_some() || self.nominated_pair.is_some() {
+        if !self.is_controlling {
             return;
         }
         // Checks that have failed (`Agent::fail_or_hold`, the agent `Disconnected` until no
         // candidate is to come) nominate nothing more until a new pair comes.
         if self.failure_held().is_some() {
+            return;
+        }
+
+        if let Some(selected) = self.selected_pair {
+            if !self.continuous_nomination {
+                return;
+            }
+            // One renomination in flight at a time.
+            if self.nominated_pair.is_some_and(|n| n != selected) {
+                return;
+            }
+            let Some(pair_index) = self.best_pair_to_nominate(now) else {
+                return;
+            };
+            if pair_index == selected || self.consent_lost_evidence(pair_index, now) {
+                return;
+            }
+            let selected_pair = self.candidate_pairs[selected];
+            let candidate_pair = self.candidate_pairs[pair_index];
+            let selected_degraded = self.connection_state == ConnectionState::Disconnected
+                || self.consent_lost_evidence(selected, now)
+                || selected_pair.removed
+                || selected_pair.state == CandidatePairState::Failed;
+            let strictly_better = candidate_pair.priority() > selected_pair.priority();
+            if !strictly_better && !selected_degraded {
+                return;
+            }
+            if !selected_degraded {
+                let checked_local = self
+                    .candidate_pairs
+                    .iter()
+                    .enumerate()
+                    .find(|(index, c)| *index != pair_index && c.valid_pair == Some(pair_index))
+                    .map_or(candidate_pair.local_index, |(_, c)| c.local_index);
+                let priority = candidate_pair.priority();
+                let better_pending = self.candidate_pairs.iter().any(|c| {
+                    !c.removed
+                        && c.priority() > priority
+                        && matches!(
+                            c.state,
+                            CandidatePairState::Frozen
+                                | CandidatePairState::Waiting
+                                | CandidatePairState::InProgress
+                        )
+                });
+                if !self.is_nominatable(now, checked_local, true, better_pending)
+                    || !self.is_nominatable(now, candidate_pair.remote_index, false, better_pending)
+                {
+                    return;
+                }
+            }
+            let nomination_value = self.next_nomination_counter();
+            trace!(
+                "Continuous renomination: nominating ({}, {}) with NOMINATION={}",
+                self.local_candidates[candidate_pair.local_index],
+                self.remote_candidates[candidate_pair.remote_index],
+                nomination_value,
+            );
+            self.candidate_pairs[pair_index].local_nomination = nomination_value;
+            self.candidate_pairs[pair_index].nominate = true;
+            self.nominated_pair = Some(pair_index);
+            self.cold_mut().nomination_started = Some(now);
+            self.enqueue_triggered(pair_index);
+            return;
+        }
+
+        if self.nominated_pair.is_some() {
             return;
         }
         // The best valid pair with consent, while there is one (`best_pair_to_nominate`).
@@ -2086,6 +2196,10 @@ impl Agent {
             "Nominatable pair found, nominating ({}, {})",
             self.local_candidates[p.local_index], self.remote_candidates[p.remote_index],
         );
+        if self.continuous_nomination {
+            let nomination_value = self.next_nomination_counter();
+            self.candidate_pairs[pair_index].local_nomination = nomination_value;
+        }
         self.candidate_pairs[pair_index].nominate = true;
         self.nominated_pair = Some(pair_index);
         self.cold_mut().nomination_started = Some(now);
@@ -2191,6 +2305,15 @@ impl Agent {
         let Some(selected) = self.selected_pair else {
             return;
         };
+        if self.continuous_nomination && self.is_controlling {
+            // Keep non-selected candidate pairs alive so newly added and backup pairs continue
+            // connectivity checks and can be seamlessly renominated without an ICE restart.
+            for p in &mut self.candidate_pairs {
+                p.nominate = false;
+            }
+            self.request_connectivity_check();
+            return;
+        }
         let mut cancel: Vec<(usize, usize)> = vec![];
         for (index, p) in self.candidate_pairs.iter_mut().enumerate() {
             // (A pair the peer nominated keeps its place in the queue too.)
@@ -2339,6 +2462,7 @@ impl Agent {
     /// Called when the session (re)starts.
     pub(crate) fn start(&mut self, now: Instant) {
         self.nominated_pair = None;
+        self.nomination_counter = 0;
         // A new ICE session: no pair selected in it yet (RFC 8445 Section 12.1).
         self.selection_produced = false;
         self.start_time = now;

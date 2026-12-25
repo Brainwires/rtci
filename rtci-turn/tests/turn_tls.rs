@@ -13,9 +13,10 @@ use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P2
 use rtci_turn::client::{Client, ClientConfig, Event as ClientEvent};
 use rtci_turn::rest::rest_password;
 use rtci_turn::server::{
-    Credentials, FiveTuple, MAX_STREAM_FRAME, Output, PeerPolicy, RelayId, Server, ServerConfig,
-    TURN_TLS_ALPN, TlsServerConfig, TransportProtocol, TurnStreamEvent, TurnTlsHandle,
-    TurnTlsListeners, default_rustls_crypto_provider, read_turn_frame, spawn_turn_stream,
+    AlpnDemux, Credentials, FiveTuple, HTTP11_ALPN, MAX_STREAM_FRAME, Output, PeerPolicy, RelayId,
+    ReloadableCertResolver, Server, ServerConfig, SniCertResolver, TURN_TLS_ALPN, TlsServerConfig,
+    TransportProtocol, TurnStreamEvent, TurnTlsHandle, TurnTlsListeners, accept_with_alpn_dispatch,
+    default_rustls_crypto_provider, read_turn_frame, spawn_turn_stream,
 };
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -911,4 +912,232 @@ async fn turn_tls_enforces_per_source_handshake_rate_limit() {
     );
 
     handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sni_cert_resolver_exact_wildcard_and_default_fallback() {
+    let default_cert = generate_self_signed_cert("default.turn.test", "default.turn.test");
+    let exact_cert = generate_self_signed_cert("alpha.example.com", "alpha.example.com");
+    let wildcard_cert = generate_self_signed_cert("*.example.com", "*.example.com");
+
+    let default_dir = TempCertDir::new("sni-default", &default_cert);
+    let exact_dir = TempCertDir::new("sni-exact", &exact_cert);
+    let wildcard_dir = TempCertDir::new("sni-wild", &wildcard_cert);
+
+    let provider = default_rustls_crypto_provider().expect("rustls crypto provider");
+    let default_res = Arc::new(
+        ReloadableCertResolver::from_pem_files(
+            default_dir.cert_path(),
+            default_dir.key_path(),
+            Arc::clone(&provider),
+        )
+        .expect("load default"),
+    );
+    let exact_res = Arc::new(
+        ReloadableCertResolver::from_pem_files(
+            exact_dir.cert_path(),
+            exact_dir.key_path(),
+            Arc::clone(&provider),
+        )
+        .expect("load exact"),
+    );
+    let wild_res = Arc::new(
+        ReloadableCertResolver::from_pem_files(
+            wildcard_dir.cert_path(),
+            wildcard_dir.key_path(),
+            Arc::clone(&provider),
+        )
+        .expect("load wildcard"),
+    );
+
+    let sni = Arc::new(
+        SniCertResolver::new(Arc::clone(&default_res))
+            .with_host("Alpha.Example.COM", Arc::clone(&exact_res))
+            .with_host("*.EXAMPLE.com", Arc::clone(&wild_res)),
+    );
+
+    // Direct resolution checks (case-insensitive exact > wildcard > default, no multi-level wildcard).
+    assert_eq!(
+        sni.resolve_hostname(Some("ALPHA.example.com"))
+            .current_leaf_cert_der(),
+        exact_cert.cert_der
+    );
+    assert_eq!(
+        sni.resolve_hostname(Some("beta.example.com"))
+            .current_leaf_cert_der(),
+        wildcard_cert.cert_der
+    );
+    assert_eq!(
+        sni.resolve_hostname(Some("deep.beta.example.com"))
+            .current_leaf_cert_der(),
+        default_cert.cert_der
+    );
+    assert_eq!(
+        sni.resolve_hostname(Some("example.com"))
+            .current_leaf_cert_der(),
+        default_cert.cert_der
+    );
+    assert_eq!(
+        sni.resolve_hostname(None).current_leaf_cert_der(),
+        default_cert.cert_der
+    );
+
+    // Live TLS handshakes verifying the negotiated server leaf cert matches SNI.
+    let demux = AlpnDemux::for_port_443(sni, provider, Duration::from_secs(5)).expect("alpn demux");
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().unwrap();
+
+    let server_demux = demux.clone();
+    let srv_task = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let _ = server_demux.accept(tcp).await.expect("tls accept");
+        }
+    });
+
+    let cases: [(&str, &[u8]); 3] = [
+        ("alpha.example.com", &exact_cert.cert_der),
+        ("beta.example.com", &wildcard_cert.cert_der),
+        ("default.turn.test", &default_cert.cert_der),
+    ];
+    for (host, expected_der) in cases {
+        let connector = tls_client_connector(&[expected_der]);
+        let tcp = TcpStream::connect(addr).await.expect("connect");
+        let tls = connector
+            .connect(ServerName::try_from(host.to_owned()).unwrap(), tcp)
+            .await
+            .unwrap_or_else(|e| panic!("SNI handshake for {host} failed: {e}"));
+        let peer_certs = tls.get_ref().1.peer_certificates().expect("peer certs");
+        assert_eq!(peer_certs[0].as_ref(), expected_der);
+    }
+    srv_task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn port_443_alpn_demux_routes_turn_vs_http11() {
+    use tokio::io::AsyncReadExt;
+
+    let cert = generate_self_signed_cert("turn.test", "turn.test");
+    let cert_dir = TempCertDir::new("alpn-demux", &cert);
+    let provider = default_rustls_crypto_provider().expect("rustls provider");
+    let resolver = Arc::new(
+        ReloadableCertResolver::from_pem_files(
+            cert_dir.cert_path(),
+            cert_dir.key_path(),
+            Arc::clone(&provider),
+        )
+        .expect("load cert"),
+    );
+    let demux = Arc::new(
+        AlpnDemux::for_port_443(resolver, Arc::clone(&provider), Duration::from_secs(5))
+            .expect("for_port_443"),
+    );
+
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind");
+    let server_addr = listener.local_addr().unwrap();
+
+    let (turn_tx, mut turn_rx) = mpsc::channel::<TurnStreamEvent>(16);
+    let (http_tx, mut http_rx) = mpsc::channel::<(Option<Vec<u8>>, Vec<u8>)>(16);
+
+    let srv_demux = Arc::clone(&demux);
+    let srv_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (tcp, client_addr) = listener.accept().await.expect("accept");
+            let d = Arc::clone(&srv_demux);
+            let t_tx = turn_tx.clone();
+            let h_tx = http_tx.clone();
+            tokio::spawn(async move {
+                let tuple = FiveTuple {
+                    client: client_addr,
+                    server: server_addr,
+                    protocol: TransportProtocol::TCP,
+                };
+                let _ = accept_with_alpn_dispatch(
+                    &d,
+                    tcp,
+                    tuple,
+                    t_tx,
+                    16,
+                    Duration::from_secs(5),
+                    move |alpn, mut stream, _peer| async move {
+                        let mut buf = vec![0u8; 64];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        buf.truncate(n);
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                            .await;
+                        let _ = stream.flush().await;
+                        let _ = h_tx.send((alpn, buf)).await;
+                    },
+                )
+                .await;
+            });
+        }
+    });
+
+    // Connection 1: ALPN = "stun.turn" -> routed straight to `turn_rx`!
+    {
+        let connector = tls_client_connector(&[&cert.cert_der]);
+        let tcp = TcpStream::connect(server_addr).await.expect("connect turn");
+        let mut tls = connector
+            .connect(ServerName::try_from("turn.test").unwrap(), tcp)
+            .await
+            .expect("turn tls handshake");
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(TURN_TLS_ALPN));
+        // Send a minimal valid 20-byte STUN Binding request so `drive_turn_stream` emits Frame.
+        let mut stun_req = [0u8; 20];
+        stun_req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
+        stun_req[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes());
+        tls.write_all(&stun_req).await.unwrap();
+        tls.flush().await.unwrap();
+
+        assert!(matches!(
+            turn_rx.recv().await,
+            Some(TurnStreamEvent::Opened { .. })
+        ));
+        match turn_rx.recv().await {
+            Some(TurnStreamEvent::Frame { data, .. }) => assert_eq!(data, stun_req),
+            other => panic!("expected TURN Frame event, got {other:?}"),
+        }
+    }
+
+    // Connection 2: ALPN = "http/1.1" -> dispatched to the non-TURN HTTPS callback!
+    {
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(cert.cert_der.clone()))
+            .unwrap();
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![HTTP11_ALPN.to_vec()];
+        let connector = TlsConnector::from(Arc::new(cfg));
+
+        let tcp = TcpStream::connect(server_addr).await.expect("connect http");
+        let mut tls = connector
+            .connect(ServerName::try_from("turn.test").unwrap(), tcp)
+            .await
+            .expect("http tls handshake");
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(HTTP11_ALPN));
+        tls.write_all(b"GET /health HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+
+        let mut resp = vec![0u8; 64];
+        let n = tls.read(&mut resp).await.unwrap();
+        assert!(std::str::from_utf8(&resp[..n]).unwrap().contains("200 OK"));
+
+        let (alpn, req_bytes) = http_rx.recv().await.expect("http handler called");
+        assert_eq!(alpn.as_deref(), Some(HTTP11_ALPN));
+        assert_eq!(req_bytes, b"GET /health HTTP/1.1\r\n\r\n");
+    }
+
+    srv_task.await.unwrap();
 }

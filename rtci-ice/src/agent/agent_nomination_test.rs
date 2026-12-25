@@ -524,3 +524,315 @@ fn test_nomination_while_disconnected_is_followed() {
     deliver(&mut a, base + Duration::from_secs(8), req, REMOTE_A);
     assert_eq!(selected_remote(&a), Some(addr(REMOTE_A)));
 }
+
+/// Drives two sans-I/O ICE agents (`controlling` and `controlled`) exchanging packets in memory,
+/// optionally dropping traffic on a blocked local/remote address pair. Returns every `NOMINATION`
+/// attribute value observed on nominating Binding requests sent by `controlling`.
+fn pump_pair(
+    controlling: &mut Agent,
+    controlled: &mut Agent,
+    now: &mut Instant,
+    steps: usize,
+    step_dt: Duration,
+    mut drop_packet: impl FnMut(SocketAddr, SocketAddr) -> bool,
+) -> Vec<u32> {
+    let mut nomination_values = Vec::new();
+    for _ in 0..steps {
+        controlling.handle_timeout(*now).unwrap();
+        controlled.handle_timeout(*now).unwrap();
+        for _ in 0..16 {
+            let mut moved = false;
+            while let Some(pkt) = controlling.poll_write() {
+                moved = true;
+                let mut m = Message {
+                    raw: pkt.message.to_vec(),
+                    ..Message::default()
+                };
+                if m.decode().is_ok()
+                    && m.typ == BINDING_REQUEST
+                    && m.contains(ATTR_USE_CANDIDATE)
+                    && m.contains(ATTR_NOMINATION)
+                {
+                    let mut attr = NominationAttr::default();
+                    if attr.get_from(&m).is_ok() {
+                        nomination_values.push(attr.0);
+                    }
+                }
+                if !drop_packet(pkt.transport.local_addr, pkt.transport.peer_addr) {
+                    let _ = controlled.handle_read(TaggedBytesMut {
+                        now: *now,
+                        transport: TransportContext {
+                            local_addr: pkt.transport.peer_addr,
+                            peer_addr: pkt.transport.local_addr,
+                            transport_protocol: pkt.transport.transport_protocol,
+                            ecn: None,
+                        },
+                        message: pkt.message,
+                    });
+                }
+            }
+            while let Some(pkt) = controlled.poll_write() {
+                moved = true;
+                if !drop_packet(pkt.transport.peer_addr, pkt.transport.local_addr) {
+                    let _ = controlling.handle_read(TaggedBytesMut {
+                        now: *now,
+                        transport: TransportContext {
+                            local_addr: pkt.transport.peer_addr,
+                            peer_addr: pkt.transport.local_addr,
+                            transport_protocol: pkt.transport.transport_protocol,
+                            ecn: None,
+                        },
+                        message: pkt.message,
+                    });
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        *now += step_dt;
+    }
+    nomination_values
+}
+
+fn host_with_priority(address: SocketAddr, priority: u32) -> Candidate {
+    let mut c = host(address);
+    c.priority_override = priority;
+    c
+}
+
+/// End-to-end controlling + controlled continuous ICE renomination without an SDP ICE restart:
+/// 1. Both sides connect on an initial lower-priority path (NOMINATION=1).
+/// 2. Mid-session, a higher-priority path is added (simulating Wi-Fi becoming available):
+///    controlling checks and automatically renominates it with NOMINATION=2; both sides switch.
+/// 3. The higher-priority path then goes black (simulating walking out of Wi-Fi range):
+///    controlling detects consent loss on the primary path and renominates the lower-priority
+///    backup path with NOMINATION=3; both sides fail over cleanly without failing or restarting.
+#[test]
+fn test_continuous_nomination_upgrade_and_failover_without_ice_restart() {
+    let base = Instant::now();
+    let mut now = base;
+
+    let ctrl_cfg = AgentConfig {
+        is_controlling: true,
+        local_ufrag: "ctrlufrag".to_owned(),
+        local_pwd: "ctrlpassword123456789012".to_owned(),
+        disconnected_timeout: Some(Duration::from_secs(5)),
+        failed_timeout: Some(Duration::from_secs(25)),
+        keepalive_interval: Some(Duration::from_secs(5)),
+        ..AgentConfig::default()
+    };
+
+    let ctrd_cfg = AgentConfig {
+        is_controlling: false,
+        nomination_acceptance: NominationAcceptance::Latest,
+        local_ufrag: "ctrdufrag".to_owned(),
+        local_pwd: "ctrdpassword123456789012".to_owned(),
+        disconnected_timeout: Some(Duration::from_secs(5)),
+        failed_timeout: Some(Duration::from_secs(25)),
+        keepalive_interval: Some(Duration::from_secs(5)),
+        ..AgentConfig::default()
+    };
+
+    let mut controlling = Agent::new(base, Arc::new(ctrl_cfg), provider())
+        .unwrap()
+        .with_continuous_nomination(true);
+    assert!(controlling.continuous_nomination());
+    let mut controlled = Agent::new(base, Arc::new(ctrd_cfg), provider()).unwrap();
+
+    controlling
+        .set_remote_credentials(
+            "ctrdufrag".to_owned(),
+            "ctrdpassword123456789012".to_owned(),
+        )
+        .unwrap();
+    controlled
+        .set_remote_credentials(
+            "ctrlufrag".to_owned(),
+            "ctrlpassword123456789012".to_owned(),
+        )
+        .unwrap();
+
+    // Phase 1: Initial lower-priority path (e.g. cellular / relay-like priority 1000).
+    let ctrl_cell = addr("192.0.2.10:5000");
+    let ctrd_addr = addr("198.51.100.20:6000");
+    controlling
+        .add_local_candidate(host_with_priority(ctrl_cell, 1000))
+        .unwrap();
+    controlling
+        .add_remote_candidate(host_with_priority(ctrd_addr, 1000))
+        .unwrap();
+    controlled
+        .add_local_candidate(host_with_priority(ctrd_addr, 1000))
+        .unwrap();
+    controlled
+        .add_remote_candidate(host_with_priority(ctrl_cell, 1000))
+        .unwrap();
+
+    let nom_phase1 = pump_pair(
+        &mut controlling,
+        &mut controlled,
+        &mut now,
+        20,
+        Duration::from_millis(50),
+        |_, _| false,
+    );
+    assert!(
+        nom_phase1.contains(&1),
+        "initial nomination must carry NOMINATION=1, saw {nom_phase1:?}"
+    );
+    assert_eq!(controlling.media_path().unwrap().local_addr, ctrl_cell);
+    assert_eq!(controlled.media_path().unwrap().peer_addr, ctrl_cell);
+    assert_eq!(controlling.ice_generation, 1);
+
+    // Phase 2: Mid-session, Wi-Fi interface comes up with strictly higher priority (5000).
+    let ctrl_wifi = addr("192.0.2.11:5001");
+    controlling
+        .add_local_candidate(host_with_priority(ctrl_wifi, 5000))
+        .unwrap();
+    controlled
+        .add_remote_candidate(host_with_priority(ctrl_wifi, 5000))
+        .unwrap();
+
+    let nom_phase2 = pump_pair(
+        &mut controlling,
+        &mut controlled,
+        &mut now,
+        30,
+        Duration::from_millis(50),
+        |_, _| false,
+    );
+    assert!(
+        nom_phase2.contains(&2),
+        "upgrade renomination must carry NOMINATION=2, saw {nom_phase2:?}"
+    );
+    assert_eq!(
+        controlling.media_path().unwrap().local_addr,
+        ctrl_wifi,
+        "controlling side must seamlessly switch to Wi-Fi path"
+    );
+    assert_eq!(
+        controlled.media_path().unwrap().peer_addr,
+        ctrl_wifi,
+        "controlled side must follow NOMINATION=2 to Wi-Fi path"
+    );
+    assert_eq!(controlling.ice_generation, 1, "no SDP ICE restart occurred");
+
+    // Phase 3: Wi-Fi path goes dark while cellular backup remains alive.
+    let nom_phase3 = pump_pair(
+        &mut controlling,
+        &mut controlled,
+        &mut now,
+        150,
+        Duration::from_millis(200),
+        |ctrl_local, _| ctrl_local == ctrl_wifi,
+    );
+    assert!(
+        nom_phase3.iter().any(|&v| v >= 3),
+        "failover renomination must increment NOMINATION counter (>=3), saw {nom_phase3:?}"
+    );
+    assert_eq!(
+        controlling.media_path().unwrap().local_addr,
+        ctrl_cell,
+        "controlling side must fail over to healthy cellular backup"
+    );
+    assert_eq!(
+        controlled.media_path().unwrap().peer_addr,
+        ctrl_cell,
+        "controlled side must follow failover renomination back to cellular"
+    );
+    assert_ne!(controlling.connection_state, ConnectionState::Failed);
+    assert_eq!(controlling.ice_generation, 1);
+}
+
+/// With default `continuous_nomination = false`, the controlling agent does NOT emit
+/// `ATTR_NOMINATION` and does NOT renominate a newly added higher-priority pair after initial
+/// nomination (strict RFC 8445 backwards compatibility).
+#[test]
+fn test_continuous_nomination_disabled_by_default() {
+    let base = Instant::now();
+    let mut now = base;
+
+    let ctrl_cfg = AgentConfig {
+        is_controlling: true,
+        local_ufrag: "ctrlufrag".to_owned(),
+        local_pwd: "ctrlpassword123456789012".to_owned(),
+        ..AgentConfig::default()
+    };
+    let ctrd_cfg = AgentConfig {
+        is_controlling: false,
+        nomination_acceptance: NominationAcceptance::Latest,
+        local_ufrag: "ctrdufrag".to_owned(),
+        local_pwd: "ctrdpassword123456789012".to_owned(),
+        ..AgentConfig::default()
+    };
+
+    let mut controlling = Agent::new(base, Arc::new(ctrl_cfg), provider()).unwrap();
+    assert!(!controlling.continuous_nomination());
+    let mut controlled = Agent::new(base, Arc::new(ctrd_cfg), provider()).unwrap();
+    controlling
+        .set_remote_credentials(
+            "ctrdufrag".to_owned(),
+            "ctrdpassword123456789012".to_owned(),
+        )
+        .unwrap();
+    controlled
+        .set_remote_credentials(
+            "ctrlufrag".to_owned(),
+            "ctrlpassword123456789012".to_owned(),
+        )
+        .unwrap();
+
+    let ctrl_a = addr("192.0.2.10:5000");
+    let ctrl_b = addr("192.0.2.11:5001");
+    let ctrd_addr = addr("198.51.100.20:6000");
+
+    controlling
+        .add_local_candidate(host_with_priority(ctrl_a, 1000))
+        .unwrap();
+    controlling
+        .add_remote_candidate(host_with_priority(ctrd_addr, 1000))
+        .unwrap();
+    controlled
+        .add_local_candidate(host_with_priority(ctrd_addr, 1000))
+        .unwrap();
+    controlled
+        .add_remote_candidate(host_with_priority(ctrl_a, 1000))
+        .unwrap();
+
+    let nom1 = pump_pair(
+        &mut controlling,
+        &mut controlled,
+        &mut now,
+        20,
+        Duration::from_millis(50),
+        |_, _| false,
+    );
+    assert!(
+        nom1.is_empty(),
+        "NOMINATION attribute must not be emitted when continuous_nomination is false"
+    );
+    assert_eq!(controlling.media_path().unwrap().local_addr, ctrl_a);
+
+    controlling
+        .add_local_candidate(host_with_priority(ctrl_b, 5000))
+        .unwrap();
+    controlled
+        .add_remote_candidate(host_with_priority(ctrl_b, 5000))
+        .unwrap();
+
+    let nom2 = pump_pair(
+        &mut controlling,
+        &mut controlled,
+        &mut now,
+        30,
+        Duration::from_millis(50),
+        |_, _| false,
+    );
+    assert!(nom2.is_empty());
+    assert_eq!(
+        controlling.media_path().unwrap().local_addr,
+        ctrl_a,
+        "without continuous_nomination, initial selected pair remains pinned"
+    );
+}

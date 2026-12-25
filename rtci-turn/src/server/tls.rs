@@ -55,6 +55,16 @@ use crate::server::{
 /// ALPN protocol identifier for TURN over TLS (RFC 7350 §5 / RFC 8656).
 pub const TURN_TLS_ALPN: &[u8] = b"stun.turn";
 
+/// ALPN protocol identifier for HTTP/2 (`h2`) when multiplexing port 443.
+pub const HTTP2_ALPN: &[u8] = b"h2";
+
+/// ALPN protocol identifier for HTTP/1.1 (`http/1.1`) when multiplexing port 443.
+pub const HTTP11_ALPN: &[u8] = b"http/1.1";
+
+/// Default ALPN preference list for port-443 TURN + HTTPS multiplexing (`stun.turn`, `h2`,
+/// `http/1.1`).
+pub const DEFAULT_PORT443_ALPN: &[&[u8]] = &[TURN_TLS_ALPN, HTTP2_ALPN, HTTP11_ALPN];
+
 /// Default IANA port for TURN over TLS (RFC 8656 §3.1).
 pub const DEFAULT_TLS_PORT: u16 = 5349;
 
@@ -566,6 +576,267 @@ impl ResolvesServerCert for ReloadableCertResolver {
     fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         Some(self.current.load_full())
     }
+}
+
+/// Normalizes an SNI hostname or configured host pattern: ASCII lowercase, trailing dot removed.
+fn normalize_hostname(name: &str) -> String {
+    name.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Multi-tenant SNI [`rustls::server::ResolvesServerCert`] mapping exact hostnames and single-label
+/// wildcard patterns (`*.example.com`, case-insensitive) to independent
+/// [`ReloadableCertResolver`] instances, with a default fallback certificate.
+#[derive(Debug)]
+pub struct SniCertResolver {
+    exact: HashMap<String, Arc<ReloadableCertResolver>>,
+    wildcards: HashMap<String, Arc<ReloadableCertResolver>>,
+    default: Arc<ReloadableCertResolver>,
+}
+
+impl SniCertResolver {
+    /// Creates a new multi-tenant SNI certificate resolver with `default` as the fallback when
+    /// no SNI hostname is present or no tenant rule matches.
+    #[must_use]
+    pub fn new(default: Arc<ReloadableCertResolver>) -> Self {
+        Self {
+            exact: HashMap::new(),
+            wildcards: HashMap::new(),
+            default,
+        }
+    }
+
+    /// Registers a hostname rule (`"turn.example.com"` or wildcard `"*.example.com"`,
+    /// case-insensitive) backed by `resolver`.
+    ///
+    /// Exact matches take precedence over wildcard matches; wildcard `"*.example.com"` matches
+    /// single-label subdomains such as `"a.example.com"` and `"turn.example.com"`, and does not
+    /// match `"example.com"` itself or multi-level `"a.b.example.com"` (RFC 6125).
+    #[must_use]
+    pub fn with_host(
+        mut self,
+        hostname: impl AsRef<str>,
+        resolver: Arc<ReloadableCertResolver>,
+    ) -> Self {
+        let normalized = normalize_hostname(hostname.as_ref());
+        if let Some(suffix) = normalized.strip_prefix("*.") {
+            if !suffix.is_empty() {
+                self.wildcards.insert(suffix.to_owned(), resolver);
+            }
+        } else if !normalized.is_empty() {
+            self.exact.insert(normalized, resolver);
+        }
+        self
+    }
+
+    /// Returns the default fallback [`ReloadableCertResolver`].
+    #[must_use]
+    pub fn default_resolver(&self) -> &Arc<ReloadableCertResolver> {
+        &self.default
+    }
+
+    /// Resolves `server_name` (SNI) to the matching tenant [`ReloadableCertResolver`], falling
+    /// back to the default resolver when absent or unmatched.
+    #[must_use]
+    pub fn resolve_hostname(&self, server_name: Option<&str>) -> Arc<ReloadableCertResolver> {
+        let Some(name) = server_name else {
+            return Arc::clone(&self.default);
+        };
+        let normalized = normalize_hostname(name);
+        if let Some(resolver) = self.exact.get(&normalized) {
+            return Arc::clone(resolver);
+        }
+        // Single-label wildcard match: split at the first '.' so `a.example.com` looks up
+        // wildcard suffix `example.com`, while `a.b.example.com` looks up `b.example.com`.
+        if let Some((label, suffix)) = normalized.split_once('.')
+            && !label.is_empty()
+            && let Some(resolver) = self.wildcards.get(suffix)
+        {
+            return Arc::clone(resolver);
+        }
+        Arc::clone(&self.default)
+    }
+
+    /// Reloads the default and every registered tenant certificate resolver from disk.
+    pub fn reload_all(&self) -> Vec<(String, Result<bool, TlsError>)> {
+        let mut results = Vec::with_capacity(1 + self.exact.len() + self.wildcards.len());
+        results.push(("<default>".to_owned(), self.default.reload()));
+        for (host, resolver) in &self.exact {
+            results.push((host.clone(), resolver.reload()));
+        }
+        for (suffix, resolver) in &self.wildcards {
+            results.push((format!("*.{suffix}"), resolver.reload()));
+        }
+        results
+    }
+}
+
+impl ResolvesServerCert for SniCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.resolve_hostname(client_hello.server_name())
+            .resolve(client_hello)
+    }
+}
+
+/// Outcome of accepting a TLS connection on a shared port-443 [`AlpnDemux`] listener.
+#[derive(Debug)]
+pub enum AlpnDispatch {
+    /// Client negotiated TURN-over-TLS (`stun.turn`).
+    Turn(TlsStream<TcpStream>),
+    /// Client negotiated a non-TURN ALPN protocol (for example `h2` or `http/1.1`) or no ALPN.
+    NonTurn {
+        /// Negotiated ALPN protocol bytes, if any.
+        protocol: Option<Vec<u8>>,
+        /// Completed TLS stream ready to be handed to an HTTP/WebSocket handler.
+        stream: TlsStream<TcpStream>,
+    },
+}
+
+/// Port-443 TLS ALPN multiplexer negotiating `["stun.turn", "h2", "http/1.1"]` so TURN-over-TLS
+/// traffic and HTTPS/WebSocket traffic can cleanly share TCP port 443.
+#[derive(Clone)]
+pub struct AlpnDemux {
+    acceptor: TlsAcceptor,
+    rustls_config: Arc<rustls::ServerConfig>,
+    handshake_timeout: Duration,
+    turn_alpn: Vec<u8>,
+}
+
+impl fmt::Debug for AlpnDemux {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlpnDemux")
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("turn_alpn", &self.turn_alpn)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AlpnDemux {
+    /// Creates an [`AlpnDemux`] from an already-configured `rustls::ServerConfig`.
+    #[must_use]
+    pub fn new(rustls_config: Arc<rustls::ServerConfig>, handshake_timeout: Duration) -> Self {
+        let acceptor = TlsAcceptor::from(Arc::clone(&rustls_config));
+        Self {
+            acceptor,
+            rustls_config,
+            handshake_timeout,
+            turn_alpn: TURN_TLS_ALPN.to_vec(),
+        }
+    }
+
+    /// Builds an [`AlpnDemux`] configured for port 443 with ALPN `["stun.turn", "h2", "http/1.1"]`
+    /// and any [`ResolvesServerCert`] (for example [`ReloadableCertResolver`] or
+    /// [`SniCertResolver`]).
+    pub fn for_port_443(
+        resolver: Arc<dyn ResolvesServerCert>,
+        provider: Arc<CryptoProvider>,
+        handshake_timeout: Duration,
+    ) -> Result<Self, TlsError> {
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(TlsError::TlsConfig)?
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
+        server_cfg.alpn_protocols = DEFAULT_PORT443_ALPN.iter().map(|p| p.to_vec()).collect();
+        Ok(Self::new(Arc::new(server_cfg), handshake_timeout))
+    }
+
+    /// Returns the underlying `rustls::ServerConfig`.
+    #[must_use]
+    pub fn rustls_config(&self) -> &Arc<rustls::ServerConfig> {
+        &self.rustls_config
+    }
+
+    /// Accepts a TCP connection, completes the TLS handshake within `handshake_timeout`, and
+    /// classifies it as [`AlpnDispatch::Turn`] (`stun.turn`) or [`AlpnDispatch::NonTurn`]
+    /// (`h2`, `http/1.1`, or absent).
+    pub async fn accept(&self, stream: TcpStream) -> Result<AlpnDispatch, TlsError> {
+        let _ = stream.set_nodelay(true);
+        let tls_stream = match tokio::time::timeout(
+            self.handshake_timeout,
+            self.acceptor.accept(stream),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(TlsError::Handshake(e)),
+            Err(_) => return Err(TlsError::HandshakeTimeout(self.handshake_timeout)),
+        };
+        let negotiated = tls_stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+        if negotiated.as_deref() == Some(self.turn_alpn.as_slice()) {
+            Ok(AlpnDispatch::Turn(tls_stream))
+        } else {
+            Ok(AlpnDispatch::NonTurn {
+                protocol: negotiated,
+                stream: tls_stream,
+            })
+        }
+    }
+
+    /// Accepts `stream` on port 443 and dispatches it:
+    /// - `stun.turn` → emits [`TurnStreamEvent::Opened`] and drives RFC 8656 §12.5 TURN framing
+    ///   into `turn_events_tx`.
+    /// - Any other ALPN (`h2`, `http/1.1`, or none) → invokes `non_turn_handler` with the
+    ///   negotiated ALPN bytes, the established TLS stream, and the client's address.
+    pub async fn accept_with_alpn_dispatch<F, Fut>(
+        &self,
+        stream: TcpStream,
+        tuple: FiveTuple,
+        turn_events_tx: mpsc::Sender<TurnStreamEvent>,
+        outbound_queue_capacity: usize,
+        idle_timeout: Duration,
+        non_turn_handler: F,
+    ) -> Result<(), TlsError>
+    where
+        F: FnOnce(Option<Vec<u8>>, TlsStream<TcpStream>, SocketAddr) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        match self.accept(stream).await? {
+            AlpnDispatch::Turn(tls_stream) => {
+                let (outbound_tx, outbound_rx) = mpsc::channel(outbound_queue_capacity.max(1));
+                if turn_events_tx
+                    .send(TurnStreamEvent::Opened { tuple, outbound_tx })
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                drive_turn_stream(tls_stream, tuple, turn_events_tx, outbound_rx, idle_timeout)
+                    .await;
+            }
+            AlpnDispatch::NonTurn { protocol, stream } => {
+                non_turn_handler(protocol, stream, tuple.client).await;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Convenience helper for port-443 ALPN multiplexing that routes `stun.turn` connections straight
+/// into [`drive_turn_stream`] / `turn_events_tx` while dispatching non-TURN ALPN connections
+/// (`h2`, `http/1.1`, etc.) to `non_turn_handler`.
+pub async fn accept_with_alpn_dispatch<F, Fut>(
+    demux: &AlpnDemux,
+    stream: TcpStream,
+    tuple: FiveTuple,
+    turn_events_tx: mpsc::Sender<TurnStreamEvent>,
+    outbound_queue_capacity: usize,
+    idle_timeout: Duration,
+    non_turn_handler: F,
+) -> Result<(), TlsError>
+where
+    F: FnOnce(Option<Vec<u8>>, TlsStream<TcpStream>, SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    demux
+        .accept_with_alpn_dispatch(
+            stream,
+            tuple,
+            turn_events_tx,
+            outbound_queue_capacity,
+            idle_timeout,
+            non_turn_handler,
+        )
+        .await
 }
 
 /// Spawns a background task that hot-reloads `resolver` on periodic PEM file `mtime`/size changes

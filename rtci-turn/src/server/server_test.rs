@@ -2497,6 +2497,7 @@ fn metrics_to_prometheus_formats_counters_and_gauges() {
         icmp_indications: 3,
         unauth_rate_limited: 99,
         drain_rejected_allocates: 14,
+        allocations_migrated: 4,
         draining: true,
     };
 
@@ -2510,6 +2511,7 @@ fn metrics_to_prometheus_formats_counters_and_gauges() {
     assert!(text.contains("# TYPE rtci_turn_allocations_created_total counter\nrtci_turn_allocations_created_total 42\n"));
     assert!(text.contains("# TYPE rtci_turn_unauth_rate_limited_total counter\nrtci_turn_unauth_rate_limited_total 99\n"));
     assert!(text.contains("# TYPE rtci_turn_drain_rejected_allocates_total counter\nrtci_turn_drain_rejected_allocates_total 14\n"));
+    assert!(text.contains("# TYPE rtci_turn_allocations_migrated_total counter\nrtci_turn_allocations_migrated_total 4\n"));
     assert!(text.contains("rtci_turn_bytes_to_peers_total 512000\n"));
     assert!(text.contains("rtci_turn_bytes_to_clients_total 450000\n"));
 
@@ -2534,7 +2536,7 @@ fn metrics_to_prometheus_formats_counters_and_gauges() {
     }
     assert_eq!(help_count, sample_count);
     assert_eq!(type_count, sample_count);
-    assert_eq!(sample_count, 24);
+    assert_eq!(sample_count, 25);
 
     let inactive = m.to_prometheus(0, false);
     assert!(inactive.contains("rtci_turn_active_allocations 0\n"));

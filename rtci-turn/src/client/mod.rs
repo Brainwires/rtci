@@ -54,6 +54,7 @@ mod error;
 /// Per-peer send permissions, which a relay requires before it will forward to an address.
 pub mod permission;
 mod proto;
+pub mod proxy;
 /// A live allocation on the server, and sending or receiving through it.
 pub mod relay;
 /// Outstanding request tracking, with the RFC's retransmission schedule.
@@ -101,6 +102,7 @@ use crate::proto::connid::ConnectionId;
 use crate::proto::data::*;
 use crate::proto::icmp::Icmp;
 use crate::proto::lifetime::Lifetime;
+use crate::proto::mobility_ticket::ATTR_MOBILITY_TICKET;
 use crate::proto::peeraddr::*;
 #[cfg(test)]
 use crate::proto::{PROTO_UDP, relayaddr::RelayedAddress, reqtrans::RequestedTransport};
@@ -136,6 +138,7 @@ pub(crate) const KNOWN_ATTRIBUTES: &[AttrType] = &[
     ATTR_DONT_FRAGMENT,
     ATTR_RESERVATION_TOKEN,
     ATTR_CONNECTION_ID,
+    ATTR_MOBILITY_TICKET,
     ATTR_SOURCE_ADDRESS,
     ATTR_CHANGED_ADDRESS,
     AttrType(0x000b),
@@ -309,6 +312,9 @@ pub enum Event {
     /// A Refresh of the allocation failed. The allocation is kept and refreshed again while
     /// its lifetime lasts; [`Event::AllocationLost`] follows if that runs out.
     RefreshError(RelayedAddr, RequestError),
+    /// An RFC 8016 mobility `Refresh` succeeded and migrated the allocation to a new local
+    /// transport address while preserving the relayed address, permissions, and channels.
+    AllocationMigrated(RelayedAddr),
     /// The server refused to refresh the permission for a peer's IP address. The client has
     /// dropped it: nothing is sent to that address until a new permission is created.
     PermissionLost(RelayedAddr, IpAddr, RequestError),
@@ -465,6 +471,8 @@ pub struct Client {
     /// The credential an Allocate starts with when it is not the first request to the server
     /// ([`Client::use_cached_credential`]): `None`, the first request carries none.
     start_with: Option<Arc<Credential>>,
+    /// Whether `Allocate` requests include a zero-length RFC 8016 `MOBILITY-TICKET` attribute.
+    mobility: bool,
 }
 
 /// The realm, nonce and password algorithm a TURN server accepted an authenticated request
@@ -578,7 +586,57 @@ impl Client {
             unauthenticated_allocations: false,
             accepted: None,
             start_with: None,
+            mobility: false,
         })
+    }
+
+    /// Enables or disables requesting RFC 8016 TURN mobility (`MOBILITY-TICKET`) on `Allocate`.
+    ///
+    /// When enabled, `Allocate` requests include a zero-length `MOBILITY-TICKET` attribute, the
+    /// latest server-issued ticket is captured from `Allocate` and `Refresh` responses (readable
+    /// via [`Self::mobility_ticket`]), and the client can migrate the allocation across local
+    /// IP/port changes using [`Self::migrate_refresh`].
+    #[must_use]
+    pub fn with_mobility(mut self, enabled: bool) -> Self {
+        self.mobility = enabled;
+        self
+    }
+
+    /// Enables or disables RFC 8016 TURN mobility on an existing client.
+    pub fn set_mobility(&mut self, enabled: bool) {
+        self.mobility = enabled;
+    }
+
+    /// Returns the latest server-issued RFC 8016 `MOBILITY-TICKET` bytes held by an active
+    /// allocation on this client, if any.
+    #[must_use]
+    pub fn mobility_ticket(&self) -> Option<&[u8]> {
+        self.relays
+            .values()
+            .find_map(|relay| relay.mobility_ticket.as_deref())
+    }
+
+    /// Re-binds the active mobile allocation from `new_local_addr` by sending an authenticated
+    /// RFC 8016 `Refresh` request carrying the stored `MOBILITY-TICKET`.
+    ///
+    /// Updates this client's `local_addr` to `new_local_addr` so the migration request and all
+    /// subsequent traffic leave from the new local endpoint.
+    pub fn migrate_refresh(
+        &mut self,
+        now: Instant,
+        new_local_addr: SocketAddr,
+    ) -> Result<TransactionId> {
+        let key = self
+            .relays
+            .iter()
+            .find(|(_, relay)| !relay.releasing && relay.mobility_ticket.is_some())
+            .map(|(k, _)| *k)
+            .ok_or(Error::NoMobilityTicket)?;
+        let mut relay = Relay {
+            relayed_addr: key,
+            client: self,
+        };
+        relay.migrate_refresh(now, new_local_addr)
     }
 
     /// The credential the server accepted the last allocation of this client with: its realm,
@@ -923,12 +981,12 @@ impl Client {
                 };
                 relay.handle_create_permission_response(now, res, peer_addr, peer_addrs, retry)?;
             }
-            TransactionType::RefreshRequest(relayed_addr, lifetime, retry) => {
+            TransactionType::RefreshRequest(relayed_addr, lifetime, mobility_ticket, retry) => {
                 let mut relay = Relay {
                     relayed_addr,
                     client: self,
                 };
-                relay.handle_refresh_response(now, res, lifetime, retry)?;
+                relay.handle_refresh_response(now, res, lifetime, mobility_ticket, retry)?;
             }
             TransactionType::ConnectRequest(relayed_addr, peer_addr, retry) => {
                 let mut relay = Relay {
@@ -1150,11 +1208,13 @@ impl Client {
                         .push_back(Event::CreatePermissionError(id, failed(err)));
                 }
             }
-            TransactionType::RefreshRequest(relayed_addr, lifetime, retry) => {
+            TransactionType::RefreshRequest(relayed_addr, lifetime, mobility_ticket, retry) => {
                 let Some(mut relay) = self.relay_by_key(relayed_addr) else {
                     return;
                 };
-                if let Err(err) = relay.refresh_allocation_with(now, lifetime, retry) {
+                if let Err(err) =
+                    relay.refresh_allocation_with(now, lifetime, mobility_ticket, retry)
+                {
                     relay.refresh_failed(now, lifetime, failed(err));
                 }
             }
@@ -1229,7 +1289,7 @@ impl Client {
         let timed_out = matches!(failure, Failure::Timeout);
         let id = tr.transaction_type.report_id(tr.transaction_id);
         match tr.transaction_type {
-            TransactionType::RefreshRequest(relayed_addr, lifetime, retry) => {
+            TransactionType::RefreshRequest(relayed_addr, lifetime, mobility_ticket, retry) => {
                 if timed_out
                     && !retry.timeout
                     && let Some(mut relay) = self.relay_by_key(relayed_addr)
@@ -1237,6 +1297,7 @@ impl Client {
                         .refresh_allocation_with(
                             now,
                             lifetime,
+                            mobility_ticket,
                             retry.after_timeout(tr.transaction_id),
                         )
                         .is_ok()

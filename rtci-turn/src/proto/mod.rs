@@ -36,6 +36,7 @@ pub mod evenport;
 pub mod icmp;
 /// The `LIFETIME` attribute, which sets and reports allocation expiry.
 pub mod lifetime;
+pub mod mobility_ticket;
 /// The `XOR-PEER-ADDRESS` attribute, naming the peer in permission and data messages.
 pub mod peeraddr;
 /// The `XOR-RELAYED-ADDRESS` attribute, which reports the allocated public address.
@@ -46,6 +47,11 @@ pub mod reqfamily;
 pub mod reqtrans;
 /// The `RESERVATION-TOKEN` attribute, used to claim a previously reserved port.
 pub mod rsrvtoken;
+pub mod ws_tunnel;
+
+pub use mobility_ticket::{
+    ATTR_MOBILITY_TICKET, CODE_MOBILITY_FORBIDDEN, MobilityTicket, mobility_forbidden_error,
+};
 
 use std::fmt;
 
