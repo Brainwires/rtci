@@ -24,10 +24,8 @@ use crate::varint::{
 
 /// Wire message type codes from `draft-ietf-moq-transport`.
 pub mod message_type {
-    /// `CLIENT_SETUP` control message type.
-    pub const CLIENT_SETUP: u64 = 0x40;
-    /// `SERVER_SETUP` control message type.
-    pub const SERVER_SETUP: u64 = 0x41;
+    /// `SUBSCRIBE_UPDATE` control message type.
+    pub const SUBSCRIBE_UPDATE: u64 = 0x02;
     /// `SUBSCRIBE` control message type.
     pub const SUBSCRIBE: u64 = 0x03;
     /// `SUBSCRIBE_OK` control message type.
@@ -46,12 +44,34 @@ pub mod message_type {
     pub const UNSUBSCRIBE: u64 = 0x0A;
     /// `SUBSCRIBE_DONE` control message type.
     pub const SUBSCRIBE_DONE: u64 = 0x0B;
+    /// `TRACK_STATUS_REQUEST` control message type.
+    pub const TRACK_STATUS_REQUEST: u64 = 0x0D;
+    /// `TRACK_STATUS` control message type.
+    pub const TRACK_STATUS: u64 = 0x0E;
     /// `GOAWAY` control message type.
     pub const GOAWAY: u64 = 0x10;
+    /// `SUBSCRIBE_ANNOUNCES` control message type.
+    pub const SUBSCRIBE_ANNOUNCES: u64 = 0x11;
+    /// `SUBSCRIBE_ANNOUNCES_OK` control message type.
+    pub const SUBSCRIBE_ANNOUNCES_OK: u64 = 0x12;
+    /// `SUBSCRIBE_ANNOUNCES_ERROR` control message type.
+    pub const SUBSCRIBE_ANNOUNCES_ERROR: u64 = 0x13;
+    /// `UNSUBSCRIBE_ANNOUNCES` control message type.
+    pub const UNSUBSCRIBE_ANNOUNCES: u64 = 0x14;
     /// `MAX_SUBSCRIBE_ID` control message type.
     pub const MAX_SUBSCRIBE_ID: u64 = 0x15;
     /// `FETCH` control message type.
     pub const FETCH: u64 = 0x16;
+    /// `FETCH_CANCEL` control message type.
+    pub const FETCH_CANCEL: u64 = 0x17;
+    /// `FETCH_OK` control message type.
+    pub const FETCH_OK: u64 = 0x18;
+    /// `FETCH_ERROR` control message type.
+    pub const FETCH_ERROR: u64 = 0x19;
+    /// `CLIENT_SETUP` control message type.
+    pub const CLIENT_SETUP: u64 = 0x40;
+    /// `SERVER_SETUP` control message type.
+    pub const SERVER_SETUP: u64 = 0x41;
 }
 
 /// Wire data stream and datagram header type codes.
@@ -102,6 +122,8 @@ impl SetupVersion {
     pub const DRAFT_10: Self = Self(0xff00_000a);
     /// `draft-ietf-moq-transport-11`.
     pub const DRAFT_11: Self = Self(0xff00_000b);
+    /// `draft-ietf-moq-transport-12`.
+    pub const DRAFT_12: Self = Self(0xff00_000c);
 
     /// Returns the raw numeric version code.
     #[must_use]
@@ -1008,6 +1030,313 @@ impl MaxSubscribeId {
     }
 }
 
+/// `SUBSCRIBE_UPDATE` control message (`0x02`) modifying an active subscription's range or priority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SubscribeUpdate {
+    /// Identifier of the active subscription to update.
+    pub subscribe_id: u64,
+    /// Updated starting group identifier (inclusive).
+    pub start_group: u64,
+    /// Updated starting object identifier within `start_group` (inclusive).
+    pub start_object: u64,
+    /// Updated ending group identifier (inclusive, or `0` for open-ended).
+    pub end_group: u64,
+    /// Updated subscriber priority (`0` = highest, `255` = lowest).
+    pub subscriber_priority: u8,
+    /// Optional version-specific parameters.
+    pub params: Vec<VersionSpecificParameter>,
+}
+
+impl SubscribeUpdate {
+    /// Creates a new `SUBSCRIBE_UPDATE` message.
+    #[must_use]
+    pub fn new(
+        subscribe_id: u64,
+        start_group: u64,
+        start_object: u64,
+        end_group: u64,
+        subscriber_priority: u8,
+    ) -> Self {
+        Self {
+            subscribe_id,
+            start_group,
+            start_object,
+            end_group,
+            subscriber_priority,
+            params: Vec::new(),
+        }
+    }
+
+    /// Appends a version-specific parameter.
+    #[must_use]
+    pub fn with_param(mut self, param: VersionSpecificParameter) -> Self {
+        self.params.push(param);
+        self
+    }
+}
+
+/// `SUBSCRIBE_ANNOUNCES` control message (`0x11`) subscribing to namespace prefix announcements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SubscribeAnnounces {
+    /// Namespace prefix to watch for `ANNOUNCE` / `UNANNOUNCE` events.
+    pub namespace_prefix: TrackNamespace,
+    /// Optional version-specific parameters.
+    pub params: Vec<VersionSpecificParameter>,
+}
+
+impl SubscribeAnnounces {
+    /// Creates a new `SUBSCRIBE_ANNOUNCES` message.
+    #[must_use]
+    pub fn new(namespace_prefix: TrackNamespace) -> Self {
+        Self {
+            namespace_prefix,
+            params: Vec::new(),
+        }
+    }
+
+    /// Appends a version-specific parameter.
+    #[must_use]
+    pub fn with_param(mut self, param: VersionSpecificParameter) -> Self {
+        self.params.push(param);
+        self
+    }
+}
+
+/// `SUBSCRIBE_ANNOUNCES_OK` control message (`0x12`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SubscribeAnnouncesOk {
+    /// Namespace prefix acknowledged by the relay.
+    pub namespace_prefix: TrackNamespace,
+}
+
+impl SubscribeAnnouncesOk {
+    /// Creates a new `SUBSCRIBE_ANNOUNCES_OK` message.
+    #[must_use]
+    pub fn new(namespace_prefix: TrackNamespace) -> Self {
+        Self { namespace_prefix }
+    }
+}
+
+/// `SUBSCRIBE_ANNOUNCES_ERROR` control message (`0x13`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SubscribeAnnouncesError {
+    /// Namespace prefix that was rejected.
+    pub namespace_prefix: TrackNamespace,
+    /// Protocol or application error code.
+    pub error_code: u64,
+    /// Human-readable UTF-8 diagnostic phrase.
+    pub reason_phrase: String,
+}
+
+impl SubscribeAnnouncesError {
+    /// Creates a new `SUBSCRIBE_ANNOUNCES_ERROR` message.
+    #[must_use]
+    pub fn new(
+        namespace_prefix: TrackNamespace,
+        error_code: u64,
+        reason_phrase: impl Into<String>,
+    ) -> Self {
+        Self {
+            namespace_prefix,
+            error_code,
+            reason_phrase: reason_phrase.into(),
+        }
+    }
+}
+
+/// `UNSUBSCRIBE_ANNOUNCES` control message (`0x14`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UnsubscribeAnnounces {
+    /// Namespace prefix to stop watching.
+    pub namespace_prefix: TrackNamespace,
+}
+
+impl UnsubscribeAnnounces {
+    /// Creates a new `UNSUBSCRIBE_ANNOUNCES` message.
+    #[must_use]
+    pub fn new(namespace_prefix: TrackNamespace) -> Self {
+        Self { namespace_prefix }
+    }
+}
+
+/// Track lifecycle status codes carried in `TRACK_STATUS` (`0x0E`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TrackStatusCode {
+    /// Track is actively in progress (`0x00`).
+    InProgress = 0x00,
+    /// Track does not exist (`0x01`).
+    DoesNotExist = 0x01,
+    /// Track has not yet begun publishing objects (`0x02`).
+    NotYetBegun = 0x02,
+    /// Track has finished publishing (`0x03`).
+    Finished = 0x03,
+    /// Relay is currently unable to determine track status (`0x04`).
+    RelayUnavailable = 0x04,
+}
+
+impl TrackStatusCode {
+    /// Converts a wire integer into a [`TrackStatusCode`].
+    pub fn from_u64(raw: u64) -> Result<Self> {
+        match raw {
+            0x00 => Ok(Self::InProgress),
+            0x01 => Ok(Self::DoesNotExist),
+            0x02 => Ok(Self::NotYetBegun),
+            0x03 => Ok(Self::Finished),
+            0x04 => Ok(Self::RelayUnavailable),
+            other => Err(MoqError::InvalidParameter {
+                id: other,
+                reason: "invalid TRACK_STATUS status_code",
+            }),
+        }
+    }
+
+    /// Returns the wire integer value.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self as u64
+    }
+}
+
+/// `TRACK_STATUS_REQUEST` control message (`0x0D`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TrackStatusRequest {
+    /// Full track name whose status is queried.
+    pub track: FullTrackName,
+}
+
+impl TrackStatusRequest {
+    /// Creates a new `TRACK_STATUS_REQUEST` message.
+    #[must_use]
+    pub fn new(track: FullTrackName) -> Self {
+        Self { track }
+    }
+}
+
+/// `TRACK_STATUS` control message (`0x0E`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TrackStatus {
+    /// Full track name described by this status response.
+    pub track: FullTrackName,
+    /// Track availability / lifecycle status code.
+    pub status_code: TrackStatusCode,
+    /// Largest published group identifier (0 if none).
+    pub last_group_id: u64,
+    /// Largest published object identifier within `last_group_id` (0 if none).
+    pub last_object_id: u64,
+}
+
+impl TrackStatus {
+    /// Creates a new `TRACK_STATUS` message.
+    #[must_use]
+    pub fn new(
+        track: FullTrackName,
+        status_code: TrackStatusCode,
+        last_group_id: u64,
+        last_object_id: u64,
+    ) -> Self {
+        Self {
+            track,
+            status_code,
+            last_group_id,
+            last_object_id,
+        }
+    }
+}
+
+/// `FETCH_OK` control message (`0x18`) positively acknowledging a `FETCH` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FetchOk {
+    /// Request identifier matching the originating `FETCH`.
+    pub subscribe_id: u64,
+    /// Effective group delivery order for the fetched stream.
+    pub group_order: GroupOrder,
+    /// Whether all objects through the end of the track are included (`0` or `1` on wire).
+    pub end_of_track: bool,
+    /// Largest group identifier covered by this fetch.
+    pub largest_group_id: u64,
+    /// Largest object identifier within `largest_group_id`.
+    pub largest_object_id: u64,
+    /// Optional version-specific parameters.
+    pub params: Vec<VersionSpecificParameter>,
+}
+
+impl FetchOk {
+    /// Creates a new `FETCH_OK` message.
+    #[must_use]
+    pub fn new(
+        subscribe_id: u64,
+        group_order: GroupOrder,
+        end_of_track: bool,
+        largest_group_id: u64,
+        largest_object_id: u64,
+    ) -> Self {
+        Self {
+            subscribe_id,
+            group_order,
+            end_of_track,
+            largest_group_id,
+            largest_object_id,
+            params: Vec::new(),
+        }
+    }
+
+    /// Appends a version-specific parameter.
+    #[must_use]
+    pub fn with_param(mut self, param: VersionSpecificParameter) -> Self {
+        self.params.push(param);
+        self
+    }
+}
+
+/// `FETCH_ERROR` control message (`0x19`) rejecting a `FETCH` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FetchError {
+    /// Request identifier matching the rejected `FETCH`.
+    pub subscribe_id: u64,
+    /// Protocol or application error code.
+    pub error_code: u64,
+    /// Human-readable UTF-8 diagnostic phrase.
+    pub reason_phrase: String,
+}
+
+impl FetchError {
+    /// Creates a new `FETCH_ERROR` message.
+    #[must_use]
+    pub fn new(subscribe_id: u64, error_code: u64, reason_phrase: impl Into<String>) -> Self {
+        Self {
+            subscribe_id,
+            error_code,
+            reason_phrase: reason_phrase.into(),
+        }
+    }
+}
+
+/// `FETCH_CANCEL` control message (`0x17`) canceling an in-flight `FETCH` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FetchCancel {
+    /// Request identifier of the `FETCH` to cancel.
+    pub subscribe_id: u64,
+}
+
+impl FetchCancel {
+    /// Creates a new `FETCH_CANCEL` message.
+    #[must_use]
+    pub fn new(subscribe_id: u64) -> Self {
+        Self { subscribe_id }
+    }
+}
+
 /// All MoQ Transport control stream messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1036,6 +1365,26 @@ pub enum ControlMessage {
     SubscribeDone(SubscribeDone),
     /// Fetch a historical range of objects (`0x16`).
     Fetch(Fetch),
+    /// Cancel an active `FETCH` request (`0x17`).
+    FetchCancel(FetchCancel),
+    /// Positive acknowledgement for `FETCH` (`0x18`).
+    FetchOk(FetchOk),
+    /// Negative acknowledgement for `FETCH` (`0x19`).
+    FetchError(FetchError),
+    /// Update an active subscription's range or priority (`0x02`).
+    SubscribeUpdate(SubscribeUpdate),
+    /// Subscribe to namespace prefix announcements (`0x11`).
+    SubscribeAnnounces(SubscribeAnnounces),
+    /// Positive acknowledgement for `SUBSCRIBE_ANNOUNCES` (`0x12`).
+    SubscribeAnnouncesOk(SubscribeAnnouncesOk),
+    /// Negative acknowledgement for `SUBSCRIBE_ANNOUNCES` (`0x13`).
+    SubscribeAnnouncesError(SubscribeAnnouncesError),
+    /// Unsubscribe from namespace prefix announcements (`0x14`).
+    UnsubscribeAnnounces(UnsubscribeAnnounces),
+    /// Query the status of a track (`0x0D`).
+    TrackStatusRequest(TrackStatusRequest),
+    /// Track status response (`0x0E`).
+    TrackStatus(TrackStatus),
     /// Graceful session drain/redirect (`0x10`).
     GoAway(GoAway),
     /// Flow-control update for maximum subscribe ID (`0x15`).
@@ -1059,6 +1408,16 @@ impl ControlMessage {
             Self::Unsubscribe(_) => message_type::UNSUBSCRIBE,
             Self::SubscribeDone(_) => message_type::SUBSCRIBE_DONE,
             Self::Fetch(_) => message_type::FETCH,
+            Self::FetchCancel(_) => message_type::FETCH_CANCEL,
+            Self::FetchOk(_) => message_type::FETCH_OK,
+            Self::FetchError(_) => message_type::FETCH_ERROR,
+            Self::SubscribeUpdate(_) => message_type::SUBSCRIBE_UPDATE,
+            Self::SubscribeAnnounces(_) => message_type::SUBSCRIBE_ANNOUNCES,
+            Self::SubscribeAnnouncesOk(_) => message_type::SUBSCRIBE_ANNOUNCES_OK,
+            Self::SubscribeAnnouncesError(_) => message_type::SUBSCRIBE_ANNOUNCES_ERROR,
+            Self::UnsubscribeAnnounces(_) => message_type::UNSUBSCRIBE_ANNOUNCES,
+            Self::TrackStatusRequest(_) => message_type::TRACK_STATUS_REQUEST,
+            Self::TrackStatus(_) => message_type::TRACK_STATUS,
             Self::GoAway(_) => message_type::GOAWAY,
             Self::MaxSubscribeId(_) => message_type::MAX_SUBSCRIBE_ID,
         }
@@ -1232,6 +1591,54 @@ impl ControlMessage {
                 encode_varint(m.end_group, out)?;
                 encode_varint(m.end_object, out)?;
                 encode_version_params(&m.params, out)?;
+            }
+            Self::FetchCancel(m) => {
+                encode_varint(m.subscribe_id, out)?;
+            }
+            Self::FetchOk(m) => {
+                encode_varint(m.subscribe_id, out)?;
+                out.push(m.group_order.as_u8());
+                out.push(u8::from(m.end_of_track));
+                encode_varint(m.largest_group_id, out)?;
+                encode_varint(m.largest_object_id, out)?;
+                encode_version_params(&m.params, out)?;
+            }
+            Self::FetchError(m) => {
+                encode_varint(m.subscribe_id, out)?;
+                encode_varint(m.error_code, out)?;
+                encode_bytes(m.reason_phrase.as_bytes(), out)?;
+            }
+            Self::SubscribeUpdate(m) => {
+                encode_varint(m.subscribe_id, out)?;
+                encode_varint(m.start_group, out)?;
+                encode_varint(m.start_object, out)?;
+                encode_varint(m.end_group, out)?;
+                out.push(m.subscriber_priority);
+                encode_version_params(&m.params, out)?;
+            }
+            Self::SubscribeAnnounces(m) => {
+                m.namespace_prefix.encode(out)?;
+                encode_version_params(&m.params, out)?;
+            }
+            Self::SubscribeAnnouncesOk(m) => {
+                m.namespace_prefix.encode(out)?;
+            }
+            Self::SubscribeAnnouncesError(m) => {
+                m.namespace_prefix.encode(out)?;
+                encode_varint(m.error_code, out)?;
+                encode_bytes(m.reason_phrase.as_bytes(), out)?;
+            }
+            Self::UnsubscribeAnnounces(m) => {
+                m.namespace_prefix.encode(out)?;
+            }
+            Self::TrackStatusRequest(m) => {
+                m.track.encode(out)?;
+            }
+            Self::TrackStatus(m) => {
+                m.track.encode(out)?;
+                encode_varint(m.status_code.as_u64(), out)?;
+                encode_varint(m.last_group_id, out)?;
+                encode_varint(m.last_object_id, out)?;
             }
             Self::GoAway(m) => {
                 encode_bytes(m.new_session_uri.as_bytes(), out)?;
@@ -1480,6 +1887,104 @@ impl ControlMessage {
                     end_group,
                     end_object,
                     params,
+                })
+            }
+            message_type::FETCH_CANCEL => {
+                let subscribe_id = decode_varint_cursor(&mut cursor)?;
+                Self::FetchCancel(FetchCancel { subscribe_id })
+            }
+            message_type::FETCH_OK => {
+                let subscribe_id = decode_varint_cursor(&mut cursor)?;
+                let group_order = GroupOrder::from_u8(decode_u8_cursor(&mut cursor)?)?;
+                let end_of_track_raw = decode_u8_cursor(&mut cursor)?;
+                let end_of_track = match end_of_track_raw {
+                    0 => false,
+                    1 => true,
+                    _ => {
+                        return Err(MoqError::InvalidParameter {
+                            id: message_type::FETCH_OK,
+                            reason: "end_of_track flag must be 0 or 1",
+                        });
+                    }
+                };
+                let largest_group_id = decode_varint_cursor(&mut cursor)?;
+                let largest_object_id = decode_varint_cursor(&mut cursor)?;
+                let params = decode_version_params(&mut cursor)?;
+                Self::FetchOk(FetchOk {
+                    subscribe_id,
+                    group_order,
+                    end_of_track,
+                    largest_group_id,
+                    largest_object_id,
+                    params,
+                })
+            }
+            message_type::FETCH_ERROR => {
+                let subscribe_id = decode_varint_cursor(&mut cursor)?;
+                let error_code = decode_varint_cursor(&mut cursor)?;
+                let reason_phrase = decode_utf8(&mut cursor)?;
+                Self::FetchError(FetchError {
+                    subscribe_id,
+                    error_code,
+                    reason_phrase,
+                })
+            }
+            message_type::SUBSCRIBE_UPDATE => {
+                let subscribe_id = decode_varint_cursor(&mut cursor)?;
+                let start_group = decode_varint_cursor(&mut cursor)?;
+                let start_object = decode_varint_cursor(&mut cursor)?;
+                let end_group = decode_varint_cursor(&mut cursor)?;
+                let subscriber_priority = decode_u8_cursor(&mut cursor)?;
+                let params = decode_version_params(&mut cursor)?;
+                Self::SubscribeUpdate(SubscribeUpdate {
+                    subscribe_id,
+                    start_group,
+                    start_object,
+                    end_group,
+                    subscriber_priority,
+                    params,
+                })
+            }
+            message_type::SUBSCRIBE_ANNOUNCES => {
+                let namespace_prefix = TrackNamespace::decode(&mut cursor)?;
+                let params = decode_version_params(&mut cursor)?;
+                Self::SubscribeAnnounces(SubscribeAnnounces {
+                    namespace_prefix,
+                    params,
+                })
+            }
+            message_type::SUBSCRIBE_ANNOUNCES_OK => {
+                let namespace_prefix = TrackNamespace::decode(&mut cursor)?;
+                Self::SubscribeAnnouncesOk(SubscribeAnnouncesOk { namespace_prefix })
+            }
+            message_type::SUBSCRIBE_ANNOUNCES_ERROR => {
+                let namespace_prefix = TrackNamespace::decode(&mut cursor)?;
+                let error_code = decode_varint_cursor(&mut cursor)?;
+                let reason_phrase = decode_utf8(&mut cursor)?;
+                Self::SubscribeAnnouncesError(SubscribeAnnouncesError {
+                    namespace_prefix,
+                    error_code,
+                    reason_phrase,
+                })
+            }
+            message_type::UNSUBSCRIBE_ANNOUNCES => {
+                let namespace_prefix = TrackNamespace::decode(&mut cursor)?;
+                Self::UnsubscribeAnnounces(UnsubscribeAnnounces { namespace_prefix })
+            }
+            message_type::TRACK_STATUS_REQUEST => {
+                let track = FullTrackName::decode(&mut cursor)?;
+                Self::TrackStatusRequest(TrackStatusRequest { track })
+            }
+            message_type::TRACK_STATUS => {
+                let track = FullTrackName::decode(&mut cursor)?;
+                let status_code = TrackStatusCode::from_u64(decode_varint_cursor(&mut cursor)?)?;
+                let last_group_id = decode_varint_cursor(&mut cursor)?;
+                let last_object_id = decode_varint_cursor(&mut cursor)?;
+                Self::TrackStatus(TrackStatus {
+                    track,
+                    status_code,
+                    last_group_id,
+                    last_object_id,
                 })
             }
             message_type::GOAWAY => {
@@ -2029,6 +2534,38 @@ mod tests {
                     .with_priority(64)
                     .with_group_order(GroupOrder::Ascending),
             ),
+            ControlMessage::FetchCancel(FetchCancel::new(11)),
+            ControlMessage::FetchOk(
+                FetchOk::new(11, GroupOrder::Ascending, true, 4, 24)
+                    .with_param(VersionSpecificParameter::new(0x02, b"ok")),
+            ),
+            ControlMessage::FetchError(FetchError::new(12, 404, "range not cached")),
+            ControlMessage::SubscribeUpdate(
+                SubscribeUpdate::new(7, 15, 0, 30, 8)
+                    .with_param(VersionSpecificParameter::new(0x02, b"upd")),
+            ),
+            ControlMessage::SubscribeAnnounces(
+                SubscribeAnnounces::new(sample_namespace())
+                    .with_param(VersionSpecificParameter::new(0x02, b"watch")),
+            ),
+            ControlMessage::SubscribeAnnouncesOk(SubscribeAnnouncesOk::new(sample_namespace())),
+            ControlMessage::SubscribeAnnouncesError(SubscribeAnnouncesError::new(
+                sample_namespace(),
+                401,
+                "unauthorized prefix",
+            )),
+            ControlMessage::UnsubscribeAnnounces(UnsubscribeAnnounces::new(sample_namespace())),
+            ControlMessage::TrackStatusRequest(TrackStatusRequest::new(sample_track())),
+            ControlMessage::TrackStatus(TrackStatus::new(
+                sample_track(),
+                TrackStatusCode::InProgress,
+                42,
+                7,
+            )),
+            ControlMessage::ClientSetup(ClientSetup::new(
+                vec![SetupVersion::DRAFT_12, SetupVersion::DRAFT_11],
+                Role::PubSub,
+            )),
             ControlMessage::GoAway(GoAway::new("https://relay-2.example.com/moq")),
             ControlMessage::MaxSubscribeId(MaxSubscribeId::new(4096)),
         ];

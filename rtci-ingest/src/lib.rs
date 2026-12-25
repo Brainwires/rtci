@@ -21,10 +21,22 @@ pub mod error;
 pub mod h264;
 pub mod mpegts;
 pub mod rtmp;
+pub mod rtmp_client;
 pub mod rtsp;
 pub mod srt;
+pub mod srt_crypto;
+pub mod srt_sender;
 
 pub use error::{IngestError, Result};
+pub use mpegts::{MpegTsDemuxer, MpegTsMuxer};
+pub use rtmp_client::{
+    DEFAULT_PUBLISHER_CHUNK_SIZE, RtmpPublisher, RtmpPublisherEvent, RtmpPublisherState,
+    RtmpStreamMetadata,
+};
+pub use rtsp::{RtspClient, RtspCredentials, RtspDigestAlgorithm, RtspDigestChallenge, RtspState};
+pub use srt::{SRT_CTRL_DROPREQ, SrtIngest, SrtState, decode_nak_loss_list, encode_nak_loss_list};
+pub use srt_crypto::{SrtCipherContext, SrtKeyLength};
+pub use srt_sender::{SRT_LIVE_MAX_PAYLOAD_SIZE, SrtSender, SrtSenderConfig, SrtSenderState};
 
 /// Media codec identified on an ingested track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

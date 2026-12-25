@@ -91,4 +91,12 @@ pub enum RecordError {
     /// Attempted to register an RTP SSRC already bound to a participant.
     #[error("duplicate SSRC: {0}")]
     DuplicateSsrc(u32),
+
+    /// Invalid HLS / LL-HLS packager configuration.
+    #[error("invalid HLS configuration: {0}")]
+    InvalidHlsConfig(&'static str),
+
+    /// Invalid caption, WebVTT, CEA-608/708 SEI, or caption JSON format.
+    #[error("invalid caption format: {0}")]
+    InvalidCaptionFormat(&'static str),
 }
