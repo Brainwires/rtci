@@ -253,7 +253,12 @@ pub fn directives_to_pause_resume_rtcp(
 }
 
 /// Configuration for a [`Room`].
-#[derive(Debug, Clone, Copy)]
+///
+/// For Last-N video forwarding caps (`max_forwarded_video_tracks`) and Dynacast hold-down tuning
+/// (`dynacast_pause_delay`), use [`RoomOptions`] with [`Room::with_options`] /
+/// [`RoomManager::with_options`] or [`Room::with_max_forwarded_video_tracks`] /
+/// [`Room::with_dynacast_pause_delay`].
+#[derive(Debug, Clone, Copy, Default)]
 pub struct RoomConfig {
     /// Simulcast/SVC layer selection policy.
     pub layer_policy: LayerPolicy,
@@ -261,6 +266,13 @@ pub struct RoomConfig {
     pub speaker: SpeakerConfig,
     /// Multi-track bandwidth allocation configuration.
     pub bwe: BweAllocatorConfig,
+}
+
+/// Extended SemVer-safe configuration for [`Room`] controlling automatic Last-N video
+/// forwarding and Dynacast publisher layer hold-down behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RoomOptions {
     /// Optional Last-N cap on simultaneously forwarded video tracks per subscriber
     /// (`None` = unlimited for backwards compatibility). Audio tracks are never capped.
     pub max_forwarded_video_tracks: Option<usize>,
@@ -269,15 +281,36 @@ pub struct RoomConfig {
     pub dynacast_pause_delay: Duration,
 }
 
-impl Default for RoomConfig {
+impl Default for RoomOptions {
     fn default() -> Self {
         Self {
-            layer_policy: LayerPolicy::default(),
-            speaker: SpeakerConfig::default(),
-            bwe: BweAllocatorConfig::default(),
             max_forwarded_video_tracks: None,
             dynacast_pause_delay: DEFAULT_DYNACAST_PAUSE_DELAY,
         }
+    }
+}
+
+impl RoomOptions {
+    /// Creates default [`RoomOptions`] (unlimited Last-N video tracks, 3 s Dynacast pause
+    /// hold-down).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the Last-N maximum simultaneously forwarded video tracks per subscriber.
+    #[must_use]
+    pub fn with_max_forwarded_video_tracks(mut self, max_tracks: Option<usize>) -> Self {
+        self.max_forwarded_video_tracks = max_tracks;
+        self
+    }
+
+    /// Sets the Dynacast pause hold-down delay before emitting
+    /// [`PublisherLayerDirective::PauseLayer`].
+    #[must_use]
+    pub fn with_dynacast_pause_delay(mut self, delay: Duration) -> Self {
+        self.dynacast_pause_delay = delay;
+        self
     }
 }
 
@@ -440,6 +473,7 @@ struct ParticipantState {
 pub struct Room {
     id: RoomId,
     config: RoomConfig,
+    options: RoomOptions,
     participants: HashMap<ParticipantId, ParticipantState>,
     tracks: HashMap<TrackId, TrackState>,
     speaker: ActiveSpeakerDetector,
@@ -452,12 +486,20 @@ pub struct Room {
 }
 
 impl Room {
-    /// Creates a new empty room with `id` and `config`.
+    /// Creates a new empty room with `id` and `config` (using default [`RoomOptions`]).
     #[must_use]
     pub fn new(id: impl Into<RoomId>, config: RoomConfig) -> Self {
+        Self::with_options(id, config, RoomOptions::default())
+    }
+
+    /// Creates a new empty room with `id`, `config`, and extended [`RoomOptions`] (Last-N cap
+    /// and Dynacast hold-down).
+    #[must_use]
+    pub fn with_options(id: impl Into<RoomId>, config: RoomConfig, options: RoomOptions) -> Self {
         Self {
             id: id.into(),
             config,
+            options,
             participants: HashMap::new(),
             tracks: HashMap::new(),
             speaker: ActiveSpeakerDetector::new(config.speaker),
@@ -468,6 +510,44 @@ impl Room {
             layer_directives: Vec::new(),
             pending_keyframe_requests: Vec::new(),
         }
+    }
+
+    /// Configures the automatic Last-N video forwarding cap (`None` = unlimited).
+    #[must_use]
+    pub fn with_max_forwarded_video_tracks(mut self, max_tracks: Option<usize>) -> Self {
+        self.options.max_forwarded_video_tracks = max_tracks;
+        self
+    }
+
+    /// Updates the automatic Last-N video forwarding cap at runtime and reconciles
+    /// subscriptions.
+    pub fn set_max_forwarded_video_tracks(&mut self, max_tracks: Option<usize>) {
+        self.options.max_forwarded_video_tracks = max_tracks;
+        self.reconcile_last_n(None);
+    }
+
+    /// Returns the configured Last-N video forwarding cap, if any.
+    #[must_use]
+    pub fn max_forwarded_video_tracks(&self) -> Option<usize> {
+        self.options.max_forwarded_video_tracks
+    }
+
+    /// Configures the Dynacast pause hold-down delay before pausing unused publisher layers.
+    #[must_use]
+    pub fn with_dynacast_pause_delay(mut self, delay: Duration) -> Self {
+        self.options.dynacast_pause_delay = delay;
+        self
+    }
+
+    /// Updates the Dynacast pause hold-down delay at runtime.
+    pub fn set_dynacast_pause_delay(&mut self, delay: Duration) {
+        self.options.dynacast_pause_delay = delay;
+    }
+
+    /// Returns the configured Dynacast pause hold-down delay.
+    #[must_use]
+    pub fn dynacast_pause_delay(&self) -> Duration {
+        self.options.dynacast_pause_delay
     }
 
     /// Room identifier.
@@ -1369,7 +1449,36 @@ impl Room {
     // -------------------------------------------------------------------------
 
     fn reconcile_last_n(&mut self, now: Option<Instant>) {
-        let Some(cap) = self.config.max_forwarded_video_tracks else {
+        let Some(cap) = self.options.max_forwarded_video_tracks else {
+            // If Last-N was previously enabled and is now cleared, unpause any Last-N paused
+            // subscriptions cleanly.
+            let mut resume_plis: BTreeSet<(TrackId, String)> = BTreeSet::new();
+            for p in self.participants.values_mut() {
+                for sub in p.subscriptions.values_mut() {
+                    if sub.paused_by_last_n {
+                        sub.paused_by_last_n = false;
+                        sub.layers.reset();
+                        sub.svc_router.reset();
+                        sub.svc_selector = None;
+                        sub.rewriter.reset_source();
+                        sub.needs_resume_pli = true;
+                        let rid_hint = sub
+                            .layers
+                            .target()
+                            .or_else(|| sub.layers.manual())
+                            .unwrap_or("")
+                            .to_owned();
+                        resume_plis.insert((sub.track_id.clone(), rid_hint));
+                    }
+                }
+            }
+            if let Some(t) = now {
+                for (track_id, rid) in resume_plis {
+                    if let Some(pli) = self.request_keyframe(t, &track_id, &rid) {
+                        self.pending_keyframe_requests.push(pli);
+                    }
+                }
+            }
             return;
         };
         let dominant = self.speaker.dominant().map(str::to_owned);
@@ -1519,7 +1628,7 @@ impl Room {
     fn reconcile_dynacast(&mut self, now: Instant) {
         let mut track_ids: Vec<TrackId> = self.tracks.keys().cloned().collect();
         track_ids.sort();
-        let delay = self.config.dynacast_pause_delay;
+        let delay = self.options.dynacast_pause_delay;
 
         for track_id in track_ids {
             let (publisher_id, rids, demands, ssrcs) = {
@@ -1697,6 +1806,7 @@ fn track_layers(track: &mut TrackState, now: Instant, window: Duration) -> Vec<L
 #[derive(Default)]
 pub struct RoomManager {
     default_config: RoomConfig,
+    default_options: RoomOptions,
     rooms: HashMap<RoomId, Room>,
     drain_state: DrainState,
     drain_target_node: Option<String>,
@@ -1705,11 +1815,20 @@ pub struct RoomManager {
 }
 
 impl RoomManager {
-    /// Creates a new manager using `default_config` for newly created rooms.
+    /// Creates a new manager using `default_config` (and default [`RoomOptions`]) for newly
+    /// created rooms.
     #[must_use]
     pub fn new(default_config: RoomConfig) -> Self {
+        Self::with_options(default_config, RoomOptions::default())
+    }
+
+    /// Creates a new manager using `default_config` and `default_options` for newly created
+    /// rooms.
+    #[must_use]
+    pub fn with_options(default_config: RoomConfig, default_options: RoomOptions) -> Self {
         Self {
             default_config,
+            default_options,
             rooms: HashMap::new(),
             drain_state: DrainState::Active,
             drain_target_node: None,
@@ -1718,13 +1837,28 @@ impl RoomManager {
         }
     }
 
+    /// Configures the default Last-N video track cap applied to newly created rooms.
+    #[must_use]
+    pub fn with_default_max_forwarded_video_tracks(mut self, max_tracks: Option<usize>) -> Self {
+        self.default_options.max_forwarded_video_tracks = max_tracks;
+        self
+    }
+
+    /// Configures the default Dynacast pause hold-down delay applied to newly created rooms.
+    #[must_use]
+    pub fn with_default_dynacast_pause_delay(mut self, delay: Duration) -> Self {
+        self.default_options.dynacast_pause_delay = delay;
+        self
+    }
+
     /// Gets or creates the room with `room_id`.
     pub fn room_mut(&mut self, room_id: impl Into<RoomId>) -> &mut Room {
         let id = room_id.into();
         let cfg = self.default_config;
+        let opts = self.default_options;
         self.rooms
             .entry(id.clone())
-            .or_insert_with(|| Room::new(id, cfg))
+            .or_insert_with(|| Room::with_options(id, cfg, opts))
     }
 
     /// Borrows an existing room by ID.
@@ -2189,11 +2323,8 @@ mod tests {
     #[test]
     fn dynacast_hold_down_hysteresis_cancellation_and_rtcp_pause_resume() {
         let t0 = Instant::now();
-        let cfg = RoomConfig {
-            dynacast_pause_delay: Duration::from_secs(3),
-            ..RoomConfig::default()
-        };
-        let mut room = Room::new("dynacast-room", cfg);
+        let mut room = Room::new("dynacast-room", RoomConfig::default())
+            .with_dynacast_pause_delay(Duration::from_secs(3));
 
         room.publish_track(PublishedTrack {
             track_id: "alice-vid".into(),
@@ -2300,11 +2431,11 @@ mod tests {
     #[test]
     fn last_n_video_cap_keeps_pinned_promotes_active_speaker_and_triggers_pli() {
         let t0 = Instant::now();
-        let cfg = RoomConfig {
-            max_forwarded_video_tracks: Some(2),
-            ..RoomConfig::default()
-        };
-        let mut room = Room::new("gallery", cfg);
+        let mut room = Room::with_options(
+            "gallery",
+            RoomConfig::default(),
+            RoomOptions::new().with_max_forwarded_video_tracks(Some(2)),
+        );
 
         for (pub_id, track_id) in [
             ("alice", "alice-vid"),
