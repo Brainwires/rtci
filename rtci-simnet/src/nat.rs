@@ -1,6 +1,6 @@
 //! NAT (RFC 4787) and firewall simulation models for deterministic virtual networks.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -67,6 +67,24 @@ impl NatConfig {
     }
 }
 
+/// Cumulative statistics for a [`NatTable`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NatStats {
+    /// Total outbound packets translated through this NAT.
+    pub outbound_translations: u64,
+    /// Total inbound packets permitted and reverse-translated by this NAT.
+    pub inbound_translations: u64,
+    /// Total inbound or hairpinned packets dropped by NAT filtering / hairpin policy.
+    pub inbound_drops: u64,
+    /// Total bindings expired due to `binding_timeout`.
+    pub expired_bindings: u64,
+    /// Total hairpinned packets routed between hosts behind this NAT.
+    pub hairpins: u64,
+    /// Currently active NAT bindings.
+    pub active_bindings: usize,
+}
+
 #[derive(Debug, Clone)]
 struct Binding {
     internal: SocketAddr,
@@ -84,7 +102,12 @@ struct Binding {
 pub struct NatTable {
     config: NatConfig,
     next_port: u16,
-    bindings: HashMap<u16, Binding>,
+    bindings: BTreeMap<u16, Binding>,
+    outbound_translations: u64,
+    inbound_translations: u64,
+    inbound_drops: u64,
+    expired_bindings: u64,
+    hairpins: u64,
 }
 
 impl NatTable {
@@ -93,7 +116,35 @@ impl NatTable {
         Self {
             next_port: config.base_port.max(1024),
             config,
-            bindings: HashMap::new(),
+            bindings: BTreeMap::new(),
+            outbound_translations: 0,
+            inbound_translations: 0,
+            inbound_drops: 0,
+            expired_bindings: 0,
+            hairpins: 0,
+        }
+    }
+
+    /// Creates a new empty [`NatTable`] whose starting external port is chosen deterministically
+    /// within `config.base_port.max(1024)..=65000` from `seed`.
+    pub fn with_seed(config: NatConfig, seed: u64) -> Self {
+        let base = config.base_port.max(1024);
+        let span = u64::from(65_000u16.saturating_sub(base)) + 1;
+        // SplitMix64 mixing so nearby seeds spread across the ephemeral port range.
+        let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let offset = (z % span) as u16;
+        Self {
+            next_port: base.saturating_add(offset),
+            config,
+            bindings: BTreeMap::new(),
+            outbound_translations: 0,
+            inbound_translations: 0,
+            inbound_drops: 0,
+            expired_bindings: 0,
+            hairpins: 0,
         }
     }
 
@@ -102,11 +153,19 @@ impl NatTable {
         self.config
     }
 
+    /// Updates mutable NAT policy parameters (such as `binding_timeout` and `hairpinning`)
+    /// without clearing active bindings.
+    pub fn set_config(&mut self, config: NatConfig) {
+        self.config = config;
+    }
+
     /// Removes all bindings idle longer than `binding_timeout` at `now`.
     pub fn expire(&mut self, now: Instant) {
         let timeout = self.config.binding_timeout;
+        let before = self.bindings.len();
         self.bindings
             .retain(|_, b| now.saturating_duration_since(b.last_used) <= timeout);
+        self.expired_bindings += (before - self.bindings.len()) as u64;
     }
 
     /// Translates an outbound packet from `internal_src` destined for `remote_dst`, creating
@@ -121,6 +180,7 @@ impl NatTable {
         match self.config.nat_type {
             NatType::None => internal_src,
             NatType::EndpointIndependent | NatType::AddressDependent => {
+                self.outbound_translations += 1;
                 if let Some(binding) = self
                     .bindings
                     .values_mut()
@@ -146,6 +206,7 @@ impl NatTable {
                 SocketAddr::new(self.config.external_ip, port)
             }
             NatType::Symmetric => {
+                self.outbound_translations += 1;
                 if let Some(binding) = self
                     .bindings
                     .values_mut()
@@ -184,9 +245,13 @@ impl NatTable {
             return Some(external_dst);
         }
         if external_dst.ip() != self.config.external_ip {
+            self.inbound_drops += 1;
             return None;
         }
-        let binding = self.bindings.get_mut(&external_dst.port())?;
+        let Some(binding) = self.bindings.get_mut(&external_dst.port()) else {
+            self.inbound_drops += 1;
+            return None;
+        };
         let allowed = match self.config.nat_type {
             NatType::None | NatType::EndpointIndependent => true,
             NatType::AddressDependent => binding.allowed_ips.contains(&remote_src.ip()),
@@ -194,15 +259,45 @@ impl NatTable {
         };
         if allowed {
             binding.last_used = now;
+            self.inbound_translations += 1;
             Some(binding.internal)
         } else {
+            self.inbound_drops += 1;
             None
         }
+    }
+
+    /// Looks up the internal socket currently mapped to `external_port`, if any (without
+    /// refreshing or filtering).
+    pub fn lookup_internal(&self, external_port: u16) -> Option<SocketAddr> {
+        self.bindings.get(&external_port).map(|b| b.internal)
+    }
+
+    /// Records a hairpinned packet routed through this NAT.
+    pub fn record_hairpin(&mut self) {
+        self.hairpins += 1;
+    }
+
+    /// Records an inbound or hairpinned packet dropped by policy (e.g. disabled hairpinning).
+    pub fn record_inbound_drop(&mut self) {
+        self.inbound_drops += 1;
     }
 
     /// Active number of NAT bindings.
     pub fn active_bindings(&self) -> usize {
         self.bindings.len()
+    }
+
+    /// Snapshot of cumulative [`NatStats`].
+    pub fn stats(&self) -> NatStats {
+        NatStats {
+            outbound_translations: self.outbound_translations,
+            inbound_translations: self.inbound_translations,
+            inbound_drops: self.inbound_drops,
+            expired_bindings: self.expired_bindings,
+            hairpins: self.hairpins,
+            active_bindings: self.bindings.len(),
+        }
     }
 
     fn alloc_port(&mut self) -> u16 {
@@ -279,5 +374,25 @@ mod tests {
         let later = now + Duration::from_secs(31);
         assert_eq!(nat.translate_inbound(later, peer1, ext1), None);
         assert_eq!(nat.active_bindings(), 0);
+        assert_eq!(nat.stats().expired_bindings, 2);
+    }
+
+    #[test]
+    fn seeded_nat_table_is_deterministic_within_port_range() {
+        let now = Instant::now();
+        let cfg = NatConfig::new(NatType::EndpointIndependent, "203.0.113.9".parse().unwrap());
+        let internal: SocketAddr = "192.168.1.50:5000".parse().unwrap();
+        let peer: SocketAddr = "198.51.100.1:3478".parse().unwrap();
+
+        let mut nat1 = NatTable::with_seed(cfg, 12345);
+        let mut nat2 = NatTable::with_seed(cfg, 12345);
+        let mut nat3 = NatTable::with_seed(cfg, 54321);
+
+        let ext1 = nat1.translate_outbound(now, internal, peer);
+        let ext2 = nat2.translate_outbound(now, internal, peer);
+        let ext3 = nat3.translate_outbound(now, internal, peer);
+        assert_eq!(ext1, ext2);
+        assert_ne!(ext1, ext3);
+        assert!((cfg.base_port..=65_000).contains(&ext1.port()));
     }
 }
