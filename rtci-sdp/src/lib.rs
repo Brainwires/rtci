@@ -115,6 +115,10 @@ pub mod extmap;
 pub mod fuzz_oracles;
 #[cfg(test)]
 mod fuzz_regressions_test;
+/// RFC 4568 SRTP-SDES (`a=crypto:`) attribute parsing, formatting, and suite negotiation.
+pub mod sdes;
+/// Sans-I/O RFC 3261 SIP/2.0 telephony signaling codec, Digest auth, and transaction machines.
+pub mod sip;
 /// Parsing helpers plus the codec and connection-role types shared across descriptions.
 pub mod util;
 
@@ -126,3 +130,13 @@ pub use description::{
     session::{ParseOptions, SdpDecimal, SessionDescription},
 };
 pub use error::{Error, Result};
+pub use sdes::{
+    SdesCryptoAttribute, SdesCryptoSuite, SdesFecOrder, SdesKeyParam, SdesLifetime, SdesMki,
+    SdesSessionParam, negotiate_sdes,
+};
+pub use sip::{
+    SipCSeq, SipCallConfig, SipCallEvent, SipCallId, SipCallRole, SipCallSession, SipCallState,
+    SipCallStep, SipCredentials, SipDigestAlgorithm, SipDigestAuth, SipDigestChallenge, SipError,
+    SipHeader, SipMessage, SipMethod, SipNameAddr, SipRegisterClient, SipRegisterConfig,
+    SipRegisterState, SipRegisterStep, SipRequest, SipResponse, SipUri, SipVia,
+};

@@ -61,6 +61,7 @@ pub fn ntp64_diff_ms(a: u64, b: u64) -> i64 {
 
 /// Parses the 8-byte or 16-byte WebRTC `abs-capture-time` RTP header extension payload
 /// (`http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time`).
+#[cfg(feature = "opus")]
 fn parse_abs_capture_time(raw: &[u8]) -> Option<(u64, Option<i64>)> {
     match raw.len() {
         8 => Some((u64::from_be_bytes(raw[0..8].try_into().ok()?), None)),
@@ -1258,6 +1259,265 @@ impl AgentControlMessage {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Unified Multimodal Timeline (64-bit NTP abs-capture-time synchronization)
+// ---------------------------------------------------------------------------
+
+/// Event payload stored on a [`MultimodalTimeline`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimelineEventKind {
+    /// Resampled user speech audio chunk synchronized to `abs-capture-time`.
+    AudioChunk {
+        /// Audio sample rate in Hz.
+        sample_rate: u32,
+        /// Mono signed 16-bit PCM samples.
+        pcm: Vec<i16>,
+        /// Media-clock timestamp in milliseconds.
+        media_timestamp_ms: u64,
+    },
+    /// Video / vision frame marker synchronized to `abs-capture-time`.
+    VisionFrame {
+        /// Frame width in pixels.
+        width: u32,
+        /// Frame height in pixels.
+        height: u32,
+        /// Encoded payload MIME type (e.g. `"image/jpeg"`).
+        mime_type: String,
+        /// Application-assigned frame sequence ID.
+        frame_id: u64,
+        /// Encoded image bytes (may be empty if used as a lightweight marker).
+        payload: Vec<u8>,
+    },
+    /// Speech transcript event from STT or DataChannel.
+    Transcript {
+        /// Speaker role.
+        role: TranscriptRole,
+        /// Transcribed text.
+        text: String,
+        /// `true` for finalized transcript segments.
+        is_final: bool,
+    },
+    /// Tool/function invocation event.
+    ToolCall {
+        /// Correlation ID.
+        id: String,
+        /// Function name.
+        name: String,
+        /// JSON arguments string.
+        arguments_json: String,
+    },
+    /// Tool/function result event.
+    ToolResult {
+        /// Correlation ID.
+        id: String,
+        /// JSON output payload.
+        output_json: String,
+        /// Whether execution failed.
+        is_error: bool,
+    },
+    /// User barge-in interruption marker.
+    BargeIn,
+    /// Conversational turn-state change marker.
+    AgentState {
+        /// New agent turn state.
+        state: AgentTurnState,
+    },
+}
+
+/// A single timestamped entry on [`MultimodalTimeline`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineEntry {
+    /// 64-bit RFC 3550 NTP 32.32 fixed-point `abs-capture-time`.
+    pub capture_ntp_time: u64,
+    /// Monotonic insertion sequence tie-breaker for identical capture timestamps.
+    pub sequence: u64,
+    /// Multimodal event payload.
+    pub kind: TimelineEventKind,
+}
+
+/// Ordered, bounded multimodal timeline synchronizing 64-bit NTP `abs-capture-time` audio
+/// chunks, vision/video frame markers, and DataChannel events (`Transcript`, `ToolCall`,
+/// `ToolResult`, `VisionFrame`) for multimodal AI agents.
+#[derive(Debug, Clone)]
+pub struct MultimodalTimeline {
+    entries: Vec<TimelineEntry>,
+    max_entries: usize,
+    max_window_ms: Option<u64>,
+    next_sequence: u64,
+}
+
+impl MultimodalTimeline {
+    /// Creates a bounded [`MultimodalTimeline`] holding at most `max_entries` items.
+    #[must_use]
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(max_entries.min(256)),
+            max_entries: max_entries.max(1),
+            max_window_ms: None,
+            next_sequence: 0,
+        }
+    }
+
+    /// Creates a bounded [`MultimodalTimeline`] enforcing both a maximum entry count and a
+    /// sliding NTP capture-time window in milliseconds (`max_window_ms`).
+    #[must_use]
+    pub fn with_max_window_ms(max_entries: usize, max_window_ms: u64) -> Self {
+        Self {
+            entries: Vec::with_capacity(max_entries.min(256)),
+            max_entries: max_entries.max(1),
+            max_window_ms: Some(max_window_ms),
+            next_sequence: 0,
+        }
+    }
+
+    /// Inserts `kind` at `capture_ntp_time`, preserving strict `(capture_ntp_time, sequence)`
+    /// chronological order and enforcing configured bounds. Returns the assigned sequence ID.
+    pub fn push(&mut self, capture_ntp_time: u64, kind: TimelineEventKind) -> u64 {
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        let entry = TimelineEntry {
+            capture_ntp_time,
+            sequence,
+            kind,
+        };
+        let insert_idx = self.entries.partition_point(|e| {
+            let diff = ntp64_diff_ms(e.capture_ntp_time, capture_ntp_time);
+            diff < 0
+                || (diff == 0 && e.capture_ntp_time <= capture_ntp_time && e.sequence < sequence)
+        });
+        self.entries.insert(insert_idx, entry);
+        self.enforce_bounds();
+        sequence
+    }
+
+    /// Records a [`TimedAgentAudioEvent`] onto the timeline when it carries an effective NTP
+    /// capture timestamp. Returns `Some(sequence)` if inserted.
+    pub fn push_timed_audio_event(&mut self, timed: &TimedAgentAudioEvent) -> Option<u64> {
+        let ntp = timed.effective_capture_ntp_time()?;
+        let kind = match &timed.event {
+            AgentAudioEvent::AudioChunk {
+                sample_rate,
+                pcm,
+                timestamp_ms,
+            } => TimelineEventKind::AudioChunk {
+                sample_rate: *sample_rate,
+                pcm: pcm.clone(),
+                media_timestamp_ms: *timestamp_ms,
+            },
+            AgentAudioEvent::BargeIn { .. } => TimelineEventKind::BargeIn,
+            AgentAudioEvent::SpeechStart { .. } | AgentAudioEvent::SpeechEnd { .. } => {
+                return None;
+            }
+        };
+        Some(self.push(ntp, kind))
+    }
+
+    /// Records an [`AgentControlMessage`] onto the timeline at `capture_ntp_time`.
+    pub fn push_control_message(
+        &mut self,
+        capture_ntp_time: u64,
+        msg: &AgentControlMessage,
+    ) -> u64 {
+        let kind = match msg {
+            AgentControlMessage::Transcript {
+                role,
+                text,
+                is_final,
+                ..
+            } => TimelineEventKind::Transcript {
+                role: *role,
+                text: text.clone(),
+                is_final: *is_final,
+            },
+            AgentControlMessage::BargeIn { .. } => TimelineEventKind::BargeIn,
+            AgentControlMessage::ToolCall {
+                id,
+                name,
+                arguments_json,
+            } => TimelineEventKind::ToolCall {
+                id: id.clone(),
+                name: name.clone(),
+                arguments_json: arguments_json.clone(),
+            },
+            AgentControlMessage::ToolResult {
+                id,
+                output_json,
+                is_error,
+            } => TimelineEventKind::ToolResult {
+                id: id.clone(),
+                output_json: output_json.clone(),
+                is_error: *is_error,
+            },
+            AgentControlMessage::AgentState { state } => {
+                TimelineEventKind::AgentState { state: *state }
+            }
+        };
+        self.push(capture_ntp_time, kind)
+    }
+
+    /// Returns all buffered entries in chronological order.
+    #[must_use]
+    pub fn entries(&self) -> &[TimelineEntry] {
+        &self.entries
+    }
+
+    /// Returns references to entries whose `capture_ntp_time` falls within `[start_ntp, end_ntp]`
+    /// (inclusive, using wrapping-safe NTP comparison).
+    #[must_use]
+    pub fn range_ntp(&self, start_ntp: u64, end_ntp: u64) -> Vec<&TimelineEntry> {
+        self.entries
+            .iter()
+            .filter(|e| {
+                ntp64_diff_ms(e.capture_ntp_time, start_ntp) >= 0
+                    && ntp64_diff_ms(e.capture_ntp_time, end_ntp) <= 0
+            })
+            .collect()
+    }
+
+    /// Drains and returns all entries with `capture_ntp_time <= cutoff_ntp`.
+    pub fn drain_up_to(&mut self, cutoff_ntp: u64) -> Vec<TimelineEntry> {
+        let split = self
+            .entries
+            .partition_point(|e| ntp64_diff_ms(e.capture_ntp_time, cutoff_ntp) <= 0);
+        self.entries.drain(..split).collect()
+    }
+
+    /// Number of entries currently stored.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if the timeline contains no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Removes all entries from the timeline.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn enforce_bounds(&mut self) {
+        if let Some(window_ms) = self.max_window_ms
+            && let Some(newest_ntp) = self.entries.last().map(|e| e.capture_ntp_time)
+        {
+            let window_i64 = window_ms.min(i64::MAX as u64) as i64;
+            let drop_count = self
+                .entries
+                .partition_point(|e| ntp64_diff_ms(newest_ntp, e.capture_ntp_time) > window_i64);
+            if drop_count > 0 {
+                self.entries.drain(..drop_count);
+            }
+        }
+        if self.entries.len() > self.max_entries {
+            let excess = self.entries.len() - self.max_entries;
+            self.entries.drain(..excess);
+        }
+    }
+}
+
 #[inline]
 fn i16_to_f32(sample: i16) -> f32 {
     f32::from(sample) / 32_768.0
@@ -2205,5 +2465,97 @@ mod tests {
             .expect("chunk 1");
         assert_eq!(ntp64_diff_ms(chunk1.capture_ntp_time.unwrap(), ntp0), 20);
         assert_eq!(pkt1.header.get_extension(9), None);
+    }
+
+    #[test]
+    fn multimodal_timeline_orders_audio_vision_and_control_events_with_bounds() {
+        let mut tl = MultimodalTimeline::with_max_window_ms(6, 500);
+        let ntp0: u64 = 3_960_000_000u64 << 32;
+
+        // Insert out-of-order across modalities: VisionFrame at +40ms, ToolCall at +60ms,
+        // AudioChunk at +20ms, Transcript at +40ms (tie-broken by sequence).
+        tl.push(
+            ntp0.wrapping_add(ms_to_ntp64(40)),
+            TimelineEventKind::VisionFrame {
+                width: 640,
+                height: 360,
+                mime_type: "image/jpeg".to_owned(),
+                frame_id: 7,
+                payload: vec![0xFF, 0xD8, 0xFF],
+            },
+        );
+        tl.push_control_message(
+            ntp0.wrapping_add(ms_to_ntp64(60)),
+            &AgentControlMessage::ToolCall {
+                id: "t1".to_owned(),
+                name: "describe_scene".to_owned(),
+                arguments_json: "{}".to_owned(),
+            },
+        );
+        let timed_audio = TimedAgentAudioEvent {
+            event: AgentAudioEvent::AudioChunk {
+                sample_rate: 16_000,
+                pcm: vec![10, 20, 30],
+                timestamp_ms: 20,
+            },
+            capture_ntp_time: Some(ntp0.wrapping_add(ms_to_ntp64(20))),
+            estimated_capture_clock_offset: None,
+        };
+        assert!(tl.push_timed_audio_event(&timed_audio).is_some());
+        tl.push_control_message(
+            ntp0.wrapping_add(ms_to_ntp64(40)),
+            &AgentControlMessage::Transcript {
+                role: TranscriptRole::User,
+                text: "What is on my desk?".to_owned(),
+                is_final: true,
+                timestamp_ms: 40,
+            },
+        );
+        tl.push_control_message(
+            ntp0.wrapping_add(ms_to_ntp64(80)),
+            &AgentControlMessage::ToolResult {
+                id: "t1".to_owned(),
+                output_json: "{\"object\":\"coffee mug\"}".to_owned(),
+                is_error: false,
+            },
+        );
+
+        assert_eq!(tl.len(), 5);
+        // Verify strict chronological ordering: Audio(+20) -> Vision(+40) -> Transcript(+40) -> ToolCall(+60) -> ToolResult(+80).
+        assert!(matches!(
+            tl.entries()[0].kind,
+            TimelineEventKind::AudioChunk { .. }
+        ));
+        assert!(matches!(
+            tl.entries()[1].kind,
+            TimelineEventKind::VisionFrame { frame_id: 7, .. }
+        ));
+        assert!(matches!(
+            tl.entries()[2].kind,
+            TimelineEventKind::Transcript { is_final: true, .. }
+        ));
+        assert!(matches!(
+            tl.entries()[3].kind,
+            TimelineEventKind::ToolCall { .. }
+        ));
+        assert!(matches!(
+            tl.entries()[4].kind,
+            TimelineEventKind::ToolResult { .. }
+        ));
+
+        // Window range query [+30ms, +70ms] returns Vision, Transcript, and ToolCall.
+        let slice = tl.range_ntp(
+            ntp0.wrapping_add(ms_to_ntp64(30)),
+            ntp0.wrapping_add(ms_to_ntp64(70)),
+        );
+        assert_eq!(slice.len(), 3);
+
+        // Sliding time window eviction: pushing an event at +700ms evicts events older than 500ms (< +200ms).
+        tl.push(
+            ntp0.wrapping_add(ms_to_ntp64(700)),
+            TimelineEventKind::BargeIn,
+        );
+        assert_eq!(tl.len(), 1);
+        assert_eq!(tl.entries()[0].kind, TimelineEventKind::BargeIn);
     }
 }
