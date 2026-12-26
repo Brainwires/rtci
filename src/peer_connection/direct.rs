@@ -513,8 +513,7 @@ impl<'a> DirectApi<'a> {
             return;
         }
         let cold = self.pc.cold.get_or_insert_with(Default::default);
-        cold.direct_api_active = true;
-        cold.direct_cryptex = enabled;
+        cold.direct_api.set_cryptex(enabled);
         self.pc.update_cryptex();
     }
 
@@ -524,8 +523,7 @@ impl<'a> DirectApi<'a> {
             return;
         }
         let cold = self.pc.cold.get_or_insert_with(Default::default);
-        cold.direct_api_active = true;
-        cold.direct_ecn = enabled;
+        cold.direct_api.set_ecn(enabled);
         self.pc.pipeline_context.stats.ecn = enabled;
 
         let ecn = self.pc.negotiated_ecn(None);

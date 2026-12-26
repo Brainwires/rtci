@@ -26,28 +26,55 @@ const MAX_QUEUED: usize = 32;
 /// The port of an active TCP candidate (RFC 6544 section 4.5).
 const ACTIVE_PORT: u16 = 9;
 
+/// Lifecycle phase of a TURN-TCP data connection (RFC 6062).
+///
+/// Replaces separate `stream`, `connection_id`, and `conn` options so impossible states
+/// (e.g., `conn` without `stream`, or `stream` without `connection_id`) are unrepresentable.
+enum DataConnPhase {
+    /// Active candidate sent TURN `Connect`; awaiting the server's `ConnectionId`.
+    AwaitingConnect,
+    /// Have `ConnectionId`, dialing TCP/TLS data stream `stream` to the TURN server.
+    Dialing {
+        connection_id: ConnectionId,
+        stream: StreamId,
+    },
+    /// Data stream is up; `DataConnection` is running `ConnectionBind` and relaying frames.
+    Open {
+        stream: StreamId,
+        conn: Box<DataConnection>,
+    },
+}
+
 /// One peer's TCP connection through a TCP allocation.
 pub(super) struct DataConn {
-    /// The data connection to the server, once asked for.
-    stream: Option<StreamId>,
+    phase: DataConnPhase,
     peer: SocketAddr,
     /// Made for a check from the active candidate (Connect), not for a ConnectionAttempt.
     active: bool,
-    connection_id: Option<ConnectionId>,
-    conn: Option<DataConnection>,
     decoder: TcpFrameDecoder,
     /// ICE datagrams waiting for the bind.
     queued: Vec<Vec<u8>>,
 }
 
 impl DataConn {
-    fn new(peer: SocketAddr, active: bool, connection_id: Option<ConnectionId>) -> Self {
+    fn awaiting_connect(peer: SocketAddr) -> Self {
         Self {
-            stream: None,
+            phase: DataConnPhase::AwaitingConnect,
             peer,
-            active,
-            connection_id,
-            conn: None,
+            active: true,
+            decoder: TcpFrameDecoder::new(),
+            queued: vec![],
+        }
+    }
+
+    fn dialing_passive(peer: SocketAddr, connection_id: ConnectionId, stream: StreamId) -> Self {
+        Self {
+            phase: DataConnPhase::Dialing {
+                connection_id,
+                stream,
+            },
+            peer,
+            active: false,
             decoder: TcpFrameDecoder::new(),
             queued: vec![],
         }
@@ -55,7 +82,19 @@ impl DataConn {
 
     /// Its data connection to the server, once asked for.
     pub(super) fn stream(&self) -> Option<StreamId> {
-        self.stream
+        match &self.phase {
+            DataConnPhase::AwaitingConnect => None,
+            DataConnPhase::Dialing { stream, .. } | DataConnPhase::Open { stream, .. } => {
+                Some(*stream)
+            }
+        }
+    }
+
+    fn data_connection_mut(&mut self) -> Option<&mut DataConnection> {
+        match &mut self.phase {
+            DataConnPhase::Open { conn, .. } => Some(conn),
+            DataConnPhase::AwaitingConnect | DataConnPhase::Dialing { .. } => None,
+        }
     }
 }
 
@@ -127,8 +166,8 @@ impl RTCPeerConnection {
             .iter_mut()
             .find(|c| c.peer == peer && c.active == active)
         {
-            match conn.conn.as_mut() {
-                Some(c) if c.is_bound() => {
+            match &mut conn.phase {
+                DataConnPhase::Open { conn: c, .. } if c.is_bound() => {
                     if let Err(err) = c.send(now, &framed) {
                         debug!("relayed TCP write to {peer}: {err}");
                     }
@@ -146,7 +185,7 @@ impl RTCPeerConnection {
                 }
                 match r.connect(now, peer) {
                     Ok(_) => {
-                        let mut conn = DataConn::new(peer, true, None);
+                        let mut conn = DataConn::awaiting_connect(peer);
                         conn.queued.push(framed);
                         link.data.push(conn);
                     }
@@ -196,25 +235,15 @@ impl RTCPeerConnection {
         } else {
             None
         };
-        let link = &mut inner.turn.links[index];
-        let conn = if attempt {
-            link.data
-                .push(DataConn::new(peer, false, Some(connection_id)));
-            link.data.last_mut()
+        let active_idx = if attempt {
+            None
         } else {
-            let found = link
-                .data
-                .iter_mut()
-                .find(|c| c.active && c.peer == peer && c.connection_id.is_none());
-            if let Some(c) = found {
-                c.connection_id = Some(connection_id);
-                Some(c)
-            } else {
-                None
-            }
-        };
-        let Some(conn) = conn else {
-            return;
+            let Some(found) = inner.turn.links[index].data.iter().position(|c| {
+                c.active && c.peer == peer && matches!(c.phase, DataConnPhase::AwaitingConnect)
+            }) else {
+                return;
+            };
+            Some(found)
         };
         match inner.table.connect(
             any_of_family(server),
@@ -224,7 +253,18 @@ impl RTCPeerConnection {
             false,
             layer,
         ) {
-            Ok(id) => conn.stream = Some(id),
+            Ok(id) => {
+                let link = &mut inner.turn.links[index];
+                if let Some(j) = active_idx {
+                    link.data[j].phase = DataConnPhase::Dialing {
+                        connection_id,
+                        stream: id,
+                    };
+                } else {
+                    link.data
+                        .push(DataConn::dialing_passive(peer, connection_id, id));
+                }
+            }
             Err(err) => debug!("TURN data connection for {peer}: {err}"),
         }
     }
@@ -239,7 +279,7 @@ impl RTCPeerConnection {
             .find_map(|(i, l)| {
                 l.data
                     .iter()
-                    .position(|c| c.stream == Some(id))
+                    .position(|c| c.stream() == Some(id))
                     .map(|j| (i, j))
             })
     }
@@ -254,14 +294,23 @@ impl RTCPeerConnection {
         let (Some(relay), Some(client)) = (link.relay, link.client.as_mut()) else {
             return;
         };
-        let Some(connection_id) = link.data[j].connection_id else {
+        let DataConnPhase::Dialing {
+            connection_id,
+            stream,
+        } = link.data[j].phase
+        else {
             return;
         };
         match client
             .relay(relay)
             .and_then(|mut r| r.data_connection(now, connection_id, local))
         {
-            Ok(conn) => link.data[j].conn = Some(conn),
+            Ok(conn) => {
+                link.data[j].phase = DataConnPhase::Open {
+                    stream,
+                    conn: Box::new(conn),
+                };
+            }
             Err(err) => {
                 debug!("TURN data connection: {err}");
                 inner.table.close(id);
@@ -289,7 +338,7 @@ impl RTCPeerConnection {
             let mut packets = vec![];
             let mut failed = false;
             let conn = &mut link.data[j];
-            if let Some(c) = conn.conn.as_mut() {
+            if let DataConnPhase::Open { conn: c, .. } = &mut conn.phase {
                 for chunk in chunks {
                     if let Err(err) = c.handle_read(TaggedBytesMut {
                         now,
@@ -383,9 +432,14 @@ impl RTCPeerConnection {
         };
         let link = &mut inner.turn.links[index];
         for conn in link.data.iter_mut() {
-            let (Some(id), Some(c)) = (conn.stream, conn.conn.as_mut()) else {
+            let DataConnPhase::Open {
+                stream: id,
+                conn: c,
+            } = &mut conn.phase
+            else {
                 continue;
             };
+            let id = *id;
             while let Some(t) = c.poll_write() {
                 let _ = inner.table.send(id, &t.message);
             }
@@ -396,10 +450,9 @@ impl RTCPeerConnection {
     pub(super) fn turn_tcp_connect_failed(&mut self, now: Instant, index: usize, peer: SocketAddr) {
         let Some((transport, local, conn_peer)) = self.streams.inner_mut().and_then(|inner| {
             let link = &mut inner.turn.links[index];
-            let j = link
-                .data
-                .iter()
-                .position(|c| c.active && c.peer == peer && c.stream.is_none())?;
+            let j = link.data.iter().position(|c| {
+                c.active && c.peer == peer && matches!(c.phase, DataConnPhase::AwaitingConnect)
+            })?;
             let conn = link.data.remove(j);
             let local = link.agent_local(&conn)?;
             Some((link.transport, local, conn.peer))
@@ -524,7 +577,7 @@ impl RTCPeerConnection {
             .links
             .iter_mut()
             .flat_map(|l| l.data.iter_mut())
-            .filter_map(|c| c.conn.as_mut().and_then(|c| c.poll_timeout()))
+            .filter_map(|c| c.data_connection_mut().and_then(|c| c.poll_timeout()))
             .min()
     }
 
@@ -536,9 +589,14 @@ impl RTCPeerConnection {
         let mut failed = vec![];
         for link in inner.turn.links.iter_mut() {
             for conn in link.data.iter_mut() {
-                let (Some(id), Some(c)) = (conn.stream, conn.conn.as_mut()) else {
+                let DataConnPhase::Open {
+                    stream: id,
+                    conn: c,
+                } = &mut conn.phase
+                else {
                     continue;
                 };
+                let id = *id;
                 if c.poll_timeout().is_some_and(|t| t <= now) {
                     let _ = c.handle_timeout(now);
                 }

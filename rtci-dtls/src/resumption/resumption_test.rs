@@ -1294,7 +1294,7 @@ fn the_session_of_a_connection_ended_by_a_fatal_alert_is_not_resumed() {
             let _ = feed(&mut exchange.server, now, &datagram);
         }
         assert!(
-            exchange.server.failed,
+            exchange.server.is_failed(),
             "tickets {tickets}: the server got the alert"
         );
         assert_eq!(cache.len(), 0, "tickets {tickets}: the server forgets it");

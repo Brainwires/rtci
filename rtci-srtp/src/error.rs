@@ -204,4 +204,8 @@ pub enum Error {
         /// RFC 3711 minimum window size.
         min: usize,
     },
+    /// Context was used for both encryption and decryption (RFC 3711 §3.2: an SRTP context
+    /// is unidirectional).
+    #[error("SRTP context is unidirectional and cannot mix encryption and decryption")]
+    ContextDirectionMismatch,
 }

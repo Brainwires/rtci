@@ -17,9 +17,8 @@ pub(crate) struct RestartUndo {
     nominated_pair: Option<usize>,
     nomination_counter: u32,
     selected_pair: Option<usize>,
-    previous_media_path: Option<MediaPath>,
+    previous_media_path: Option<KeptMediaPath>,
     previous_generation: Option<Box<PreviousGeneration>>,
-    previous_media_path_type: Option<CandidateType>,
     pending_binding_requests: Vec<BindingRequest>,
     early_requests: Vec<EarlyRequest>,
     triggered_queue: VecDeque<(usize, usize)>,
@@ -61,9 +60,8 @@ impl Agent {
                 nominated_pair: self.nominated_pair,
                 nomination_counter: self.nomination_counter,
                 selected_pair: self.selected_pair,
-                previous_media_path: self.previous_media_path(),
+                previous_media_path: self.cold().and_then(|c| c.previous_media_path),
                 previous_generation: self.previous_generation.clone(),
-                previous_media_path_type: self.cold().and_then(|c| c.previous_media_path_type),
                 pending_binding_requests: self.pending_binding_requests.clone(),
                 early_requests: self
                     .cold()
@@ -147,18 +145,15 @@ impl Agent {
         self.selected_pair = undo.selected_pair;
         // The pair data went on before the selection is found again from the restored pairs.
         if let Some(cold) = self.cold.as_deref_mut() {
-            cold.preselected_pair = None;
-            cold.preselected_consent_at = None;
+            cold.preselection = None;
         }
         self.bump_selected_pair_version();
         if undo.previous_media_path.is_some()
-            || undo.previous_media_path_type.is_some()
             || !undo.early_requests.is_empty()
             || self.cold.is_some()
         {
             let cold = self.cold_mut();
             cold.previous_media_path = undo.previous_media_path;
-            cold.previous_media_path_type = undo.previous_media_path_type;
             cold.early_requests = undo.early_requests;
         }
         self.previous_generation = undo.previous_generation;

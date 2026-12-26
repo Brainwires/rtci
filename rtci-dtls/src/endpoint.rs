@@ -800,7 +800,7 @@ impl Endpoint {
         data: &[u8],
     ) -> Option<Vec<EndpointEvent>> {
         let previous = self.connections.iter().find_map(|(address, conn)| {
-            let owns = match conn.v13.as_ref() {
+            let owns = match conn.v13() {
                 Some(v13) => v13.owns_connection_id(data),
                 // DTLS 1.2 (RFC 9146 section 4): a `tls12_cid` record with this side's
                 // connection id between its sequence number and its length.
@@ -828,7 +828,7 @@ impl Endpoint {
         conn.set_clock(now);
         let _ = conn.read(data);
         let _ = conn.handshake(now);
-        let newest = match conn.v13.as_ref() {
+        let newest = match conn.v13() {
             Some(v13) => v13.newest_record_read,
             None => conn.newest_authenticated_record > newest_before,
         };
@@ -1178,7 +1178,7 @@ impl Endpoint {
                 ecn,
                 self.transport_protocol,
             );
-            if conn.closed_by_peer {
+            if conn.is_closed_by_peer() {
                 self.connections.remove(&remote);
                 self.pending.remove(&remote);
                 messages.push(EndpointEvent::PeerClosed);
@@ -1217,7 +1217,7 @@ impl Endpoint {
             );
             // A peer's close_notify ends the connection gracefully: report it rather than the
             // error the connection returns for it.
-            if conn.closed_by_peer {
+            if conn.is_closed_by_peer() {
                 self.connections.remove(&remote);
                 self.pending.remove(&remote);
                 messages.push(EndpointEvent::PeerClosed);
@@ -2140,11 +2140,7 @@ mod tests {
             while let Some(transmit) = client.poll_transmit() {
                 let _ = server.read(now, remote, None, transmit.message);
             }
-            if let Some(v13) = server
-                .connections
-                .get(&remote)
-                .and_then(|conn| conn.v13.as_deref())
-            {
+            if let Some(v13) = server.connections.get(&remote).and_then(|conn| conn.v13()) {
                 assert_eq!(
                     v13.state,
                     crate::dtls13::conn::HandshakeState::ServerWaitClientHello,

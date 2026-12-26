@@ -71,6 +71,24 @@ impl fmt::Display for CandidatePairState {
     }
 }
 
+/// Removal / retirement status of a [`CandidatePair`].
+///
+/// Structurally guarantees that `ConsentLost` always implies the pair is removed
+/// (making `consent_lost && !removed` unrepresentable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PairAvailability {
+    /// Active on the checklist (may be checked, nominated, or selected).
+    #[default]
+    Active,
+    /// Removed by the application (`Agent::remove_candidate_pair`) or checklist pruning:
+    /// it is Failed, no check is sent or answered on it, and it is not listed.
+    Removed,
+    /// Consent expired on this pair while it was in use (RFC 7675 §5.1): it is removed and
+    /// inbound STUN requests on it are never answered ("After consent is lost, the same ICE
+    /// credentials MUST NOT be used on the affected 5-tuple again").
+    ConsentLost,
+}
+
 /// Represents a combination of a local and remote candidate.
 #[derive(Clone, Copy)]
 pub struct CandidatePair {
@@ -107,15 +125,8 @@ pub struct CandidatePair {
     /// The peer nominated this pair before its check succeeded here; the nomination takes
     /// effect when the triggered check does (RFC 8445 Section 7.3.1.5).
     pub(crate) nomination_pending: bool,
-    /// The application removed the pair (`Agent::remove_candidate_pair`): it is Failed, no
-    /// check is sent or answered on it, and it is not listed. It keeps its slot: pairs are
-    /// referenced by index.
-    pub(crate) removed: bool,
-    /// Consent expired on this pair while it was selected and the agent went on (it was not
-    /// failed: candidates may still come): it is removed, and the peer's requests on it are
-    /// not answered either ("After consent is lost, the same ICE credentials MUST NOT be used
-    /// on the affected 5-tuple again", RFC 7675 Section 5.1).
-    pub(crate) consent_lost: bool,
+    /// Whether this pair is active, removed, or permanently retired by RFC 7675 consent loss.
+    pub(crate) availability: PairAvailability,
     /// When the agent stopped sending on this pair before the selection because a consent
     /// request on it went unanswered for `disconnected_timeout` while another valid pair with
     /// consent could take its place (`Agent::update_preselection`). It carries no data again
@@ -218,8 +229,7 @@ impl CandidatePair {
             local_nomination: 0,
             remote_nomination: 0,
             nomination_pending: false,
-            removed: false,
-            consent_lost: false,
+            availability: PairAvailability::Active,
             left_silent_at: None,
             backup_consent_at: None,
             consent_unanswered_since: None,
@@ -290,5 +300,106 @@ impl CandidatePair {
     pub(crate) fn on_consent_request_sent_at(&mut self, now: Instant) {
         self.on_consent_request_sent();
         self.consent_unanswered_since.get_or_insert(now);
+    }
+
+    #[inline]
+    pub(crate) fn is_removed(&self) -> bool {
+        !matches!(self.availability, PairAvailability::Active)
+    }
+
+    #[inline]
+    pub(crate) fn is_consent_lost(&self) -> bool {
+        matches!(self.availability, PairAvailability::ConsentLost)
+    }
+
+    /// Marks the pair removed (preserving `ConsentLost` if already lost) and clears active
+    /// nomination/valid flags so `Failed && nominated` cannot persist after removal.
+    pub(crate) fn mark_removed(&mut self) {
+        if self.availability == PairAvailability::Active {
+            self.availability = PairAvailability::Removed;
+        }
+        self.state = CandidatePairState::Failed;
+        self.valid = false;
+        self.nominated = false;
+        self.nominate = false;
+        self.triggered = false;
+        self.nomination_pending = false;
+    }
+
+    /// Marks the pair permanently retired due to RFC 7675 §5.1 consent expiry.
+    pub(crate) fn mark_consent_lost(&mut self) {
+        self.availability = PairAvailability::ConsentLost;
+        self.state = CandidatePairState::Failed;
+        self.valid = false;
+        self.nominated = false;
+        self.nominate = false;
+        self.triggered = false;
+        self.nomination_pending = false;
+    }
+}
+
+#[cfg(test)]
+mod pair_state_machine_tests {
+    use super::*;
+
+    #[test]
+    fn randomized_pair_availability_preserves_removal_and_consent_invariants() {
+        let mut seed: u64 = 0x1ce0_beef_9876_5432;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for _ in 0..128 {
+            let mut p = CandidatePair::new(0, 1, 1000, 900, true);
+            let mut ever_removed = false;
+            let mut ever_consent_lost = false;
+
+            for _ in 0..32 {
+                match next() % 5 {
+                    0 => {
+                        if !p.is_removed() {
+                            p.state = CandidatePairState::Succeeded;
+                            p.valid = true;
+                        }
+                    }
+                    1 => {
+                        if !p.is_removed() && p.valid {
+                            p.nominated = true;
+                        }
+                    }
+                    2 => p.mark_removed(),
+                    3 => p.mark_consent_lost(),
+                    _ => {
+                        if !p.is_removed() {
+                            p.state = CandidatePairState::InProgress;
+                        }
+                    }
+                }
+
+                // ConsentLost always implies removed; removal and consent loss are monotonic.
+                if p.is_consent_lost() {
+                    assert!(p.is_removed());
+                    ever_consent_lost = true;
+                }
+                if p.is_removed() {
+                    assert_eq!(p.state, CandidatePairState::Failed);
+                    assert!(!p.valid);
+                    assert!(!p.nominated);
+                    assert!(!p.nominate);
+                    assert!(!p.nomination_pending);
+                    assert!(!p.triggered);
+                    ever_removed = true;
+                }
+                if ever_removed {
+                    assert!(p.is_removed());
+                }
+                if ever_consent_lost {
+                    assert!(p.is_consent_lost());
+                }
+            }
+        }
     }
 }

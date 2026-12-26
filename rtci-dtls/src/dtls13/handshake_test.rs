@@ -162,14 +162,14 @@ impl Pair {
     pub(crate) fn client_conn(&mut self) -> &mut Conn13 {
         self.client
             .connection_mut(&server_addr())
-            .and_then(|conn| conn.v13.as_deref_mut())
+            .and_then(|conn| conn.v13_mut())
             .expect("the client's association is DTLS 1.3")
     }
 
     pub(crate) fn server_conn(&mut self) -> &mut Conn13 {
         self.server
             .connection_mut(&client_addr())
-            .and_then(|conn| conn.v13.as_deref_mut())
+            .and_then(|conn| conn.v13_mut())
             .expect("the server's association is DTLS 1.3")
     }
 

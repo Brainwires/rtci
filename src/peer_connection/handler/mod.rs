@@ -1477,7 +1477,7 @@ impl RTCPeerConnection {
                     .pipeline_context
                     .transports
                     .transport(*id)
-                    .and_then(|b| b.srtp_handler_context.local_srtp_context.as_deref());
+                    .and_then(|b| b.srtp_handler_context.local_context());
                 wanted.insert(
                     id.0,
                     (
@@ -2536,7 +2536,7 @@ impl RTCPeerConnection {
                 .into_iter()
                 .any(|id| {
                     let dtls = self.dtls_transport_of(id);
-                    dtls.renewal_requested
+                    dtls.renewal.is_requested()
                         || dtls.staged_local_tls_id().is_some()
                         || (dtls.is_started() && dtls.state() == RTCDtlsTransportState::Connecting)
                 })

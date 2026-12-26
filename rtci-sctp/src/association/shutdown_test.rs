@@ -62,7 +62,7 @@ fn shutdown_acknowledges_outstanding_data() -> Result<()> {
     );
     assert_eq!(100, a.cumulative_tsn_ack_point);
     assert_eq!(AssociationState::ShutdownAckSent, a.state());
-    assert!(a.will_send_shutdown_ack);
+    assert_eq!(a.pending_shutdown_chunk, PendingShutdownChunk::ShutdownAck);
     assert_eq!(0, a.stream(1)?.buffered_amount()?);
     Ok(())
 }
@@ -101,7 +101,7 @@ fn shutdown_with_data_still_outstanding_waits_for_its_acknowledgement() -> Resul
         now,
     )?;
     assert_eq!(AssociationState::ShutdownAckSent, a.state());
-    assert!(a.will_send_shutdown_ack);
+    assert_eq!(a.pending_shutdown_chunk, PendingShutdownChunk::ShutdownAck);
     Ok(())
 }
 

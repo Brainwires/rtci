@@ -568,12 +568,12 @@ impl Conn13 {
                 let secret = keypair
                     .complete(key_exchange)
                     .map_err(key_exchange_refusal)?;
-                self.key_exchange_group = Some(keypair.curve);
+                self.key_exchange = KeyExchangeMode::KeyShare(keypair.curve);
                 secret
             }
             // psk_ke: the (EC)DHE input of the key schedule is zeros (RFC 8446 section 7.1).
             None if psk.is_some() => {
-                self.psk_without_key_exchange = true;
+                self.key_exchange = KeyExchangeMode::PskOnly;
                 SecretVec::new(vec![0u8; suite.hash_len()])
             }
             // Without a share and without a PSK there is no key exchange this client can do.
@@ -1168,7 +1168,9 @@ impl Conn13 {
         }
         if let Some(selected) = selected {
             self.psk = Some(selected.secret);
-            self.psk_without_key_exchange = selected.without_key_exchange;
+            if selected.without_key_exchange {
+                self.key_exchange = KeyExchangeMode::PskOnly;
+            }
             self.resumed = true;
             self.external_psk = selected.external;
             self.hs_mut().peer_certificates = selected.peer_certificates;
@@ -1176,7 +1178,7 @@ impl Conn13 {
 
         // The key exchange: this server's share for the group, and the shared secret; with
         // psk_ke, none, and zeros in its place (RFC 8446 section 7.1).
-        let (server_share, shared_secret) = if self.psk_without_key_exchange {
+        let (server_share, shared_secret) = if self.is_psk_without_key_exchange() {
             (None, SecretVec::new(vec![0u8; suite.hash_len()]))
         } else {
             let Some(client_share) = &negotiated.client_share else {
@@ -1188,7 +1190,7 @@ impl Conn13 {
                 .group
                 .respond_with_crypto(self.provider.crypto(), client_share)
                 .map_err(key_exchange_refusal)?;
-            self.key_exchange_group = Some(negotiated.group);
+            self.key_exchange = KeyExchangeMode::KeyShare(negotiated.group);
             (Some(share), secret)
         };
 
@@ -1778,7 +1780,7 @@ impl Conn13 {
     /// the main handshake or request post-handshake authentication"), and with
     /// [`MAX_PENDING_CERTIFICATE_REQUESTS`] unanswered.
     pub(crate) fn request_client_certificate(&mut self) -> Result<()> {
-        if !self.established || self.closed {
+        if !self.is_established() || self.is_closed() {
             return Err(Error::ErrConnClosed);
         }
         if self.external_psk {

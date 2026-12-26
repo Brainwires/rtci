@@ -536,6 +536,61 @@ impl Conn13Cold {
     }
 }
 
+/// Pending DTLS 1.3 ACK schedule (RFC 9147 §7.1).
+///
+/// Replaces the parallel `ack_now`, `ack_delayed`, and `ack_timer` fields so contradictory
+/// states (such as immediate + delayed simultaneously, or a timer without a delayed ACK)
+/// are unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum AckSchedule {
+    /// No ACK pending.
+    #[default]
+    Idle,
+    /// Send an ACK immediately on the next [`Conn13::drive`].
+    Immediate,
+    /// Part of a flight arrived; arm a delayed ACK timer on the next [`Conn13::drive`].
+    DelayedPending,
+    /// Delayed ACK timer is armed to fire at the given instant.
+    DelayedArmed(Instant),
+}
+
+impl AckSchedule {
+    #[inline]
+    fn request_delayed(&mut self) {
+        if *self == Self::Idle {
+            *self = Self::DelayedPending;
+        }
+    }
+
+    #[inline]
+    fn timer(self) -> Option<Instant> {
+        match self {
+            Self::DelayedArmed(at) => Some(at),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn needs_drive(self) -> bool {
+        matches!(self, Self::Immediate | Self::DelayedPending)
+    }
+}
+
+/// Negotiated key-exchange mode for a DTLS 1.3 handshake (RFC 8446 §4.2.9).
+///
+/// Structurally prevents `psk_without_key_exchange` and a negotiated `(EC)DHE`
+/// `key_exchange_group` from coexisting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum KeyExchangeMode {
+    /// Handshake has not negotiated a key exchange yet.
+    #[default]
+    Pending,
+    /// PSK-only without (EC)DHE (`psk_ke`).
+    PskOnly,
+    /// (EC)DHE or hybrid post-quantum key exchange using the named group.
+    KeyShare(crate::curve::named_curve::NamedCurve),
+}
+
 /// A DTLS 1.3 association.
 pub(crate) struct Conn13 {
     pub(crate) cfg: Option<Arc<HandshakeConfig>>,
@@ -567,12 +622,10 @@ pub(crate) struct Conn13 {
     pub(crate) srtp_profile: SrtpProtectionProfile,
     pub(crate) exporter_secret: Option<SecretVec>,
     /// The PSK the key schedule starts from, when the handshake uses one (RFC 8446 section
-    /// 2.2), and whether it came without an (EC)DHE exchange (psk_ke).
+    /// 2.2).
     pub(crate) psk: Option<SecretVec>,
-    pub(crate) psk_without_key_exchange: bool,
-    /// The group of the handshake's (EC)DHE exchange (the ServerHello's key_share), once
-    /// computed; `None` with psk_ke.
-    pub(crate) key_exchange_group: Option<crate::curve::named_curve::NamedCurve>,
+    /// Negotiated key-exchange mode (`Pending`, `PskOnly`, or `KeyShare(group)`).
+    pub(crate) key_exchange: KeyExchangeMode,
     /// The handshake was made with a PSK, so neither side sent a certificate.
     pub(crate) resumed: bool,
     /// That PSK is an external one (RFC 8446 section 2.2), not a ticket of an earlier
@@ -645,9 +698,7 @@ pub(crate) struct Conn13 {
     answered: Option<Option<Instant>>,
 
     // Acknowledging.
-    ack_now: bool,
-    ack_delayed: bool,
-    ack_timer: Option<Instant>,
+    ack_schedule: AckSchedule,
 
     // Application data and the association's end.
     incoming: VecDeque<BytesMut>,
@@ -657,12 +708,9 @@ pub(crate) struct Conn13 {
     send_slab: BytesMut,
     send_slab_target: usize,
     datagrams: VecDeque<BytesMut>,
-    pub(crate) established: bool,
+    pub(crate) lifecycle: crate::conn::ConnLifecycle,
     established_at: Option<Instant>,
     handshake_keys_deadline: Option<Instant>,
-    pub(crate) failed: bool,
-    pub(crate) closed: bool,
-    pub(crate) closed_by_peer: bool,
     fatal_alert_sent: Option<(u8, usize)>,
     /// The error alert the peer ended the association with, if it did.
     fatal_alert_received: Option<u8>,
@@ -746,7 +794,7 @@ impl Conn13 {
             srtp_profile: SrtpProtectionProfile::Unsupported,
             exporter_secret: None,
             psk: None,
-            psk_without_key_exchange: false,
+            key_exchange: KeyExchangeMode::Pending,
             resumed: false,
             external_psk: false,
             resumption_secret: None,
@@ -761,7 +809,6 @@ impl Conn13 {
             local_traffic_secret: None,
             remote_traffic_secret: None,
             connection_ids_negotiated: false,
-            key_exchange_group: None,
             newest_record_read: false,
             authenticated_records: 0,
             peer_uses_keys: false,
@@ -779,20 +826,15 @@ impl Conn13 {
             flight_asked_unauthenticated: false,
             early_data_seen: false,
             answered: None,
-            ack_now: false,
-            ack_delayed: false,
-            ack_timer: None,
+            ack_schedule: AckSchedule::Idle,
             incoming: VecDeque::new(),
             pending_datagram: BytesMut::new(),
             send_slab: BytesMut::new(),
             send_slab_target: 0,
             datagrams: VecDeque::new(),
-            established: false,
+            lifecycle: crate::conn::ConnLifecycle::Handshaking,
             established_at: None,
             handshake_keys_deadline: None,
-            failed: false,
-            closed: false,
-            closed_by_peer: false,
             fatal_alert_sent: None,
             fatal_alert_received: None,
             #[cfg(test)]
@@ -1115,7 +1157,7 @@ impl Conn13 {
         let wire_len = write
             .keys
             .wire_len(connection_id.len(), HeaderForm::FULL, content.len(), 0);
-        if self.established
+        if self.lifecycle.is_handshake_completed()
             && content_type == CONTENT_TYPE_APPLICATION_DATA
             && self.pending_datagram.is_empty()
         {
@@ -1323,7 +1365,7 @@ impl Conn13 {
     }
 
     pub(crate) fn poll_application_data(&mut self) -> Option<BytesMut> {
-        if self.established {
+        if self.is_established() {
             self.incoming.pop_front()
         } else {
             None
@@ -1333,13 +1375,13 @@ impl Conn13 {
     /// Queues application data: one record, in the current epoch, once the handshake is
     /// complete.
     pub(crate) fn write(&mut self, data: &[u8]) -> Result<()> {
-        if self.closed || self.failed {
+        if self.is_closed() {
             return Err(Error::ErrConnClosed);
         }
         if data.len() > MAX_PLAINTEXT {
             return Err(Error::ErrRecordOverflow);
         }
-        if !self.established {
+        if !self.is_established() {
             self.hs_mut().queued_writes.push_back(data.to_vec());
             return Ok(());
         }
@@ -1454,9 +1496,7 @@ impl Conn13 {
         if let Some(hs) = &mut self.hs {
             hs.received_records.clear();
         }
-        self.ack_now = false;
-        self.ack_delayed = false;
-        self.ack_timer = None;
+        self.ack_schedule = AckSchedule::Idle;
         Ok(())
     }
 
@@ -1488,7 +1528,7 @@ impl Conn13 {
     /// the timer starts again, as after any transmission. A HelloRetryRequest, which is not
     /// retransmitted (RFC 9147 section 5.1), is not sent again either.
     pub(crate) fn resend_flight_for_too_big(&mut self) -> Result<()> {
-        if self.resent_for_too_big || self.failed || self.closed {
+        if self.resent_for_too_big || self.is_closed() {
             return Ok(());
         }
         let Some(mut flight) = self
@@ -1531,7 +1571,7 @@ impl Conn13 {
     /// flight arrives with the flight's protected records, and the one retransmission those
     /// draw (`peer_retransmitted`) is the answer to both.
     fn resend_flight_unauthenticated(&mut self) -> Result<()> {
-        if self.resent_for_unauthenticated || self.failed || self.closed {
+        if self.resent_for_unauthenticated || self.is_closed() {
             return Ok(());
         }
         let Some(mut flight) = self
@@ -1707,9 +1747,7 @@ impl Conn13 {
     /// Queues an ACK of the records in `received_records` (RFC 9147 section 7), in the
     /// highest epoch this side can send in.
     fn send_ack(&mut self) {
-        self.ack_now = false;
-        self.ack_delayed = false;
-        self.ack_timer = None;
+        self.ack_schedule = AckSchedule::Idle;
         let epoch = self.send_epoch();
         let room = self
             .datagram_limit
@@ -1735,7 +1773,7 @@ impl Conn13 {
         if let Err(err) = self.write_record(epoch, CONTENT_TYPE_ACK, &encode_ack(&numbers)) {
             debug!("could not send an ACK: {err}");
         }
-        if self.established
+        if self.is_established()
             && let Some(hs) = &mut self.hs
         {
             // After the handshake each record is acknowledged once (section 7). A server
@@ -1749,7 +1787,40 @@ impl Conn13 {
 
     /// An ACK goes out with the next `drive`.
     pub(crate) fn acknowledge_now(&mut self) {
-        self.ack_now = true;
+        self.ack_schedule = AckSchedule::Immediate;
+    }
+
+    #[inline]
+    pub(crate) fn is_established(&self) -> bool {
+        self.lifecycle.is_handshake_completed()
+    }
+
+    #[inline]
+    pub(crate) fn is_failed(&self) -> bool {
+        self.lifecycle.is_failed()
+    }
+
+    #[inline]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.lifecycle.is_closed()
+    }
+
+    #[inline]
+    pub(crate) fn is_closed_by_peer(&self) -> bool {
+        self.lifecycle.is_closed_by_peer()
+    }
+
+    #[inline]
+    pub(crate) fn is_psk_without_key_exchange(&self) -> bool {
+        self.key_exchange == KeyExchangeMode::PskOnly
+    }
+
+    #[inline]
+    pub(crate) fn key_exchange_group(&self) -> Option<crate::curve::named_curve::NamedCurve> {
+        match self.key_exchange {
+            KeyExchangeMode::KeyShare(group) => Some(group),
+            KeyExchangeMode::Pending | KeyExchangeMode::PskOnly => None,
+        }
     }
 
     fn note_received_record(&mut self, number: RecordNumber) {
@@ -1782,8 +1853,8 @@ impl Conn13 {
     /// On the established steady-state application-data path with no active flight, ACK or
     /// backed-off retransmit timer, `drive` is a no-op and callers may skip it.
     pub(crate) fn needs_drive(&self) -> bool {
-        self.failed
-            || !self.established
+        self.is_failed()
+            || !self.is_established()
             || self.established_at.is_none()
             || self.answered.is_some()
             || self.peer_retransmitted
@@ -1791,8 +1862,7 @@ impl Conn13 {
             || self.flight_activity
             || self.flight.is_some()
             || !self.post_handshake_flights().is_empty()
-            || self.ack_now
-            || self.ack_delayed
+            || self.ack_schedule.needs_drive()
             || (self.retransmit_interval != self.cfg_retransmit_interval
                 && self.last_flight_activity.is_some())
     }
@@ -1800,7 +1870,7 @@ impl Conn13 {
     /// Sets the timers that what happened since the last call armed, and sends what is due
     /// at once.
     pub(crate) fn drive(&mut self, now: Instant) -> Result<()> {
-        if self.failed {
+        if self.is_failed() {
             return Err(Error::ErrConnClosed);
         }
         self.clock = Some(now);
@@ -1833,7 +1903,7 @@ impl Conn13 {
             self.resend_flight_unauthenticated()?;
         }
 
-        if self.established && self.established_at.is_none() {
+        if self.is_established() && self.established_at.is_none() {
             self.established_at = Some(now);
             // A server keeps the handshake keys to read, and acknowledge again, a client's
             // last flight that is sent again (RFC 9147 section 5.8.1). A client keeps them
@@ -1886,18 +1956,20 @@ impl Conn13 {
             }
         }
 
-        if self.ack_now {
-            self.send_ack();
-        } else if self.ack_delayed && self.ack_timer.is_none() {
-            // RFC 9147 section 7.1: part of a flight arrived; if the rest does not follow,
-            // say so after a quarter of the retransmission timer.
-            self.ack_timer = Some(now + interval / 4);
+        match self.ack_schedule {
+            AckSchedule::Immediate => self.send_ack(),
+            AckSchedule::DelayedPending => {
+                // RFC 9147 section 7.1: part of a flight arrived; if the rest does not follow,
+                // say so after a quarter of the retransmission timer.
+                self.ack_schedule = AckSchedule::DelayedArmed(now + interval / 4);
+            }
+            AckSchedule::Idle | AckSchedule::DelayedArmed(_) => {}
         }
         Ok(())
     }
 
     fn handshake_deadline(&self) -> Option<Instant> {
-        if self.established || self.failed {
+        if self.is_established() || self.is_failed() {
             return None;
         }
         Some(self.handshake_started? + self.handshake_timeout?)
@@ -1913,15 +1985,15 @@ impl Conn13 {
 
     #[inline]
     pub(crate) fn next_timeout(&self) -> Option<Instant> {
-        if self.failed {
+        if self.is_failed() {
             return None;
         }
         // Steady-state fast path: after handshake completion with no active flight, post-handshake
         // message, or pending ACK timer, only the server's handshake-keys grace deadline can exist.
-        if self.established
-            && !self.closed
+        if self.is_established()
+            && !self.is_closed()
             && self.flight.is_none()
-            && self.ack_timer.is_none()
+            && self.ack_schedule.timer().is_none()
             && self
                 .cold
                 .as_deref()
@@ -1939,7 +2011,7 @@ impl Conn13 {
             .into_iter()
             .chain(self.post_handshake_flights().iter())
             .filter_map(|flight| flight.timer)
-            .chain(self.ack_timer)
+            .chain(self.ack_schedule.timer())
             .chain(self.handshake_deadline())
             .chain(self.handshake_keys_deadline)
             .min()
@@ -1949,7 +2021,7 @@ impl Conn13 {
     /// what has waited a whole timer for its answer (RFC 9147 section 5.8.1), sends a
     /// delayed ACK, and lets go of the handshake keys.
     pub(crate) fn handle_timeout(&mut self, now: Instant) -> Result<()> {
-        if self.failed {
+        if self.is_failed() {
             return Err(Error::ErrConnClosed);
         }
         if self
@@ -1971,7 +2043,7 @@ impl Conn13 {
             }
             handshake_keys_expired = true;
         }
-        if self.ack_timer.is_some_and(|at| now >= at) {
+        if self.ack_schedule.timer().is_some_and(|at| now >= at) {
             self.send_ack();
         }
 
@@ -2058,11 +2130,11 @@ impl Conn13 {
     ///
     /// Same as [`Self::read`].
     pub(crate) fn read_owned(&mut self, mut datagram: BytesMut) -> Result<()> {
-        if self.failed {
+        if self.is_failed() {
             self.repeat_fatal_alert(&datagram);
             return Err(Error::ErrConnClosed);
         }
-        if self.closed_by_peer {
+        if self.is_closed_by_peer() {
             // RFC 9147 section 5.10: nothing after the peer's closure alert counts.
             return Err(Error::ErrConnClosed);
         }
@@ -2096,8 +2168,9 @@ impl Conn13 {
                     // datagram.
                     let connection_id = &rec[header.connection_id.clone()];
                     // 0-RTT records come before the client knows this side's connection id.
-                    let early =
-                        header.epoch_bits == 1 && connection_id.is_empty() && !self.established;
+                    let early = header.epoch_bits == 1
+                        && connection_id.is_empty()
+                        && !self.is_established();
                     if !early
                         && connection_id != self.local_connection_id()
                         && !self.cold.as_deref().is_some_and(|c| {
@@ -2115,7 +2188,7 @@ impl Conn13 {
             if let Err(refusal) = outcome {
                 return Err(self.refuse(refusal));
             }
-            if self.failed || self.closed_by_peer {
+            if self.is_failed() || self.is_closed_by_peer() {
                 return Err(Error::ErrAlertFatalOrClose);
             }
         }
@@ -2222,7 +2295,7 @@ impl Conn13 {
                 // 0. Either way it is nobody's word: `handle_unauthenticated_ack` acknowledges
                 // nothing and asks for the flight once per timer interval (F-3).
                 if self.peer_uses_keys
-                    || self.established
+                    || self.is_established()
                     || (self.is_client && self.state != HandshakeState::ClientWaitServerHello)
                 {
                     return Ok(());
@@ -2242,7 +2315,7 @@ impl Conn13 {
     /// not the peer's.
     fn past_hellos(&self) -> bool {
         self.peer_uses_keys
-            || self.established
+            || self.is_established()
             || !matches!(
                 self.state,
                 HandshakeState::ClientWaitServerHello | HandshakeState::ServerWaitClientHello
@@ -2266,13 +2339,13 @@ impl Conn13 {
         else {
             // No keys for it (yet): a record that arrived ahead of the message that makes
             // them is held, a few of them, and tried again.
-            if !self.established {
+            if !self.is_established() {
                 let hs = self.hs_mut();
                 if hs.early_records.len() < MAX_EARLY_RECORDS {
                     hs.early_records.push_back(record.to_vec());
                     // RFC 9147 section 7.1: say that nothing of it could be read.
                     if self.is_client && self.state == HandshakeState::ClientWaitServerHello {
-                        self.ack_delayed = true;
+                        self.ack_schedule.request_delayed();
                     }
                 }
             }
@@ -2296,14 +2369,14 @@ impl Conn13 {
                     read.failures += 1;
                     let failures = read.failures;
                     self.note_invalid_record();
-                    if self.failed {
+                    if self.is_failed() {
                         return Ok(());
                     }
                     if failures >= integrity_limit {
                         warn!("too many records failed authentication in epoch {epoch}");
                         self.fail();
                     } else if failures == integrity_limit / 2
-                        && self.established
+                        && self.is_established()
                         && !self.key_update_outstanding()
                     {
                         let _ = self.send_key_update(true);
@@ -2377,20 +2450,20 @@ impl Conn13 {
                 for record in &outcome.acknowledge {
                     self.note_received_record(*record);
                 }
-                if outcome.repeated && self.established {
+                if outcome.repeated && self.is_established() {
                     self.note_received_record(number);
                 }
-                if self.failed {
+                if self.is_failed() {
                     return Ok(());
                 }
                 if outcome.repeated {
-                    if self.established && !self.is_client && epoch == EPOCH_HANDSHAKE {
+                    if self.is_established() && !self.is_client && epoch == EPOCH_HANDSHAKE {
                         // RFC 9147 section 5.8.1: the client sent its last flight again; it
                         // has not seen the ACK.
-                        self.ack_now = true;
-                    } else if self.established && epoch >= EPOCH_APPLICATION {
+                        self.ack_schedule = AckSchedule::Immediate;
+                    } else if self.is_established() && epoch >= EPOCH_APPLICATION {
                         // Section 7: a post-handshake message is acknowledged each time.
-                        self.ack_now = true;
+                        self.ack_schedule = AckSchedule::Immediate;
                     } else {
                         self.peer_retransmitted = true;
                     }
@@ -2402,7 +2475,7 @@ impl Conn13 {
                         .is_some_and(|hs| !hs.received_records.is_empty())
                 {
                     // Section 7.1: a sign of disruption in the peer's flight.
-                    self.ack_now = true;
+                    self.ack_schedule = AckSchedule::Immediate;
                 }
                 Ok(())
             }
@@ -2435,7 +2508,7 @@ impl Conn13 {
                         Error::ErrApplicationDataEpochZero,
                     ));
                 }
-                if self.established {
+                if self.is_established() {
                     self.incoming.push_back(record);
                 } else {
                     // RFC 9147 section 5.8.1: held until the peer's Finished has arrived.
@@ -2489,7 +2562,7 @@ impl Conn13 {
             .map_or_else(Vec::new, |hs| hs.early_records.drain(..).collect());
         let cid_len = self.local_connection_id().len();
         for record in records {
-            if self.failed {
+            if self.is_failed() {
                 break;
             }
             if let Ok(header) = UnifiedHeader::parse(&record, cid_len) {
@@ -2512,8 +2585,7 @@ impl Conn13 {
             // received ... MUST be ignored" (RFC 9147 section 5.10); the answer is this
             // side's own close_notify.
             alert::CLOSE_NOTIFY => {
-                self.closed_by_peer = true;
-                self.closed = true;
+                self.lifecycle.mark_closed_by_peer();
                 self.send_alert(alert::CLOSE_NOTIFY);
                 Ok(())
             }
@@ -2763,7 +2835,7 @@ impl Conn13 {
                     }
                     Err(refusal) => return Err(refusal),
                 }
-                if self.failed {
+                if self.is_failed() {
                     return Ok(outcome);
                 }
             }
@@ -2774,7 +2846,7 @@ impl Conn13 {
                 && self.state != HandshakeState::Established
             {
                 // Part of a flight is here and the rest is not (section 7.1).
-                self.ack_delayed = true;
+                self.ack_schedule.request_delayed();
             }
         }
         Ok(outcome)
@@ -2957,13 +3029,12 @@ impl Conn13 {
     }
 
     pub(crate) fn fail(&mut self) {
-        self.failed = true;
-        self.closed = true;
+        self.lifecycle.mark_failed();
         self.flight = None;
         if let Some(cold) = &mut self.cold {
             cold.post_handshake.clear();
         }
-        self.ack_timer = None;
+        self.ack_schedule = AckSchedule::Idle;
         self.handshake_keys_deadline = None;
         self.forget_secrets();
     }
@@ -2988,8 +3059,8 @@ impl Conn13 {
 
     /// Begins an orderly shutdown: a close_notify.
     pub(crate) fn close(&mut self) {
-        if !self.closed {
-            self.closed = true;
+        if !self.is_closed() {
+            self.lifecycle.mark_closed_by_user();
             self.send_alert(alert::CLOSE_NOTIFY);
         }
     }
@@ -3008,7 +3079,7 @@ impl Conn13 {
 
     /// The handshake is complete: what was held is released.
     pub(crate) fn establish(&mut self) -> Result<()> {
-        self.established = true;
+        self.lifecycle.mark_established();
         self.state = HandshakeState::Established;
         if !self.is_client {
             // Once the server is established, all further records (including ACKs of
@@ -3064,7 +3135,7 @@ impl Conn13 {
         if self.datagrams.is_empty() && self.datagrams.capacity() > 0 {
             self.datagrams = VecDeque::new();
         }
-        if self.established {
+        if self.is_established() {
             self.cookie_secret = None;
             let keep_handshake_state = self.post_handshake_auth
                 || self.peer_offered_post_handshake_auth
@@ -3187,7 +3258,7 @@ impl Conn13 {
     /// Before the handshake is complete, while an earlier KeyUpdate is unacknowledged (RFC
     /// 9147 section 8), and when the epoch would pass 2^48-1.
     pub(crate) fn send_key_update(&mut self, request_update: bool) -> Result<()> {
-        if !self.established || self.closed {
+        if !self.is_established() || self.is_closed() {
             return Err(Error::ErrConnClosed);
         }
         if self.key_update_outstanding() {
@@ -3282,7 +3353,7 @@ impl Conn13 {
         connection_ids: Vec<Vec<u8>>,
         immediate: bool,
     ) -> Result<()> {
-        if !self.established || self.closed {
+        if !self.is_established() || self.is_closed() {
             return Err(Error::ErrConnClosed);
         }
         // RFC 9147 section 9: not without a negotiated, non-empty connection id, and one
@@ -3324,7 +3395,7 @@ impl Conn13 {
 
     /// Asks the peer for `count` more connection ids (RFC 9147 section 9).
     pub(crate) fn send_request_connection_id(&mut self, count: u8) -> Result<()> {
-        if !self.established || self.closed {
+        if !self.is_established() || self.is_closed() {
             return Err(Error::ErrConnClosed);
         }
         // Not when this side sends an empty connection id, and one request at a time.
@@ -3498,7 +3569,7 @@ impl Conn13 {
             // CertificateRequest now is an unexpected_message; so is anything else.
             _ => return Err(unexpected()),
         }
-        self.ack_now = true;
+        self.ack_schedule = AckSchedule::Immediate;
         Ok(())
     }
 }

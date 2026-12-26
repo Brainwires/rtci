@@ -204,6 +204,43 @@ impl DtlsAttempt {
     }
 }
 
+/// Retirement state of a [`TurnLink`].
+///
+/// Replaces parallel `retiring`, `retired_for`, and `retired_at_answer` fields so
+/// contradictory combinations (such as `!retiring` with `retired_for.is_some()` or
+/// `retired_at_answer == true`) are structurally unrepresentable.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Retirement {
+    /// Active link for the current ICE generation.
+    #[default]
+    Active,
+    /// Retired while a local offer for ICE generation `ufrag` is pending; a rollback of
+    /// that offer restores the link to `Active`.
+    ForOffer(String),
+    /// Retired by a committed answer (`apply_ice_restart`): cannot be rolled back and holds
+    /// its 5-tuple while its relayed candidate still carries data.
+    AtAnswer,
+    /// Retired and no longer eligible to be restored by rollback.
+    Committed,
+}
+
+impl Retirement {
+    #[inline]
+    fn is_retiring(&self) -> bool {
+        !matches!(self, Self::Active)
+    }
+
+    #[inline]
+    fn is_retired_at_answer(&self) -> bool {
+        matches!(self, Self::AtAnswer)
+    }
+
+    #[inline]
+    fn matches_abandoned_offer(&self, ufrag: &str) -> bool {
+        matches!(self, Self::ForOffer(u) if u == ufrag)
+    }
+}
+
 pub(crate) struct TurnLink {
     /// The transport the relayed candidate is gathered for: each transport allocates on its
     /// own (RFC 9429 section 5.2.1).
@@ -260,25 +297,11 @@ pub(crate) struct TurnLink {
     /// alternate server's certificate is checked against over TLS or DTLS (RFC 8489 section
     /// 10). `None`: the URI's host.
     alternate_domain: Option<String>,
-    /// A link whose server left the list a new ICE generation took (new credentials, say)
-    /// while its relayed candidate carried the data: kept, refreshed and relaying, until the
-    /// agent no longer uses that path (RFC 8445 section 9: "during the restart, data can
-    /// continue to be sent using existing data sessions"; section 5.1.1.4), then released.
-    retiring: bool,
-    /// The ICE generation (local ufrag) whose start retired the link: a rollback of that
-    /// generation's local offer brings the link back (RFC 9429 section 5.7).
-    retired_for: Option<String>,
+    /// Retirement state of this link (`Active`, `ForOffer(ufrag)`, `AtAnswer`, or `Committed`).
+    retirement: Retirement,
     /// The ICE generation a link was made for when it replaced a link kept retiring (a new
     /// DTLS association): a rollback of that generation's local offer drops it.
     created_for: Option<String>,
-    /// Retired by the answer that set up a new DTLS association (`apply_ice_restart`: the
-    /// restart is committed as it is applied, "once the answerer has performed
-    /// setLocalDescription with its answer, this cannot be rolled back", RFC 9429 section
-    /// 5.7). Its 5-tuple is held while its relayed candidate carries the data and the
-    /// application's gathering for the new generation may still give a base for the new
-    /// association ([`RTCPeerConnection::five_tuple_kept_for_data`]), as the offerer's is
-    /// held for a possible rollback while its offer is unanswered.
-    retired_at_answer: bool,
 }
 
 impl TurnLink {
@@ -311,11 +334,14 @@ impl TurnLink {
             extra_base: false,
             channel_held: vec![],
             alternate_domain: None,
-            retiring: false,
-            retired_for: None,
+            retirement: Retirement::Active,
             created_for: None,
-            retired_at_answer: false,
         }
+    }
+
+    #[inline]
+    fn is_retiring(&self) -> bool {
+        self.retirement.is_retiring()
     }
 
     /// A link not started yet, to `url` over `carrier` for `transport`.
@@ -604,7 +630,7 @@ impl EngineTurn {
     /// kept for the data or for a rollback of the restart (`turn_free_udp_base`).
     fn five_tuple_held(&self, base: SocketAddr, server: SocketAddr) -> bool {
         self.links.iter().any(|l| {
-            l.retiring
+            l.is_retiring()
                 && l.client.is_some()
                 && l.carrier == Carrier::Udp
                 && l.link_local == Some(base)
@@ -669,7 +695,7 @@ impl EngineTurn {
             let mut i = 0;
             while i < self.links.len() {
                 if self.links[i].transport == transport
-                    && !self.links[i].retiring
+                    && !self.links[i].is_retiring()
                     && !servers.iter().any(|u| same_url(u, &self.links[i].url))
                 {
                     dropped.push(self.links.remove(i));
@@ -683,7 +709,7 @@ impl EngineTurn {
                 && self
                     .links
                     .iter()
-                    .any(|l| l.transport == transport && !l.retiring && same_url(&l.url, url))
+                    .any(|l| l.transport == transport && !l.is_retiring() && same_url(&l.url, url))
             {
                 continue;
             }
@@ -721,7 +747,7 @@ impl EngineTurn {
     fn add_links_for_bases(&mut self, transport: TransportId, usable: usize) {
         let mut urls: Vec<(Url, Carrier)> = vec![];
         for l in self.links.iter().filter(|l| {
-            l.transport == transport && l.on_datagrams() && !l.retiring && !l.extra_base
+            l.transport == transport && l.on_datagrams() && !l.is_retiring() && !l.extra_base
         }) {
             if !urls.iter().any(|(u, _)| same_url(u, &l.url)) {
                 urls.push((l.url.clone(), l.carrier));
@@ -734,7 +760,7 @@ impl EngineTurn {
                 .filter(|l| {
                     l.transport == transport
                         && l.carrier == carrier
-                        && !l.retiring
+                        && !l.is_retiring()
                         && same_url(&l.url, &url)
                 })
                 .count();
@@ -989,7 +1015,7 @@ impl RTCPeerConnection {
             .turn
             .links
             .iter()
-            .filter(|l| l.retiring)
+            .filter(|l| l.is_retiring())
             .flat_map(|l| l.relays().map(|r| (l.transport, r, l.relay_tcp)))
             .collect();
         for (transport, relay, tcp) in retiring {
@@ -1034,8 +1060,7 @@ impl RTCPeerConnection {
                 for relay in link.relays().collect::<Vec<_>>() {
                     self.withdraw_relay_candidate(link.transport, relay, link.relay_tcp);
                 }
-                link.retiring = true;
-                link.retired_for = Some(
+                link.retirement = Retirement::ForOffer(
                     self.ice_transport_of(link.transport)
                         .agent
                         .get_local_credentials()
@@ -1171,7 +1196,7 @@ impl RTCPeerConnection {
                     .expect("streams inner initialized")
                     .turn
                     .links[i];
-                if l.retiring || !matches!(l.state, LinkState::Released | LinkState::Failed) {
+                if l.is_retiring() || !matches!(l.state, LinkState::Released | LinkState::Failed) {
                     continue;
                 }
                 l.transport
@@ -1219,7 +1244,7 @@ impl RTCPeerConnection {
                     .agent
                     .get_local_credentials()
                     .ufrag;
-                !l.retiring && l.relay.is_some() && l.announced_ufrag.as_ref() != Some(ufrag)
+                !l.is_retiring() && l.relay.is_some() && l.announced_ufrag.as_ref() != Some(ufrag)
             })
             .map(|(i, _)| i)
             .collect();
@@ -1261,7 +1286,7 @@ impl RTCPeerConnection {
                         l.transport == link.transport
                             && l.carrier == link.carrier
                             && !l.extra_base
-                            && !l.retiring
+                            && !l.is_retiring()
                             && same_url(&l.url, &link.url)
                     });
                     match primary.map(|p| (p.state, p.server)) {
@@ -2143,7 +2168,7 @@ impl RTCPeerConnection {
                 let LinkState::Open(id) = link.state else {
                     continue;
                 };
-                if link.retiring {
+                if link.is_retiring() {
                     continue;
                 }
                 (id, link.transport)
@@ -2491,7 +2516,7 @@ impl RTCPeerConnection {
         for index in 0..link_len {
             let ready = self.streams.inner().is_some_and(|s| {
                 let link = &s.turn.links[index];
-                link.transport == transport && link.relay.is_some() && !link.retiring
+                link.transport == transport && link.relay.is_some() && !link.is_retiring()
             });
             if ready {
                 self.announce_relay_candidate(index);
@@ -2509,7 +2534,7 @@ impl RTCPeerConnection {
             .turn
             .links
             .iter()
-            .filter(|l| l.transport == transport && !l.retiring)
+            .filter(|l| l.transport == transport && !l.is_retiring())
             .filter_map(|l| l.relay.map(|r| (r, l.relay_tcp)))
             .collect()
     }
@@ -2724,15 +2749,17 @@ impl RTCPeerConnection {
             .turn
             .links
             .iter_mut()
-            .filter(|l| l.transport == transport && l.relay.is_some() && !l.retiring)
+            .filter(|l| l.transport == transport && l.relay.is_some() && !l.is_retiring())
         {
             debug!(
                 "{}: a new DTLS association: kept retiring, allocating anew",
                 l.url
             );
-            l.retiring = true;
-            l.retired_for = Some(ufrag.clone());
-            l.retired_at_answer = retired_at_answer;
+            l.retirement = if retired_at_answer {
+                Retirement::AtAnswer
+            } else {
+                Retirement::ForOffer(ufrag.clone())
+            };
             let mut link = TurnLink::pending(transport, l.url.clone(), l.carrier, l.relay_tcp);
             link.created_for = Some(ufrag.clone());
             fresh.push(link);
@@ -2785,7 +2812,7 @@ impl RTCPeerConnection {
         let mut gone = vec![];
         let mut i = 0;
         while i < inner.turn.links.len() {
-            if inner.turn.links[i].transport == transport && !inner.turn.links[i].retiring {
+            if inner.turn.links[i].transport == transport && !inner.turn.links[i].is_retiring() {
                 gone.push(inner.turn.links.remove(i));
             } else {
                 i += 1;
@@ -3087,10 +3114,9 @@ impl RTCPeerConnection {
                 i += 1;
                 continue;
             }
-            if l.retiring {
-                if l.retired_for.as_deref() == Some(abandoned) {
-                    l.retiring = false;
-                    l.retired_for = None;
+            if l.is_retiring() {
+                if l.retirement.matches_abandoned_offer(abandoned) {
+                    l.retirement = Retirement::Active;
                 }
                 i += 1;
                 continue;
@@ -3236,13 +3262,15 @@ impl RTCPeerConnection {
                 .turn
                 .links[i];
             // Not brought back by a rollback (`revert_turn_generation`): its allocation is gone.
-            l.retired_for = None;
+            if matches!(l.retirement, Retirement::ForOffer(_)) {
+                l.retirement = Retirement::Committed;
+            }
         }
         if let Some(inner) = self.streams.inner_mut() {
             inner
                 .turn
                 .links
-                .retain(|l| !(l.retiring && l.state == LinkState::Released));
+                .retain(|l| !(l.is_retiring() && l.state == LinkState::Released));
             inner.turn.udp_losers.retain(|a| a.base != base);
             inner.turn.udp_bases.retain(|(_, b)| *b != base);
             for r in inner.turn.releases.iter_mut() {
@@ -3285,7 +3313,7 @@ impl RTCPeerConnection {
         for i in 0..link_len {
             let release = self.streams.inner().is_some_and(|s| {
                 let link = &s.turn.links[i];
-                if link.retiring
+                if link.is_retiring()
                     && link.client.is_some()
                     && link.state != LinkState::Failed
                     && !self.turn_relay_carries_data(link)
@@ -3305,10 +3333,9 @@ impl RTCPeerConnection {
             }
         }
         if let Some(inner) = self.streams.inner_mut() {
-            inner
-                .turn
-                .links
-                .retain(|l| !(l.retiring && (l.client.is_none() || l.state == LinkState::Failed)));
+            inner.turn.links.retain(|l| {
+                !(l.is_retiring() && (l.client.is_none() || l.state == LinkState::Failed))
+            });
         }
     }
 
@@ -3375,7 +3402,7 @@ impl RTCPeerConnection {
             return Some(base);
         }
         let holder = |l: &TurnLink, base: SocketAddr| {
-            l.retiring
+            l.is_retiring()
                 && l.client.is_some()
                 && l.link_local == Some(base)
                 && l.server == Some(server)
@@ -3438,8 +3465,8 @@ impl RTCPeerConnection {
             return false;
         };
         inner.turn.links.iter().any(|l| {
-            l.retiring
-                && l.retired_at_answer
+            l.is_retiring()
+                && l.retirement.is_retired_at_answer()
                 && l.client.is_some()
                 && l.carrier == Carrier::Udp
                 && l.link_local == Some(base)
@@ -3492,7 +3519,7 @@ impl RTCPeerConnection {
         for i in 0..link_len {
             let url = self.streams.inner().and_then(|s| {
                 let l = &s.turn.links[i];
-                if l.retiring
+                if l.is_retiring()
                     && l.client.is_some()
                     && l.link_local == Some(base)
                     && l.server == Some(server)

@@ -155,8 +155,7 @@ fn lean_oracle_srtp_next_rollover_count() {
                 ssrc: 0x1234_5678,
                 index,
                 rollover_has_processed: processed,
-                replay_detector: None,
-                sent_indexes: Default::default(),
+                ..Default::default()
             };
             let proc_bit = if processed { 1 } else { 0 };
             for &seq in seqs {
@@ -277,8 +276,7 @@ fn lean_oracle_randomized_srtp_pack_and_roc() {
             ssrc: 0x1234_5678u32.wrapping_add(trace as u32),
             index: init_index,
             rollover_has_processed: init_processed,
-            replay_detector: None,
-            sent_indexes: Default::default(),
+            ..Default::default()
         };
 
         for _ in 0..100 {

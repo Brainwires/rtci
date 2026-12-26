@@ -267,7 +267,7 @@ fn a_forged_repeat_of_the_hello_retry_request_does_not_keep_the_server_hello_out
 fn client_is_dtls13(pair: &mut Pair) -> bool {
     pair.client
         .connection_mut(&server_addr())
-        .is_some_and(|conn| conn.v13.is_some())
+        .is_some_and(|conn| conn.is_dtls13())
 }
 
 /// Records whose fragments were buffered used to be acknowledged at once. When the bytes were

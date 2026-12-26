@@ -184,7 +184,7 @@ impl RTCPeerConnection {
             return false;
         }
         if self.is_direct_api_active() {
-            return self.cold.as_deref().is_some_and(|c| c.direct_cryptex);
+            return self.cold.as_deref().is_some_and(|c| c.direct_api.cryptex());
         }
         self.parsed_has_cryptex(self.current_local_description.as_ref())
             && self.parsed_has_cryptex(self.current_remote_description.as_ref())

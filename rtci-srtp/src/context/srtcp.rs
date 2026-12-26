@@ -44,6 +44,7 @@ impl Context {
     }
 
     fn unprotect_rtcp_in_place(&mut self, buf: &mut BytesMut) -> Result<()> {
+        self.ensure_direction(ContextDirection::Decrypt)?;
         let auth_tag_len = self.profile.rtcp_auth_tag_len();
         let mki_len = self.mki_field_len();
         let min_len =
@@ -62,7 +63,7 @@ impl Context {
         let ssrc = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
 
         if let Some(state) = self.srtcp_ssrc_states.get_mut(&ssrc) {
-            if let Some(replay_detector) = &mut state.replay_detector
+            if let Some(replay_detector) = state.replay_detector_mut()?
                 && !replay_detector.check(index as u64)
             {
                 return Err(Error::SrtcpSsrcDuplicated(ssrc, index));
@@ -70,7 +71,7 @@ impl Context {
             self.keys[key]
                 .cipher
                 .decrypt_rtcp_in_place(buf, index, ssrc, mki_len)?;
-            if let Some(replay_detector) = &mut state.replay_detector {
+            if let Some(replay_detector) = state.replay_detector_mut()? {
                 replay_detector.accept();
             }
         } else {
@@ -80,13 +81,14 @@ impl Context {
             self.keys[key]
                 .cipher
                 .decrypt_rtcp_in_place(buf, index, ssrc, mki_len)?;
-            let state = self.get_srtcp_ssrc_state(ssrc)?;
-            if let Some(replay_detector) = &mut state.replay_detector
+            let state = self.get_srtcp_ssrc_state_recv(ssrc)?;
+            if let Some(replay_detector) = state.replay_detector_mut()?
                 && replay_detector.check(index as u64)
             {
                 replay_detector.accept();
             }
         }
+        self.bind_direction(ContextDirection::Decrypt);
         self.count_packet(key, PacketKind::Rtcp);
         Ok(())
     }
@@ -100,6 +102,7 @@ impl Context {
     ///
     /// Same as [`Self::encrypt_rtcp`].
     pub fn encrypt_rtcp_in_place(&mut self, buf: &mut BytesMut) -> Result<()> {
+        self.ensure_direction(ContextDirection::Encrypt)?;
         if buf.len() < 8 {
             return Err(Error::ErrTooShortRtcp);
         }
@@ -113,7 +116,6 @@ impl Context {
         self.check_key_lifetime(key, PacketKind::Rtcp)?;
 
         let ssrc_count = self.srtcp_ssrc_states.len();
-        let new_srtcp_replay_detector = &self.new_srtcp_replay_detector;
         let state = match self.srtcp_ssrc_states.entry(ssrc) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
@@ -122,19 +124,19 @@ impl Context {
                 }
                 e.insert(SrtcpSsrcState {
                     ssrc,
-                    replay_detector: Some(new_srtcp_replay_detector()),
-                    ..Default::default()
+                    role: SrtcpSsrcRole::Send(0),
                 })
             }
         };
-        let index = state.srtcp_index;
+        let index = state.send_index()?;
         let encrypt = self.srtcp_encryption;
         let master_key = &mut self.keys[key];
         master_key
             .cipher
             .encrypt_rtcp_in_place(buf, index, ssrc, encrypt, &master_key.mki)?;
 
-        state.srtcp_index = (index + 1) & MAX_SRTCP_INDEX;
+        state.set_send_index((index + 1) & MAX_SRTCP_INDEX)?;
+        self.bind_direction(ContextDirection::Encrypt);
         self.count_packet(key, PacketKind::Rtcp);
         Ok(())
     }
@@ -173,6 +175,7 @@ impl Context {
     }
 
     fn unprotect_rtcp(&mut self, encrypted: &[u8]) -> Result<BytesMut> {
+        self.ensure_direction(ContextDirection::Decrypt)?;
         // A received SRTCP packet must be at least the minimum valid size for the
         // negotiated profile: the RTCP header through the SSRC (read at bytes
         // 4..8), the trailing SRTCP index, the MKI when the context uses one, and the
@@ -200,7 +203,7 @@ impl Context {
         // Per-SSRC state is created only once a packet for that SSRC authenticates, so packets
         // under made-up SSRCs cannot grow the state map.
         let dst = if let Some(state) = self.srtcp_ssrc_states.get_mut(&ssrc) {
-            if let Some(replay_detector) = &mut state.replay_detector
+            if let Some(replay_detector) = state.replay_detector_mut()?
                 && !replay_detector.check(index as u64)
             {
                 return Err(Error::SrtcpSsrcDuplicated(ssrc, index));
@@ -208,7 +211,7 @@ impl Context {
             let dst = self.keys[key]
                 .cipher
                 .decrypt_rtcp(encrypted, index, ssrc, mki_len)?;
-            if let Some(replay_detector) = &mut state.replay_detector {
+            if let Some(replay_detector) = state.replay_detector_mut()? {
                 replay_detector.accept();
             }
             dst
@@ -220,8 +223,8 @@ impl Context {
             let dst = self.keys[key]
                 .cipher
                 .decrypt_rtcp(encrypted, index, ssrc, mki_len)?;
-            let state = self.get_srtcp_ssrc_state(ssrc)?;
-            if let Some(replay_detector) = &mut state.replay_detector
+            let state = self.get_srtcp_ssrc_state_recv(ssrc)?;
+            if let Some(replay_detector) = state.replay_detector_mut()?
                 && replay_detector.check(index as u64)
             {
                 // A new SSRC's detector has not seen this index yet: check, then accept.
@@ -229,6 +232,7 @@ impl Context {
             }
             dst
         };
+        self.bind_direction(ContextDirection::Decrypt);
         self.count_packet(key, PacketKind::Rtcp);
 
         Ok(dst)
@@ -247,6 +251,7 @@ impl Context {
     /// one more would reuse a keystream, or a GCM nonce, under the same key. See
     /// [`ContextEvent::KeyExhausted`].
     pub fn encrypt_rtcp(&mut self, decrypted: &[u8]) -> Result<BytesMut> {
+        self.ensure_direction(ContextDirection::Encrypt)?;
         if decrypted.len() < 8 {
             return Err(Error::ErrTooShortRtcp);
         }
@@ -264,7 +269,6 @@ impl Context {
         self.check_key_lifetime(key, PacketKind::Rtcp)?;
 
         let ssrc_count = self.srtcp_ssrc_states.len();
-        let new_srtcp_replay_detector = &self.new_srtcp_replay_detector;
         let state = match self.srtcp_ssrc_states.entry(ssrc) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
@@ -273,12 +277,11 @@ impl Context {
                 }
                 e.insert(SrtcpSsrcState {
                     ssrc,
-                    replay_detector: Some(new_srtcp_replay_detector()),
-                    ..Default::default()
+                    role: SrtcpSsrcRole::Send(0),
                 })
             }
         };
-        let index = state.srtcp_index;
+        let index = state.send_index()?;
         let encrypt = self.srtcp_encryption;
         let master_key = &mut self.keys[key];
         let dst =
@@ -286,7 +289,8 @@ impl Context {
                 .cipher
                 .encrypt_rtcp(decrypted, index, ssrc, encrypt, &master_key.mki)?;
 
-        state.srtcp_index = (index + 1) & MAX_SRTCP_INDEX;
+        state.set_send_index((index + 1) & MAX_SRTCP_INDEX)?;
+        self.bind_direction(ContextDirection::Encrypt);
         self.count_packet(key, PacketKind::Rtcp);
 
         Ok(dst)

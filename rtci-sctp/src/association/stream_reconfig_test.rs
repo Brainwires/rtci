@@ -63,7 +63,7 @@ fn the_reset_sent_in_answer_to_a_reset_is_retransmitted() {
             .conn()
             .reconfig
             .as_ref()
-            .is_none_or(|r| r.reconfigs.is_empty()),
+            .is_none_or(|r| r.in_flight.is_none()),
         "the answering reset is still waiting for its response"
     );
 }
@@ -93,7 +93,7 @@ fn a_reset_request_is_retransmitted_until_it_is_answered() -> Result<()> {
     let rsn = *a
         .reconfig
         .as_ref()
-        .and_then(|r| r.reconfigs.keys().next())
+        .and_then(|r| r.in_flight.as_ref().map(|f| &f.rsn))
         .expect("a request outstanding");
 
     // Twelve expiries, each answered "In progress".
@@ -120,7 +120,7 @@ fn a_reset_request_is_retransmitted_until_it_is_answered() -> Result<()> {
         assert!(
             a.reconfig
                 .as_ref()
-                .is_some_and(|r| r.reconfigs.contains_key(&rsn))
+                .is_some_and(|r| r.in_flight.as_ref().is_some_and(|f| f.rsn == rsn))
         );
     }
     assert_eq!(12, retransmissions);
@@ -150,7 +150,7 @@ fn a_reset_request_is_retransmitted_until_it_is_answered() -> Result<()> {
         param_b: None,
     })?;
     let _ = a.gather_outbound(now);
-    assert!(a.reconfig.as_ref().is_none_or(|r| r.reconfigs.is_empty()));
+    assert!(a.reconfig.as_ref().is_none_or(|r| r.in_flight.is_none()));
     assert!(
         a.timers.get(Timer::Reconfig).is_none(),
         "answered: the timer stops"

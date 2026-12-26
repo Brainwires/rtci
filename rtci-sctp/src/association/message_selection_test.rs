@@ -255,7 +255,7 @@ fn reset_follows_expired_pending_tail_after_partial_ack() -> Result<()> {
                 sender
                     .reconfig
                     .as_ref()
-                    .is_none_or(|r| r.reconfigs.is_empty())
+                    .is_none_or(|r| r.in_flight.is_none())
             );
             assert_eq!(3, sender.pending_queue.len());
             if ack_mode != 0 {
@@ -290,7 +290,13 @@ fn reset_follows_expired_pending_tail_after_partial_ack() -> Result<()> {
             assert!(sender.pending_queue.is_empty());
             assert_eq!(0, sender.pending_queue.get_num_bytes());
             assert_eq!(0, sender.inflight_queue.get_num_bytes());
-            assert_eq!(1, sender.reconfig.as_ref().map_or(0, |r| r.reconfigs.len()));
+            assert_eq!(
+                1,
+                sender
+                    .reconfig
+                    .as_ref()
+                    .map_or(0, |r| usize::from(r.in_flight.is_some()))
+            );
             assert_eq!(first_tsn.wrapping_add(4), sender.my_next_tsn);
             let parsed: Vec<Packet> = packets
                 .iter()

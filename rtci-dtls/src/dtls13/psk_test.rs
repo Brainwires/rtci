@@ -408,8 +408,8 @@ fn psk_ke_resumes_where_both_sides_allow_it() -> Result<()> {
     psk_ke_only.psk_modes_for_test = Some(vec![PSK_KE]);
     let mut pair = Pair::with(Arc::new(psk_ke_only), server.clone())?.complete();
     assert_eq!(resumed(&pair), (true, true));
-    assert!(pair.client_conn().psk_without_key_exchange);
-    assert!(pair.server_conn().psk_without_key_exchange);
+    assert!(pair.client_conn().is_psk_without_key_exchange());
+    assert!(pair.server_conn().is_psk_without_key_exchange());
     assert_eq!(pair.client_sends(b"psk_ke"), vec![b"psk_ke".to_vec()]);
 
     // A client that offers both modes gets psk_dhe_ke, which keeps forward secrecy.
@@ -422,7 +422,7 @@ fn psk_ke_resumes_where_both_sides_allow_it() -> Result<()> {
     );
     let mut pair = Pair::with(both, server)?.complete();
     assert_eq!(resumed(&pair), (true, true));
-    assert!(!pair.server_conn().psk_without_key_exchange);
+    assert!(!pair.server_conn().is_psk_without_key_exchange());
     Ok(())
 }
 

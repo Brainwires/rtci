@@ -167,16 +167,24 @@ pub(crate) struct EveryStreamIndex {
     pub(super) all_streams_pending: usize,
 }
 
+/// The single RFC 6525 §5.1.1 RE-CONFIG request currently in flight.
+///
+/// Couples its sequence number, retransmittable wire chunk, and logical [`OwnRequest`] so
+/// the chunk map and logical request can never diverge or exceed one in-flight request.
+#[derive(Debug, Clone)]
+pub(super) struct InFlightReconfig {
+    pub(super) rsn: u32,
+    pub(super) chunk: ChunkReconfig,
+    pub(super) request: OwnRequest,
+}
+
 /// Lazily allocated RFC 6525 stream re-configuration state for [`Association`].
 /// Allocated only on the first RE-CONFIG request/response or stream reset so idle and
 /// steady-state non-reset DataChannel peers pay 8 bytes inline and 0 heap bytes.
 #[derive(Default)]
 pub(crate) struct ReconfigState {
-    /// The request in flight, by its sequence number, as the chunk that is retransmitted.
-    /// RFC 6525 5.1.1: there is at most one.
-    pub(super) reconfigs: HashMap<u32, ChunkReconfig>,
-    /// What the request in flight asks for.
-    pub(super) reconfig_in_flight: Option<OwnRequest>,
+    /// The single request in flight (RFC 6525 §5.1.1: at most one at a time).
+    pub(super) in_flight: Option<InFlightReconfig>,
     /// Requests waiting for the one in flight to be answered.
     pub(super) reconfig_queue: VecDeque<OwnRequest>,
     /// The streams of the request at the back of `reconfig_queue` as a set, when it is an
@@ -205,8 +213,7 @@ pub(crate) struct ReconfigState {
 
 impl ReconfigState {
     pub(super) fn is_empty(&self) -> bool {
-        self.reconfigs.is_empty()
-            && self.reconfig_in_flight.is_none()
+        self.in_flight.is_none()
             && self.reconfig_queue.is_empty()
             && self.queued_back_streams.is_none()
             && self.reconfig_requests.is_empty()
@@ -222,9 +229,6 @@ impl ReconfigState {
     }
 
     pub(super) fn shrink_idle(&mut self) {
-        if self.reconfigs.is_empty() && self.reconfigs.capacity() > 0 {
-            self.reconfigs = HashMap::default();
-        }
         if self.reconfig_queue.is_empty() && self.reconfig_queue.capacity() > 0 {
             self.reconfig_queue = VecDeque::new();
         }
@@ -614,7 +618,7 @@ impl Association {
             self.inflight_queue.is_empty() && !self.pending_queue.is_mid_message();
         let request = {
             let reconfig = self.reconfig.as_mut()?;
-            if !reconfig.reconfigs.is_empty() {
+            if reconfig.in_flight.is_some() {
                 return None;
             }
             if matches!(reconfig.reconfig_queue.front()?, OwnRequest::SsnTsnReset)
@@ -686,8 +690,11 @@ impl Association {
             self.remember_answer(*answered, chunk.clone());
         }
         let reconfig = self.reconfig_mut();
-        reconfig.reconfigs.insert(rsn, chunk.clone());
-        reconfig.reconfig_in_flight = Some(request);
+        reconfig.in_flight = Some(InFlightReconfig {
+            rsn,
+            chunk: chunk.clone(),
+            request,
+        });
         self.reconfig_in_progress = false;
         // 5.1.1: the timer starts when the request is sent.
         self.timers.stop(Timer::Reconfig);
@@ -950,7 +957,7 @@ impl Association {
             let idle_own = self
                 .reconfig
                 .as_ref()
-                .is_none_or(|r| r.reconfigs.is_empty() && r.reconfig_queue.is_empty());
+                .is_none_or(|r| r.in_flight.is_none() && r.reconfig_queue.is_empty());
             if answer.responses.len() == 1
                 && idle_own
                 && self.peer_supports_reconfig
@@ -999,8 +1006,11 @@ impl Association {
         if let Some((rsn, own)) = in_flight {
             // The request is retransmitted with the response it left with.
             let reconfig = self.reconfig_mut();
-            reconfig.reconfigs.insert(rsn, chunk.clone());
-            reconfig.reconfig_in_flight = Some(own);
+            reconfig.in_flight = Some(InFlightReconfig {
+                rsn,
+                chunk: chunk.clone(),
+                request: own,
+            });
             self.reconfig_in_progress = false;
         }
         packets.push(self.create_packet(PacketChunks::single(chunk)));
@@ -1509,7 +1519,10 @@ impl Association {
         let Some(reconfig) = self.reconfig.as_ref() else {
             return false;
         };
-        if matches!(reconfig.reconfig_in_flight, Some(OwnRequest::SsnTsnReset)) {
+        if matches!(
+            reconfig.in_flight.as_ref().map(|f| &f.request),
+            Some(OwnRequest::SsnTsnReset)
+        ) {
             return true;
         }
         reconfig.reconfig_requests.iter().any(|(rsn, p)| {
@@ -1664,10 +1677,12 @@ impl Association {
     /// reset is in flight every chunk is held.
     pub(crate) fn release_held_reset_data(&mut self, candidates: ReleaseCandidates<'_>) {
         if self.held_reset_data.is_empty()
-            || self
-                .reconfig
-                .as_ref()
-                .is_some_and(|r| matches!(r.reconfig_in_flight, Some(OwnRequest::SsnTsnReset)))
+            || self.reconfig.as_ref().is_some_and(|r| {
+                matches!(
+                    r.in_flight.as_ref().map(|f| &f.request),
+                    Some(OwnRequest::SsnTsnReset)
+                )
+            })
         {
             return;
         }
@@ -1831,7 +1846,7 @@ impl Association {
         if let Some(OwnRequest::OutgoingReset { streams, .. }) = self
             .reconfig
             .as_ref()
-            .and_then(|r| r.reconfig_in_flight.as_ref())
+            .and_then(|r| r.in_flight.as_ref().map(|f| &f.request))
         {
             // The streams sent as a set (perf-1: each stream wanted was looked for in the list).
             let covered = streams.is_empty()
@@ -2078,13 +2093,11 @@ impl Association {
     /// that of this side's Incoming SSN Reset Request in flight is the answer to it.
     fn acknowledge_incoming_reset_request(&mut self, rsn: u32) {
         if let Some(reconfig) = self.reconfig.as_mut()
-            && matches!(
-                reconfig.reconfig_in_flight,
-                Some(OwnRequest::IncomingReset { .. })
-            )
-            && reconfig.reconfigs.remove(&rsn).is_some()
+            && reconfig.in_flight.as_ref().is_some_and(|f| {
+                f.rsn == rsn && matches!(f.request, OwnRequest::IncomingReset { .. })
+            })
         {
-            reconfig.reconfig_in_flight = None;
+            reconfig.in_flight = None;
             self.reconfig_in_progress = false;
             self.timers.stop(Timer::Reconfig);
         }
@@ -2232,12 +2245,11 @@ impl Association {
             // Incoming Streams Request of this side's, which is thereby answered.
             if let Some(reconfig) = self.reconfig.as_mut()
                 && matches!(
-                    reconfig.reconfig_in_flight,
+                    reconfig.in_flight.as_ref().map(|f| &f.request),
                     Some(OwnRequest::AddIncomingStreams(_))
                 )
             {
-                reconfig.reconfigs.clear();
-                reconfig.reconfig_in_flight = None;
+                reconfig.in_flight = None;
                 self.reconfig_in_progress = false;
                 self.timers.stop(Timer::Reconfig);
             }
@@ -2288,7 +2300,7 @@ impl Association {
             return;
         };
         // H1: a response for no request in flight is done with.
-        if !reconfig.reconfigs.contains_key(&rsn) {
+        if !reconfig.in_flight.as_ref().is_some_and(|f| f.rsn == rsn) {
             return;
         }
         if p.result == ReconfigResult::InProgress {
@@ -2297,13 +2309,12 @@ impl Association {
             self.reconfig_in_progress = true;
             return;
         }
-        reconfig.reconfigs.remove(&rsn);
-        let request = reconfig.reconfig_in_flight.take();
-        self.timers.stop(Timer::Reconfig);
-        self.reconfig_in_progress = false;
-        let Some(request) = request else {
+        let Some(in_flight) = reconfig.in_flight.take() else {
             return;
         };
+        self.timers.stop(Timer::Reconfig);
+        self.reconfig_in_progress = false;
+        let request = in_flight.request;
         let success = matches!(
             p.result,
             ReconfigResult::SuccessPerformed | ReconfigResult::SuccessNop
