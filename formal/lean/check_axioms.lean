@@ -89,6 +89,11 @@ only standard Lean 4 core axioms (`propext`, `Quot.sound`, `Classical.choice`,
 #print axioms RtciFormal.TurnEbpf.rewriteLengthsP2C_increases_by_four
 #print axioms RtciFormal.TurnEbpf.rewriteLengths_c2p_p2c_roundtrip
 #print axioms RtciFormal.TurnEbpf.rewriteLengths_p2c_c2p_roundtrip
+#print axioms RtciFormal.TurnEbpf.incrementalUdpIpv6Csum_never_zero
+#print axioms RtciFormal.TurnEbpf.ipv6_udp_csum_incremental_eq_full
+#print axioms RtciFormal.TurnEbpf.rewriteLengthsC2PV6_reduces_by_four
+#print axioms RtciFormal.TurnEbpf.rewriteLengthsP2CV6_increases_by_four
+#print axioms RtciFormal.TurnEbpf.ipv6_channeldata_length_conserved
 
 -- RTP Clock & Sequence Synchronization (RFC 3550)
 #print axioms RtciFormal.RtpSync.rtpClockUpdate_first_is_zero

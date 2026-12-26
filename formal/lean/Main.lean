@@ -3,11 +3,11 @@ import RtciFormal
 /-!
 # `rtci-oracle`: Executable Differential-Testing Oracle & Trace Monitor
 
-Exposes the formally verified Lean 4 specifications (`RtciFormal.*`) as a fast
+Exposes all 17 formally verified Lean 4 specifications (`RtciFormal.*`) as a fast
 line-oriented CLI so Rust `cargo test` suites can cross-check `rtci-srtp`,
-`rtci-sframe`, `rtci-dtls`, `rtci-ice`, `rtci-sctp`, `rtci-turn-ebpf`,
+`rtci-sframe`, `rtci-dtls`, `rtci-ice`, `rtci-sctp`, `rtci-turn`, `rtci-turn-ebpf`,
 `rtci-record`, `rtci` (JSEP + end-to-end session trace monitor), `rtci-sfu`,
-and `rtci-moq` directly against the machine-checked models.
+`rtci-moq`, and `rtci-terminal` directly against the machine-checked models.
 
 Usage:
   `rtci-oracle batch`                     — reads one command per line from stdin, writes one result per line
@@ -172,6 +172,43 @@ private def sortNats : List Nat → List Nat
   | [] => []
   | x :: xs => insertSorted x (sortNats xs)
 
+private def insertSortedPair (p : Nat × Nat) : List (Nat × Nat) → List (Nat × Nat)
+  | [] => [p]
+  | q :: qs =>
+      if p.1 < q.1 || (p.1 == q.1 && p.2 ≤ q.2) then p :: q :: qs
+      else q :: insertSortedPair p qs
+
+private def sortNatPairs : List (Nat × Nat) → List (Nat × Nat)
+  | [] => []
+  | p :: ps => insertSortedPair p (sortNatPairs ps)
+
+private def parseTurnIp (fam addrS : String) : Option RtciFormal.TurnSecurity.IpAddr :=
+  match fam, addrS.toNat? with
+  | "v4", some n => some (.v4 (UInt32.ofNat n))
+  | "v6", some n => some (.v6 (BitVec.ofNat 128 n))
+  | _, _ => none
+
+private def fmtFlightStatus : RtciFormal.DtlsFlight.FlightStatus → String
+  | .inFlight => "inflight"
+  | .complete => "complete"
+  | .failed   => "failed"
+
+private def parseCheckState (s : String) : Option RtciFormal.IcePacing.CheckState :=
+  match s with
+  | "frozen"    => some .frozen
+  | "waiting"   => some .waiting
+  | "inprog"    => some .inProgress
+  | "succeeded" => some .succeeded
+  | "failed"    => some .failed
+  | _           => none
+
+private def fmtCheckState : RtciFormal.IcePacing.CheckState → String
+  | .frozen     => "frozen"
+  | .waiting    => "waiting"
+  | .inProgress => "inprog"
+  | .succeeded  => "succeeded"
+  | .failed     => "failed"
+
 private def handleCommand (tokens : List String) : String :=
   match tokens with
   | ["sframe-encode", kidS, ctrS] =>
@@ -333,6 +370,61 @@ private def handleCommand (tokens : List String) : String :=
                   (BitVec.ofNat 16 cdCh) with
           | none => "none"
           | some (nIp, nUdp, cdLen) => s!"ok {nIp.toNat} {nUdp.toNat} {cdLen.toNat}"
+      | _, _, _ => "ERROR bad args"
+  | ["turn-ipv6-udp-csum", oldCS,
+      os0S, os1S, os2S, os3S, ns0S, ns1S, ns2S, ns3S,
+      od0S, od1S, od2S, od3S, nd0S, nd1S, nd2S, nd3S,
+      oldSpS, newSpS, oldDpS, newDpS, oldLenS, newLenS,
+      oldCd0S, newCd0S, oldCd1S, newCd1S] =>
+      match oldCS.toNat?,
+            os0S.toNat?, os1S.toNat?, os2S.toNat?, os3S.toNat?,
+            ns0S.toNat?, ns1S.toNat?, ns2S.toNat?, ns3S.toNat?,
+            od0S.toNat?, od1S.toNat?, od2S.toNat?, od3S.toNat?,
+            nd0S.toNat?, nd1S.toNat?, nd2S.toNat?, nd3S.toNat?,
+            oldSpS.toNat?, newSpS.toNat?, oldDpS.toNat?, newDpS.toNat?,
+            oldLenS.toNat?, newLenS.toNat?,
+            oldCd0S.toNat?, newCd0S.toNat?, oldCd1S.toNat?, newCd1S.toNat? with
+      | some oldC,
+        some os0, some os1, some os2, some os3,
+        some ns0, some ns1, some ns2, some ns3,
+        some od0, some od1, some od2, some od3,
+        some nd0, some nd1, some nd2, some nd3,
+        some oldSp, some newSp, some oldDp, some newDp,
+        some oldLen, some newLen,
+        some oldCd0, some newCd0, some oldCd1, some newCd1 =>
+          let oldS := packIpv6Words (BitVec.ofNat 32 os0) (BitVec.ofNat 32 os1)
+            (BitVec.ofNat 32 os2) (BitVec.ofNat 32 os3)
+          let newS := packIpv6Words (BitVec.ofNat 32 ns0) (BitVec.ofNat 32 ns1)
+            (BitVec.ofNat 32 ns2) (BitVec.ofNat 32 ns3)
+          let oldD := packIpv6Words (BitVec.ofNat 32 od0) (BitVec.ofNat 32 od1)
+            (BitVec.ofNat 32 od2) (BitVec.ofNat 32 od3)
+          let newD := packIpv6Words (BitVec.ofNat 32 nd0) (BitVec.ofNat 32 nd1)
+            (BitVec.ofNat 32 nd2) (BitVec.ofNat 32 nd3)
+          let res := incrementalUdpIpv6Csum
+            (BitVec.ofNat 16 oldC) oldS newS oldD newD
+            (BitVec.ofNat 16 oldSp) (BitVec.ofNat 16 newSp)
+            (BitVec.ofNat 16 oldDp) (BitVec.ofNat 16 newDp)
+            (BitVec.ofNat 16 oldLen) (BitVec.ofNat 16 newLen)
+            (BitVec.ofNat 16 oldCd0) (BitVec.ofNat 16 newCd0)
+            (BitVec.ofNat 16 oldCd1) (BitVec.ofNat 16 newCd1)
+          s!"{res.toNat}"
+      | _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ =>
+          "ERROR bad args"
+  | ["turn-ipv6-lengths-c2p", payLenS, udpLenS, cdChS, cdLenS] =>
+      match payLenS.toNat?, udpLenS.toNat?, cdChS.toNat?, cdLenS.toNat? with
+      | some payLen, some udpLen, some cdCh, some cdLen =>
+          match rewriteLengthsC2PV6 (BitVec.ofNat 16 payLen) (BitVec.ofNat 16 udpLen)
+                  (BitVec.ofNat 16 cdCh) (BitVec.ofNat 16 cdLen) with
+          | none => "none"
+          | some (nPay, nUdp, pLen) => s!"ok {nPay.toNat} {nUdp.toNat} {pLen.toNat}"
+      | _, _, _, _ => "ERROR bad args"
+  | ["turn-ipv6-lengths-p2c", payLenS, udpLenS, cdChS] =>
+      match payLenS.toNat?, udpLenS.toNat?, cdChS.toNat? with
+      | some payLen, some udpLen, some cdCh =>
+          match rewriteLengthsP2CV6 (BitVec.ofNat 16 payLen) (BitVec.ofNat 16 udpLen)
+                  (BitVec.ofNat 16 cdCh) with
+          | none => "none"
+          | some (nPay, nUdp, cdLen) => s!"ok {nPay.toNat} {nUdp.toNat} {cdLen.toNat}"
       | _, _, _ => "ERROR bad args"
   | "rtp-clock-trace" :: rateS :: tsStrs =>
       match rateS.toNat?, parseNatList tsStrs with
@@ -525,6 +617,302 @@ private def handleCommand (tokens : List String) : String :=
             | none => (st, res ++ ["?"])
         | _ => (st, res ++ ["?"])) (SurfaceManagerState.empty, [])
       String.intercalate " " out
+  | "sfu-isolation-trace" :: ops =>
+      let (_, out) := ops.foldl (fun (acc : RtciFormal.SfuIsolation.SfuState × List String) op =>
+        let (st, res) := acc
+        match op.splitOn ":" with
+        | ["join", peerS, tenantS, roomS] =>
+            match peerS.toNat?, tenantS.toNat?, roomS.toNat? with
+            | some peer, some tenant, some room =>
+                match st.joinPeer peer { tenant, room } with
+                | some st' => (st', res ++ ["ok"])
+                | none     => (st, res ++ ["err"])
+            | _, _, _ => (st, res ++ ["?"])
+        | ["sub", subS, pubS, trackS, layerS] =>
+            match subS.toNat?, pubS.toNat?, trackS.toNat?, layerS.toNat? with
+            | some sub, some pub, some track, some layer =>
+                match st.subscribe sub pub track layer with
+                | some st' => (st', res ++ ["ok"])
+                | none     => (st, res ++ ["err"])
+            | _, _, _, _ => (st, res ++ ["?"])
+        | ["pause", pubS, trackS, layerS, pS] =>
+            match pubS.toNat?, trackS.toNat?, layerS.toNat?, pS.toNat? with
+            | some pub, some track, some layer, some p =>
+                (st.setLayerPaused pub track layer (p != 0), res ++ ["ok"])
+            | _, _, _, _ => (st, res ++ ["?"])
+        | ["switch", subS, pubS, trackS, newLayerS] =>
+            match subS.toNat?, pubS.toNat?, trackS.toNat?, newLayerS.toNat? with
+            | some sub, some pub, some track, some newLayer =>
+                (st.switchLayer sub pub track newLayer, res ++ ["ok"])
+            | _, _, _, _ => (st, res ++ ["?"])
+        | ["drain"] =>
+            (st.beginDrain, res ++ ["ok"])
+        | ["fwd", pubS, trackS, layerS] =>
+            match pubS.toNat?, trackS.toNat?, layerS.toNat? with
+            | some pub, some track, some layer =>
+                let (st', pkts) := st.forwardMedia pub track layer
+                let sorted := sortNatPairs (pkts.map (fun p => (p.subscriber, p.rewrittenSeq)))
+                let tag := if sorted.isEmpty then "-"
+                  else String.intercalate "," (sorted.map (fun (s, q) => s!"{s}={q}"))
+                (st', res ++ [tag])
+            | _, _, _ => (st, res ++ ["?"])
+        | ["pli", reqS, pubS, trackS] =>
+            match reqS.toNat?, pubS.toNat?, trackS.toNat? with
+            | some req, some pub, some track =>
+                match st.forwardPliFir req pub track with
+                | some tgt => (st, res ++ [s!"ok:{tgt}"])
+                | none     => (st, res ++ ["none"])
+            | _, _, _ => (st, res ++ ["?"])
+        | ["dc", senderS] =>
+            match senderS.toNat? with
+            | some sender =>
+                let sorted := sortNats (st.fanoutDataChannel sender)
+                let tag := if sorted.isEmpty then "-"
+                  else String.intercalate "," (sorted.map toString)
+                (st, res ++ [tag])
+            | none => (st, res ++ ["?"])
+        | _ => (st, res ++ ["?"])
+      ) (RtciFormal.SfuIsolation.SfuState.empty, [])
+      String.intercalate " " out
+  | "sfu-seq-rewrite" :: initLayerS :: initSeqS :: ops =>
+      match initLayerS.toNat?, initSeqS.toNat? with
+      | some initLayer, some initSeq =>
+          let evsOpt := ops.foldr (fun op acc =>
+            match acc with
+            | none => none
+            | some evs =>
+                match op.splitOn ":" with
+                | ["f", lS, pS] =>
+                    match lS.toNat?, pS.toNat? with
+                    | some l, some p => some (.forwardPacket l (p != 0) :: evs)
+                    | _, _ => none
+                | ["s", nlS] =>
+                    match nlS.toNat? with
+                    | some nl => some (.switchLayer nl :: evs)
+                    | none => none
+                | _ => none) (some ([] : List RtciFormal.SfuIsolation.RewriteEvent))
+          match evsOpt with
+          | some evs =>
+              let init : RtciFormal.SfuIsolation.SeqRewriter :=
+                { activeLayer := initLayer, outSeq := initSeq }
+              let (finalR, seqs) := init.runTrace evs
+              let seqStr := if seqs.isEmpty then "-"
+                else String.intercalate "," (seqs.map toString)
+              s!"ok {finalR.outSeq} {seqStr}"
+          | none => "ERROR bad op"
+      | _, _ => "ERROR bad args"
+  | ["turn-security-policy", fam, addrS] =>
+      match parseTurnIp fam addrS with
+      | some ip => boolBit (RtciFormal.TurnSecurity.peerPolicyAllows RtciFormal.TurnSecurity.defaultPeerPolicy ip)
+      | none    => "ERROR bad args"
+  | ["turn-security-embedded", addrS] =>
+      match addrS.toNat? with
+      | some n =>
+          match RtciFormal.TurnSecurity.embeddedIpv4 (BitVec.ofNat 128 n) with
+          | none    => "none"
+          | some v4 => s!"some {v4.toNat}"
+      | none => "ERROR bad args"
+  | ["turn-security-prefix", fam, addrS] =>
+      match parseTurnIp fam addrS with
+      | some ip =>
+          match RtciFormal.TurnSecurity.prefixKeyOf ip with
+          | .v4 a         => s!"v4:{a.toNat}"
+          | .v6Slash64 p  => s!"v6:{p.toNat}"
+      | none => "ERROR bad args"
+  | "turn-security-server" :: ops =>
+      let init : RtciFormal.TurnSecurity.TurnServerState := {
+        draining := false
+        peerPolicy := RtciFormal.TurnSecurity.defaultPeerPolicy
+        allocations := []
+        permissions := []
+        bindings := []
+      }
+      let (_, out) := ops.foldl (fun (acc : RtciFormal.TurnSecurity.TurnServerState × List String) op =>
+        let (st, res) := acc
+        match op.splitOn ":" with
+        | ["drain", bS] =>
+            match bS.toNat? with
+            | some b => ({ st with draining := b != 0 }, res ++ ["ok"])
+            | none   => (st, res ++ ["?"])
+        | ["alloc", nowS, cliS, ttlS] =>
+            match nowS.toNat?, cliS.toNat?, ttlS.toNat? with
+            | some nowMs, some cli, some ttl =>
+                let (st', outcome) := st.handleAllocate nowMs cli ttl
+                let tag := match outcome with
+                  | .created           => "created"
+                  | .rejectedDraining  => "draining"
+                  | .rejectedDuplicate => "dup"
+                (st', res ++ [tag])
+            | _, _, _ => (st, res ++ ["?"])
+        | ["refresh", nowS, cliS, ttlS] =>
+            match nowS.toNat?, cliS.toNat?, ttlS.toNat? with
+            | some nowMs, some cli, some ttl =>
+                let (st', ok) := st.handleRefresh nowMs cli ttl
+                (st', res ++ [boolBit ok])
+            | _, _, _ => (st, res ++ ["?"])
+        | ["perm", cliS, fam, addrS, expS] =>
+            match cliS.toNat?, parseTurnIp fam addrS, expS.toNat? with
+            | some cli, some peer, some exp =>
+                let perm : RtciFormal.TurnSecurity.Permission :=
+                  { client := cli, peer, expiresAtMs := exp }
+                ({ st with permissions := perm :: st.permissions }, res ++ ["ok"])
+            | _, _, _ => (st, res ++ ["?"])
+        | ["bind", cliS, chS, fam, addrS, expS] =>
+            match cliS.toNat?, chS.toNat?, parseTurnIp fam addrS, expS.toNat? with
+            | some cli, some ch, some peer, some exp =>
+                let bnd : RtciFormal.TurnSecurity.ChannelBinding :=
+                  { client := cli, channel := ch, peer, expiresAtMs := exp }
+                ({ st with bindings := bnd :: st.bindings }, res ++ ["ok"])
+            | _, _, _, _ => (st, res ++ ["?"])
+        | ["relay", nowS, cliS, fam, addrS, lenS] =>
+            match nowS.toNat?, cliS.toNat?, parseTurnIp fam addrS, lenS.toNat? with
+            | some nowMs, some cli, some peer, some len =>
+                match st.relayData nowMs cli peer len with
+                | some n => (st, res ++ [s!"ok:{n}"])
+                | none   => (st, res ++ ["none"])
+            | _, _, _, _ => (st, res ++ ["?"])
+        | _ => (st, res ++ ["?"])
+      ) (init, [])
+      String.intercalate " " out
+  | "turn-security-bucket" :: burstS :: rateS :: maxBS :: startS :: ops =>
+      match burstS.toNat?, rateS.toNat?, maxBS.toNat?, startS.toNat? with
+      | some burst, some rate, some maxB, some startSec =>
+          let init := RtciFormal.TurnSecurity.PrefixBucket.init burst rate maxB startSec
+          let (_, out) := ops.foldl (fun (acc : RtciFormal.TurnSecurity.PrefixBucket × List String) op =>
+            let (b, res) := acc
+            match op.splitOn ":" with
+            | [tS, szS] =>
+                match tS.toNat?, szS.toNat? with
+                | some t, some sz =>
+                    let (b', sent) := b.handleUnauth t sz
+                    (b', res ++ [toString sent])
+                | _, _ => (b, res ++ ["?"])
+            | _ => (b, res ++ ["?"])
+          ) (init, [])
+          String.intercalate " " out
+      | _, _, _, _ => "ERROR bad args"
+  | "sframe-sender-trace" :: sidS :: epS :: genS :: ctrS :: ops =>
+      match sidS.toNat?, epS.toNat?, genS.toNat?, ctrS.toNat? with
+      | some sid, some ep, some gen, some ctr =>
+          let init : RtciFormal.SframeSender.SFrameSenderState :=
+            { senderId := sid, epoch := ep, gen := gen, ctr := ctr }
+          let (_, out) := ops.foldl (fun (acc : RtciFormal.SframeSender.SFrameSenderState × List String) op =>
+            let (st, res) := acc
+            match op with
+            | "enc" =>
+                match st.encryptFrame with
+                | some (st', em) =>
+                    (st', res ++ [s!"{em.kid.senderId}:{em.kid.epoch}:{em.kid.gen}:{em.ctr}"])
+                | none =>
+                    (st, res ++ ["exhausted"])
+            | "ratchet" =>
+                let st' := st.ratchetKey
+                (st', res ++ [s!"ratchet:{st'.gen}"])
+            | "epoch" =>
+                let st' := st.advanceEpoch
+                (st', res ++ [s!"epoch:{st'.epoch}"])
+            | _ => (st, res ++ ["?"])
+          ) (init, [])
+          String.intercalate " " out
+      | _, _, _, _ => "ERROR bad args"
+  | "dtls-flight-trace" :: maxRetS :: ops =>
+      match maxRetS.toNat? with
+      | some maxRet =>
+          let init := RtciFormal.DtlsFlight.FlightState.init maxRet
+          let (_, out) := ops.foldl (fun (acc : RtciFormal.DtlsFlight.FlightState × List String) op =>
+            let (st, res) := acc
+            let st' :=
+              match op.splitOn ":" with
+              | ["to"] => st.onTimeout
+              | ["ack", fS, epS] =>
+                  match fS.toNat?, epS.toNat? with
+                  | some f, some ep => st.onAck f ep
+                  | _, _ => st
+              | ["next"] => st.startNextFlight
+              | _ => st
+            let tag := s!"{fmtFlightStatus st'.status}:{st'.flight}:{st'.epoch}:{st'.retransmits}:{st'.remainingBudget}"
+            (st', res ++ [tag])
+          ) (init, [])
+          String.intercalate " " out
+      | none => "ERROR bad args"
+  | "dtls-reassembly-trace" :: maxHS :: maxMS :: ops =>
+      match maxHS.toNat?, maxMS.toNat? with
+      | some maxH, some maxM =>
+          let init := RtciFormal.DtlsFlight.ReassemblyBuf.empty maxH maxM
+          let (_, out) := ops.foldl (fun (acc : RtciFormal.DtlsFlight.ReassemblyBuf × List String) op =>
+            let (buf, res) := acc
+            match op.splitOn ":" with
+            | [seqS, msgLenS, offS, fragLenS] =>
+                match seqS.toNat?, msgLenS.toNat?, offS.toNat?, fragLenS.toNat? with
+                | some msgSeq, some msgLen, some fragOffset, some fragLen =>
+                    let (buf', outcome) := buf.insertFragment { msgSeq, msgLen, fragOffset, fragLen }
+                    let tag := match outcome with
+                      | .accepted added      => s!"acc:{added}:{buf'.reassemblyBytes}"
+                      | .rejectedOutOfRange  => s!"oor:{buf'.reassemblyBytes}"
+                      | .rejectedOverBudget  => s!"over:{buf'.reassemblyBytes}"
+                    (buf', res ++ [tag])
+                | _, _, _, _ => (buf, res ++ ["?"])
+            | _ => (buf, res ++ ["?"])
+          ) (init, [])
+          String.intercalate " " out
+      | _, _ => "ERROR bad args"
+  | "ice-pacing-trace" :: maxTrigS :: taMsS :: ops =>
+      match maxTrigS.toNat?, taMsS.toNat? with
+      | some maxTrig, some taMs =>
+          let init := RtciFormal.IcePacing.IcePacingState.init maxTrig taMs
+          let (_, out) := ops.foldl (fun (acc : RtciFormal.IcePacing.IcePacingState × List String) op =>
+            let (st, res) := acc
+            match op.splitOn ":" with
+            | ["enq", pidS] =>
+                match pidS.toNat? with
+                | some pid =>
+                    let st' := st.enqueueTriggered pid
+                    (st', res ++ [s!"len:{st'.triggered.entries.length}"])
+                | none => (st, res ++ ["?"])
+            | ["deq"] =>
+                let (q', popped) := st.triggered.dequeue
+                let st' := { st with triggered := q' }
+                let pTag := match popped with | some p => toString p | none => "none"
+                (st', res ++ [s!"deq:{pTag}:{st'.triggered.entries.length}"])
+            | ["nom", pidS, genS, stS] =>
+                match pidS.toNat?, genS.toNat?, parseCheckState stS with
+                | some pid, some gen, some cs =>
+                    let pair : RtciFormal.IcePacing.CandidatePair :=
+                      { pairId := pid, generation := gen, state := cs, retries := 0, maxRetries := 0 }
+                    let st' := st.nominatePair pair
+                    let sTag := match st'.selectedPair with
+                      | some p => toString p.pairId
+                      | none   => "none"
+                    (st', res ++ [s!"sel:{sTag}"])
+                | _, _, _ => (st, res ++ ["?"])
+            | ["restart"] =>
+                let st' := st.iceRestart
+                (st', res ++ [s!"gen:{st'.activeGeneration}"])
+            | ["pace", nowS] =>
+                match nowS.toNat? with
+                | some nowMs =>
+                    let (st', ok) := st.sendPacedCheck nowMs
+                    (st', res ++ [boolBit ok])
+                | none => (st, res ++ ["?"])
+            | _ => (st, res ++ ["?"])
+          ) (init, [])
+          String.intercalate " " out
+      | _, _ => "ERROR bad args"
+  | "ice-pair-drive" :: initStateS :: retriesS :: maxRetS :: ops =>
+      match parseCheckState initStateS, retriesS.toNat?, maxRetS.toNat? with
+      | some cs, some retries, some maxRetries =>
+          let init : RtciFormal.IcePacing.CandidatePair :=
+            { pairId := 0, generation := 0, state := cs, retries, maxRetries }
+          let (_, out) := ops.foldl (fun (acc : RtciFormal.IcePacing.CandidatePair × List String) op =>
+            let (p, res) := acc
+            match op.toNat? with
+            | some ok =>
+                let p' := p.driveOnce (ok != 0)
+                (p', res ++ [s!"{fmtCheckState p'.state}:{p'.retries}:{p'.measure}"])
+            | none => (p, res ++ ["?"])
+          ) (init, [])
+          String.intercalate " " out
+      | _, _, _ => "ERROR bad args"
   | _ => "ERROR unknown command"
 
 private partial def readAllLines (stdin : IO.FS.Stream) (acc : List String) : IO (List String) := do

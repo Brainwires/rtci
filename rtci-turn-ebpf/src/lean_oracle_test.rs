@@ -4,25 +4,28 @@
 //! `rtci-oracle`).
 
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use crate::abi::{
-    CHANNEL_MAX, CHANNEL_MIN, ClientToPeerVal, PeerToClientVal, TURN_FLAG_STATIC_L2,
-    TURN_FLAG_ZERO_UDP_CSUM,
+    CHANNEL_MAX, CHANNEL_MIN, ChannelActionV6, ClientToPeerVal, PeerActionV6, PeerToClientVal,
+    TURN_FLAG_STATIC_L2, TURN_FLAG_ZERO_UDP_CSUM,
 };
 use crate::rewrite::{
-    incremental_ip_csum_be, incremental_udp_csum_be, ipv4_checksum_be, rewrite_client_to_peer,
-    rewrite_peer_to_client, udp_ipv4_checksum_be,
+    incremental_ip_csum_be, incremental_udp_csum_be, incremental_udp_ipv6_csum_be,
+    ipv4_checksum_be, rewrite_client_to_peer, rewrite_client_to_peer_v6, rewrite_peer_to_client,
+    rewrite_peer_to_client_v6, udp_ipv4_checksum_be, udp_ipv6_checksum_be,
 };
 use crate::{ChannelOffloadRoute, OffloadError};
 
 const ETH_LEN: usize = 14;
 const IP_LEN: usize = 20;
+const IPV6_LEN: usize = 40;
 const UDP_LEN: usize = 8;
 const HDR_LEN: usize = ETH_LEN + IP_LEN + UDP_LEN;
+const HDR_LEN_V6: usize = ETH_LEN + IPV6_LEN + UDP_LEN;
 
 struct SplitMix64(u64);
 
@@ -807,6 +810,340 @@ fn lean_oracle_randomized_turn_ebpf_udp_csum_and_rewrites() {
 
     eprintln!(
         "lean_oracle_randomized_turn_ebpf_udp_csum_and_rewrites: {} queries matched in {:.2?}",
+        commands.len(),
+        started.elapsed()
+    );
+}
+
+fn ipv6_words_ne(addr: &[u8; 16]) -> [u32; 4] {
+    [
+        u32::from_ne_bytes([addr[0], addr[1], addr[2], addr[3]]),
+        u32::from_ne_bytes([addr[4], addr[5], addr[6], addr[7]]),
+        u32::from_ne_bytes([addr[8], addr[9], addr[10], addr[11]]),
+        u32::from_ne_bytes([addr[12], addr[13], addr[14], addr[15]]),
+    ]
+}
+
+fn random_ipv6(rng: &mut SplitMix64) -> Ipv6Addr {
+    let hi = rng.next_u64();
+    let lo = rng.next_u64();
+    Ipv6Addr::from((u128::from(hi) << 64) | u128::from(lo))
+}
+
+fn build_udp_ipv6_frame(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let udp_len = (UDP_LEN + payload.len()) as u16;
+    let mut ipv6 = [0u8; IPV6_LEN];
+    ipv6[0] = 0x60; // version 6
+    ipv6[4..6].copy_from_slice(&udp_len.to_be_bytes());
+    ipv6[6] = 17; // Next Header = UDP
+    ipv6[7] = 64; // Hop Limit
+    ipv6[8..24].copy_from_slice(&src_ip.octets());
+    ipv6[24..40].copy_from_slice(&dst_ip.octets());
+
+    let mut udp = Vec::with_capacity(UDP_LEN + payload.len());
+    udp.extend_from_slice(&src_port.to_be_bytes());
+    udp.extend_from_slice(&dst_port.to_be_bytes());
+    udp.extend_from_slice(&udp_len.to_be_bytes());
+    udp.extend_from_slice(&[0, 0]);
+    udp.extend_from_slice(payload);
+    let udp_csum = udp_ipv6_checksum_be(src_ip, dst_ip, &udp);
+    udp[6..8].copy_from_slice(&udp_csum.to_ne_bytes());
+
+    let mut frame = Vec::with_capacity(ETH_LEN + IPV6_LEN + udp.len());
+    frame.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+    frame.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    frame.extend_from_slice(&[0x86, 0xDD]); // ETH_P_IPV6
+    frame.extend_from_slice(&ipv6);
+    frame.extend_from_slice(&udp);
+    frame
+}
+
+fn verify_ipv6_frame_checksum(frame: &[u8], expected_src: Ipv6Addr, expected_dst: Ipv6Addr) {
+    assert_eq!(&frame[12..14], &[0x86, 0xDD]);
+    assert_eq!(frame[ETH_LEN] >> 4, 6);
+    assert_eq!(frame[ETH_LEN + 6], 17);
+    assert_eq!(&frame[ETH_LEN + 8..ETH_LEN + 24], &expected_src.octets());
+    assert_eq!(&frame[ETH_LEN + 24..ETH_LEN + 40], &expected_dst.octets());
+
+    let udp = &frame[ETH_LEN + IPV6_LEN..];
+    let stored_udp = u16::from_ne_bytes([udp[6], udp[7]]);
+    assert_ne!(
+        stored_udp, 0,
+        "RFC 8200 §8.1 forbids zero UDP checksum over IPv6"
+    );
+    assert_eq!(
+        stored_udp,
+        udp_ipv6_checksum_be(expected_src, expected_dst, udp),
+        "IPv6 UDP incremental checksum mismatch vs full RFC 8200 recomputation"
+    );
+}
+
+#[test]
+fn lean_oracle_turn_ebpf_ipv6_boundary_and_randomized() {
+    let Some(oracle) = find_oracle() else {
+        eprintln!(
+            "skipping lean_oracle_turn_ebpf_ipv6_boundary_and_randomized (rtci-oracle not built)"
+        );
+        return;
+    };
+
+    let started = Instant::now();
+    let mut rng = SplitMix64::new(0x7052_4E66_2026);
+    let mut commands = Vec::with_capacity(3_100);
+    let mut rust_outputs = Vec::with_capacity(3_100);
+
+    // 1. 2,000 randomized + edge incremental_udp_ipv6_csum_be queries (incl. 0x0000 -> 0xFFFF wrap).
+    for i in 0..2_000 {
+        let (
+            old_c,
+            old_s,
+            new_s,
+            old_d,
+            new_d,
+            old_sp,
+            new_sp,
+            old_dp,
+            new_dp,
+            old_len,
+            new_len,
+            old_cd0,
+            new_cd0,
+            old_cd1,
+            new_cd1,
+        ) = if i % 8 == 0 {
+            // Identity update on 0xFFFF forces raw fold 0x0000 -> 0xFFFF mapping.
+            let s = random_ipv6(&mut rng).octets();
+            let d = random_ipv6(&mut rng).octets();
+            let sp = rng.next_u16();
+            let dp = rng.next_u16();
+            let l = rng.next_u16();
+            let c0 = rng.next_u16();
+            let c1 = rng.next_u16();
+            (0xFFFF, s, s, d, d, sp, sp, dp, dp, l, l, c0, c0, c1, c1)
+        } else {
+            let old_c = match i % 16 {
+                1 => 0x0001,
+                2 => 0x7FFF,
+                3 => 0x8000,
+                4 => 0xFFFE,
+                5 => 0xFFFF,
+                _ => rng.next_u16() | 1,
+            };
+            (
+                old_c,
+                random_ipv6(&mut rng).octets(),
+                random_ipv6(&mut rng).octets(),
+                random_ipv6(&mut rng).octets(),
+                random_ipv6(&mut rng).octets(),
+                rng.next_u16(),
+                rng.next_u16(),
+                rng.next_u16(),
+                rng.next_u16(),
+                rng.next_u16(),
+                rng.next_u16(),
+                rng.next_u16(),
+                rng.next_u16(),
+                rng.next_u16(),
+                rng.next_u16(),
+            )
+        };
+
+        let res = incremental_udp_ipv6_csum_be(
+            old_c, &old_s, &new_s, &old_d, &new_d, old_sp, new_sp, old_dp, new_dp, old_len,
+            new_len, old_cd0, new_cd0, old_cd1, new_cd1,
+        );
+        assert_ne!(res, 0, "RFC 8200 §8.1 IPv6 UDP checksum must never be 0");
+
+        let os = ipv6_words_ne(&old_s);
+        let ns = ipv6_words_ne(&new_s);
+        let od = ipv6_words_ne(&old_d);
+        let nd = ipv6_words_ne(&new_d);
+        commands.push(format!(
+            "turn-ipv6-udp-csum {old_c} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {old_sp} {new_sp} {old_dp} {new_dp} {old_len} {new_len} {old_cd0} {new_cd0} {old_cd1} {new_cd1}",
+            os[0], os[1], os[2], os[3],
+            ns[0], ns[1], ns[2], ns[3],
+            od[0], od[1], od[2], od[3],
+            nd[0], nd[1], nd[2], nd[3],
+        ));
+        rust_outputs.push(res.to_string());
+    }
+
+    let smac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x01];
+    let dmac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x02];
+
+    // 2. 500 randomized + edge end-to-end rewrite_client_to_peer_v6 frames vs turn-ipv6-lengths-c2p
+    //    (plus C2P -> P2C round-trip checksum & payload conservation).
+    for i in 0..500 {
+        let client_ip = random_ipv6(&mut rng);
+        let server_ip = random_ipv6(&mut rng);
+        let relay_ip = random_ipv6(&mut rng);
+        let peer_ip = random_ipv6(&mut rng);
+        let client_port = 1024 + (rng.gen_range(60_000) as u16);
+        let server_port = 3478;
+        let relay_port = 1024 + (rng.gen_range(60_000) as u16);
+        let peer_port = 1024 + (rng.gen_range(60_000) as u16);
+
+        let c2p_val = ChannelActionV6::new(relay_ip, peer_ip, relay_port, peer_port, 0);
+
+        let media_len = match i % 8 {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            _ => rng.gen_range(1200) as usize,
+        };
+        let media: Vec<u8> = (0..media_len)
+            .map(|k| ((rng.next_u64() as usize ^ k) & 0xFF) as u8)
+            .collect();
+
+        let (ch, claimed_cd_len) = match i % 10 {
+            8 => {
+                let bad_ch = if i % 20 == 8 {
+                    CHANNEL_MIN - 1
+                } else {
+                    CHANNEL_MAX + 1
+                };
+                (bad_ch, media_len as u16)
+            }
+            9 => {
+                let ch =
+                    CHANNEL_MIN + (rng.gen_range(u64::from(CHANNEL_MAX - CHANNEL_MIN + 1)) as u16);
+                (
+                    ch,
+                    (media_len as u16).wrapping_add(1 + (rng.gen_range(16) as u16)),
+                )
+            }
+            _ => {
+                let ch =
+                    CHANNEL_MIN + (rng.gen_range(u64::from(CHANNEL_MAX - CHANNEL_MIN + 1)) as u16);
+                (ch, media_len as u16)
+            }
+        };
+
+        let mut cd = Vec::with_capacity(4 + media.len());
+        cd.extend_from_slice(&ch.to_be_bytes());
+        cd.extend_from_slice(&claimed_cd_len.to_be_bytes());
+        cd.extend_from_slice(&media);
+
+        let frame = build_udp_ipv6_frame(client_ip, server_ip, client_port, server_port, &cd);
+        let pay_len = u16::from_be_bytes([frame[ETH_LEN + 4], frame[ETH_LEN + 5]]);
+        let udp_len =
+            u16::from_be_bytes([frame[ETH_LEN + IPV6_LEN + 4], frame[ETH_LEN + IPV6_LEN + 5]]);
+
+        commands.push(format!(
+            "turn-ipv6-lengths-c2p {pay_len} {udp_len} {ch} {claimed_cd_len}"
+        ));
+        match rewrite_client_to_peer_v6(&frame, &c2p_val, smac, dmac) {
+            None => rust_outputs.push("none".to_owned()),
+            Some(out) => {
+                verify_ipv6_frame_checksum(&out, relay_ip, peer_ip);
+                assert_eq!(&out[HDR_LEN_V6..], media.as_slice());
+                let out_pay = u16::from_be_bytes([out[ETH_LEN + 4], out[ETH_LEN + 5]]);
+                let out_udp =
+                    u16::from_be_bytes([out[ETH_LEN + IPV6_LEN + 4], out[ETH_LEN + IPV6_LEN + 5]]);
+                let payload_len = out.len() - HDR_LEN_V6;
+                rust_outputs.push(format!("ok {out_pay} {out_udp} {payload_len}"));
+
+                // Verify lossless C2P -> P2C round-trip restores exact original lengths and payload.
+                let p2c_rt =
+                    PeerActionV6::new(server_ip, client_ip, server_port, client_port, ch, 0);
+                let back = rewrite_peer_to_client_v6(&out, &p2c_rt, smac, dmac)
+                    .expect("C2P->P2C IPv6 round-trip");
+                verify_ipv6_frame_checksum(&back, server_ip, client_ip);
+                assert_eq!(
+                    u16::from_be_bytes([back[ETH_LEN + 4], back[ETH_LEN + 5]]),
+                    pay_len
+                );
+                assert_eq!(&back[HDR_LEN_V6 + 4..], media.as_slice());
+            }
+        }
+    }
+
+    // 3. 500 randomized + edge end-to-end rewrite_peer_to_client_v6 frames vs turn-ipv6-lengths-p2c.
+    for i in 0..500 {
+        let client_ip = random_ipv6(&mut rng);
+        let server_ip = random_ipv6(&mut rng);
+        let relay_ip = random_ipv6(&mut rng);
+        let peer_ip = random_ipv6(&mut rng);
+        let client_port = 1024 + (rng.gen_range(60_000) as u16);
+        let server_port = 3478;
+        let relay_port = 1024 + (rng.gen_range(60_000) as u16);
+        let peer_port = 1024 + (rng.gen_range(60_000) as u16);
+        let ch = CHANNEL_MIN + (rng.gen_range(u64::from(CHANNEL_MAX - CHANNEL_MIN + 1)) as u16);
+        let p2c_val = PeerActionV6::new(server_ip, client_ip, server_port, client_port, ch, 0);
+
+        if i % 10 == 9 {
+            // Boundary rejections: udp_len < 8, ipv6_payload_len != udp_len, or overflow (> 65531).
+            let (pay_len, udp_len) = match i % 30 {
+                9 => {
+                    let u = rng.gen_range(8) as u16;
+                    (u, u)
+                }
+                19 => (20u16, 16u16), // ipv6_payload_len != udp_len
+                _ => {
+                    let p = 65_532 + (rng.gen_range(4) as u16);
+                    (p, p)
+                }
+            };
+            let mut frame = build_udp_ipv6_frame(peer_ip, relay_ip, peer_port, relay_port, &[]);
+            frame[ETH_LEN + 4..ETH_LEN + 6].copy_from_slice(&pay_len.to_be_bytes());
+            frame[ETH_LEN + IPV6_LEN + 4..ETH_LEN + IPV6_LEN + 6]
+                .copy_from_slice(&udp_len.to_be_bytes());
+            commands.push(format!("turn-ipv6-lengths-p2c {pay_len} {udp_len} {ch}"));
+            assert!(rewrite_peer_to_client_v6(&frame, &p2c_val, smac, dmac).is_none());
+            rust_outputs.push("none".to_owned());
+        } else {
+            let media_len = match i % 8 {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                _ => rng.gen_range(1200) as usize,
+            };
+            let media: Vec<u8> = (0..media_len)
+                .map(|k| ((rng.next_u64() as usize ^ k) & 0xFF) as u8)
+                .collect();
+            let frame = build_udp_ipv6_frame(peer_ip, relay_ip, peer_port, relay_port, &media);
+            let pay_len = u16::from_be_bytes([frame[ETH_LEN + 4], frame[ETH_LEN + 5]]);
+            let udp_len =
+                u16::from_be_bytes([frame[ETH_LEN + IPV6_LEN + 4], frame[ETH_LEN + IPV6_LEN + 5]]);
+
+            commands.push(format!("turn-ipv6-lengths-p2c {pay_len} {udp_len} {ch}"));
+            match rewrite_peer_to_client_v6(&frame, &p2c_val, smac, dmac) {
+                None => rust_outputs.push("none".to_owned()),
+                Some(out) => {
+                    verify_ipv6_frame_checksum(&out, server_ip, client_ip);
+                    let out_pay = u16::from_be_bytes([out[ETH_LEN + 4], out[ETH_LEN + 5]]);
+                    let out_udp = u16::from_be_bytes([
+                        out[ETH_LEN + IPV6_LEN + 4],
+                        out[ETH_LEN + IPV6_LEN + 5],
+                    ]);
+                    let out_ch = u16::from_be_bytes([out[HDR_LEN_V6], out[HDR_LEN_V6 + 1]]);
+                    let out_cd_len = u16::from_be_bytes([out[HDR_LEN_V6 + 2], out[HDR_LEN_V6 + 3]]);
+                    assert_eq!(out_ch, ch);
+                    assert_eq!(&out[HDR_LEN_V6 + 4..], media.as_slice());
+                    rust_outputs.push(format!("ok {out_pay} {out_udp} {out_cd_len}"));
+                }
+            }
+        }
+    }
+
+    let oracle_outputs = run_oracle_batch(&oracle, &commands);
+    for (cmd, (r, l)) in commands
+        .iter()
+        .zip(rust_outputs.iter().zip(oracle_outputs.iter()))
+    {
+        assert_eq!(r, l, "IPv6 turn-ebpf mismatch for `{cmd}`");
+    }
+
+    eprintln!(
+        "lean_oracle_turn_ebpf_ipv6_boundary_and_randomized: {} queries matched in {:.2?}",
         commands.len(),
         started.elapsed()
     );

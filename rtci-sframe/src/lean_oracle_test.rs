@@ -1,14 +1,19 @@
 //! Differential oracle tests comparing `rtci-sframe` against the formally verified
 //! Lean 4 specification (`formal/lean/RtciFormal/Sframe.lean` via `rtci-oracle`).
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+use crate::cipher_suite::CipherSuite;
+use crate::context::SFrameContext;
 use crate::error::Error;
 use crate::header::{Header, MAX_HEADER_LEN};
+use crate::key_id::SenderKeyIdLayout;
 use crate::replay::ReplayWindow;
+use crate::sender_key::SenderKeyRatchet;
 
 struct SplitMix64(u64);
 
@@ -497,6 +502,177 @@ fn lean_oracle_randomized_sframe_header_and_replay() {
 
     eprintln!(
         "rtci-sframe randomized oracle: 4,000 encode + 2,000 decode + 10,000 replay ops (40x250) verified in {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn lean_oracle_sframe_sender_monotonicity_ratchet_and_exhaustion() {
+    let Some(oracle) = find_oracle() else {
+        eprintln!(
+            "skipping lean_oracle_sframe_sender_monotonicity_ratchet_and_exhaustion (rtci-oracle not built)"
+        );
+        return;
+    };
+
+    let started = Instant::now();
+    let provider = crypto::default_provider().expect("built-in crypto provider");
+    let suite = CipherSuite::Aes128GcmSha256_128;
+    let layout = SenderKeyIdLayout::new(8).expect("8-bit ratchet layout");
+
+    let mut commands = Vec::new();
+    let mut rust_outputs = Vec::new();
+
+    // 1. Exhaustion boundary at 2^48 - 1 (RFC 9605 Lean model ceiling) + u64::MAX context ceiling.
+    {
+        const MAX_SFRAME_CTR_48: u64 = (1u64 << 48) - 1;
+        let start_ctr = MAX_SFRAME_CTR_48 - 3;
+        let mut ctx = SFrameContext::new(suite, provider.clone());
+        let base_key = [0x33u8; 16];
+        ctx.add_send_key_at(1, &base_key, start_ctr)
+            .expect("add_send_key_at");
+
+        let mut rust_steps = Vec::new();
+        let ops = ["enc"; 5];
+        for _ in 0..ops.len() {
+            let next = ctx.next_counter(1).expect("counter present");
+            if next < MAX_SFRAME_CTR_48 {
+                let mut out = Vec::new();
+                let hdr = ctx
+                    .encrypt_into(1, b"meta", b"frame", &mut out)
+                    .expect("encrypt before 2^48-1 ceiling");
+                assert_eq!(hdr.ctr, next);
+                assert_eq!(ctx.next_counter(1), Some(next + 1));
+                rust_steps.push(format!("1:0:0:{}", hdr.ctr));
+            } else {
+                rust_steps.push("exhausted".to_owned());
+            }
+        }
+        commands.push(format!(
+            "sframe-sender-trace 1 0 0 {start_ctr} {}",
+            ops.join(" ")
+        ));
+        rust_outputs.push(rust_steps.join(" "));
+
+        // Also verify SFrameContext's hard u64::MAX exhaustion guard returns Error::CounterExhausted.
+        let mut u64_ctx = SFrameContext::new(suite, provider.clone());
+        u64_ctx
+            .add_send_key_at(9, &base_key, u64::MAX)
+            .expect("add at u64::MAX");
+        let mut out = Vec::new();
+        let hdr = u64_ctx
+            .encrypt_into(9, b"", b"last", &mut out)
+            .expect("u64::MAX encrypt succeeds once");
+        assert_eq!(hdr.ctr, u64::MAX);
+        assert_eq!(u64_ctx.next_counter(9), None);
+        assert_eq!(
+            u64_ctx.encrypt_into(9, b"", b"overflow", &mut out),
+            Err(Error::CounterExhausted(9))
+        );
+    }
+
+    // 2. 25 randomized multi-sender traces driving real SenderKeyRatchet + SFrameContext
+    //    across encryptions, key ratchets, and epoch advances (1,500+ total ops).
+    let mut rng = SplitMix64::new(0x5F2A_5E4D_2026);
+    let mut global_seen: HashSet<(u64, u64, u64, u64)> = HashSet::new();
+
+    for sender_id in 0..25u64 {
+        let mut ctx = SFrameContext::new(suite, provider.clone());
+        let mut epoch = 0u64;
+        let mut ratchet_gen = 0u64;
+        let mut key_seed = [0u8; 16];
+        key_seed[0..8].copy_from_slice(&sender_id.to_be_bytes());
+        key_seed[8..16].copy_from_slice(&epoch.to_be_bytes());
+
+        let mut ratchet = SenderKeyRatchet::new(
+            suite,
+            provider.clone(),
+            layout,
+            sender_id * 100 + epoch,
+            &key_seed,
+        )
+        .expect("SenderKeyRatchet::new");
+        ctx.add_send_key(ratchet.key_id(), ratchet.base_key())
+            .expect("add initial send key");
+
+        let mut ops = Vec::with_capacity(60);
+        let mut rust_steps = Vec::with_capacity(60);
+        let mut out = Vec::new();
+
+        for _ in 0..60 {
+            match rng.gen_range(10) {
+                // Encrypt frame under current (sender_id, epoch, ratchet_gen)
+                0..=6 => {
+                    ops.push("enc");
+                    out.clear();
+                    let kid = ratchet.key_id();
+                    let hdr = ctx
+                        .encrypt_into(kid, b"hdr", b"media-payload", &mut out)
+                        .expect("encrypt_into");
+                    assert_eq!(hdr.kid, kid);
+                    assert_eq!(ratchet.ratchet_step(), ratchet_gen);
+                    assert!(
+                        global_seen.insert((sender_id, epoch, ratchet_gen, hdr.ctr)),
+                        "duplicate (senderId, epoch, gen, ctr) emitted!"
+                    );
+                    rust_steps.push(format!("{sender_id}:{epoch}:{ratchet_gen}:{}", hdr.ctr));
+                }
+                // Advance SenderKeyRatchet (increments gen, resets ctr to 0 under new key)
+                7..=8 => {
+                    ops.push("ratchet");
+                    let old_kid = ratchet.key_id();
+                    let new_kid = ratchet.advance().expect("ratchet advance");
+                    ratchet_gen += 1;
+                    assert_eq!(ratchet.ratchet_step(), ratchet_gen);
+                    ctx.remove_key(old_kid);
+                    ctx.add_send_key(new_kid, ratchet.base_key())
+                        .expect("install ratcheted send key");
+                    assert_eq!(ctx.next_counter(new_kid), Some(0));
+                    rust_steps.push(format!("ratchet:{ratchet_gen}"));
+                }
+                // Advance epoch (increments epoch, resets gen=0 and ctr=0)
+                _ => {
+                    ops.push("epoch");
+                    let old_kid = ratchet.key_id();
+                    ctx.remove_key(old_kid);
+                    epoch += 1;
+                    ratchet_gen = 0;
+                    key_seed[8..16].copy_from_slice(&epoch.to_be_bytes());
+                    ratchet = SenderKeyRatchet::new(
+                        suite,
+                        provider.clone(),
+                        layout,
+                        sender_id * 100 + epoch,
+                        &key_seed,
+                    )
+                    .expect("epoch ratchet");
+                    ctx.add_send_key(ratchet.key_id(), ratchet.base_key())
+                        .expect("install new epoch key");
+                    assert_eq!(ctx.next_counter(ratchet.key_id()), Some(0));
+                    rust_steps.push(format!("epoch:{epoch}"));
+                }
+            }
+        }
+
+        commands.push(format!(
+            "sframe-sender-trace {sender_id} 0 0 0 {}",
+            ops.join(" ")
+        ));
+        rust_outputs.push(rust_steps.join(" "));
+    }
+
+    let oracle_outputs = run_oracle_batch(&oracle, &commands);
+    for (cmd, (r, l)) in commands
+        .iter()
+        .zip(rust_outputs.iter().zip(oracle_outputs.iter()))
+    {
+        assert_eq!(r, l, "sframe-sender oracle mismatch for `{cmd}`");
+    }
+
+    eprintln!(
+        "lean_oracle_sframe_sender_monotonicity_ratchet_and_exhaustion: {} unique nonces across {} traces verified in {:.2?}",
+        global_seen.len(),
+        commands.len(),
         started.elapsed()
     );
 }
