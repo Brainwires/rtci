@@ -88,6 +88,10 @@ shared = { version = "1.5.0", path = "rtci-shared", package = "rtci-shared", def
 srtp = { version = "1.5.0", path = "rtci-srtp", package = "rtci-srtp", default-features = false }
 stun = { version = "1.5.0", path = "rtci-stun", package = "rtci-stun", default-features = false }
 turn = { version = "1.5.0", path = "rtci-turn", package = "rtci-turn", default-features = false }
+# Deterministic network simulator (pure-Rust NAT/AQM/chaos default features; path-only so
+# `cargo publish` drops the root crate's dev-dependency on it and default builds never unify
+# `rtci/deterministic`).
+simnet = { path = "rtci-simnet", package = "rtci-simnet" }
 # Opt-in Linux eBPF XDP/TC offload used by examples/turn-server (not published in 1.0.0; path-only
 # here so `cargo publish` drops the root crate's dev-dependency on it).
 turn-ebpf = { path = "rtci-turn-ebpf", package = "rtci-turn-ebpf" }
@@ -331,6 +335,7 @@ sansio.workspace = true
 shared.workspace = true
 ice.workspace = true
 signal.workspace = true
+simnet.workspace = true
 stream-driver.workspace = true
 
 tokio.workspace = true
