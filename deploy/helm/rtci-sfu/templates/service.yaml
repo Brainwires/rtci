@@ -1,0 +1,33 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rtci-sfu.fullname" . }}
+  labels:
+    {{- include "rtci-sfu.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "rtci-sfu.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.ports.http }}
+      targetPort: http
+      protocol: TCP
+    - name: media-udp
+      port: {{ .Values.ports.mediaUdp }}
+      targetPort: media-udp
+      protocol: UDP
+    {{- if .Values.federation.enabled }}
+    - name: cascade-udp
+      port: {{ .Values.ports.cascadeUdp }}
+      targetPort: cascade-udp
+      protocol: UDP
+    {{- end }}
+    - name: {{ .Values.service.metricsPortName | default "metrics" }}
+      port: {{ .Values.ports.metrics }}
+      targetPort: {{ .Values.service.metricsPortName | default "metrics" }}
+      protocol: TCP

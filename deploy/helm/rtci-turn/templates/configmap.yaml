@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rtci-turn.fullname" . }}
+  labels:
+    {{- include "rtci-turn.labels" . | nindent 4 }}
+data:
+  turnserver.conf: |
+    # Managed by Helm chart rtci-turn
+    listening-ip={{ .Values.turn.listeningIp }}
+    listening-port={{ .Values.ports.turn }}
+    {{- if .Values.tls.enabled }}
+    tls-listening-port={{ .Values.ports.tls }}
+    cert={{ .Values.tls.mountPath }}/{{ .Values.tls.certFile }}
+    pkey={{ .Values.tls.mountPath }}/{{ .Values.tls.keyFile }}
+    {{- end }}
+    {{- if not .Values.turn.tcpRelay }}
+    no-tcp-relay
+    {{- end }}
+    min-port={{ .Values.ports.minRelayPort }}
+    max-port={{ .Values.ports.maxRelayPort }}
+    {{- if .Values.turn.externalIp }}
+    external-ip={{ .Values.turn.externalIp }}
+    {{- end }}
+    realm={{ .Values.turn.realm }}
+    use-auth-secret
+    user-quota={{ .Values.turn.userQuota }}
+    total-quota={{ .Values.turn.totalQuota }}
+    max-bps={{ .Values.turn.maxBps }}
+    max-allocate-lifetime={{ .Values.turn.maxAllocateLifetime }}
+    permission-lifetime={{ .Values.turn.permissionLifetime }}
+    channel-lifetime={{ .Values.turn.channelLifetime }}
+    stale-nonce={{ .Values.turn.staleNonce }}
+    metrics-interval={{ .Values.turn.metricsInterval }}
+    {{- with .Values.turn.extraConfig }}
+    {{ . | nindent 4 }}
+    {{- end }}

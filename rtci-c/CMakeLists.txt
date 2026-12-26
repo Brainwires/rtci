@@ -102,6 +102,17 @@ if(RTCI_BUILD_EXAMPLES AND UNIX)
   target_link_libraries(c_datachannel_loopback PRIVATE rtci::rtci)
   add_test(NAME c_datachannel_loopback COMMAND c_datachannel_loopback)
 
+  add_executable(c_media_loopback examples/c_media_loopback.c)
+  set_target_properties(c_media_loopback PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+    BUILD_RPATH "${RTCI_LIB_DIR}"
+  )
+  target_compile_options(c_media_loopback PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(c_media_loopback PRIVATE rtci::rtci)
+  add_test(NAME c_media_loopback COMMAND c_media_loopback)
+
   add_executable(cpp_datachannel_loopback examples/cpp_datachannel_loopback.cpp)
   set_target_properties(cpp_datachannel_loopback PROPERTIES
     CXX_STANDARD 17

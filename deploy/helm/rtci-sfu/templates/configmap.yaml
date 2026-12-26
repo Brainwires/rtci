@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rtci-sfu.fullname" . }}
+  labels:
+    {{- include "rtci-sfu.labels" . | nindent 4 }}
+data:
+  sfu.toml: |
+    [server]
+    http_addr = {{ .Values.sfu.httpListenAddr | quote }}
+    udp_addr = {{ .Values.sfu.publicUdpAddr | quote }}
+    metrics_addr = {{ .Values.sfu.metricsListenAddr | quote }}
+    shards = {{ .Values.sfu.shards }}
+
+    [dynacast]
+    enabled = {{ .Values.sfu.dynacast.enabled }}
+    pause_delay_secs = {{ .Values.sfu.dynacast.pauseDelaySeconds }}
+
+    [last_n]
+    enabled = {{ .Values.sfu.lastN.enabled }}
+    max_active_video_tracks = {{ .Values.sfu.lastN.maxActiveVideoTracks }}
+
+    [federation]
+    enabled = {{ .Values.federation.enabled }}
+    region = {{ .Values.federation.region | quote }}
+    cascade_port = {{ .Values.ports.cascadeUdp }}
+    max_active_video_legs_per_room = {{ .Values.federation.maxActiveVideoLegsPerRoom }}
+    health_probe_interval_secs = {{ .Values.federation.healthProbeIntervalSeconds }}
+    failover_timeout_secs = {{ .Values.federation.failoverTimeoutSeconds }}
+    recovery_consecutive_probes = {{ .Values.federation.recoveryConsecutiveProbes }}
+    {{- range .Values.federation.peers }}
+
+    [[federation.peers]]
+    region = {{ .region | quote }}
+    endpoint = {{ .endpoint | quote }}
+    base_rtt_ms = {{ .baseRttMs }}
+    {{- end }}

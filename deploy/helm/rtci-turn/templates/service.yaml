@@ -1,0 +1,35 @@
+{{- if .Values.service.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rtci-turn.fullname" . }}
+  labels:
+    {{- include "rtci-turn.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "rtci-turn.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: turn-udp
+      port: {{ .Values.ports.turn }}
+      targetPort: turn-udp
+      protocol: UDP
+    - name: turn-tcp
+      port: {{ .Values.ports.turn }}
+      targetPort: turn-tcp
+      protocol: TCP
+    {{- if .Values.tls.enabled }}
+    - name: turns-tcp
+      port: {{ .Values.ports.tls }}
+      targetPort: turns-tcp
+      protocol: TCP
+    {{- end }}
+    - name: {{ .Values.service.metricsPortName | default "metrics" }}
+      port: {{ .Values.ports.metrics }}
+      targetPort: {{ .Values.service.metricsPortName | default "metrics" }}
+      protocol: TCP
+{{- end }}

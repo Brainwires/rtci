@@ -1,0 +1,162 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "rtci-sfu.fullname" . }}
+  labels:
+    {{- include "rtci-sfu.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "rtci-sfu.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "rtci-sfu.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      hostNetwork: {{ .Values.hostNetwork }}
+      {{- if .Values.hostNetwork }}
+      dnsPolicy: {{ .Values.dnsPolicy | default "ClusterFirstWithHostNet" }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      containers:
+        - name: rtci-sfu
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --http
+            - {{ .Values.sfu.httpListenAddr | quote }}
+            - --udp
+            - {{ .Values.sfu.publicUdpAddr | quote }}
+            {{- range .Values.sfu.iceServers }}
+            - --ice-server
+            - {{ . | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.ports.http }}
+              protocol: TCP
+            - name: media-udp
+              containerPort: {{ .Values.ports.mediaUdp }}
+              protocol: UDP
+            {{- if .Values.federation.enabled }}
+            - name: cascade-udp
+              containerPort: {{ .Values.ports.cascadeUdp }}
+              protocol: UDP
+            {{- end }}
+            - name: {{ .Values.service.metricsPortName | default "metrics" }}
+              containerPort: {{ .Values.ports.metrics }}
+              protocol: TCP
+          env:
+            - name: RUST_LOG
+              value: {{ .Values.env.RUST_LOG | default "info" | quote }}
+            - name: RTCI_SFU_CONFIG
+              value: /etc/rtci-sfu/sfu.toml
+            - name: RTCI_SFU_REGION
+              value: {{ .Values.federation.region | quote }}
+            - name: RTCI_SFU_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- if .Values.sfu.auth.existingSecret }}
+            - name: RTCI_SFU_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.sfu.auth.existingSecret }}
+                  key: {{ .Values.sfu.auth.secretKey }}
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /layers
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /layers
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          {{- if .Values.preStopDrain.enabled }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - |
+                    set -eu
+                    ADDR="{{ .Values.preStopDrain.adminAddr }}"
+                    MAX_WAIT="{{ .Values.preStopDrain.maxWaitSeconds }}"
+                    INTERVAL="{{ .Values.preStopDrain.pollIntervalSeconds }}"
+                    TARGET="{{ .Values.preStopDrain.targetNode }}"
+                    QUERY=""
+                    if [ -n "${TARGET}" ]; then
+                      QUERY="?target_node=${TARGET}"
+                    fi
+                    # Triggers RoomManager::begin_drain + FederationRouter::begin_node_drain:
+                    # reroutes cascade legs, rejects new joins, and migrates subscribers before publishers.
+                    if command -v curl >/dev/null 2>&1; then
+                      curl -fsS -X POST "http://${ADDR}/admin/drain${QUERY}" >/dev/null || true
+                    elif command -v wget >/dev/null 2>&1; then
+                      wget -qO- --post-data="" "http://${ADDR}/admin/drain${QUERY}" >/dev/null || true
+                    fi
+                    ELAPSED=0
+                    while [ "${ELAPSED}" -lt "${MAX_WAIT}" ]; do
+                      if command -v curl >/dev/null 2>&1; then
+                        ACTIVE=$(curl -fsS "http://${ADDR}/metrics" 2>/dev/null | awk '/^rtci_sfu_active_peers /{print $2; exit}')
+                      elif command -v wget >/dev/null 2>&1; then
+                        ACTIVE=$(wget -qO- "http://${ADDR}/metrics" 2>/dev/null | awk '/^rtci_sfu_active_peers /{print $2; exit}')
+                      else
+                        ACTIVE=""
+                      fi
+                      if [ "${ACTIVE:-}" = "0" ]; then
+                        exit 0
+                      fi
+                      sleep "${INTERVAL}"
+                      ELAPSED=$((ELAPSED + INTERVAL))
+                    done
+                    exit 0
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/rtci-sfu/sfu.toml
+              subPath: sfu.toml
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "rtci-sfu.fullname" . }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

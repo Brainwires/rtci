@@ -1,0 +1,19 @@
+apiVersion: v2
+name: rtci-turn
+description: Pure-Rust RFC 8656 / RFC 6062 TURN & STUN server (drop-in coturn replacement) with zero-interruption graceful drain, TLS hot-reload, and optional Linux eBPF offload
+type: application
+version: 1.4.0
+appVersion: "1.4.0"
+home: https://github.com/rtci-dev/rtci
+sources:
+  - https://github.com/rtci-dev/rtci
+keywords:
+  - webrtc
+  - turn
+  - stun
+  - coturn
+  - rtci
+  - rust
+maintainers:
+  - name: rtci maintainers
+    url: https://github.com/rtci-dev/rtci

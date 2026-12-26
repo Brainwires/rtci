@@ -118,6 +118,20 @@ typedef enum RtciStatus {
 } RtciStatus;
 
 /*
+ Media track kind for [`rtci_pc_add_track`].
+ */
+typedef enum RtciMediaKind {
+  /*
+   Audio media track (e.g. `"audio/opus"`, `"audio/PCMU"`, `"audio/G722"`).
+   */
+  RTCI_MEDIA_AUDIO = 0,
+  /*
+   Video media track (e.g. `"video/VP8"`, `"video/VP9"`, `"video/H264"`, `"video/AV1"`).
+   */
+  RTCI_MEDIA_VIDEO = 1,
+} RtciMediaKind;
+
+/*
  SDP session description type.
  */
 typedef enum RtciSdpType {
@@ -258,8 +272,11 @@ void rtci_event_free_payload(struct RtciEvent *event);
 struct RtciConfig *rtci_config_new(void);
 
 /*
- Adds a STUN or TURN server URL (with optional credentials) to `cfg`.
+ Adds one or more STUN, TURN, or TURNS server URLs (with optional credentials) to `cfg`.
 
+ `url` may be a single URI (e.g. `"stun:stun.example.org:3478"`) or a comma-separated list of
+ URIs sharing the same credentials (e.g.
+ `"turn:turn.example.org:3478?transport=udp,turns:turn.example.org:5349?transport=tcp"`).
  `username` and `credential` may be `NULL` for STUN servers.
 
  # Safety
@@ -336,6 +353,140 @@ enum RtciStatus rtci_pc_create_data_channel(struct RtciPeerConnection *pc,
                                             bool ordered,
                                             int32_t max_retransmits,
                                             uint64_t *out_id);
+
+/*
+ Adds a local audio or video media track to `pc` and writes its connection-local sender handle
+ to `*out_sender_id`.
+
+ - `kind`: [`RtciMediaKind::RtciMediaAudio`] or [`RtciMediaKind::RtciMediaVideo`].
+ - `mime_type`: standard WebRTC codec MIME type (e.g. `"audio/opus"`, `"video/VP8"`,
+   `"video/VP9"`, `"video/H264"`, `"video/AV1"`).
+ - `clock_rate`: RTP clock rate in Hz (e.g. `48000` for Opus, `90000` for video).
+ - `channels`: channel count (`2` for stereo Opus, `0` for video).
+ - `ssrc`: outbound SSRC, or `0` to let `rtci` allocate an unused random SSRC automatically.
+ - `track_id`: non-empty UTF-8 track identifier.
+ - `stream_id`: optional UTF-8 media stream identifier (`NULL` or `""` for default).
+
+ # Safety
+
+ - `pc` must be a valid pointer returned by [`rtci_pc_new`].
+ - `mime_type` and `track_id` must be valid NUL-terminated UTF-8 strings.
+ - `stream_id`, if non-null, must be a valid NUL-terminated UTF-8 string.
+ - `out_sender_id` must be a valid writable pointer to `uint64_t`.
+ */
+enum RtciStatus rtci_pc_add_track(struct RtciPeerConnection *pc,
+                                  enum RtciMediaKind kind,
+                                  const char *mime_type,
+                                  uint32_t clock_rate,
+                                  uint16_t channels,
+                                  uint32_t ssrc,
+                                  const char *track_id,
+                                  const char *stream_id,
+                                  uint64_t *out_sender_id);
+
+/*
+ Writes a marshaled RTP packet to the local media sender identified by `sender_id`.
+
+ `packet_bytes` must contain a valid wire-format RFC 3550 RTP packet (header + payload).
+
+ # Safety
+
+ - `pc` must be a valid pointer returned by [`rtci_pc_new`].
+ - `packet_bytes` must be non-null and valid for reading `packet_len` bytes.
+ */
+enum RtciStatus rtci_pc_write_rtp(struct RtciPeerConnection *pc,
+                                  uint64_t sender_id,
+                                  const uint8_t *packet_bytes,
+                                  size_t packet_len);
+
+/*
+ Sends an RFC 4585 Picture Loss Indication (PLI) RTCP feedback packet requesting a key frame
+ for the remote media stream with SSRC `media_ssrc`.
+
+ # Safety
+
+ `pc` must be a valid pointer returned by [`rtci_pc_new`].
+ */
+enum RtciStatus rtci_pc_send_pli(struct RtciPeerConnection *pc, uint32_t media_ssrc);
+
+/*
+ Marks the connection for an ICE restart so the next call to [`rtci_pc_create_offer`] generates
+ fresh ICE credentials (`ice-ufrag` / `ice-pwd`) per W3C `RTCPeerConnection.restartIce()`.
+
+ # Safety
+
+ `pc` must be a valid pointer returned by [`rtci_pc_new`].
+ */
+enum RtciStatus rtci_pc_restart_ice(struct RtciPeerConnection *pc);
+
+/*
+ Copies the 32-byte RFC 9266 `tls-exporter` DTLS channel binding (`EXPORTER-Channel-Binding`)
+ into `out_buf_32`.
+
+ Returns [`RtciStatus::RtciErrNoEvent`] if the DTLS handshake has not yet completed or the
+ transport is closed/failed.
+
+ # Safety
+
+ - `pc` must be a valid pointer returned by [`rtci_pc_new`].
+ - `out_buf_32` must be non-null and valid for writing at least 32 bytes.
+ */
+enum RtciStatus rtci_pc_channel_binding(const struct RtciPeerConnection *pc, uint8_t *out_buf_32);
+
+/*
+ Serializes a live W3C `RTCStatsReport` snapshot as UTF-8 JSON into `out_buf`.
+
+ The JSON object maps each stats dictionary `id` to its W3C stats object (including transport
+ `tlsGroup` when negotiated). `*out_len` always receives the JSON byte length excluding the
+ trailing NUL byte. If `out_buf` is `NULL` or `cap < *out_len + 1`, returns
+ [`RtciStatus::RtciErrBufferTooSmall`].
+
+ # Safety
+
+ - `pc` must be a valid pointer returned by [`rtci_pc_new`].
+ - If `out_buf` is non-null, it must have at least `cap` writable bytes.
+ - If `out_len` is non-null, it must be valid for writing a `size_t`.
+ */
+enum RtciStatus rtci_pc_get_stats_json(struct RtciPeerConnection *pc,
+                                       char *out_buf,
+                                       size_t cap,
+                                       size_t *out_len);
+
+/*
+ Polls the next inbound RTP packet received by `pc` into caller-supplied buffer `buf`.
+
+ Writes the packet's SSRC to `*out_ssrc` (if non-null) and the wire-format RTP byte length to
+ `*out_len`. Returns [`RtciStatus::RtciErrNoEvent`] when no inbound RTP packet is queued.
+
+ If `buf` is `NULL` or `cap < *out_len`, the packet is retained internally and
+ [`RtciStatus::RtciErrBufferTooSmall`] is returned so the caller can retry with a larger buffer.
+
+ # Safety
+
+ - `pc` must be a valid pointer returned by [`rtci_pc_new`].
+ - `out_len` must be a valid writable pointer to `size_t`.
+ - If `out_ssrc` is non-null, it must be valid for writing a `uint32_t`.
+ - If `buf` is non-null, it must have at least `cap` writable bytes.
+ */
+enum RtciStatus rtci_pc_poll_rtp(struct RtciPeerConnection *pc,
+                                 uint32_t *out_ssrc,
+                                 uint8_t *buf,
+                                 size_t cap,
+                                 size_t *out_len);
+
+/*
+ Polls the next pending key-frame request (PLI / FIR) for a local outbound media sender.
+
+ Writes the `sender_id` handle (as returned by [`rtci_pc_add_track`]) to `*out_sender_id` and
+ returns [`RtciStatus::RtciOk`], or returns [`RtciStatus::RtciErrNoEvent`] when none is queued.
+
+ # Safety
+
+ - `pc` must be a valid pointer returned by [`rtci_pc_new`].
+ - `out_sender_id` must be a valid writable pointer to `uint64_t`.
+ */
+enum RtciStatus rtci_pc_poll_key_frame_request(struct RtciPeerConnection *pc,
+                                               uint64_t *out_sender_id);
 
 /*
  Generates an SDP offer and writes the NUL-terminated SDP text into `buf`.
