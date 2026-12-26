@@ -134,19 +134,43 @@ struct InboundChunkState {
     buffer: BytesMut,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RtmpPublisherPhase {
+    Init,
+    WaitS0S1S2,
+    Connecting,
+    CreatingStream,
+    WaitPublishStart { stream_id: u32 },
+    Publishing { stream_id: u32 },
+    Closed,
+}
+
+impl RtmpPublisherPhase {
+    const fn state(self) -> RtmpPublisherState {
+        match self {
+            Self::Init => RtmpPublisherState::Init,
+            Self::WaitS0S1S2 => RtmpPublisherState::WaitS0S1S2,
+            Self::Connecting => RtmpPublisherState::Connecting,
+            Self::CreatingStream => RtmpPublisherState::CreatingStream,
+            Self::WaitPublishStart { .. } => RtmpPublisherState::WaitPublishStart,
+            Self::Publishing { .. } => RtmpPublisherState::Publishing,
+            Self::Closed => RtmpPublisherState::Closed,
+        }
+    }
+}
+
 /// Sans-I/O RTMP 1.0 + Enhanced-RTMP egress publisher client.
 #[derive(Debug)]
 pub struct RtmpPublisher {
     app: String,
     stream_key: String,
     tc_url: String,
-    state: RtmpPublisherState,
+    phase: RtmpPublisherPhase,
     in_chunk_size: usize,
     out_chunk_size: usize,
     desired_out_chunk_size: usize,
     connect_tx_id: f64,
     create_stream_tx_id: f64,
-    stream_id: u32,
     fourcc_list: Vec<String>,
     chunks: HashMap<u32, InboundChunkState>,
     recv_buf: BytesMut,
@@ -165,13 +189,12 @@ impl RtmpPublisher {
             app,
             stream_key,
             tc_url,
-            state: RtmpPublisherState::Init,
+            phase: RtmpPublisherPhase::Init,
             in_chunk_size: DEFAULT_CHUNK_SIZE,
             out_chunk_size: DEFAULT_CHUNK_SIZE,
             desired_out_chunk_size: DEFAULT_PUBLISHER_CHUNK_SIZE,
             connect_tx_id: 1.0,
             create_stream_tx_id: 4.0,
-            stream_id: 1,
             fourcc_list: vec![
                 "avc1".to_string(),
                 "hvc1".to_string(),
@@ -257,13 +280,21 @@ impl RtmpPublisher {
     /// Returns the current [`RtmpPublisherState`].
     #[must_use]
     pub const fn state(&self) -> RtmpPublisherState {
-        self.state
+        self.phase.state()
     }
 
-    /// Returns the negotiated RTMP message stream ID once `createStream` completes.
+    /// Returns the negotiated RTMP message stream ID once `createStream` completes (`0` before).
     #[must_use]
     pub const fn stream_id(&self) -> u32 {
-        self.stream_id
+        match self.phase {
+            RtmpPublisherPhase::WaitPublishStart { stream_id }
+            | RtmpPublisherPhase::Publishing { stream_id } => stream_id,
+            RtmpPublisherPhase::Init
+            | RtmpPublisherPhase::WaitS0S1S2
+            | RtmpPublisherPhase::Connecting
+            | RtmpPublisherPhase::CreatingStream
+            | RtmpPublisherPhase::Closed => 0,
+        }
     }
 
     /// Returns the application name.
@@ -284,10 +315,10 @@ impl RtmpPublisher {
     ///
     /// Returns [`IngestError::InvalidState`] if not in [`RtmpPublisherState::Init`].
     pub fn start(&mut self) -> Result<()> {
-        if self.state != RtmpPublisherState::Init {
+        if self.phase != RtmpPublisherPhase::Init {
             return Err(IngestError::InvalidState {
                 expected: "Init",
-                actual: self.state.name(),
+                actual: self.state().name(),
             });
         }
 
@@ -300,7 +331,7 @@ impl RtmpPublisher {
         }
 
         self.transmit_queue.push_back(c0c1.freeze());
-        self.state = RtmpPublisherState::WaitS0S1S2;
+        self.phase = RtmpPublisherPhase::WaitS0S1S2;
         Ok(())
     }
 
@@ -308,27 +339,27 @@ impl RtmpPublisher {
     ///
     /// Supports arbitrary TCP segmentation across handshake and chunked AMF0 responses.
     pub fn feed(&mut self, data: &[u8]) -> Result<()> {
-        if data.is_empty() || self.state == RtmpPublisherState::Closed {
+        if data.is_empty() || self.phase == RtmpPublisherPhase::Closed {
             return Ok(());
         }
         self.recv_buf.extend_from_slice(data);
 
         loop {
-            match self.state {
-                RtmpPublisherState::WaitS0S1S2 => {
+            match self.phase {
+                RtmpPublisherPhase::WaitS0S1S2 => {
                     if !self.process_s0_s1_s2()? {
                         break;
                     }
                 }
-                RtmpPublisherState::Connecting
-                | RtmpPublisherState::CreatingStream
-                | RtmpPublisherState::WaitPublishStart
-                | RtmpPublisherState::Publishing => {
+                RtmpPublisherPhase::Connecting
+                | RtmpPublisherPhase::CreatingStream
+                | RtmpPublisherPhase::WaitPublishStart { .. }
+                | RtmpPublisherPhase::Publishing { .. } => {
                     if !self.try_read_chunk()? {
                         break;
                     }
                 }
-                RtmpPublisherState::Init | RtmpPublisherState::Closed => break,
+                RtmpPublisherPhase::Init | RtmpPublisherPhase::Closed => break,
             }
         }
         Ok(())
@@ -350,7 +381,7 @@ impl RtmpPublisher {
     ///
     /// Fails if not in [`RtmpPublisherState::Publishing`].
     pub fn send_metadata(&mut self, meta: &RtmpStreamMetadata) -> Result<()> {
-        self.require_publishing()?;
+        let stream_id = self.require_publishing()?;
         let mut props = Vec::new();
         if let Some(w) = meta.width {
             props.push(("width".into(), Amf0Value::Number(f64::from(w))));
@@ -388,27 +419,20 @@ impl RtmpPublisher {
         encode_amf0(&Amf0Value::String("onMetaData".into()), &mut body);
         encode_amf0(&Amf0Value::EcmaArray(props), &mut body);
 
-        let wire = write_rtmp_message(
-            4,
-            0,
-            MSG_DATA_AMF0,
-            self.stream_id,
-            &body,
-            self.out_chunk_size,
-        );
+        let wire = write_rtmp_message(4, 0, MSG_DATA_AMF0, stream_id, &body, self.out_chunk_size);
         self.transmit_queue.push_back(wire);
         Ok(())
     }
 
     /// Sends a legacy FLV H.264/AVC sequence header carrying an `AVCDecoderConfigurationRecord` (`avcC`).
     pub fn send_h264_sequence_header(&mut self, avcc: &[u8]) -> Result<()> {
-        self.require_publishing()?;
+        let stream_id = self.require_publishing()?;
         let mut tag = BytesMut::with_capacity(5 + avcc.len());
         tag.put_u8(0x17); // keyframe (1) | AVC (7)
         tag.put_u8(0x00); // AVCPacketType = SequenceHeader
         tag.extend_from_slice(&[0x00, 0x00, 0x00]); // CTS = 0
         tag.extend_from_slice(avcc);
-        self.send_video_tag(0, &tag);
+        self.send_video_tag(stream_id, 0, &tag);
         Ok(())
     }
 
@@ -420,13 +444,13 @@ impl RtmpPublisher {
         is_keyframe: bool,
         avcc_nalus: &[u8],
     ) -> Result<()> {
-        self.require_publishing()?;
+        let stream_id = self.require_publishing()?;
         let mut tag = BytesMut::with_capacity(5 + avcc_nalus.len());
         tag.put_u8(if is_keyframe { 0x17 } else { 0x27 });
         tag.put_u8(0x01); // AVCPacketType = NALU
         write_i24_be(cts_ms, &mut tag);
         tag.extend_from_slice(avcc_nalus);
-        self.send_video_tag(timestamp_ms, &tag);
+        self.send_video_tag(stream_id, timestamp_ms, &tag);
         Ok(())
     }
 
@@ -437,14 +461,14 @@ impl RtmpPublisher {
         codec: IngestCodec,
         config: &[u8],
     ) -> Result<()> {
-        self.require_publishing()?;
+        let stream_id = self.require_publishing()?;
         let fourcc = video_fourcc(codec)?;
         let mut tag = BytesMut::with_capacity(5 + config.len());
         // isExHeader=1 (0x80) | frameType=1 (keyframe, 0x10) | packetType=0 (SequenceStart)
         tag.put_u8(0x90);
         tag.extend_from_slice(&fourcc);
         tag.extend_from_slice(config);
-        self.send_video_tag(0, &tag);
+        self.send_video_tag(stream_id, 0, &tag);
         Ok(())
     }
 
@@ -458,7 +482,7 @@ impl RtmpPublisher {
         is_keyframe: bool,
         payload: &[u8],
     ) -> Result<()> {
-        self.require_publishing()?;
+        let stream_id = self.require_publishing()?;
         let fourcc = video_fourcc(codec)?;
         let frame_type: u8 = if is_keyframe { 1 } else { 2 };
         let use_cts = matches!(codec, IngestCodec::H264 | IngestCodec::H265) && cts_ms.is_some();
@@ -473,63 +497,62 @@ impl RtmpPublisher {
             write_i24_be(cts, &mut tag);
         }
         tag.extend_from_slice(payload);
-        self.send_video_tag(timestamp_ms, &tag);
+        self.send_video_tag(stream_id, timestamp_ms, &tag);
         Ok(())
     }
 
     /// Sends a legacy FLV AAC `AudioSpecificConfig` sequence header (`0xAF 0x00`).
     pub fn send_aac_sequence_header(&mut self, audio_specific_config: &[u8]) -> Result<()> {
-        self.require_publishing()?;
+        let stream_id = self.require_publishing()?;
         let mut tag = BytesMut::with_capacity(2 + audio_specific_config.len());
         tag.put_u8(0xAF); // SoundFormat=10 (AAC), 44/48kHz, 16-bit, stereo
         tag.put_u8(0x00); // AACPacketType = SequenceHeader
         tag.extend_from_slice(audio_specific_config);
-        self.send_audio_tag(0, &tag);
+        self.send_audio_tag(stream_id, 0, &tag);
         Ok(())
     }
 
     /// Sends a legacy FLV raw AAC frame (`0xAF 0x01`).
     pub fn send_aac_frame(&mut self, timestamp_ms: u32, raw_aac: &[u8]) -> Result<()> {
-        self.require_publishing()?;
+        let stream_id = self.require_publishing()?;
         let mut tag = BytesMut::with_capacity(2 + raw_aac.len());
         tag.put_u8(0xAF);
         tag.put_u8(0x01); // AACPacketType = Raw
         tag.extend_from_slice(raw_aac);
-        self.send_audio_tag(timestamp_ms, &tag);
+        self.send_audio_tag(stream_id, timestamp_ms, &tag);
         Ok(())
     }
 
     /// Sends an Enhanced-RTMP Opus `SequenceStart` audio tag (`soundFormat=9`, FourCC `"Opus"`).
     pub fn send_opus_sequence_header(&mut self, opus_head: &[u8]) -> Result<()> {
-        self.require_publishing()?;
+        let stream_id = self.require_publishing()?;
         let mut tag = BytesMut::with_capacity(5 + opus_head.len());
         tag.put_u8(0x90); // soundFormat=9 (ExHeader) | packetType=0 (SequenceStart)
         tag.extend_from_slice(b"Opus");
         tag.extend_from_slice(opus_head);
-        self.send_audio_tag(0, &tag);
+        self.send_audio_tag(stream_id, 0, &tag);
         Ok(())
     }
 
     /// Sends an Enhanced-RTMP Opus `CodedFrames` audio tag (`soundFormat=9`, FourCC `"Opus"`).
     pub fn send_opus_frame(&mut self, timestamp_ms: u32, opus_payload: &[u8]) -> Result<()> {
-        self.require_publishing()?;
+        let stream_id = self.require_publishing()?;
         let mut tag = BytesMut::with_capacity(5 + opus_payload.len());
         tag.put_u8(0x91); // soundFormat=9 (ExHeader) | packetType=1 (CodedFrames)
         tag.extend_from_slice(b"Opus");
         tag.extend_from_slice(opus_payload);
-        self.send_audio_tag(timestamp_ms, &tag);
+        self.send_audio_tag(stream_id, timestamp_ms, &tag);
         Ok(())
     }
 
     /// Sends `FCUnpublish` and `deleteStream` and transitions to [`RtmpPublisherState::Closed`].
     pub fn close(&mut self) -> Result<()> {
-        if self.state == RtmpPublisherState::Closed {
+        if self.phase == RtmpPublisherPhase::Closed {
             return Ok(());
         }
-        if matches!(
-            self.state,
-            RtmpPublisherState::Publishing | RtmpPublisherState::WaitPublishStart
-        ) {
+        if let RtmpPublisherPhase::Publishing { stream_id }
+        | RtmpPublisherPhase::WaitPublishStart { stream_id } = self.phase
+        {
             self.send_amf0_command(
                 3,
                 0,
@@ -547,43 +570,43 @@ impl RtmpPublisher {
                     Amf0Value::String("deleteStream".into()),
                     Amf0Value::Number(0.0),
                     Amf0Value::Null,
-                    Amf0Value::Number(f64::from(self.stream_id)),
+                    Amf0Value::Number(f64::from(stream_id)),
                 ],
             );
         }
-        self.state = RtmpPublisherState::Closed;
+        self.phase = RtmpPublisherPhase::Closed;
         self.events.push_back(RtmpPublisherEvent::Closed);
         Ok(())
     }
 
-    fn require_publishing(&self) -> Result<()> {
-        if self.state != RtmpPublisherState::Publishing {
-            return Err(IngestError::InvalidState {
+    fn require_publishing(&self) -> Result<u32> {
+        match self.phase {
+            RtmpPublisherPhase::Publishing { stream_id } => Ok(stream_id),
+            _ => Err(IngestError::InvalidState {
                 expected: "Publishing",
-                actual: self.state.name(),
-            });
+                actual: self.state().name(),
+            }),
         }
-        Ok(())
     }
 
-    fn send_video_tag(&mut self, timestamp_ms: u32, tag: &[u8]) {
+    fn send_video_tag(&mut self, stream_id: u32, timestamp_ms: u32, tag: &[u8]) {
         let wire = write_rtmp_message(
             6,
             timestamp_ms,
             MSG_VIDEO,
-            self.stream_id,
+            stream_id,
             tag,
             self.out_chunk_size,
         );
         self.transmit_queue.push_back(wire);
     }
 
-    fn send_audio_tag(&mut self, timestamp_ms: u32, tag: &[u8]) {
+    fn send_audio_tag(&mut self, stream_id: u32, timestamp_ms: u32, tag: &[u8]) {
         let wire = write_rtmp_message(
             4,
             timestamp_ms,
             MSG_AUDIO,
-            self.stream_id,
+            stream_id,
             tag,
             self.out_chunk_size,
         );
@@ -645,7 +668,7 @@ impl RtmpPublisher {
             ],
         );
 
-        self.state = RtmpPublisherState::Connecting;
+        self.phase = RtmpPublisherPhase::Connecting;
         Ok(true)
     }
 
@@ -947,7 +970,7 @@ impl RtmpPublisher {
 
         match cmd {
             "_result" => {
-                if self.state == RtmpPublisherState::Connecting
+                if self.phase == RtmpPublisherPhase::Connecting
                     && (tx_id - self.connect_tx_id).abs() < f64::EPSILON
                 {
                     self.events.push_back(RtmpPublisherEvent::Connected);
@@ -981,19 +1004,18 @@ impl RtmpPublisher {
                             Amf0Value::Null,
                         ],
                     );
-                    self.state = RtmpPublisherState::CreatingStream;
-                } else if self.state == RtmpPublisherState::CreatingStream
+                    self.phase = RtmpPublisherPhase::CreatingStream;
+                } else if self.phase == RtmpPublisherPhase::CreatingStream
                     && (tx_id - self.create_stream_tx_id).abs() < f64::EPSILON
                 {
                     let allocated = values
                         .get(3)
                         .and_then(Amf0Value::as_f64)
                         .map_or(1u32, |n| (n.max(1.0)) as u32);
-                    self.stream_id = allocated;
 
                     self.send_amf0_command(
                         8,
-                        self.stream_id,
+                        allocated,
                         &[
                             Amf0Value::String("publish".into()),
                             Amf0Value::Number(5.0),
@@ -1002,7 +1024,9 @@ impl RtmpPublisher {
                             Amf0Value::String("live".into()),
                         ],
                     );
-                    self.state = RtmpPublisherState::WaitPublishStart;
+                    self.phase = RtmpPublisherPhase::WaitPublishStart {
+                        stream_id: allocated,
+                    };
                 }
             }
             "onStatus" => {
@@ -1025,12 +1049,11 @@ impl RtmpPublisher {
                 });
 
                 if code == "NetStream.Publish.Start"
-                    && self.state == RtmpPublisherState::WaitPublishStart
+                    && let RtmpPublisherPhase::WaitPublishStart { stream_id } = self.phase
                 {
-                    self.state = RtmpPublisherState::Publishing;
-                    self.events.push_back(RtmpPublisherEvent::PublishStarted {
-                        stream_id: self.stream_id,
-                    });
+                    self.phase = RtmpPublisherPhase::Publishing { stream_id };
+                    self.events
+                        .push_back(RtmpPublisherEvent::PublishStarted { stream_id });
                 }
             }
             "_error" => {
@@ -1259,5 +1282,25 @@ mod tests {
             });
             assert_eq!(rtp.unwrap().payload, Bytes::from_static(b"ENHANCED-FRAME"));
         }
+    }
+
+    #[test]
+    fn b3_publisher_stream_id_only_exists_after_create_stream() {
+        let mut client = RtmpPublisher::new("live", "k");
+        assert_eq!(client.stream_id(), 0);
+        assert!(client.send_h264_frame(0, 0, true, b"frame").is_err());
+
+        client.start().unwrap();
+        assert_eq!(client.state(), RtmpPublisherState::WaitS0S1S2);
+        assert_eq!(client.stream_id(), 0);
+
+        let mut server = RtmpIngest::new();
+        pump_loopback(&mut client, &mut server);
+        assert_eq!(client.state(), RtmpPublisherState::Publishing);
+        assert_eq!(client.stream_id(), 1);
+
+        client.close().unwrap();
+        assert_eq!(client.state(), RtmpPublisherState::Closed);
+        assert_eq!(client.stream_id(), 0);
     }
 }

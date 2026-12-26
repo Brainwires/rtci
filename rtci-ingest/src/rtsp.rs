@@ -31,6 +31,10 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum accepted RFC 2326 interleaved frame length (`u16::MAX`).
 const MAX_INTERLEAVED_LEN: usize = u16::MAX as usize;
 
+/// Maximum consecutive `401 Unauthorized` retries permitted when a server marks challenges
+/// `stale=true`, preventing infinite auth-retry loops against a hostile or misconfigured server.
+const MAX_STALE_DIGEST_RETRIES: u8 = 3;
+
 /// Hash algorithm negotiated in an RFC 2617 / RFC 7616 HTTP Digest authentication challenge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RtspDigestAlgorithm {
@@ -315,14 +319,25 @@ struct PendingRtspRequest {
     digest_retried: bool,
 }
 
+#[derive(Debug, Clone)]
+struct DigestState {
+    challenge: RtspDigestChallenge,
+    nc: u32,
+    stale_retries: u8,
+}
+
+#[derive(Debug, Clone)]
+struct RtspAuthState {
+    credentials: RtspCredentials,
+    digest: Option<DigestState>,
+}
+
 /// Sans-I/O RTSP 1.0 client (RFC 2326) with Basic and RFC 2617/7616 Digest authentication.
 #[derive(Debug)]
 pub struct RtspClient {
     url: String,
     aggregate_url: String,
-    credentials: Option<RtspCredentials>,
-    digest_challenge: Option<RtspDigestChallenge>,
-    digest_nc: u32,
+    auth: Option<RtspAuthState>,
     digest_cnonce_override: Option<String>,
     last_request: Option<PendingRtspRequest>,
     state: RtspState,
@@ -359,9 +374,7 @@ impl RtspClient {
         Ok(Self {
             aggregate_url: url.clone(),
             url,
-            credentials: None,
-            digest_challenge: None,
-            digest_nc: 0,
+            auth: None,
             digest_cnonce_override: None,
             last_request: None,
             state: RtspState::Init,
@@ -386,9 +399,12 @@ impl RtspClient {
         username: impl Into<String>,
         password: impl Into<String>,
     ) -> Self {
-        self.credentials = Some(RtspCredentials {
-            username: username.into(),
-            password: password.into(),
+        self.auth = Some(RtspAuthState {
+            credentials: RtspCredentials {
+                username: username.into(),
+                password: password.into(),
+            },
+            digest: None,
         });
         self
     }
@@ -403,7 +419,10 @@ impl RtspClient {
     /// Returns the active [`RtspDigestChallenge`] negotiated from a server `401`, if any.
     #[must_use]
     pub fn digest_challenge(&self) -> Option<&RtspDigestChallenge> {
-        self.digest_challenge.as_ref()
+        self.auth
+            .as_ref()
+            .and_then(|a| a.digest.as_ref())
+            .map(|d| &d.challenge)
     }
 
     /// Returns the current protocol state.
@@ -523,20 +542,25 @@ impl RtspClient {
         if let Some(session) = &self.session_id {
             req.push_str(&format!("Session: {session}\r\n"));
         }
-        if let Some(creds) = &self.credentials {
-            if let Some(challenge) = &self.digest_challenge {
-                self.digest_nc = self.digest_nc.wrapping_add(1).max(1);
+        if let Some(auth) = &mut self.auth {
+            if let Some(digest) = &mut auth.digest {
+                digest.nc = digest.nc.wrapping_add(1).max(1);
                 let cnonce = self.digest_cnonce_override.clone().unwrap_or_else(|| {
-                    let seed = format!("rtci:{}:{}", self.cseq, challenge.nonce);
+                    let seed = format!("rtci:{}:{}", self.cseq, digest.challenge.nonce);
                     hex_lower(&sha256_digest(seed.as_bytes()))[..16].to_string()
                 });
-                let auth_val =
-                    creds.digest_header_value(challenge, method, uri, self.digest_nc, &cnonce);
+                let auth_val = auth.credentials.digest_header_value(
+                    &digest.challenge,
+                    method,
+                    uri,
+                    digest.nc,
+                    &cnonce,
+                );
                 req.push_str(&format!("Authorization: {auth_val}\r\n"));
             } else {
                 req.push_str(&format!(
                     "Authorization: {}\r\n",
-                    creds.basic_header_value()
+                    auth.credentials.basic_header_value()
                 ));
             }
         }
@@ -554,6 +578,13 @@ impl RtspClient {
     }
 
     fn try_parse_interleaved(&mut self) -> Result<bool> {
+        if self.state != RtspState::Playing {
+            self.recv_buf.clear();
+            return Err(IngestError::InvalidState {
+                expected: "Playing",
+                actual: self.state.name(),
+            });
+        }
         if self.recv_buf.len() < 4 {
             return Ok(false);
         }
@@ -630,21 +661,46 @@ impl RtspClient {
     }
 
     fn handle_response(&mut self, resp: RtspResponseHeaders, body: &[u8]) -> Result<()> {
+        if matches!(self.state, RtspState::Init | RtspState::Closed) {
+            return Err(IngestError::InvalidState {
+                expected: "awaiting RTSP response",
+                actual: self.state.name(),
+            });
+        }
+
         if let Some(auth) = resp.www_authenticate {
             self.www_authenticate = Some(auth);
         }
 
         if resp.status_code == 401
-            && self.credentials.is_some()
+            && let Some(ref mut auth) = self.auth
             && let Some(www_auth) = self.www_authenticate.as_deref()
             && let Ok(challenge) = RtspDigestChallenge::parse(www_auth)
             && let Some(prev) = self.last_request.clone()
-            && (!prev.digest_retried || challenge.stale)
         {
-            self.digest_challenge = Some(challenge);
-            self.digest_nc = 0;
-            self.enqueue_request_inner(&prev.method, &prev.uri, prev.extra_headers, true);
-            return Ok(());
+            if !prev.digest_retried {
+                auth.digest = Some(DigestState {
+                    challenge,
+                    nc: 0,
+                    stale_retries: 0,
+                });
+                self.enqueue_request_inner(&prev.method, &prev.uri, prev.extra_headers, true);
+                return Ok(());
+            } else if challenge.stale {
+                let stale_retries = auth.digest.as_ref().map_or(0, |d| d.stale_retries);
+                if stale_retries < MAX_STALE_DIGEST_RETRIES {
+                    auth.digest = Some(DigestState {
+                        challenge,
+                        nc: 0,
+                        stale_retries: stale_retries + 1,
+                    });
+                    self.enqueue_request_inner(&prev.method, &prev.uri, prev.extra_headers, true);
+                    return Ok(());
+                }
+                return Err(IngestError::RtspDigestAuth {
+                    reason: "exceeded maximum stale Digest authentication retries",
+                });
+            }
         }
 
         if !(200..300).contains(&resp.status_code) {
@@ -652,6 +708,13 @@ impl RtspClient {
                 status_code: resp.status_code,
                 reason: resp.reason,
             });
+        }
+
+        // Successful 2xx resets the consecutive stale-nonce retry counter.
+        if let Some(ref mut auth) = self.auth
+            && let Some(ref mut digest) = auth.digest
+        {
+            digest.stale_retries = 0;
         }
 
         match self.state {
@@ -674,9 +737,15 @@ impl RtspClient {
                         .push_back(IngestEvent::TrackDiscovered(info.track.clone()));
                 }
                 self.tracks = tracks;
-                self.send_setup(0);
+                self.send_setup(0)?;
             }
             RtspState::SetupSent { track_index } => {
+                if track_index >= self.tracks.len() {
+                    return Err(IngestError::InvalidState {
+                        expected: "valid SETUP track index",
+                        actual: "out-of-bounds track index",
+                    });
+                }
                 if let Some(session) = resp.session {
                     self.session_id = Some(session);
                 }
@@ -690,7 +759,7 @@ impl RtspClient {
 
                 let next_index = track_index + 1;
                 if next_index < self.tracks.len() {
-                    self.send_setup(next_index);
+                    self.send_setup(next_index)?;
                 } else {
                     let url = self.aggregate_url.clone();
                     self.enqueue_request("PLAY", &url, &[("Range", "npt=0.000-")]);
@@ -718,13 +787,20 @@ impl RtspClient {
         Ok(())
     }
 
-    fn send_setup(&mut self, track_index: usize) {
-        let control_uri = self.tracks[track_index].control_uri.clone();
-        let rtp_ch = self.tracks[track_index].rtp_channel;
-        let rtcp_ch = self.tracks[track_index].rtcp_channel;
+    fn send_setup(&mut self, track_index: usize) -> Result<()> {
+        let Some(info) = self.tracks.get(track_index) else {
+            return Err(IngestError::InvalidState {
+                expected: "valid SETUP track index",
+                actual: "out-of-bounds track index",
+            });
+        };
+        let control_uri = info.control_uri.clone();
+        let rtp_ch = info.rtp_channel;
+        let rtcp_ch = info.rtcp_channel;
         let transport = format!("RTP/AVP/TCP;unicast;interleaved={rtp_ch}-{rtcp_ch}");
         self.enqueue_request("SETUP", &control_uri, &[("Transport", &transport)]);
         self.state = RtspState::SetupSent { track_index };
+        Ok(())
     }
 }
 
@@ -1577,5 +1653,209 @@ a=control:video0\r\n";
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn b7_regression_gates_interleaved_rtp_to_playing_and_caps_stale_digest_retries() {
+        let rtp_pkt = Packet {
+            header: Header {
+                version: RTP_VERSION,
+                marker: true,
+                payload_type: 96,
+                sequence_number: 1,
+                timestamp: 90_000,
+                ssrc: 0x1122_3344,
+                ..Header::default()
+            },
+            payload: Bytes::from_static(b"MEDIA"),
+        };
+        let rtp_frame = interleaved_frame(0, &rtp_pkt.marshal().unwrap());
+        let rtcp_frame = interleaved_frame(1, &[0x80, 0xC8, 0x00, 0x01, 0, 0, 0, 0]);
+
+        // 1. Interleaved `$` frames MUST be rejected in Init (and never increment RTCP or emit RTP).
+        let mut client = RtspClient::new("rtsp://127.0.0.1:8554/cam").unwrap();
+        assert!(matches!(
+            client.feed(&rtp_frame),
+            Err(IngestError::InvalidState {
+                expected: "Playing",
+                actual: "Init",
+            })
+        ));
+        assert!(matches!(
+            client.feed(&rtcp_frame),
+            Err(IngestError::InvalidState {
+                expected: "Playing",
+                actual: "Init",
+            })
+        ));
+        assert_eq!(client.rtcp_packets_received(), 0);
+        assert!(client.poll_event().is_none());
+
+        // 2. Hostile server returning repeated `401 stale=true` MUST terminate at MAX_STALE_DIGEST_RETRIES.
+        let mut auth_client = RtspClient::new("rtsp://10.0.0.5:554/cam")
+            .unwrap()
+            .with_credentials("admin", "pw");
+        auth_client.start().unwrap();
+        let _ = auth_client.poll_transmit();
+
+        // First 401 -> initial Digest retry (stale_retries = 0).
+        // Next MAX_STALE_DIGEST_RETRIES 401s with stale=true -> allowed retries (1..=3).
+        for i in 0..=MAX_STALE_DIGEST_RETRIES {
+            let resp = format!(
+                "RTSP/1.0 401 Unauthorized\r\nCSeq: {}\r\n\
+                 WWW-Authenticate: Digest realm=\"cam\", nonce=\"n{i}\", stale=true\r\n\r\n",
+                i + 1
+            );
+            auth_client.feed(resp.as_bytes()).unwrap();
+            assert!(auth_client.poll_transmit().is_some());
+        }
+        // Next 401 stale=true exceeds cap -> MUST fail with RtspDigestAuth!
+        let overflow = "RTSP/1.0 401 Unauthorized\r\nCSeq: 99\r\n\
+                        WWW-Authenticate: Digest realm=\"cam\", nonce=\"n_overflow\", stale=true\r\n\r\n";
+        assert!(matches!(
+            auth_client.feed(overflow.as_bytes()),
+            Err(IngestError::RtspDigestAuth { .. })
+        ));
+        assert!(auth_client.poll_transmit().is_none());
+
+        // 3. Interleaved `$` frames MUST also be rejected in Closed!
+        let mut closed_client = RtspClient::new("rtsp://127.0.0.1:8554/cam").unwrap();
+        closed_client.start().unwrap();
+        let _ = closed_client.poll_transmit();
+        closed_client.teardown().unwrap();
+        let _ = closed_client.poll_transmit();
+        closed_client
+            .feed(b"RTSP/1.0 200 OK\r\nCSeq: 2\r\n\r\n")
+            .unwrap();
+        assert_eq!(closed_client.state(), RtspState::Closed);
+        let _ = closed_client.poll_event();
+        assert!(matches!(
+            closed_client.feed(&rtp_frame),
+            Err(IngestError::InvalidState {
+                expected: "Playing",
+                actual: "Closed",
+            })
+        ));
+        assert!(closed_client.poll_event().is_none());
+    }
+
+    #[test]
+    fn b7_randomized_rtsp_client_state_machine_invariants() {
+        let mut seed: u64 = 0xB7_5540_DEAD_BEEF;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        let rtp_pkt = Packet {
+            header: Header {
+                version: RTP_VERSION,
+                marker: true,
+                payload_type: 96,
+                sequence_number: 7,
+                timestamp: 90_000,
+                ssrc: 0x1234,
+                ..Header::default()
+            },
+            payload: Bytes::from_static(b"PAYLOAD"),
+        };
+        let rtp_frame = interleaved_frame(0, &rtp_pkt.marshal().unwrap());
+        let rtcp_frame = interleaved_frame(1, &[0x80, 0xC8, 0x00, 0x01, 0, 0, 0, 0]);
+        let describe_200 = format!(
+            "RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{}",
+            SAMPLE_SDP.len(),
+            SAMPLE_SDP
+        );
+
+        let mut total_steps = 0usize;
+
+        for round in 0..80usize {
+            let mut client = RtspClient::new("rtsp://127.0.0.1:8554/live/cam").unwrap();
+            if round % 2 == 0 {
+                client = client.with_credentials("admin", "pw");
+            }
+            let mut cseq_resp = 0u32;
+
+            for _ in 0..70 {
+                total_steps += 1;
+                let prev_state = client.state();
+                let prev_rtcp = client.rtcp_packets_received();
+
+                match next_u64() % 8 {
+                    0 => {
+                        let _ = client.start();
+                    }
+                    1 => {
+                        let _ = client.teardown();
+                    }
+                    2 => {
+                        cseq_resp += 1;
+                        let resp = match prev_state {
+                            RtspState::DescribeSent => describe_200.clone(),
+                            RtspState::SetupSent { track_index } => format!(
+                                "RTSP/1.0 200 OK\r\nCSeq: {cseq_resp}\r\nSession: S1\r\n\
+                                 Transport: RTP/AVP/TCP;unicast;interleaved={}-{}\r\n\r\n",
+                                track_index * 2,
+                                track_index * 2 + 1
+                            ),
+                            _ => format!("RTSP/1.0 200 OK\r\nCSeq: {cseq_resp}\r\n\r\n"),
+                        };
+                        let res = client.feed(resp.as_bytes());
+                        if matches!(prev_state, RtspState::Init | RtspState::Closed) {
+                            assert!(res.is_err());
+                        }
+                    }
+                    3 => {
+                        cseq_resp += 1;
+                        let stale = if (next_u64() & 1) == 0 {
+                            "true"
+                        } else {
+                            "false"
+                        };
+                        let resp = format!(
+                            "RTSP/1.0 401 Unauthorized\r\nCSeq: {cseq_resp}\r\n\
+                             WWW-Authenticate: Digest realm=\"cam\", nonce=\"n{cseq_resp}\", stale={stale}\r\n\r\n"
+                        );
+                        let _ = client.feed(resp.as_bytes());
+                    }
+                    4 => {
+                        let res = client.feed(&rtp_frame);
+                        if prev_state != RtspState::Playing {
+                            assert!(res.is_err());
+                        }
+                    }
+                    5 => {
+                        let res = client.feed(&rtcp_frame);
+                        if prev_state != RtspState::Playing {
+                            assert!(res.is_err());
+                            assert_eq!(client.rtcp_packets_received(), prev_rtcp);
+                        }
+                    }
+                    6 => {
+                        let _ = client.poll_transmit();
+                    }
+                    _ => {
+                        let _ = client.poll_event();
+                    }
+                }
+
+                // Invariants verified after EVERY step!
+                if let RtspState::SetupSent { track_index } = client.state() {
+                    assert!(track_index < client.tracks().len());
+                }
+                if round % 2 != 0 {
+                    assert!(client.digest_challenge().is_none());
+                }
+                while let Some(ev) = client.poll_event() {
+                    if matches!(ev, IngestEvent::RtpPacket { .. }) {
+                        assert_eq!(client.state(), RtspState::Playing);
+                    }
+                }
+            }
+        }
+
+        assert!(total_steps >= 5_000);
     }
 }

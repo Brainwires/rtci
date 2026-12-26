@@ -325,23 +325,78 @@ struct ChunkStreamState {
     buffer: BytesMut,
 }
 
-/// Sans-I/O RTMP 1.0 ingest server producing WebRTC RTP packets.
 #[derive(Debug)]
-pub struct RtmpIngest {
-    state: RtmpState,
-    in_chunk_size: usize,
-    out_chunk_size: usize,
-    app: String,
-    stream_key: Option<String>,
-    chunks: HashMap<u32, ChunkStreamState>,
-    recv_buf: BytesMut,
-    transmit_queue: VecDeque<Bytes>,
-    events: VecDeque<IngestEvent>,
+struct FlvMediaState {
     h264: H264Packetizer,
     video_track: Option<IngestTrack>,
     audio_track: Option<IngestTrack>,
     video_seq_num: u16,
     audio_seq_num: u16,
+}
+
+impl FlvMediaState {
+    fn new(mtu: usize) -> Result<Self> {
+        let h264 = H264Packetizer::new(IngestCodec::H264.default_payload_type(), 0x5254_4D00, mtu)?;
+        Ok(Self {
+            h264,
+            video_track: None,
+            audio_track: None,
+            video_seq_num: 0,
+            audio_seq_num: 0,
+        })
+    }
+}
+
+#[derive(Debug)]
+enum RtmpPhase {
+    WaitC0C1,
+    WaitC2,
+    Connected {
+        app: String,
+    },
+    Publishing {
+        app: String,
+        stream_key: String,
+        media: Box<FlvMediaState>,
+    },
+    Closed {
+        app: String,
+        stream_key: Option<String>,
+    },
+}
+
+impl RtmpPhase {
+    const fn state(&self) -> RtmpState {
+        match self {
+            Self::WaitC0C1 => RtmpState::WaitC0C1,
+            Self::WaitC2 => RtmpState::WaitC2,
+            Self::Connected { .. } => RtmpState::Connected,
+            Self::Publishing { .. } => RtmpState::Publishing,
+            Self::Closed { .. } => RtmpState::Closed,
+        }
+    }
+
+    const fn state_name(&self) -> &'static str {
+        match self {
+            Self::WaitC0C1 => "WaitC0C1",
+            Self::WaitC2 => "WaitC2",
+            Self::Connected { .. } => "Connected",
+            Self::Publishing { .. } => "Publishing",
+            Self::Closed { .. } => "Closed",
+        }
+    }
+}
+
+/// Sans-I/O RTMP 1.0 ingest server producing WebRTC RTP packets.
+#[derive(Debug)]
+pub struct RtmpIngest {
+    phase: RtmpPhase,
+    in_chunk_size: usize,
+    out_chunk_size: usize,
+    chunks: HashMap<u32, ChunkStreamState>,
+    recv_buf: BytesMut,
+    transmit_queue: VecDeque<Bytes>,
+    events: VecDeque<IngestEvent>,
     mtu: usize,
 }
 
@@ -354,43 +409,33 @@ impl Default for RtmpIngest {
 impl RtmpIngest {
     /// Creates a new RTMP 1.0 ingest server using the default RTP MTU ([`DEFAULT_MTU`]).
     pub fn new() -> Self {
-        let h264 = H264Packetizer::new(
-            IngestCodec::H264.default_payload_type(),
-            0x5254_4D00,
-            DEFAULT_MTU,
-        )
-        .expect("DEFAULT_MTU >= MIN_MTU");
-
         Self {
-            state: RtmpState::WaitC0C1,
+            phase: RtmpPhase::WaitC0C1,
             in_chunk_size: DEFAULT_CHUNK_SIZE,
             out_chunk_size: DEFAULT_CHUNK_SIZE,
-            app: String::new(),
-            stream_key: None,
             chunks: HashMap::new(),
             recv_buf: BytesMut::new(),
             transmit_queue: VecDeque::new(),
             events: VecDeque::new(),
-            h264,
-            video_track: None,
-            audio_track: None,
-            video_seq_num: 0,
-            audio_seq_num: 0,
             mtu: DEFAULT_MTU,
         }
     }
 
     /// Configures a custom RTP MTU for outgoing packetized media.
     pub fn with_mtu(mut self, mtu: usize) -> Result<Self> {
-        self.h264 =
-            H264Packetizer::new(IngestCodec::H264.default_payload_type(), 0x5254_4D00, mtu)?;
+        // Validate MTU eagerly so invalid values fail fast before publishing starts.
+        let _ = H264Packetizer::new(IngestCodec::H264.default_payload_type(), 0x5254_4D00, mtu)?;
+        if let RtmpPhase::Publishing { ref mut media, .. } = self.phase {
+            media.h264 =
+                H264Packetizer::new(IngestCodec::H264.default_payload_type(), 0x5254_4D00, mtu)?;
+        }
         self.mtu = mtu;
         Ok(self)
     }
 
     /// Returns the current RTMP session state.
     pub fn state(&self) -> RtmpState {
-        self.state
+        self.phase.state()
     }
 
     /// Returns the peer's current inbound chunk size.
@@ -400,39 +445,48 @@ impl RtmpIngest {
 
     /// Returns the application name negotiated during `connect`.
     pub fn app(&self) -> &str {
-        &self.app
+        match &self.phase {
+            RtmpPhase::WaitC0C1 | RtmpPhase::WaitC2 => "",
+            RtmpPhase::Connected { app }
+            | RtmpPhase::Publishing { app, .. }
+            | RtmpPhase::Closed { app, .. } => app.as_str(),
+        }
     }
 
     /// Returns the stream key announced during `publish`, if any.
     pub fn stream_key(&self) -> Option<&str> {
-        self.stream_key.as_deref()
+        match &self.phase {
+            RtmpPhase::WaitC0C1 | RtmpPhase::WaitC2 | RtmpPhase::Connected { .. } => None,
+            RtmpPhase::Publishing { stream_key, .. } => Some(stream_key.as_str()),
+            RtmpPhase::Closed { stream_key, .. } => stream_key.as_deref(),
+        }
     }
 
     /// Feeds incoming TCP bytes from the RTMP publisher into the server.
     pub fn feed(&mut self, data: &[u8]) -> Result<()> {
-        if data.is_empty() {
+        if data.is_empty() || matches!(self.phase, RtmpPhase::Closed { .. }) {
             return Ok(());
         }
         self.recv_buf.extend_from_slice(data);
 
         loop {
-            match self.state {
-                RtmpState::WaitC0C1 => {
+            match self.phase {
+                RtmpPhase::WaitC0C1 => {
                     if !self.process_c0_c1()? {
                         break;
                     }
                 }
-                RtmpState::WaitC2 => {
+                RtmpPhase::WaitC2 => {
                     if !self.process_c2()? {
                         break;
                     }
                 }
-                RtmpState::Connected | RtmpState::Publishing => {
+                RtmpPhase::Connected { .. } | RtmpPhase::Publishing { .. } => {
                     if !self.try_read_chunk()? {
                         break;
                     }
                 }
-                RtmpState::Closed => break,
+                RtmpPhase::Closed { .. } => break,
             }
         }
 
@@ -475,7 +529,7 @@ impl RtmpIngest {
         resp.extend_from_slice(&c1[8..HANDSHAKE_BLOCK_SIZE]);
 
         self.transmit_queue.push_back(resp.freeze());
-        self.state = RtmpState::WaitC2;
+        self.phase = RtmpPhase::WaitC2;
         Ok(true)
     }
 
@@ -484,7 +538,7 @@ impl RtmpIngest {
             return Ok(false);
         }
         let _c2 = self.recv_buf.split_to(HANDSHAKE_BLOCK_SIZE);
-        self.state = RtmpState::Connected;
+        self.phase = RtmpPhase::Connected { app: String::new() };
         Ok(true)
     }
 
@@ -791,9 +845,21 @@ impl RtmpIngest {
                 self.handle_amf0_command(stream_id, body)?;
             }
             MSG_VIDEO => {
+                if !matches!(self.phase, RtmpPhase::Publishing { .. }) {
+                    return Err(IngestError::InvalidState {
+                        expected: "Publishing",
+                        actual: self.phase.state_name(),
+                    });
+                }
                 self.handle_flv_video(timestamp_ms, &payload)?;
             }
             MSG_AUDIO => {
+                if !matches!(self.phase, RtmpPhase::Publishing { .. }) {
+                    return Err(IngestError::InvalidState {
+                        expected: "Publishing",
+                        actual: self.phase.state_name(),
+                    });
+                }
                 self.handle_flv_audio(timestamp_ms, &payload)?;
             }
             _ => {
@@ -814,12 +880,13 @@ impl RtmpIngest {
 
         match cmd {
             "connect" => {
-                if let Some(app) = values
-                    .get(2)
-                    .and_then(|obj| obj.get_property("app"))
-                    .and_then(Amf0Value::as_str)
+                if let RtmpPhase::Connected { ref mut app } = self.phase
+                    && let Some(app_val) = values
+                        .get(2)
+                        .and_then(|obj| obj.get_property("app"))
+                        .and_then(Amf0Value::as_str)
                 {
-                    self.app = app.to_string();
+                    *app = app_val.to_string();
                 }
 
                 // Send WindowAckSize, SetPeerBandwidth, and SetChunkSize.
@@ -886,13 +953,32 @@ impl RtmpIngest {
                 );
             }
             "publish" => {
+                if !matches!(self.phase, RtmpPhase::Connected { .. }) {
+                    return Err(IngestError::InvalidState {
+                        expected: "Connected",
+                        actual: self.phase.state_name(),
+                    });
+                }
                 let key = values
                     .get(3)
                     .and_then(Amf0Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                self.stream_key = Some(key.clone());
-                self.state = RtmpState::Publishing;
+                let media = Box::new(FlvMediaState::new(self.mtu)?);
+                let RtmpPhase::Connected { app } = std::mem::replace(
+                    &mut self.phase,
+                    RtmpPhase::Closed {
+                        app: String::new(),
+                        stream_key: None,
+                    },
+                ) else {
+                    unreachable!("checked above");
+                };
+                self.phase = RtmpPhase::Publishing {
+                    app: app.clone(),
+                    stream_key: key.clone(),
+                    media,
+                };
 
                 let status = Amf0Value::Object(vec![
                     ("level".into(), Amf0Value::String("status".into())),
@@ -917,12 +1003,26 @@ impl RtmpIngest {
                 );
 
                 self.events.push_back(IngestEvent::StreamPublished {
-                    app: self.app.clone(),
+                    app,
                     stream_key: key,
                 });
             }
             "FCUnpublish" | "deleteStream" => {
-                self.state = RtmpState::Closed;
+                let (app, stream_key) = match std::mem::replace(
+                    &mut self.phase,
+                    RtmpPhase::Closed {
+                        app: String::new(),
+                        stream_key: None,
+                    },
+                ) {
+                    RtmpPhase::Connected { app } => (app, None),
+                    RtmpPhase::Publishing {
+                        app, stream_key, ..
+                    } => (app, Some(stream_key)),
+                    RtmpPhase::Closed { app, stream_key } => (app, stream_key),
+                    RtmpPhase::WaitC0C1 | RtmpPhase::WaitC2 => (String::new(), None),
+                };
+                self.phase = RtmpPhase::Closed { app, stream_key };
                 self.events.push_back(IngestEvent::Closed);
             }
             _ => {}
@@ -932,6 +1032,14 @@ impl RtmpIngest {
     }
 
     fn handle_flv_video(&mut self, timestamp_ms: u32, payload: &[u8]) -> Result<()> {
+        let mtu = self.mtu;
+        let RtmpPhase::Publishing { ref mut media, .. } = self.phase else {
+            return Err(IngestError::InvalidState {
+                expected: "Publishing",
+                actual: self.phase.state_name(),
+            });
+        };
+
         if payload.is_empty() {
             return Err(IngestError::RtmpMalformedFlvTag {
                 reason: "empty FLV video tag",
@@ -962,13 +1070,13 @@ impl RtmpIngest {
                 }
             };
 
-            let track_id = self.ensure_video_track(codec, None);
+            let track_id = ensure_video_track(media, &mut self.events, codec, None);
 
             match packet_type {
                 0 => {
                     // SequenceStart
                     if codec == IngestCodec::H264 && payload.len() > 5 {
-                        self.h264.parse_avcc_config(&payload[5..])?;
+                        media.h264.parse_avcc_config(&payload[5..])?;
                     }
                 }
                 1 => {
@@ -985,12 +1093,28 @@ impl RtmpIngest {
                             (0, 5usize)
                         };
                     let rtp_ts = ms_to_90khz(timestamp_ms, cts_ms);
-                    self.emit_video_frame(track_id, codec, &payload[data_offset..], rtp_ts)?;
+                    emit_video_frame(
+                        media,
+                        &mut self.events,
+                        mtu,
+                        track_id,
+                        codec,
+                        &payload[data_offset..],
+                        rtp_ts,
+                    )?;
                 }
                 3 => {
                     // CodedFramesX (no composition time offset)
                     let rtp_ts = ms_to_90khz(timestamp_ms, 0);
-                    self.emit_video_frame(track_id, codec, &payload[5..], rtp_ts)?;
+                    emit_video_frame(
+                        media,
+                        &mut self.events,
+                        mtu,
+                        track_id,
+                        codec,
+                        &payload[5..],
+                        rtp_ts,
+                    )?;
                 }
                 _ => {}
             }
@@ -1013,14 +1137,16 @@ impl RtmpIngest {
 
                 match avc_packet_type {
                     0 => {
-                        self.h264.parse_avcc_config(body)?;
-                        let fmtp = self.h264.fmtp();
-                        self.ensure_video_track(IngestCodec::H264, fmtp);
+                        media.h264.parse_avcc_config(body)?;
+                        let fmtp = media.h264.fmtp();
+                        ensure_video_track(media, &mut self.events, IngestCodec::H264, fmtp);
                     }
                     1 => {
-                        let track_id = self.ensure_video_track(IngestCodec::H264, self.h264.fmtp());
+                        let fmtp = media.h264.fmtp();
+                        let track_id =
+                            ensure_video_track(media, &mut self.events, IngestCodec::H264, fmtp);
                         let rtp_ts = ms_to_90khz(timestamp_ms, cts_ms);
-                        let packets = self.h264.packetize_avcc(body, rtp_ts)?;
+                        let packets = media.h264.packetize_avcc(body, rtp_ts)?;
                         for packet in packets {
                             self.events
                                 .push_back(IngestEvent::RtpPacket { track_id, packet });
@@ -1045,10 +1171,18 @@ impl RtmpIngest {
                 }
                 let packet_type = payload[1];
                 let cts_ms = read_i24_be(&payload[2..5]);
-                let track_id = self.ensure_video_track(IngestCodec::H265, None);
+                let track_id = ensure_video_track(media, &mut self.events, IngestCodec::H265, None);
                 if packet_type == 1 {
                     let rtp_ts = ms_to_90khz(timestamp_ms, cts_ms);
-                    self.emit_video_frame(track_id, IngestCodec::H265, &payload[5..], rtp_ts)?;
+                    emit_video_frame(
+                        media,
+                        &mut self.events,
+                        mtu,
+                        track_id,
+                        IngestCodec::H265,
+                        &payload[5..],
+                        rtp_ts,
+                    )?;
                 }
             }
             other => {
@@ -1061,58 +1195,14 @@ impl RtmpIngest {
         Ok(())
     }
 
-    fn emit_video_frame(
-        &mut self,
-        track_id: u8,
-        codec: IngestCodec,
-        data: &[u8],
-        rtp_ts: u32,
-    ) -> Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        if codec == IngestCodec::H264 {
-            let packets = self.h264.packetize_avcc(data, rtp_ts)?;
-            for packet in packets {
-                self.events
-                    .push_back(IngestEvent::RtpPacket { track_id, packet });
-            }
-            return Ok(());
-        }
-
-        let (payload_type, ssrc) = self
-            .video_track
-            .as_ref()
-            .map_or((codec.default_payload_type(), 0x5254_4D00), |t| {
-                (t.payload_type, t.ssrc)
-            });
-        let max_payload = self.mtu.saturating_sub(12).max(1);
-        let chunks: Vec<&[u8]> = data.chunks(max_payload).collect();
-        let total = chunks.len();
-
-        for (idx, chunk) in chunks.into_iter().enumerate() {
-            let seq = self.video_seq_num;
-            self.video_seq_num = self.video_seq_num.wrapping_add(1);
-            let packet = Packet {
-                header: Header {
-                    version: RTP_VERSION,
-                    marker: idx + 1 == total,
-                    payload_type,
-                    sequence_number: seq,
-                    timestamp: rtp_ts,
-                    ssrc,
-                    ..Header::default()
-                },
-                payload: Bytes::copy_from_slice(chunk),
-            };
-            self.events
-                .push_back(IngestEvent::RtpPacket { track_id, packet });
-        }
-
-        Ok(())
-    }
-
     fn handle_flv_audio(&mut self, timestamp_ms: u32, payload: &[u8]) -> Result<()> {
+        let RtmpPhase::Publishing { ref mut media, .. } = self.phase else {
+            return Err(IngestError::InvalidState {
+                expected: "Publishing",
+                actual: self.phase.state_name(),
+            });
+        };
+
         if payload.is_empty() {
             return Err(IngestError::RtmpMalformedFlvTag {
                 reason: "empty FLV audio tag",
@@ -1142,7 +1232,7 @@ impl RtmpIngest {
                     }
                 };
                 let (track_id, clock_rate, payload_type, ssrc) =
-                    self.ensure_audio_track(codec, codec.default_clock_rate());
+                    ensure_audio_track(media, &mut self.events, codec, codec.default_clock_rate());
 
                 if packet_type == 1 && payload.len() > 5 {
                     let rtp_ts = ms_to_clock(timestamp_ms, clock_rate);
@@ -1151,7 +1241,15 @@ impl RtmpIngest {
                     } else {
                         Bytes::copy_from_slice(&payload[5..])
                     };
-                    self.emit_audio_packet(track_id, payload_type, ssrc, rtp_ts, rtp_payload);
+                    emit_audio_packet(
+                        media,
+                        &mut self.events,
+                        track_id,
+                        payload_type,
+                        ssrc,
+                        rtp_ts,
+                        rtp_payload,
+                    );
                 }
             }
             10 => {
@@ -1166,15 +1264,17 @@ impl RtmpIngest {
                 match aac_packet_type {
                     0 => {
                         let sample_rate = parse_aac_audio_specific_config(body).unwrap_or(48_000);
-                        self.ensure_audio_track(IngestCodec::Aac, sample_rate);
+                        ensure_audio_track(media, &mut self.events, IngestCodec::Aac, sample_rate);
                     }
                     1 => {
                         let (track_id, clock_rate, payload_type, ssrc) =
-                            self.ensure_audio_track(IngestCodec::Aac, 48_000);
+                            ensure_audio_track(media, &mut self.events, IngestCodec::Aac, 48_000);
                         if !body.is_empty() {
                             let rtp_ts = ms_to_clock(timestamp_ms, clock_rate);
                             let rtp_payload = wrap_aac_rfc3640(body);
-                            self.emit_audio_packet(
+                            emit_audio_packet(
+                                media,
+                                &mut self.events,
                                 track_id,
                                 payload_type,
                                 ssrc,
@@ -1193,10 +1293,12 @@ impl RtmpIngest {
             13 => {
                 // Non-standard FLV Opus (payload[1..])
                 let (track_id, clock_rate, payload_type, ssrc) =
-                    self.ensure_audio_track(IngestCodec::Opus, 48_000);
+                    ensure_audio_track(media, &mut self.events, IngestCodec::Opus, 48_000);
                 if payload.len() > 1 {
                     let rtp_ts = ms_to_clock(timestamp_ms, clock_rate);
-                    self.emit_audio_packet(
+                    emit_audio_packet(
+                        media,
+                        &mut self.events,
                         track_id,
                         payload_type,
                         ssrc,
@@ -1213,82 +1315,6 @@ impl RtmpIngest {
         }
 
         Ok(())
-    }
-
-    fn ensure_video_track(&mut self, codec: IngestCodec, fmtp: Option<String>) -> u8 {
-        if let Some(track) = &mut self.video_track {
-            if track.fmtp.is_none() && fmtp.is_some() {
-                track.fmtp = fmtp;
-            }
-            return track.track_id;
-        }
-        let track_id = u8::from(self.audio_track.is_some());
-        let track = IngestTrack {
-            track_id,
-            codec,
-            clock_rate: codec.default_clock_rate(),
-            payload_type: codec.default_payload_type(),
-            ssrc: 0x5254_4D00,
-            fmtp,
-        };
-        self.video_track = Some(track.clone());
-        self.events.push_back(IngestEvent::TrackDiscovered(track));
-        track_id
-    }
-
-    fn ensure_audio_track(&mut self, codec: IngestCodec, clock_rate: u32) -> (u8, u32, u8, u32) {
-        if let Some(track) = &self.audio_track {
-            return (
-                track.track_id,
-                track.clock_rate,
-                track.payload_type,
-                track.ssrc,
-            );
-        }
-        let track_id = u8::from(self.video_track.is_some());
-        let track = IngestTrack {
-            track_id,
-            codec,
-            clock_rate,
-            payload_type: codec.default_payload_type(),
-            ssrc: 0x5254_4D01,
-            fmtp: None,
-        };
-        let ret = (
-            track.track_id,
-            track.clock_rate,
-            track.payload_type,
-            track.ssrc,
-        );
-        self.audio_track = Some(track.clone());
-        self.events.push_back(IngestEvent::TrackDiscovered(track));
-        ret
-    }
-
-    fn emit_audio_packet(
-        &mut self,
-        track_id: u8,
-        payload_type: u8,
-        ssrc: u32,
-        timestamp: u32,
-        payload: Bytes,
-    ) {
-        let seq = self.audio_seq_num;
-        self.audio_seq_num = self.audio_seq_num.wrapping_add(1);
-        let packet = Packet {
-            header: Header {
-                version: RTP_VERSION,
-                marker: true,
-                payload_type,
-                sequence_number: seq,
-                timestamp,
-                ssrc,
-                ..Header::default()
-            },
-            payload,
-        };
-        self.events
-            .push_back(IngestEvent::RtpPacket { track_id, packet });
     }
 
     fn send_protocol_control(&mut self, type_id: u8, body: &[u8]) {
@@ -1311,6 +1337,143 @@ impl RtmpIngest {
         );
         self.transmit_queue.push_back(bytes);
     }
+}
+
+fn ensure_video_track(
+    media: &mut FlvMediaState,
+    events: &mut VecDeque<IngestEvent>,
+    codec: IngestCodec,
+    fmtp: Option<String>,
+) -> u8 {
+    if let Some(track) = &mut media.video_track {
+        if track.fmtp.is_none() && fmtp.is_some() {
+            track.fmtp = fmtp;
+        }
+        return track.track_id;
+    }
+    let track_id = u8::from(media.audio_track.is_some());
+    let track = IngestTrack {
+        track_id,
+        codec,
+        clock_rate: codec.default_clock_rate(),
+        payload_type: codec.default_payload_type(),
+        ssrc: 0x5254_4D00,
+        fmtp,
+    };
+    media.video_track = Some(track.clone());
+    events.push_back(IngestEvent::TrackDiscovered(track));
+    track_id
+}
+
+fn ensure_audio_track(
+    media: &mut FlvMediaState,
+    events: &mut VecDeque<IngestEvent>,
+    codec: IngestCodec,
+    clock_rate: u32,
+) -> (u8, u32, u8, u32) {
+    if let Some(track) = &media.audio_track {
+        return (
+            track.track_id,
+            track.clock_rate,
+            track.payload_type,
+            track.ssrc,
+        );
+    }
+    let track_id = u8::from(media.video_track.is_some());
+    let track = IngestTrack {
+        track_id,
+        codec,
+        clock_rate,
+        payload_type: codec.default_payload_type(),
+        ssrc: 0x5254_4D01,
+        fmtp: None,
+    };
+    let ret = (
+        track.track_id,
+        track.clock_rate,
+        track.payload_type,
+        track.ssrc,
+    );
+    media.audio_track = Some(track.clone());
+    events.push_back(IngestEvent::TrackDiscovered(track));
+    ret
+}
+
+fn emit_video_frame(
+    media: &mut FlvMediaState,
+    events: &mut VecDeque<IngestEvent>,
+    mtu: usize,
+    track_id: u8,
+    codec: IngestCodec,
+    data: &[u8],
+    rtp_ts: u32,
+) -> Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    if codec == IngestCodec::H264 {
+        let packets = media.h264.packetize_avcc(data, rtp_ts)?;
+        for packet in packets {
+            events.push_back(IngestEvent::RtpPacket { track_id, packet });
+        }
+        return Ok(());
+    }
+
+    let (payload_type, ssrc) = media
+        .video_track
+        .as_ref()
+        .map_or((codec.default_payload_type(), 0x5254_4D00), |t| {
+            (t.payload_type, t.ssrc)
+        });
+    let max_payload = mtu.saturating_sub(12).max(1);
+    let chunks: Vec<&[u8]> = data.chunks(max_payload).collect();
+    let total = chunks.len();
+
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let seq = media.video_seq_num;
+        media.video_seq_num = media.video_seq_num.wrapping_add(1);
+        let packet = Packet {
+            header: Header {
+                version: RTP_VERSION,
+                marker: idx + 1 == total,
+                payload_type,
+                sequence_number: seq,
+                timestamp: rtp_ts,
+                ssrc,
+                ..Header::default()
+            },
+            payload: Bytes::copy_from_slice(chunk),
+        };
+        events.push_back(IngestEvent::RtpPacket { track_id, packet });
+    }
+
+    Ok(())
+}
+
+fn emit_audio_packet(
+    media: &mut FlvMediaState,
+    events: &mut VecDeque<IngestEvent>,
+    track_id: u8,
+    payload_type: u8,
+    ssrc: u32,
+    timestamp: u32,
+    payload: Bytes,
+) {
+    let seq = media.audio_seq_num;
+    media.audio_seq_num = media.audio_seq_num.wrapping_add(1);
+    let packet = Packet {
+        header: Header {
+            version: RTP_VERSION,
+            marker: true,
+            payload_type,
+            sequence_number: seq,
+            timestamp,
+            ssrc,
+            ..Header::default()
+        },
+        payload,
+    };
+    events.push_back(IngestEvent::RtpPacket { track_id, packet });
 }
 
 /// Serializes an RTMP message into one or more chunks (FMT 0 followed by FMT 3 continuations).
@@ -1628,6 +1791,25 @@ mod tests {
         let _ = server.poll_transmit();
         server.feed(&vec![0u8; HANDSHAKE_BLOCK_SIZE]).unwrap();
 
+        let pub_cmd = encode_command(&[
+            Amf0Value::String("publish".into()),
+            Amf0Value::Number(1.0),
+            Amf0Value::Null,
+            Amf0Value::String("hevc_opus".into()),
+            Amf0Value::String("live".into()),
+        ]);
+        server
+            .feed(&write_rtmp_message(
+                8,
+                0,
+                MSG_COMMAND_AMF0,
+                1,
+                &pub_cmd,
+                128,
+            ))
+            .unwrap();
+        let _ = server.poll_event();
+
         // Enhanced-RTMP Video: ExHeader keyframe(1) + CodedFramesX(3) + FourCC "hvc1".
         let mut hevc_tag = vec![0x80 | (1 << 4) | 3];
         hevc_tag.extend_from_slice(b"hvc1");
@@ -1702,6 +1884,25 @@ mod tests {
             .feed(&write_rtmp_message(100, 0, MSG_COMMAND_AMF0, 0, &rel, 128))
             .unwrap();
         assert!(server.poll_transmit().is_some());
+
+        let pub_cmd = encode_command(&[
+            Amf0Value::String("publish".into()),
+            Amf0Value::Number(3.0),
+            Amf0Value::Null,
+            Amf0Value::String("av1_aac".into()),
+            Amf0Value::String("live".into()),
+        ]);
+        server
+            .feed(&write_rtmp_message(
+                8,
+                0,
+                MSG_COMMAND_AMF0,
+                1,
+                &pub_cmd,
+                128,
+            ))
+            .unwrap();
+        let _ = server.poll_event();
 
         // Enhanced-RTMP AV1 on 3-byte CSID (csid = 400) with extended 32-bit timestamp.
         let mut av1_tag = vec![0x80 | (1 << 4) | 3]; // keyframe + CodedFramesX
@@ -1787,5 +1988,196 @@ mod tests {
             server2.feed(&bad_cs),
             Err(IngestError::RtmpChunkSizeOutOfRange { size: 0 })
         ));
+    }
+
+    #[test]
+    fn b3_regression_rejects_media_tags_before_publish() {
+        let mut server = RtmpIngest::new();
+        let mut hs = vec![RTMP_VERSION];
+        hs.resize(1 + HANDSHAKE_BLOCK_SIZE, 0);
+        server.feed(&hs).unwrap();
+        let _ = server.poll_transmit();
+        server.feed(&vec![0u8; HANDSHAKE_BLOCK_SIZE]).unwrap();
+        assert_eq!(server.state(), RtmpState::Connected);
+        assert_eq!(server.stream_key(), None);
+
+        // Sending MSG_VIDEO or MSG_AUDIO before `publish` MUST be rejected with zero events!
+        let mut hevc_tag = vec![0x80 | (1 << 4) | 3];
+        hevc_tag.extend_from_slice(b"hvc1");
+        hevc_tag.extend_from_slice(&[0x26, 0x01, 0xAF, 0x08]);
+        assert!(matches!(
+            server.feed(&write_rtmp_message(6, 500, MSG_VIDEO, 1, &hevc_tag, 128)),
+            Err(IngestError::InvalidState {
+                expected: "Publishing",
+                actual: "Connected",
+            })
+        ));
+
+        let mut opus_tag = vec![(9 << 4) | 1];
+        opus_tag.extend_from_slice(b"Opus");
+        opus_tag.extend_from_slice(&[0xFC, 0xAA, 0xBB]);
+        assert!(matches!(
+            server.feed(&write_rtmp_message(4, 500, MSG_AUDIO, 1, &opus_tag, 128)),
+            Err(IngestError::InvalidState {
+                expected: "Publishing",
+                actual: "Connected",
+            })
+        ));
+        assert!(server.poll_event().is_none());
+        assert_eq!(server.stream_key(), None);
+    }
+
+    #[test]
+    fn b3_randomized_rtmp_ingest_state_machine_invariants() {
+        let mut seed: u64 = 0xB3_1270_CAFE_0001;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        let mut total_steps = 0usize;
+        let mut c0c1 = vec![RTMP_VERSION];
+        c0c1.resize(1 + HANDSHAKE_BLOCK_SIZE, 0x11);
+        let c2 = vec![0x22u8; HANDSHAKE_BLOCK_SIZE];
+
+        let connect_wire = write_rtmp_message(
+            3,
+            0,
+            MSG_COMMAND_AMF0,
+            0,
+            &encode_command(&[
+                Amf0Value::String("connect".into()),
+                Amf0Value::Number(1.0),
+                Amf0Value::Object(vec![("app".into(), Amf0Value::String("live".into()))]),
+            ]),
+            128,
+        );
+        let publish_wire = write_rtmp_message(
+            8,
+            0,
+            MSG_COMMAND_AMF0,
+            1,
+            &encode_command(&[
+                Amf0Value::String("publish".into()),
+                Amf0Value::Number(2.0),
+                Amf0Value::Null,
+                Amf0Value::String("key123".into()),
+                Amf0Value::String("live".into()),
+            ]),
+            128,
+        );
+        let delete_wire = write_rtmp_message(
+            3,
+            0,
+            MSG_COMMAND_AMF0,
+            0,
+            &encode_command(&[
+                Amf0Value::String("deleteStream".into()),
+                Amf0Value::Number(3.0),
+                Amf0Value::Null,
+                Amf0Value::Number(1.0),
+            ]),
+            128,
+        );
+        let mut video_tag = vec![0x80 | (1 << 4) | 3];
+        video_tag.extend_from_slice(b"av01");
+        video_tag.extend_from_slice(&[0x12, 0x00, 0x0A, 0x0B]);
+        let video_wire = write_rtmp_message(6, 100, MSG_VIDEO, 1, &video_tag, 128);
+        let mut audio_tag = vec![(9 << 4) | 1];
+        audio_tag.extend_from_slice(b"Opus");
+        audio_tag.extend_from_slice(&[0xFC, 0x01, 0x02]);
+        let audio_wire = write_rtmp_message(4, 100, MSG_AUDIO, 1, &audio_tag, 128);
+
+        for _ in 0..80 {
+            let mut server = RtmpIngest::new();
+            let mut saw_closed = false;
+
+            for _ in 0..70 {
+                total_steps += 1;
+                let prev_state = server.state();
+
+                match next_u64() % 7 {
+                    0 => {
+                        if prev_state == RtmpState::WaitC0C1 {
+                            let _ = server.feed(&c0c1);
+                            let _ = server.poll_transmit();
+                        }
+                    }
+                    1 => {
+                        if prev_state == RtmpState::WaitC2 {
+                            let _ = server.feed(&c2);
+                        }
+                    }
+                    2 => {
+                        if matches!(prev_state, RtmpState::Connected | RtmpState::Publishing) {
+                            let _ = server.feed(&connect_wire);
+                        }
+                    }
+                    3 => {
+                        if matches!(prev_state, RtmpState::Connected | RtmpState::Publishing) {
+                            let res = server.feed(&publish_wire);
+                            if prev_state == RtmpState::Publishing {
+                                assert!(res.is_err());
+                            }
+                        }
+                    }
+                    4 => {
+                        if matches!(prev_state, RtmpState::Connected | RtmpState::Publishing) {
+                            let res = server.feed(&video_wire);
+                            if prev_state != RtmpState::Publishing {
+                                assert!(res.is_err());
+                            }
+                        }
+                    }
+                    5 => {
+                        if matches!(prev_state, RtmpState::Connected | RtmpState::Publishing) {
+                            let res = server.feed(&audio_wire);
+                            if prev_state != RtmpState::Publishing {
+                                assert!(res.is_err());
+                            }
+                        }
+                    }
+                    _ => {
+                        if matches!(prev_state, RtmpState::Connected | RtmpState::Publishing) {
+                            let _ = server.feed(&delete_wire);
+                        }
+                    }
+                }
+
+                // Drain events & verify invariants after EVERY step!
+                while let Some(ev) = server.poll_event() {
+                    if matches!(
+                        ev,
+                        IngestEvent::TrackDiscovered(_) | IngestEvent::RtpPacket { .. }
+                    ) {
+                        assert_eq!(server.state(), RtmpState::Publishing);
+                        assert!(server.stream_key().is_some());
+                    }
+                    if matches!(ev, IngestEvent::Closed) {
+                        saw_closed = true;
+                    }
+                }
+
+                match server.state() {
+                    RtmpState::WaitC0C1 | RtmpState::WaitC2 => {
+                        assert!(server.app().is_empty());
+                        assert!(server.stream_key().is_none());
+                    }
+                    RtmpState::Connected => {
+                        assert!(server.stream_key().is_none());
+                    }
+                    RtmpState::Publishing => {
+                        assert!(server.stream_key().is_some());
+                    }
+                    RtmpState::Closed => {
+                        assert!(saw_closed);
+                    }
+                }
+            }
+        }
+
+        assert!(total_steps >= 5_000);
     }
 }

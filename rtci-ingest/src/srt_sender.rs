@@ -170,20 +170,60 @@ struct SentPacketEntry {
     packet: SrtDataPacket,
 }
 
+#[derive(Debug)]
+enum SenderCryptoMode {
+    Plaintext,
+    Encrypted(Box<SrtCipherContext>),
+}
+
+#[derive(Debug)]
+struct SrtSenderConnected {
+    peer_socket_id: u32,
+    next_seq: u32,
+    next_msg_num: u32,
+    last_acked_seq: u32,
+    crypto: SenderCryptoMode,
+    send_buf: BTreeMap<u32, SentPacketEntry>,
+}
+
+#[derive(Debug)]
+enum SrtSenderPhase {
+    Init {
+        initial_seq: u32,
+        crypto: SenderCryptoMode,
+    },
+    InductionSent {
+        initial_seq: u32,
+        crypto: SenderCryptoMode,
+    },
+    ConclusionSent {
+        peer_socket_id: u32,
+        initial_seq: u32,
+        crypto: SenderCryptoMode,
+    },
+    Connected(Box<SrtSenderConnected>),
+    Closed,
+}
+
+impl SrtSenderPhase {
+    const fn state(&self) -> SrtSenderState {
+        match self {
+            Self::Init { .. } => SrtSenderState::Init,
+            Self::InductionSent { .. } => SrtSenderState::InductionSent,
+            Self::ConclusionSent { .. } => SrtSenderState::ConclusionSent,
+            Self::Connected(_) => SrtSenderState::Connected,
+            Self::Closed => SrtSenderState::Closed,
+        }
+    }
+}
+
 /// Sans-I/O SRT egress sender with MPEG-TS muxing, ARQ NAK retransmission, AES-CTR encryption,
 /// and TLPKTDROP.
 #[derive(Debug)]
 pub struct SrtSender {
     config: SrtSenderConfig,
-    state: SrtSenderState,
-    peer_socket_id: Option<u32>,
-    syn_cookie: u32,
-    next_seq: u32,
-    next_msg_num: u32,
-    last_acked_seq: u32,
-    cipher: Option<SrtCipherContext>,
+    phase: SrtSenderPhase,
     muxer: Option<MpegTsMuxer>,
-    send_buf: BTreeMap<u32, SentPacketEntry>,
     transmit_queue: VecDeque<Bytes>,
     retransmitted_packets: u64,
     dropped_too_late_packets: u64,
@@ -196,7 +236,7 @@ impl SrtSender {
     ///
     /// Returns an error if encryption passphrase/SEK parameters or MPEG-TS codec selection are invalid.
     pub fn new(config: SrtSenderConfig) -> Result<Self> {
-        let cipher = if let Some(ref pass) = config.passphrase {
+        let crypto = if let Some(ref pass) = config.passphrase {
             // Validate passphrase length early via KEK derivation.
             let _ = crate::srt_crypto::derive_srt_kek(pass, &config.km_salt, config.key_length)?;
             let sek = match &config.km_sek {
@@ -214,9 +254,9 @@ impl SrtSender {
                     config.key_length,
                 ),
             };
-            Some(SrtCipherContext::new(1, config.km_salt, &sek)?)
+            SenderCryptoMode::Encrypted(Box::new(SrtCipherContext::new(1, config.km_salt, &sek)?))
         } else {
-            None
+            SenderCryptoMode::Plaintext
         };
 
         let muxer = if config.video_codec.is_some() || config.audio_codec.is_some() {
@@ -228,15 +268,11 @@ impl SrtSender {
         let initial_seq = config.initial_seq & SEQ_MASK;
         Ok(Self {
             config,
-            state: SrtSenderState::Init,
-            peer_socket_id: None,
-            syn_cookie: 0,
-            next_seq: initial_seq,
-            next_msg_num: 1,
-            last_acked_seq: initial_seq,
-            cipher,
+            phase: SrtSenderPhase::Init {
+                initial_seq,
+                crypto,
+            },
             muxer,
-            send_buf: BTreeMap::new(),
             transmit_queue: VecDeque::new(),
             retransmitted_packets: 0,
             dropped_too_late_packets: 0,
@@ -246,13 +282,16 @@ impl SrtSender {
     /// Returns the current [`SrtSenderState`].
     #[must_use]
     pub const fn state(&self) -> SrtSenderState {
-        self.state
+        self.phase.state()
     }
 
     /// Returns the number of packets currently buffered awaiting ACK (or TLPKTDROP).
     #[must_use]
     pub fn buffered_packet_count(&self) -> usize {
-        self.send_buf.len()
+        match &self.phase {
+            SrtSenderPhase::Connected(c) => c.send_buf.len(),
+            _ => 0,
+        }
     }
 
     /// Returns total retransmitted data packets triggered by peer `SRT_CTRL_NAK` messages.
@@ -269,12 +308,19 @@ impl SrtSender {
 
     /// Initiates the SRT caller handshake by queueing an SRT v4 Induction handshake packet.
     pub fn start(&mut self, now_us: u64) -> Result<()> {
-        if self.state != SrtSenderState::Init {
+        if !matches!(self.phase, SrtSenderPhase::Init { .. }) {
             return Err(IngestError::InvalidState {
                 expected: "Init",
-                actual: self.state.name(),
+                actual: self.state().name(),
             });
         }
+        let SrtSenderPhase::Init {
+            initial_seq,
+            crypto,
+        } = std::mem::replace(&mut self.phase, SrtSenderPhase::Closed)
+        else {
+            unreachable!("checked above");
+        };
 
         let ind = SrtPacket::Control(SrtControlPacket {
             control_type: SRT_CTRL_HANDSHAKE,
@@ -286,7 +332,7 @@ impl SrtSender {
                 version: 4,
                 encryption_field: 0,
                 extension_field: 0x0002,
-                initial_packet_seq_num: self.next_seq,
+                initial_packet_seq_num: initial_seq,
                 max_transmission_unit: self.config.mtu,
                 max_flow_window_size: 8192,
                 handshake_type: SRT_HANDSHAKE_TYPE_INDUCTION,
@@ -298,13 +344,16 @@ impl SrtSender {
             .serialize(),
         });
         self.transmit_queue.push_back(ind.serialize());
-        self.state = SrtSenderState::InductionSent;
+        self.phase = SrtSenderPhase::InductionSent {
+            initial_seq,
+            crypto,
+        };
         Ok(())
     }
 
     /// Feeds an incoming UDP datagram from the SRT listener/receiver at `now_us` (microseconds).
     pub fn feed_datagram(&mut self, datagram: &[u8], now_us: u64) -> Result<()> {
-        if self.state == SrtSenderState::Closed {
+        if matches!(self.phase, SrtSenderPhase::Closed) {
             return Ok(());
         }
         let packet = SrtPacket::parse(datagram)?;
@@ -319,31 +368,29 @@ impl SrtSender {
     ///
     /// Returns the assigned 31-bit SRT sequence numbers.
     pub fn send_raw_payload(&mut self, payload: &[u8], now_us: u64) -> Result<Vec<u32>> {
-        if self.state != SrtSenderState::Connected {
+        let SrtSenderPhase::Connected(ref mut conn) = self.phase else {
             return Err(IngestError::InvalidState {
                 expected: "Connected",
-                actual: self.state.name(),
+                actual: self.state().name(),
             });
-        }
-        let peer_id = self.peer_socket_id.ok_or(IngestError::InvalidState {
-            expected: "negotiated peer_socket_id",
-            actual: "none",
-        })?;
+        };
+        let peer_id = conn.peer_socket_id;
 
         let mut seqs = Vec::new();
         let ts32 = (now_us & 0xFFFF_FFFF) as u32;
         for chunk in payload.chunks(SRT_LIVE_MAX_PAYLOAD_SIZE) {
-            let seq = self.next_seq;
-            self.next_seq = (self.next_seq + 1) & SEQ_MASK;
-            let msg_num = self.next_msg_num;
-            self.next_msg_num = (self.next_msg_num.wrapping_add(1) & 0x03FF_FFFF).max(1);
+            let seq = conn.next_seq;
+            conn.next_seq = (conn.next_seq + 1) & SEQ_MASK;
+            let msg_num = conn.next_msg_num;
+            conn.next_msg_num = (conn.next_msg_num.wrapping_add(1) & 0x03FF_FFFF).max(1);
 
-            let (enc_flag, wire_payload) = if let Some(ref cipher) = self.cipher {
-                let mut encrypted = chunk.to_vec();
-                cipher.apply_ctr(seq, &mut encrypted);
-                (cipher.key_flag(), Bytes::from(encrypted))
-            } else {
-                (0u8, Bytes::copy_from_slice(chunk))
+            let (enc_flag, wire_payload) = match &conn.crypto {
+                SenderCryptoMode::Encrypted(cipher) => {
+                    let mut encrypted = chunk.to_vec();
+                    cipher.apply_ctr(seq, &mut encrypted);
+                    (cipher.key_flag(), Bytes::from(encrypted))
+                }
+                SenderCryptoMode::Plaintext => (0u8, Bytes::copy_from_slice(chunk)),
             };
 
             let data_pkt = SrtDataPacket {
@@ -362,14 +409,14 @@ impl SrtSender {
             self.transmit_queue.push_back(wire);
 
             // Evict oldest buffered entry if send buffer reaches capacity.
-            while self.send_buf.len() >= self.config.send_buffer_capacity {
-                if let Some((&oldest_seq, _)) = self.send_buf.iter().next() {
-                    self.send_buf.remove(&oldest_seq);
+            while conn.send_buf.len() >= self.config.send_buffer_capacity {
+                if let Some((&oldest_seq, _)) = conn.send_buf.iter().next() {
+                    conn.send_buf.remove(&oldest_seq);
                 } else {
                     break;
                 }
             }
-            self.send_buf.insert(
+            conn.send_buf.insert(
                 seq,
                 SentPacketEntry {
                     sent_us: now_us,
@@ -417,11 +464,14 @@ impl SrtSender {
     ///
     /// Returns the number of packets dropped on this tick.
     pub fn handle_timeout(&mut self, now_us: u64) -> u64 {
-        if self.state != SrtSenderState::Connected || !self.config.tlpktdrop {
+        if !self.config.tlpktdrop {
             return 0;
         }
+        let SrtSenderPhase::Connected(ref mut conn) = self.phase else {
+            return 0;
+        };
         let ttl_us = u64::from(self.config.latency_ms) * 1_000;
-        let stale: Vec<u32> = self
+        let stale: Vec<u32> = conn
             .send_buf
             .iter()
             .filter(|(_, entry)| now_us.saturating_sub(entry.sent_us) > ttl_us)
@@ -434,40 +484,43 @@ impl SrtSender {
 
         let first_seq = stale[0];
         let last_seq = *stale.last().unwrap_or(&first_seq);
-        let msg_num = self
+        let msg_num = conn
             .send_buf
             .get(&first_seq)
             .map_or(0, |e| e.packet.message_number);
         for &seq in &stale {
-            self.send_buf.remove(&seq);
+            conn.send_buf.remove(&seq);
         }
 
         let dropped = stale.len() as u64;
         self.dropped_too_late_packets = self.dropped_too_late_packets.saturating_add(dropped);
 
-        if let Some(peer_id) = self.peer_socket_id {
-            let mut cif = BytesMut::with_capacity(8);
-            cif.put_u32(first_seq & SEQ_MASK);
-            cif.put_u32(last_seq & SEQ_MASK);
-            let drop_req = SrtPacket::Control(SrtControlPacket {
-                control_type: SRT_CTRL_DROPREQ,
-                subtype: 0,
-                type_specific_info: msg_num,
-                timestamp: (now_us & 0xFFFF_FFFF) as u32,
-                dest_socket_id: peer_id,
-                cif: cif.freeze(),
-            });
-            self.transmit_queue.push_back(drop_req.serialize());
-        }
+        let mut cif = BytesMut::with_capacity(8);
+        cif.put_u32(first_seq & SEQ_MASK);
+        cif.put_u32(last_seq & SEQ_MASK);
+        let drop_req = SrtPacket::Control(SrtControlPacket {
+            control_type: SRT_CTRL_DROPREQ,
+            subtype: 0,
+            type_specific_info: msg_num,
+            timestamp: (now_us & 0xFFFF_FFFF) as u32,
+            dest_socket_id: conn.peer_socket_id,
+            cif: cif.freeze(),
+        });
+        self.transmit_queue.push_back(drop_req.serialize());
 
         dropped
     }
 
     /// Queues an `SRT_CTRL_SHUTDOWN` packet and transitions to [`SrtSenderState::Closed`].
     pub fn shutdown(&mut self, now_us: u64) {
-        if let Some(peer_id) = self.peer_socket_id
-            && self.state != SrtSenderState::Closed
-        {
+        let peer_id = match &self.phase {
+            SrtSenderPhase::ConclusionSent { peer_socket_id, .. } => Some(*peer_socket_id),
+            SrtSenderPhase::Connected(c) => Some(c.peer_socket_id),
+            SrtSenderPhase::Init { .. }
+            | SrtSenderPhase::InductionSent { .. }
+            | SrtSenderPhase::Closed => None,
+        };
+        if let Some(peer_id) = peer_id {
             let pkt = SrtPacket::Control(SrtControlPacket {
                 control_type: SRT_CTRL_SHUTDOWN,
                 subtype: 0,
@@ -478,7 +531,7 @@ impl SrtSender {
             });
             self.transmit_queue.push_back(pkt.serialize());
         }
-        self.state = SrtSenderState::Closed;
+        self.phase = SrtSenderPhase::Closed;
     }
 
     /// Returns the next outbound SRT UDP datagram ready to transmit.
@@ -492,7 +545,7 @@ impl SrtSender {
             SRT_CTRL_ACK => self.handle_ack(&ctrl, now_us),
             SRT_CTRL_NAK => self.handle_nak(&ctrl),
             SRT_CTRL_SHUTDOWN => {
-                self.state = SrtSenderState::Closed;
+                self.phase = SrtSenderPhase::Closed;
                 Ok(())
             }
             SRT_CTRL_KEEPALIVE | SRT_CTRL_ACKACK | SRT_CTRL_DROPREQ => Ok(()),
@@ -502,8 +555,8 @@ impl SrtSender {
 
     fn handle_handshake(&mut self, ctrl: &SrtControlPacket, now_us: u64) -> Result<()> {
         let hs = SrtHandshake::parse(&ctrl.cif)?;
-        match self.state {
-            SrtSenderState::InductionSent => {
+        match &self.phase {
+            SrtSenderPhase::InductionSent { .. } => {
                 if hs.handshake_type != SRT_HANDSHAKE_TYPE_INDUCTION
                     || hs.extension_field != SRT_MAGIC
                 {
@@ -511,8 +564,14 @@ impl SrtSender {
                         reason: "invalid Induction response from SRT listener",
                     });
                 }
-                self.peer_socket_id = Some(hs.srt_socket_id);
-                self.syn_cookie = hs.syn_cookie;
+
+                let SrtSenderPhase::InductionSent {
+                    initial_seq,
+                    crypto,
+                } = std::mem::replace(&mut self.phase, SrtSenderPhase::Closed)
+                else {
+                    unreachable!("checked above");
+                };
 
                 let mut hsreq = BytesMut::with_capacity(12);
                 hsreq.put_u32(SRT_SENDER_VERSION);
@@ -527,8 +586,19 @@ impl SrtSender {
                 let mut ext_mask = 0x0001u16; // HSREQ
                 let mut enc_field = 0u16;
 
-                if let (Some(cipher), Some(pass)) = (&self.cipher, &self.config.passphrase) {
-                    let km = cipher.build_km_message(pass)?;
+                if let (SenderCryptoMode::Encrypted(cipher), Some(pass)) =
+                    (&crypto, &self.config.passphrase)
+                {
+                    let km = match cipher.build_km_message(pass) {
+                        Ok(km) => km,
+                        Err(err) => {
+                            self.phase = SrtSenderPhase::InductionSent {
+                                initial_seq,
+                                crypto,
+                            };
+                            return Err(err);
+                        }
+                    };
                     extensions.push(SrtHandshakeExtension {
                         ext_type: SRT_CMD_KMREQ,
                         data: km,
@@ -555,36 +625,54 @@ impl SrtSender {
                         version: 5,
                         encryption_field: enc_field,
                         extension_field: ext_mask,
-                        initial_packet_seq_num: self.next_seq,
+                        initial_packet_seq_num: initial_seq,
                         max_transmission_unit: self.config.mtu,
                         max_flow_window_size: 8192,
                         handshake_type: SRT_HANDSHAKE_TYPE_CONCLUSION,
                         srt_socket_id: self.config.local_socket_id,
-                        syn_cookie: self.syn_cookie,
+                        syn_cookie: hs.syn_cookie,
                         peer_ip: hs.peer_ip,
                         extensions,
                     }
                     .serialize(),
                 });
                 self.transmit_queue.push_back(conclusion.serialize());
-                self.state = SrtSenderState::ConclusionSent;
+                self.phase = SrtSenderPhase::ConclusionSent {
+                    peer_socket_id: hs.srt_socket_id,
+                    initial_seq,
+                    crypto,
+                };
                 Ok(())
             }
-            SrtSenderState::ConclusionSent => {
+            SrtSenderPhase::ConclusionSent { crypto, .. } => {
                 if hs.handshake_type != SRT_HANDSHAKE_TYPE_CONCLUSION {
                     return Err(IngestError::SrtHandshakeRejected {
                         reason: "expected Conclusion response from SRT listener",
                     });
                 }
-                if self.cipher.is_some()
+                if matches!(crypto, SenderCryptoMode::Encrypted(_))
                     && !hs.extensions.iter().any(|e| e.ext_type == SRT_CMD_KMRSP)
                 {
                     return Err(IngestError::SrtHandshakeRejected {
                         reason: "SRT listener did not acknowledge encryption with KMRSP",
                     });
                 }
-                self.peer_socket_id = Some(hs.srt_socket_id);
-                self.state = SrtSenderState::Connected;
+                let SrtSenderPhase::ConclusionSent {
+                    initial_seq,
+                    crypto,
+                    ..
+                } = std::mem::replace(&mut self.phase, SrtSenderPhase::Closed)
+                else {
+                    unreachable!("checked above");
+                };
+                self.phase = SrtSenderPhase::Connected(Box::new(SrtSenderConnected {
+                    peer_socket_id: hs.srt_socket_id,
+                    next_seq: initial_seq,
+                    next_msg_num: 1,
+                    last_acked_seq: initial_seq,
+                    crypto,
+                    send_buf: BTreeMap::new(),
+                }));
                 Ok(())
             }
             _ => Ok(()),
@@ -592,33 +680,37 @@ impl SrtSender {
     }
 
     fn handle_ack(&mut self, ctrl: &SrtControlPacket, now_us: u64) -> Result<()> {
+        let SrtSenderPhase::Connected(ref mut conn) = self.phase else {
+            return Ok(());
+        };
         if ctrl.cif.len() >= 4 {
             let acked_next_seq =
                 u32::from_be_bytes([ctrl.cif[0], ctrl.cif[1], ctrl.cif[2], ctrl.cif[3]]) & SEQ_MASK;
-            if seq_distance(self.last_acked_seq, acked_next_seq) > 0 {
-                self.last_acked_seq = acked_next_seq;
-                self.send_buf
+            if seq_distance(conn.last_acked_seq, acked_next_seq) > 0 {
+                conn.last_acked_seq = acked_next_seq;
+                conn.send_buf
                     .retain(|&seq, _| seq_distance(acked_next_seq, seq) >= 0);
             }
         }
-        if let Some(peer_id) = self.peer_socket_id {
-            let ackack = SrtPacket::Control(SrtControlPacket {
-                control_type: SRT_CTRL_ACKACK,
-                subtype: 0,
-                type_specific_info: ctrl.type_specific_info,
-                timestamp: (now_us & 0xFFFF_FFFF) as u32,
-                dest_socket_id: peer_id,
-                cif: Bytes::new(),
-            });
-            self.transmit_queue.push_back(ackack.serialize());
-        }
+        let ackack = SrtPacket::Control(SrtControlPacket {
+            control_type: SRT_CTRL_ACKACK,
+            subtype: 0,
+            type_specific_info: ctrl.type_specific_info,
+            timestamp: (now_us & 0xFFFF_FFFF) as u32,
+            dest_socket_id: conn.peer_socket_id,
+            cif: Bytes::new(),
+        });
+        self.transmit_queue.push_back(ackack.serialize());
         Ok(())
     }
 
     fn handle_nak(&mut self, ctrl: &SrtControlPacket) -> Result<()> {
+        let SrtSenderPhase::Connected(ref conn) = self.phase else {
+            return Ok(());
+        };
         let missing = decode_nak_loss_list(&ctrl.cif)?;
         for seq in missing {
-            if let Some(entry) = self.send_buf.get(&seq) {
+            if let Some(entry) = conn.send_buf.get(&seq) {
                 let mut retransmit = entry.packet.clone();
                 retransmit.retransmitted = true;
                 self.transmit_queue

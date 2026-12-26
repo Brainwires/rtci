@@ -479,27 +479,103 @@ struct BufferedRecvPacket {
     payload: Bytes,
 }
 
-/// Sans-I/O SRT ingest receiver with integrated MPEG-TS -> WebRTC RTP demuxing, optional
-/// AES-128/256-CTR decryption (KMREQ/KMRSP), NAK loss reporting, DROPREQ, and TSBPD playout.
+/// Configured encryption policy for an [`SrtIngest`] receiver.
+#[derive(Debug, Clone)]
+enum CryptoPolicy {
+    Plaintext,
+    Encrypted {
+        passphrase: String,
+        expected_key_length: Option<SrtKeyLength>,
+    },
+}
+
+/// Validated runtime encryption state held ONLY inside [`SrtIngestPhase::Connected`].
 #[derive(Debug)]
-pub struct SrtIngest {
-    state: SrtState,
-    local_socket_id: u32,
-    peer_socket_id: Option<u32>,
+enum CryptoMode {
+    Plaintext,
+    Encrypted(Box<SrtCipherContext>),
+}
+
+/// Synchronized TSBPD origin pair (local arrival clock + SRT packet timestamp).
+#[derive(Debug, Clone, Copy)]
+struct TsbpdAnchor {
+    base_local_us: u64,
+    base_pkt_ts: u32,
+}
+
+/// TSBPD playout state active inside [`SrtIngestPhase::Connected`].
+#[derive(Debug, Clone, Copy)]
+enum TsbpdState {
+    Disabled,
+    Enabled {
+        latency_us: u64,
+        anchor: Option<TsbpdAnchor>,
+    },
+}
+
+/// Connected-session runtime data for [`SrtIngest`].
+#[derive(Debug)]
+struct SrtConnectedState {
+    peer_socket_id: u32,
     syn_cookie: u32,
     stream_id: Option<String>,
-    passphrase: Option<String>,
-    expected_key_length: Option<SrtKeyLength>,
-    cipher: Option<SrtCipherContext>,
+    crypto: CryptoMode,
     next_expected_seq: u32,
     highest_received_seq: Option<u32>,
     ack_seq_num: u32,
     reorder_buf: BTreeMap<u32, BufferedRecvPacket>,
     loss_list: BTreeSet<u32>,
+    tsbpd: TsbpdState,
+}
+
+#[derive(Debug)]
+enum SrtIngestPhase {
+    Listening {
+        syn_cookie: u32,
+    },
+    InductionSent {
+        peer_socket_id: u32,
+        syn_cookie: u32,
+    },
+    Connected(Box<SrtConnectedState>),
+    Closed {
+        peer_socket_id: Option<u32>,
+        syn_cookie: u32,
+        stream_id: Option<String>,
+        was_encrypted: bool,
+        next_expected_seq: u32,
+    },
+}
+
+impl SrtIngestPhase {
+    const fn state(&self) -> SrtState {
+        match self {
+            Self::Listening { .. } => SrtState::Listening,
+            Self::InductionSent { .. } => SrtState::InductionSent,
+            Self::Connected(_) => SrtState::Connected,
+            Self::Closed { .. } => SrtState::Closed,
+        }
+    }
+
+    const fn state_name(&self) -> &'static str {
+        match self {
+            Self::Listening { .. } => "Listening",
+            Self::InductionSent { .. } => "InductionSent",
+            Self::Connected(_) => "Connected",
+            Self::Closed { .. } => "Closed",
+        }
+    }
+}
+
+/// Sans-I/O SRT ingest receiver with integrated MPEG-TS -> WebRTC RTP demuxing, optional
+/// AES-128/256-CTR decryption (KMREQ/KMRSP), NAK loss reporting, DROPREQ, and TSBPD playout.
+#[derive(Debug)]
+pub struct SrtIngest {
+    phase: SrtIngestPhase,
+    local_socket_id: u32,
+    crypto_policy: CryptoPolicy,
     nak_on_gap: bool,
     tsbpd_latency_us: Option<u64>,
-    tsbpd_base_local_us: Option<u64>,
-    tsbpd_base_pkt_ts: Option<u32>,
     dropped_too_late: u64,
     mpegts: MpegTsDemuxer,
     transmit_queue: VecDeque<Bytes>,
@@ -516,23 +592,13 @@ impl SrtIngest {
     /// Creates a new SRT ingest receiver in the [`SrtState::Listening`] state.
     pub fn new() -> Self {
         Self {
-            state: SrtState::Listening,
+            phase: SrtIngestPhase::Listening {
+                syn_cookie: 0xC00B_1E55,
+            },
             local_socket_id: 0x5352_5401,
-            peer_socket_id: None,
-            syn_cookie: 0xC00B_1E55,
-            stream_id: None,
-            passphrase: None,
-            expected_key_length: None,
-            cipher: None,
-            next_expected_seq: 0,
-            highest_received_seq: None,
-            ack_seq_num: 1,
-            reorder_buf: BTreeMap::new(),
-            loss_list: BTreeSet::new(),
+            crypto_policy: CryptoPolicy::Plaintext,
             nak_on_gap: false,
             tsbpd_latency_us: None,
-            tsbpd_base_local_us: None,
-            tsbpd_base_pkt_ts: None,
             dropped_too_late: 0,
             mpegts: MpegTsDemuxer::new(),
             transmit_queue: VecDeque::new(),
@@ -560,8 +626,10 @@ impl SrtIngest {
         passphrase: impl Into<String>,
         expected_key_length: Option<SrtKeyLength>,
     ) -> Self {
-        self.passphrase = Some(passphrase.into());
-        self.expected_key_length = expected_key_length;
+        self.crypto_policy = CryptoPolicy::Encrypted {
+            passphrase: passphrase.into(),
+            expected_key_length,
+        };
         self
     }
 
@@ -585,7 +653,10 @@ impl SrtIngest {
     /// Returns the current list of missing sequence numbers awaiting retransmission.
     #[must_use]
     pub fn loss_list(&self) -> Vec<u32> {
-        self.loss_list.iter().copied().collect()
+        match &self.phase {
+            SrtIngestPhase::Connected(c) => c.loss_list.iter().copied().collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// Returns the number of missing packets skipped via `DROPREQ` or TSBPD TLPKTDROP.
@@ -596,18 +667,26 @@ impl SrtIngest {
 
     /// Returns `true` if AES-CTR payload encryption was negotiated during handshake.
     #[must_use]
-    pub const fn is_encrypted(&self) -> bool {
-        self.cipher.is_some()
+    pub fn is_encrypted(&self) -> bool {
+        match &self.phase {
+            SrtIngestPhase::Connected(c) => matches!(c.crypto, CryptoMode::Encrypted(_)),
+            SrtIngestPhase::Closed { was_encrypted, .. } => *was_encrypted,
+            SrtIngestPhase::Listening { .. } | SrtIngestPhase::InductionSent { .. } => false,
+        }
     }
 
     /// Returns the current SRT connection state.
     pub fn state(&self) -> SrtState {
-        self.state
+        self.phase.state()
     }
 
     /// Returns the Stream ID extracted from `SRT_CMD_SID` during Conclusion, if any.
     pub fn stream_id(&self) -> Option<&str> {
-        self.stream_id.as_deref()
+        match &self.phase {
+            SrtIngestPhase::Connected(c) => c.stream_id.as_deref(),
+            SrtIngestPhase::Closed { stream_id, .. } => stream_id.as_deref(),
+            SrtIngestPhase::Listening { .. } | SrtIngestPhase::InductionSent { .. } => None,
+        }
     }
 
     /// Returns the local SRT socket identifier.
@@ -617,17 +696,33 @@ impl SrtIngest {
 
     /// Returns the peer's SRT socket identifier once learned during handshake.
     pub fn peer_socket_id(&self) -> Option<u32> {
-        self.peer_socket_id
+        match &self.phase {
+            SrtIngestPhase::Listening { .. } => None,
+            SrtIngestPhase::InductionSent { peer_socket_id, .. } => Some(*peer_socket_id),
+            SrtIngestPhase::Connected(c) => Some(c.peer_socket_id),
+            SrtIngestPhase::Closed { peer_socket_id, .. } => *peer_socket_id,
+        }
     }
 
     /// Returns the SYN cookie issued in the Induction response.
     pub fn syn_cookie(&self) -> u32 {
-        self.syn_cookie
+        match &self.phase {
+            SrtIngestPhase::Listening { syn_cookie }
+            | SrtIngestPhase::InductionSent { syn_cookie, .. }
+            | SrtIngestPhase::Closed { syn_cookie, .. } => *syn_cookie,
+            SrtIngestPhase::Connected(c) => c.syn_cookie,
+        }
     }
 
     /// Returns the next in-order SRT data packet sequence number expected.
     pub fn next_expected_seq(&self) -> u32 {
-        self.next_expected_seq
+        match &self.phase {
+            SrtIngestPhase::Connected(c) => c.next_expected_seq,
+            SrtIngestPhase::Closed {
+                next_expected_seq, ..
+            } => *next_expected_seq,
+            SrtIngestPhase::Listening { .. } | SrtIngestPhase::InductionSent { .. } => 0,
+        }
     }
 
     /// Feeds one incoming UDP datagram into the SRT ingest receiver.
@@ -638,7 +733,7 @@ impl SrtIngest {
     /// Feeds one incoming UDP datagram with a caller-supplied monotonic timestamp `now_us`
     /// (in microseconds) for deterministic TSBPD playout scheduling.
     pub fn feed_datagram_at(&mut self, datagram: &[u8], now_us: u64) -> Result<()> {
-        if self.state == SrtState::Closed {
+        if matches!(self.phase, SrtIngestPhase::Closed { .. }) {
             return Ok(());
         }
 
@@ -655,11 +750,18 @@ impl SrtIngest {
     /// 2. When TSBPD is enabled, delivers buffered packets whose playout deadline has arrived
     ///    and skips missing gaps whose TSBPD deadline has expired (receiver-side TLPKTDROP).
     pub fn handle_timeout(&mut self, now_us: u64) -> Result<()> {
-        if self.state != SrtState::Connected {
+        let SrtIngestPhase::Connected(ref conn) = self.phase else {
             return Ok(());
-        }
-        if !self.loss_list.is_empty() {
-            self.enqueue_nak((now_us & 0xFFFF_FFFF) as u32);
+        };
+        if !conn.loss_list.is_empty() {
+            let seqs: Vec<u32> = conn.loss_list.iter().copied().collect();
+            let peer_id = conn.peer_socket_id;
+            enqueue_nak_for(
+                &mut self.transmit_queue,
+                peer_id,
+                &seqs,
+                (now_us & 0xFFFF_FFFF) as u32,
+            );
         }
         self.drain_tsbpd_ready(now_us)?;
         Ok(())
@@ -686,7 +788,7 @@ impl SrtIngest {
         match ctrl.control_type {
             SRT_CTRL_HANDSHAKE => self.handle_handshake(&ctrl),
             SRT_CTRL_KEEPALIVE => {
-                if let Some(peer_id) = self.peer_socket_id {
+                if let Some(peer_id) = self.peer_socket_id() {
                     let resp = SrtPacket::Control(SrtControlPacket {
                         control_type: SRT_CTRL_KEEPALIVE,
                         subtype: 0,
@@ -700,7 +802,7 @@ impl SrtIngest {
                 Ok(())
             }
             SRT_CTRL_ACK => {
-                if let Some(peer_id) = self.peer_socket_id {
+                if let Some(peer_id) = self.peer_socket_id() {
                     let resp = SrtPacket::Control(SrtControlPacket {
                         control_type: SRT_CTRL_ACKACK,
                         subtype: 0,
@@ -716,7 +818,43 @@ impl SrtIngest {
             SRT_CTRL_SHUTDOWN => {
                 self.mpegts.flush()?;
                 self.drain_mpegts_events();
-                self.state = SrtState::Closed;
+                let prev = std::mem::replace(
+                    &mut self.phase,
+                    SrtIngestPhase::Closed {
+                        peer_socket_id: None,
+                        syn_cookie: 0,
+                        stream_id: None,
+                        was_encrypted: false,
+                        next_expected_seq: 0,
+                    },
+                );
+                self.phase = match prev {
+                    SrtIngestPhase::Listening { syn_cookie } => SrtIngestPhase::Closed {
+                        peer_socket_id: None,
+                        syn_cookie,
+                        stream_id: None,
+                        was_encrypted: false,
+                        next_expected_seq: 0,
+                    },
+                    SrtIngestPhase::InductionSent {
+                        peer_socket_id,
+                        syn_cookie,
+                    } => SrtIngestPhase::Closed {
+                        peer_socket_id: Some(peer_socket_id),
+                        syn_cookie,
+                        stream_id: None,
+                        was_encrypted: false,
+                        next_expected_seq: 0,
+                    },
+                    SrtIngestPhase::Connected(c) => SrtIngestPhase::Closed {
+                        peer_socket_id: Some(c.peer_socket_id),
+                        syn_cookie: c.syn_cookie,
+                        stream_id: c.stream_id,
+                        was_encrypted: matches!(c.crypto, CryptoMode::Encrypted(_)),
+                        next_expected_seq: c.next_expected_seq,
+                    },
+                    closed @ SrtIngestPhase::Closed { .. } => closed,
+                };
                 self.events.push_back(IngestEvent::Closed);
                 Ok(())
             }
@@ -732,34 +870,53 @@ impl SrtIngest {
                 reason: "SRT DROPREQ CIF shorter than 8 bytes",
             });
         }
+        let SrtIngestPhase::Connected(ref mut conn) = self.phase else {
+            return Ok(());
+        };
         let first_seq =
             u32::from_be_bytes([ctrl.cif[0], ctrl.cif[1], ctrl.cif[2], ctrl.cif[3]]) & SEQ_MASK;
         let last_seq =
             u32::from_be_bytes([ctrl.cif[4], ctrl.cif[5], ctrl.cif[6], ctrl.cif[7]]) & SEQ_MASK;
         let advance_to = (last_seq + 1) & SEQ_MASK;
 
-        if seq_distance(self.next_expected_seq, advance_to) > 0 {
-            let skipped = seq_distance(self.next_expected_seq, advance_to) as u64;
+        if seq_distance(conn.next_expected_seq, advance_to) > 0 {
+            let skipped = seq_distance(conn.next_expected_seq, advance_to) as u64;
             let mut s = first_seq;
             let span = seq_distance(first_seq, last_seq).max(0) as usize;
             for _ in 0..=span.min(MAX_REORDER_PACKETS) {
-                self.loss_list.remove(&s);
-                self.reorder_buf.remove(&s);
+                conn.loss_list.remove(&s);
+                conn.reorder_buf.remove(&s);
                 s = (s + 1) & SEQ_MASK;
             }
-            self.next_expected_seq = advance_to;
+            conn.next_expected_seq = advance_to;
             self.dropped_too_late = self.dropped_too_late.saturating_add(skipped);
-            self.loss_list
-                .retain(|&seq| seq_distance(self.next_expected_seq, seq) >= 0);
+            let next_exp = conn.next_expected_seq;
+            conn.loss_list
+                .retain(|&seq| seq_distance(next_exp, seq) >= 0);
 
-            // Drain any contiguous buffered packets now unblocked (when TSBPD is off).
-            if self.tsbpd_latency_us.is_none() {
-                while let Some(buffered) = self.reorder_buf.remove(&self.next_expected_seq) {
-                    self.deliver_payload(&buffered.payload)?;
-                    self.next_expected_seq = (self.next_expected_seq + 1) & SEQ_MASK;
+            // Collect contiguous buffered packets now unblocked (when TSBPD is off).
+            let mut ready_payloads = Vec::new();
+            if matches!(conn.tsbpd, TsbpdState::Disabled) {
+                while let Some(buffered) = conn.reorder_buf.remove(&conn.next_expected_seq) {
+                    ready_payloads.push(buffered.payload);
+                    conn.next_expected_seq = (conn.next_expected_seq + 1) & SEQ_MASK;
                 }
             }
-            self.send_ack(ctrl.timestamp);
+            let ack_seq_target = conn.next_expected_seq;
+            let peer_id = conn.peer_socket_id;
+            let ack_num = conn.ack_seq_num;
+            conn.ack_seq_num = conn.ack_seq_num.wrapping_add(1).max(1);
+
+            for payload in ready_payloads {
+                self.deliver_payload(&payload)?;
+            }
+            enqueue_ack(
+                &mut self.transmit_queue,
+                peer_id,
+                ack_num,
+                ack_seq_target,
+                ctrl.timestamp,
+            );
         }
         Ok(())
     }
@@ -769,14 +926,21 @@ impl SrtIngest {
 
         match hs.handshake_type {
             SRT_HANDSHAKE_TYPE_INDUCTION => {
+                if !matches!(
+                    self.phase,
+                    SrtIngestPhase::Listening { .. } | SrtIngestPhase::InductionSent { .. }
+                ) {
+                    return Err(IngestError::SrtHandshakeRejected {
+                        reason: "Induction received in active/closed SRT session",
+                    });
+                }
                 if hs.version != 4 && hs.version != 5 {
                     return Err(IngestError::SrtUnsupportedVersion {
                         version: hs.version,
                     });
                 }
-                self.peer_socket_id = Some(hs.srt_socket_id);
                 // Mix peer socket ID into cookie deterministically for validation.
-                self.syn_cookie = hs.srt_socket_id.wrapping_mul(0x9E37_79B1) ^ 0xA5A5_5A5A;
+                let syn_cookie = hs.srt_socket_id.wrapping_mul(0x9E37_79B1) ^ 0xA5A5_5A5A;
 
                 let resp_hs = SrtHandshake {
                     version: 5,
@@ -787,7 +951,7 @@ impl SrtIngest {
                     max_flow_window_size: hs.max_flow_window_size.max(256),
                     handshake_type: SRT_HANDSHAKE_TYPE_INDUCTION,
                     srt_socket_id: self.local_socket_id,
-                    syn_cookie: self.syn_cookie,
+                    syn_cookie,
                     peer_ip: hs.peer_ip,
                     extensions: Vec::new(),
                 };
@@ -801,7 +965,10 @@ impl SrtIngest {
                     cif: resp_hs.serialize(),
                 });
                 self.transmit_queue.push_back(pkt.serialize());
-                self.state = SrtState::InductionSent;
+                self.phase = SrtIngestPhase::InductionSent {
+                    peer_socket_id: hs.srt_socket_id,
+                    syn_cookie,
+                };
                 Ok(())
             }
             SRT_HANDSHAKE_TYPE_CONCLUSION => {
@@ -810,64 +977,75 @@ impl SrtIngest {
                         version: hs.version,
                     });
                 }
-                if self.state != SrtState::InductionSent {
+                let SrtIngestPhase::InductionSent { syn_cookie, .. } = self.phase else {
                     return Err(IngestError::SrtHandshakeRejected {
                         reason: "Conclusion received before Induction",
                     });
-                }
-                if hs.syn_cookie != self.syn_cookie {
+                };
+                if hs.syn_cookie != syn_cookie {
                     return Err(IngestError::SrtHandshakeRejected {
                         reason: "SYN cookie mismatch in Conclusion handshake",
                     });
                 }
 
-                self.peer_socket_id = Some(hs.srt_socket_id);
-                self.next_expected_seq = hs.initial_packet_seq_num & SEQ_MASK;
-                self.highest_received_seq = None;
-                self.loss_list.clear();
-
-                // Extract SRT_CMD_SID and SRT_CMD_KMREQ extensions if provided by the caller.
-                let mut kmrsp_data: Option<Bytes> = None;
-                let mut enc_field_resp: u16 = 0;
+                // Parse ALL Conclusion handshake extensions transactionally into local variables
+                // BEFORE mutating `self` or emitting any events!
+                let mut parsed_sid: Option<(String, String, String)> = None;
+                let mut parsed_cipher: Option<(SrtCipherContext, Bytes, u16)> = None;
 
                 for ext in &hs.extensions {
                     match ext.ext_type {
                         SRT_CMD_SID => {
                             let sid = decode_srt_stream_id(&ext.data)?;
                             let (app, stream_key) = parse_stream_id_resource(&sid);
-                            self.stream_id = Some(sid);
-                            self.events
-                                .push_back(IngestEvent::StreamPublished { app, stream_key });
+                            parsed_sid = Some((sid, app, stream_key));
                         }
                         SRT_CMD_KMREQ => {
-                            let Some(pass) = self.passphrase.as_deref() else {
+                            let CryptoPolicy::Encrypted {
+                                ref passphrase,
+                                expected_key_length,
+                            } = self.crypto_policy
+                            else {
                                 return Err(IngestError::SrtHandshakeRejected {
                                     reason: "peer sent KMREQ but receiver has no passphrase configured",
                                 });
                             };
-                            let ctx = SrtCipherContext::from_km_message(&ext.data, pass)?;
-                            if let Some(expected_len) = self.expected_key_length
+                            let ctx = SrtCipherContext::from_km_message(&ext.data, passphrase)?;
+                            if let Some(expected_len) = expected_key_length
                                 && ctx.key_length() != expected_len
                             {
                                 return Err(IngestError::SrtHandshakeRejected {
                                     reason: "peer KMREQ AES key length does not match configured length",
                                 });
                             }
-                            enc_field_resp = ctx.key_length().handshake_field();
-                            kmrsp_data = Some(ext.data.clone());
-                            self.cipher = Some(ctx);
+                            let enc_field = ctx.key_length().handshake_field();
+                            parsed_cipher = Some((ctx, ext.data.clone(), enc_field));
                         }
                         _ => {}
                     }
                 }
 
-                if self.passphrase.is_some() && self.cipher.is_none() {
-                    return Err(IngestError::SrtHandshakeRejected {
-                        reason: "receiver requires encryption but peer omitted KMREQ",
-                    });
-                }
+                let (crypto, kmrsp_data, enc_field_resp) =
+                    match (&self.crypto_policy, parsed_cipher) {
+                        (CryptoPolicy::Encrypted { .. }, Some((ctx, km_bytes, enc_field))) => (
+                            CryptoMode::Encrypted(Box::new(ctx)),
+                            Some(km_bytes),
+                            enc_field,
+                        ),
+                        (CryptoPolicy::Encrypted { .. }, None) => {
+                            return Err(IngestError::SrtHandshakeRejected {
+                                reason: "receiver requires encryption but peer omitted KMREQ",
+                            });
+                        }
+                        (CryptoPolicy::Plaintext, None) => (CryptoMode::Plaintext, None, 0u16),
+                        (CryptoPolicy::Plaintext, Some(_)) => {
+                            return Err(IngestError::SrtHandshakeRejected {
+                                reason: "peer sent KMREQ but receiver has no passphrase configured",
+                            });
+                        }
+                    };
 
-                // Build HSRSP extension (12 bytes = 3 words): version, flags, recv/send latency.
+                // All validations succeeded — build response and atomically commit Connected phase!
                 let latency_ms = self
                     .tsbpd_latency_us
                     .map_or(120u16, |us| (us / 1_000).min(u64::from(u16::MAX)) as u16);
@@ -899,7 +1077,7 @@ impl SrtIngest {
                     max_flow_window_size: hs.max_flow_window_size.max(256),
                     handshake_type: SRT_HANDSHAKE_TYPE_CONCLUSION,
                     srt_socket_id: self.local_socket_id,
-                    syn_cookie: self.syn_cookie,
+                    syn_cookie,
                     peer_ip: hs.peer_ip,
                     extensions: resp_exts,
                 };
@@ -912,8 +1090,38 @@ impl SrtIngest {
                     dest_socket_id: hs.srt_socket_id,
                     cif: resp_hs.serialize(),
                 });
+
+                let (stream_id, publish_event) = match parsed_sid {
+                    Some((sid, app, stream_key)) => (
+                        Some(sid),
+                        Some(IngestEvent::StreamPublished { app, stream_key }),
+                    ),
+                    None => (None, None),
+                };
+                let tsbpd = match self.tsbpd_latency_us {
+                    Some(latency_us) => TsbpdState::Enabled {
+                        latency_us,
+                        anchor: None,
+                    },
+                    None => TsbpdState::Disabled,
+                };
+
                 self.transmit_queue.push_back(pkt.serialize());
-                self.state = SrtState::Connected;
+                self.phase = SrtIngestPhase::Connected(Box::new(SrtConnectedState {
+                    peer_socket_id: hs.srt_socket_id,
+                    syn_cookie,
+                    stream_id,
+                    crypto,
+                    next_expected_seq: hs.initial_packet_seq_num & SEQ_MASK,
+                    highest_received_seq: None,
+                    ack_seq_num: 1,
+                    reorder_buf: BTreeMap::new(),
+                    loss_list: BTreeSet::new(),
+                    tsbpd,
+                }));
+                if let Some(ev) = publish_event {
+                    self.events.push_back(ev);
+                }
                 Ok(())
             }
             _ => Err(IngestError::SrtHandshakeRejected {
@@ -923,105 +1131,136 @@ impl SrtIngest {
     }
 
     fn handle_data(&mut self, data: SrtDataPacket, now_us: u64) -> Result<()> {
-        if self.state != SrtState::Connected {
+        let nak_on_gap = self.nak_on_gap;
+        let SrtIngestPhase::Connected(ref mut conn) = self.phase else {
             return Err(IngestError::InvalidState {
                 expected: "Connected",
-                actual: match self.state {
-                    SrtState::Listening => "Listening",
-                    SrtState::InductionSent => "InductionSent",
-                    SrtState::Connected => "Connected",
-                    SrtState::Closed => "Closed",
-                },
+                actual: self.phase.state_name(),
             });
-        }
+        };
 
         let seq = data.sequence_number & SEQ_MASK;
-        let payload = if data.encryption != 0 {
-            let Some(ref cipher) = self.cipher else {
+        let payload = match (&conn.crypto, data.encryption != 0) {
+            (CryptoMode::Encrypted(cipher), true) => {
+                let mut plain = data.payload.to_vec();
+                cipher.apply_ctr(seq, &mut plain);
+                Bytes::from(plain)
+            }
+            (CryptoMode::Plaintext, true) => {
                 return Err(IngestError::SrtCrypto {
                     reason: "received encrypted SRT data packet without negotiated key",
                 });
-            };
-            let mut plain = data.payload.to_vec();
-            cipher.apply_ctr(seq, &mut plain);
-            Bytes::from(plain)
-        } else if self.cipher.is_some() {
-            return Err(IngestError::SrtCrypto {
-                reason: "received plaintext SRT data packet on encrypted session",
-            });
-        } else {
-            data.payload
+            }
+            (CryptoMode::Encrypted(_), false) => {
+                return Err(IngestError::SrtCrypto {
+                    reason: "received plaintext SRT data packet on encrypted session",
+                });
+            }
+            (CryptoMode::Plaintext, false) => data.payload,
         };
 
-        if self.tsbpd_base_local_us.is_none() {
-            self.tsbpd_base_local_us = Some(now_us);
-            self.tsbpd_base_pkt_ts = Some(data.timestamp);
+        if let TsbpdState::Enabled { ref mut anchor, .. } = conn.tsbpd
+            && anchor.is_none()
+        {
+            *anchor = Some(TsbpdAnchor {
+                base_local_us: now_us,
+                base_pkt_ts: data.timestamp,
+            });
         }
 
         // Update loss_list for newly observed sequence gaps.
-        self.loss_list.remove(&seq);
+        conn.loss_list.remove(&seq);
         let mut newly_lost = Vec::new();
-        let gap_start = match self.highest_received_seq {
+        let gap_start = match conn.highest_received_seq {
             Some(prev_high) if seq_distance(prev_high, seq) > 1 => Some((prev_high + 1) & SEQ_MASK),
-            None if seq_distance(self.next_expected_seq, seq) > 0 => Some(self.next_expected_seq),
+            None if seq_distance(conn.next_expected_seq, seq) > 0 => Some(conn.next_expected_seq),
             _ => None,
         };
         if let Some(mut s) = gap_start {
             let gap_len = seq_distance(s, seq).clamp(0, MAX_REORDER_PACKETS as i32) as usize;
             for _ in 0..gap_len {
-                if self.loss_list.insert(s) {
+                if conn.loss_list.insert(s) {
                     newly_lost.push(s);
                 }
                 s = (s + 1) & SEQ_MASK;
             }
         }
-        if self
+        if conn
             .highest_received_seq
             .is_none_or(|prev| seq_distance(prev, seq) > 0)
         {
-            self.highest_received_seq = Some(seq);
+            conn.highest_received_seq = Some(seq);
         }
 
-        if self.nak_on_gap && !newly_lost.is_empty() {
-            self.enqueue_nak_for(&newly_lost, data.timestamp);
+        let peer_id = conn.peer_socket_id;
+        if nak_on_gap && !newly_lost.is_empty() {
+            enqueue_nak_for(
+                &mut self.transmit_queue,
+                peer_id,
+                &newly_lost,
+                data.timestamp,
+            );
         }
 
-        let dist = seq_distance(self.next_expected_seq, seq);
+        let dist = seq_distance(conn.next_expected_seq, seq);
 
-        if self.tsbpd_latency_us.is_some() {
+        if matches!(conn.tsbpd, TsbpdState::Enabled { .. }) {
             // Buffer into TSBPD playout queue and drain any packets whose playout time arrived.
             if dist >= 0
                 && (dist as usize) <= MAX_REORDER_PACKETS
-                && self.reorder_buf.len() < MAX_REORDER_PACKETS
+                && conn.reorder_buf.len() < MAX_REORDER_PACKETS
             {
-                self.reorder_buf.entry(seq).or_insert(BufferedRecvPacket {
+                conn.reorder_buf.entry(seq).or_insert(BufferedRecvPacket {
                     timestamp: data.timestamp,
                     payload,
                 });
             }
             self.drain_tsbpd_ready(now_us)?;
-            if dist == 0 {
-                self.send_ack(data.timestamp);
+            if dist == 0
+                && let SrtIngestPhase::Connected(ref mut c) = self.phase
+            {
+                let ack_num = c.ack_seq_num;
+                c.ack_seq_num = c.ack_seq_num.wrapping_add(1).max(1);
+                enqueue_ack(
+                    &mut self.transmit_queue,
+                    c.peer_socket_id,
+                    ack_num,
+                    c.next_expected_seq,
+                    data.timestamp,
+                );
             }
             return Ok(());
         }
 
         if dist == 0 {
-            self.deliver_payload(&payload)?;
-            self.next_expected_seq = (self.next_expected_seq + 1) & SEQ_MASK;
+            let mut to_deliver = vec![payload];
+            conn.next_expected_seq = (conn.next_expected_seq + 1) & SEQ_MASK;
 
             // Drain any contiguous out-of-order packets now unblocked.
-            while let Some(buffered) = self.reorder_buf.remove(&self.next_expected_seq) {
-                self.deliver_payload(&buffered.payload)?;
-                self.next_expected_seq = (self.next_expected_seq + 1) & SEQ_MASK;
+            while let Some(buffered) = conn.reorder_buf.remove(&conn.next_expected_seq) {
+                to_deliver.push(buffered.payload);
+                conn.next_expected_seq = (conn.next_expected_seq + 1) & SEQ_MASK;
             }
 
-            self.send_ack(data.timestamp);
+            let ack_num = conn.ack_seq_num;
+            conn.ack_seq_num = conn.ack_seq_num.wrapping_add(1).max(1);
+            let ack_target = conn.next_expected_seq;
+
+            for buf in to_deliver {
+                self.deliver_payload(&buf)?;
+            }
+            enqueue_ack(
+                &mut self.transmit_queue,
+                peer_id,
+                ack_num,
+                ack_target,
+                data.timestamp,
+            );
         } else if dist > 0
             && (dist as usize) <= MAX_REORDER_PACKETS
-            && self.reorder_buf.len() < MAX_REORDER_PACKETS
+            && conn.reorder_buf.len() < MAX_REORDER_PACKETS
         {
-            self.reorder_buf.entry(seq).or_insert(BufferedRecvPacket {
+            conn.reorder_buf.entry(seq).or_insert(BufferedRecvPacket {
                 timestamp: data.timestamp,
                 payload,
             });
@@ -1032,79 +1271,70 @@ impl SrtIngest {
     }
 
     fn drain_tsbpd_ready(&mut self, now_us: u64) -> Result<()> {
-        let (Some(latency_us), Some(base_local), Some(base_pkt_ts)) = (
-            self.tsbpd_latency_us,
-            self.tsbpd_base_local_us,
-            self.tsbpd_base_pkt_ts,
-        ) else {
-            return Ok(());
-        };
+        let mut ready_payloads = Vec::new();
+        {
+            let SrtIngestPhase::Connected(ref mut conn) = self.phase else {
+                return Ok(());
+            };
+            let TsbpdState::Enabled {
+                latency_us,
+                anchor: Some(anchor),
+            } = conn.tsbpd
+            else {
+                return Ok(());
+            };
 
-        loop {
-            if let Some(pkt) = self.reorder_buf.get(&self.next_expected_seq) {
-                let pkt_rel_us = u64::from(pkt.timestamp.wrapping_sub(base_pkt_ts));
-                let playout_us = base_local
-                    .saturating_add(pkt_rel_us)
-                    .saturating_add(latency_us);
-                if now_us >= playout_us {
-                    let pkt = self.reorder_buf.remove(&self.next_expected_seq).unwrap();
-                    self.deliver_payload(&pkt.payload)?;
-                    self.next_expected_seq = (self.next_expected_seq + 1) & SEQ_MASK;
-                    continue;
+            loop {
+                if let Some(pkt) = conn.reorder_buf.get(&conn.next_expected_seq) {
+                    let pkt_rel_us = u64::from(pkt.timestamp.wrapping_sub(anchor.base_pkt_ts));
+                    let playout_us = anchor
+                        .base_local_us
+                        .saturating_add(pkt_rel_us)
+                        .saturating_add(latency_us);
+                    if now_us >= playout_us {
+                        let pkt = conn.reorder_buf.remove(&conn.next_expected_seq).unwrap();
+                        ready_payloads.push(pkt.payload);
+                        conn.next_expected_seq = (conn.next_expected_seq + 1) & SEQ_MASK;
+                        continue;
+                    }
+                    break;
+                }
+
+                // Missing `next_expected_seq`: check if the earliest buffered future packet is already
+                // past its TSBPD playout deadline — if so, drop the missing gap (TLPKTDROP)!
+                let next_future = conn
+                    .reorder_buf
+                    .iter()
+                    .filter(|&(&seq, _)| seq_distance(conn.next_expected_seq, seq) > 0)
+                    .min_by_key(|&(&seq, _)| seq_distance(conn.next_expected_seq, seq))
+                    .map(|(&seq, pkt)| (seq, pkt.timestamp));
+
+                if let Some((future_seq, future_ts)) = next_future {
+                    let rel_us = u64::from(future_ts.wrapping_sub(anchor.base_pkt_ts));
+                    let playout_us = anchor
+                        .base_local_us
+                        .saturating_add(rel_us)
+                        .saturating_add(latency_us);
+                    if now_us >= playout_us {
+                        let skipped = seq_distance(conn.next_expected_seq, future_seq) as u64;
+                        let mut s = conn.next_expected_seq;
+                        for _ in 0..skipped.min(MAX_REORDER_PACKETS as u64) {
+                            conn.loss_list.remove(&s);
+                            s = (s + 1) & SEQ_MASK;
+                        }
+                        self.dropped_too_late = self.dropped_too_late.saturating_add(skipped);
+                        conn.next_expected_seq = future_seq;
+                        continue;
+                    }
                 }
                 break;
             }
+        }
 
-            // Missing `next_expected_seq`: check if the earliest buffered future packet is already
-            // past its TSBPD playout deadline — if so, drop the missing gap (TLPKTDROP)!
-            let next_future = self
-                .reorder_buf
-                .iter()
-                .filter(|&(&seq, _)| seq_distance(self.next_expected_seq, seq) > 0)
-                .min_by_key(|&(&seq, _)| seq_distance(self.next_expected_seq, seq))
-                .map(|(&seq, pkt)| (seq, pkt.timestamp));
-
-            if let Some((future_seq, future_ts)) = next_future {
-                let rel_us = u64::from(future_ts.wrapping_sub(base_pkt_ts));
-                let playout_us = base_local.saturating_add(rel_us).saturating_add(latency_us);
-                if now_us >= playout_us {
-                    let skipped = seq_distance(self.next_expected_seq, future_seq) as u64;
-                    let mut s = self.next_expected_seq;
-                    for _ in 0..skipped.min(MAX_REORDER_PACKETS as u64) {
-                        self.loss_list.remove(&s);
-                        s = (s + 1) & SEQ_MASK;
-                    }
-                    self.dropped_too_late = self.dropped_too_late.saturating_add(skipped);
-                    self.next_expected_seq = future_seq;
-                    continue;
-                }
-            }
-            break;
+        for payload in ready_payloads {
+            self.deliver_payload(&payload)?;
         }
         Ok(())
-    }
-
-    fn enqueue_nak(&mut self, timestamp: u32) {
-        let seqs: Vec<u32> = self.loss_list.iter().copied().collect();
-        self.enqueue_nak_for(&seqs, timestamp);
-    }
-
-    fn enqueue_nak_for(&mut self, seqs: &[u32], timestamp: u32) {
-        let Some(peer_id) = self.peer_socket_id else {
-            return;
-        };
-        if seqs.is_empty() {
-            return;
-        }
-        let nak = SrtPacket::Control(SrtControlPacket {
-            control_type: SRT_CTRL_NAK,
-            subtype: 0,
-            type_specific_info: 0,
-            timestamp,
-            dest_socket_id: peer_id,
-            cif: encode_nak_loss_list(seqs),
-        });
-        self.transmit_queue.push_back(nak.serialize());
     }
 
     fn deliver_payload(&mut self, payload: &[u8]) -> Result<()> {
@@ -1118,28 +1348,48 @@ impl SrtIngest {
             self.events.push_back(ev);
         }
     }
+}
 
-    fn send_ack(&mut self, timestamp: u32) {
-        let Some(peer_id) = self.peer_socket_id else {
-            return;
-        };
-        let ack_num = self.ack_seq_num;
-        self.ack_seq_num = self.ack_seq_num.wrapping_add(1).max(1);
-
-        // Full ACK CIF: last ACK packet sequence number (next expected seq).
-        let mut cif = BytesMut::with_capacity(4);
-        cif.put_u32(self.next_expected_seq);
-
-        let ack = SrtPacket::Control(SrtControlPacket {
-            control_type: SRT_CTRL_ACK,
-            subtype: 0,
-            type_specific_info: ack_num,
-            timestamp,
-            dest_socket_id: peer_id,
-            cif: cif.freeze(),
-        });
-        self.transmit_queue.push_back(ack.serialize());
+fn enqueue_nak_for(
+    transmit_queue: &mut VecDeque<Bytes>,
+    peer_id: u32,
+    seqs: &[u32],
+    timestamp: u32,
+) {
+    if seqs.is_empty() {
+        return;
     }
+    let nak = SrtPacket::Control(SrtControlPacket {
+        control_type: SRT_CTRL_NAK,
+        subtype: 0,
+        type_specific_info: 0,
+        timestamp,
+        dest_socket_id: peer_id,
+        cif: encode_nak_loss_list(seqs),
+    });
+    transmit_queue.push_back(nak.serialize());
+}
+
+fn enqueue_ack(
+    transmit_queue: &mut VecDeque<Bytes>,
+    peer_id: u32,
+    ack_num: u32,
+    next_expected_seq: u32,
+    timestamp: u32,
+) {
+    // Full ACK CIF: last ACK packet sequence number (next expected seq).
+    let mut cif = BytesMut::with_capacity(4);
+    cif.put_u32(next_expected_seq);
+
+    let ack = SrtPacket::Control(SrtControlPacket {
+        control_type: SRT_CTRL_ACK,
+        subtype: 0,
+        type_specific_info: ack_num,
+        timestamp,
+        dest_socket_id: peer_id,
+        cif: cif.freeze(),
+    });
+    transmit_queue.push_back(ack.serialize());
 }
 
 /// Signed modular distance `target - base` in 31-bit SRT sequence number space.
@@ -1523,5 +1773,258 @@ mod tests {
         };
         assert_eq!(ackack.control_type, SRT_CTRL_ACKACK);
         assert_eq!(ackack.type_specific_info, 77);
+    }
+
+    #[test]
+    fn b4_regression_transactional_conclusion_emits_zero_events_on_missing_or_bad_kmreq() {
+        let mut ingest =
+            SrtIngest::new().with_passphrase("super-secret-pass", Some(SrtKeyLength::Aes128));
+        let caller_id = 0x1234_5678;
+
+        let ind = SrtPacket::Control(SrtControlPacket {
+            control_type: SRT_CTRL_HANDSHAKE,
+            subtype: 0,
+            type_specific_info: 0,
+            timestamp: 1,
+            dest_socket_id: 0,
+            cif: SrtHandshake {
+                version: 4,
+                encryption_field: 0,
+                extension_field: 0x0002,
+                initial_packet_seq_num: 42,
+                max_transmission_unit: 1500,
+                max_flow_window_size: 8192,
+                handshake_type: SRT_HANDSHAKE_TYPE_INDUCTION,
+                srt_socket_id: caller_id,
+                syn_cookie: 0,
+                peer_ip: [0; 16],
+                extensions: Vec::new(),
+            }
+            .serialize(),
+        });
+        ingest.feed_datagram(&ind.serialize()).unwrap();
+        let SrtPacket::Control(ind_resp) =
+            SrtPacket::parse(&ingest.poll_transmit().unwrap()).unwrap()
+        else {
+            panic!("expected control");
+        };
+        let ind_hs = SrtHandshake::parse(&ind_resp.cif).unwrap();
+
+        // Send Conclusion WITH SRT_CMD_SID BEFORE missing/invalid SRT_CMD_KMREQ!
+        let bad_conc = SrtPacket::Control(SrtControlPacket {
+            control_type: SRT_CTRL_HANDSHAKE,
+            subtype: 0,
+            type_specific_info: 0,
+            timestamp: 2,
+            dest_socket_id: ind_hs.srt_socket_id,
+            cif: SrtHandshake {
+                version: 5,
+                encryption_field: 0,
+                extension_field: 0x0005,
+                initial_packet_seq_num: 42,
+                max_transmission_unit: 1500,
+                max_flow_window_size: 8192,
+                handshake_type: SRT_HANDSHAKE_TYPE_CONCLUSION,
+                srt_socket_id: caller_id,
+                syn_cookie: ind_hs.syn_cookie,
+                peer_ip: [0; 16],
+                extensions: vec![SrtHandshakeExtension {
+                    ext_type: SRT_CMD_SID,
+                    data: encode_srt_stream_id("#!::r=live/should_not_commit,m=publish"),
+                }],
+            }
+            .serialize(),
+        });
+
+        assert!(matches!(
+            ingest.feed_datagram(&bad_conc.serialize()),
+            Err(IngestError::SrtHandshakeRejected { .. })
+        ));
+        // Transactional rollback: state stays InductionSent, stream_id is None, zero events emitted!
+        assert_eq!(ingest.state(), SrtState::InductionSent);
+        assert_eq!(ingest.stream_id(), None);
+        assert!(!ingest.is_encrypted());
+        assert!(ingest.poll_event().is_none());
+        assert!(ingest.poll_transmit().is_none());
+    }
+
+    #[test]
+    fn b4_randomized_srt_ingest_state_machine_invariants() {
+        let mut seed: u64 = 0xB4_5270_1234_ABCD;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        let mut total_steps = 0usize;
+
+        for round in 0..75usize {
+            let encrypted = round % 2 == 0;
+            let use_tsbpd = round % 3 == 0;
+            let pass = "fuzz-passphrase-1234";
+            let mut ingest = SrtIngest::new();
+            if encrypted {
+                ingest = ingest.with_passphrase(pass, Some(SrtKeyLength::Aes128));
+            }
+            if use_tsbpd {
+                ingest = ingest.with_tsbpd_latency_ms(50);
+            }
+
+            let cipher = SrtCipherContext::new(1, [0x42; 16], &[0x11; 16]).unwrap();
+            let km = cipher.build_km_message(pass).unwrap();
+            let caller_id = 0x9988_7700 + round as u32;
+            let mut now_us = 1_000u64;
+            let mut seq_cursor = 100u32;
+
+            for _ in 0..75 {
+                total_steps += 1;
+                now_us += (next_u64() % 20_000) + 1;
+                let cookie = ingest.syn_cookie();
+
+                match next_u64() % 8 {
+                    0 => {
+                        // Induction
+                        let ind = SrtPacket::Control(SrtControlPacket {
+                            control_type: SRT_CTRL_HANDSHAKE,
+                            subtype: 0,
+                            type_specific_info: 0,
+                            timestamp: now_us as u32,
+                            dest_socket_id: 0,
+                            cif: SrtHandshake {
+                                version: 4,
+                                encryption_field: 0,
+                                extension_field: 0x0002,
+                                initial_packet_seq_num: seq_cursor,
+                                max_transmission_unit: 1500,
+                                max_flow_window_size: 8192,
+                                handshake_type: SRT_HANDSHAKE_TYPE_INDUCTION,
+                                srt_socket_id: caller_id,
+                                syn_cookie: 0,
+                                peer_ip: [0; 16],
+                                extensions: Vec::new(),
+                            }
+                            .serialize(),
+                        });
+                        let _ = ingest.feed_datagram_at(&ind.serialize(), now_us);
+                        let _ = ingest.poll_transmit();
+                    }
+                    1 => {
+                        // Conclusion (sometimes with valid KM, sometimes without, sometimes bad cookie)
+                        let use_good_cookie = (next_u64() % 3) != 0;
+                        let include_km = (next_u64() % 2) == 0;
+                        let mut exts = vec![SrtHandshakeExtension {
+                            ext_type: SRT_CMD_SID,
+                            data: encode_srt_stream_id("live/fuzz"),
+                        }];
+                        if include_km {
+                            exts.push(SrtHandshakeExtension {
+                                ext_type: SRT_CMD_KMREQ,
+                                data: km.clone(),
+                            });
+                        }
+                        let conc = SrtPacket::Control(SrtControlPacket {
+                            control_type: SRT_CTRL_HANDSHAKE,
+                            subtype: 0,
+                            type_specific_info: 0,
+                            timestamp: now_us as u32,
+                            dest_socket_id: ingest.local_socket_id(),
+                            cif: SrtHandshake {
+                                version: 5,
+                                encryption_field: if include_km { 2 } else { 0 },
+                                extension_field: 0x0005,
+                                initial_packet_seq_num: seq_cursor,
+                                max_transmission_unit: 1500,
+                                max_flow_window_size: 8192,
+                                handshake_type: SRT_HANDSHAKE_TYPE_CONCLUSION,
+                                srt_socket_id: caller_id,
+                                syn_cookie: if use_good_cookie { cookie } else { cookie ^ 1 },
+                                peer_ip: [0; 16],
+                                extensions: exts,
+                            }
+                            .serialize(),
+                        });
+                        let _ = ingest.feed_datagram_at(&conc.serialize(), now_us);
+                        let _ = ingest.poll_transmit();
+                    }
+                    2..=4 => {
+                        // Data packet (in-order or slightly ahead, encrypted or plaintext)
+                        let pkt_seq = seq_cursor.wrapping_add((next_u64() % 3) as u32) & SEQ_MASK;
+                        if (next_u64() % 2) == 0 {
+                            seq_cursor = (seq_cursor + 1) & SEQ_MASK;
+                        }
+                        let send_enc = (next_u64() % 3) != 0 && encrypted;
+                        let mut payload = vec![0x00u8; 16];
+                        if send_enc {
+                            cipher.apply_ctr(pkt_seq, &mut payload);
+                        }
+                        let dp = SrtPacket::Data(SrtDataPacket {
+                            sequence_number: pkt_seq,
+                            position: 0b11,
+                            order: true,
+                            encryption: u8::from(send_enc),
+                            retransmitted: false,
+                            message_number: 1,
+                            timestamp: now_us as u32,
+                            dest_socket_id: ingest.local_socket_id(),
+                            payload: Bytes::from(payload),
+                        });
+                        let _ = ingest.feed_datagram_at(&dp.serialize(), now_us);
+                        let _ = ingest.poll_transmit();
+                    }
+                    5 => {
+                        let _ = ingest.handle_timeout(now_us);
+                        let _ = ingest.poll_transmit();
+                    }
+                    6 => {
+                        let ka = SrtPacket::Control(SrtControlPacket {
+                            control_type: SRT_CTRL_KEEPALIVE,
+                            subtype: 0,
+                            type_specific_info: 0,
+                            timestamp: now_us as u32,
+                            dest_socket_id: ingest.local_socket_id(),
+                            cif: Bytes::new(),
+                        });
+                        let _ = ingest.feed_datagram_at(&ka.serialize(), now_us);
+                        let _ = ingest.poll_transmit();
+                    }
+                    _ => {
+                        if (next_u64() % 5) == 0 {
+                            let sd = SrtPacket::Control(SrtControlPacket {
+                                control_type: SRT_CTRL_SHUTDOWN,
+                                subtype: 0,
+                                type_specific_info: 0,
+                                timestamp: now_us as u32,
+                                dest_socket_id: ingest.local_socket_id(),
+                                cif: Bytes::new(),
+                            });
+                            let _ = ingest.feed_datagram_at(&sd.serialize(), now_us);
+                        }
+                    }
+                }
+
+                // Invariants verified after EVERY step!
+                match ingest.state() {
+                    SrtState::Listening => {
+                        assert!(ingest.peer_socket_id().is_none());
+                        assert!(ingest.stream_id().is_none());
+                        assert!(!ingest.is_encrypted());
+                    }
+                    SrtState::InductionSent => {
+                        assert!(ingest.peer_socket_id().is_some());
+                        assert!(ingest.stream_id().is_none());
+                        assert!(!ingest.is_encrypted());
+                    }
+                    SrtState::Connected => {
+                        assert!(ingest.peer_socket_id().is_some());
+                        assert_eq!(ingest.is_encrypted(), encrypted);
+                    }
+                    SrtState::Closed => {}
+                }
+            }
+        }
+
+        assert!(total_steps >= 5_000);
     }
 }

@@ -343,28 +343,116 @@ pub fn render_master_playlist(variants: &[HlsVariant]) -> String {
     out
 }
 
+#[derive(Debug)]
+struct SegmentBuilder {
+    muxer: Fmp4Muxer,
+    seg_start_ms: Option<u64>,
+    seg_independent: bool,
+    seg_parts: Vec<HlsPart>,
+    seg_data: Vec<u8>,
+    seg_duration_secs: f64,
+    part_start_ms: Option<u64>,
+    part_independent: bool,
+    last_video_pts_ms: Option<u64>,
+    last_video_frame_dur_ms: u64,
+    last_audio_pts_ms: Option<u64>,
+    last_audio_frame_dur_ms: u64,
+}
+
+impl SegmentBuilder {
+    fn new(muxer: Fmp4Muxer) -> Self {
+        Self {
+            muxer,
+            seg_start_ms: None,
+            seg_independent: true,
+            seg_parts: Vec::new(),
+            seg_data: Vec::new(),
+            seg_duration_secs: 0.0,
+            part_start_ms: None,
+            part_independent: true,
+            last_video_pts_ms: None,
+            last_video_frame_dur_ms: 33,
+            last_audio_pts_ms: None,
+            last_audio_frame_dur_ms: 20,
+        }
+    }
+
+    fn record_fragment(
+        &mut self,
+        msn: u64,
+        low_latency: bool,
+        frag: Vec<u8>,
+        dur_secs: f64,
+        outputs: &mut Vec<HlsOutput>,
+    ) {
+        self.seg_data.extend_from_slice(&frag);
+        self.seg_duration_secs += dur_secs;
+
+        if low_latency {
+            let part_index = self.seg_parts.len() as u32;
+            let part = HlsPart {
+                msn,
+                part_index,
+                uri: format!("part_{msn}_{part_index}.m4s"),
+                duration_secs: dur_secs,
+                independent: self.part_independent,
+                data: frag,
+            };
+            self.seg_parts.push(part.clone());
+            outputs.push(HlsOutput::Part(part));
+        }
+    }
+
+    fn take_segment(&mut self, msn: u64) -> HlsSegment {
+        let parts = std::mem::take(&mut self.seg_parts);
+        let data = std::mem::take(&mut self.seg_data);
+        let duration_secs = self.seg_duration_secs;
+        self.seg_duration_secs = 0.0;
+
+        HlsSegment {
+            msn,
+            uri: format!("seg_{msn}.m4s"),
+            duration_secs,
+            independent: self.seg_independent,
+            parts,
+            data,
+        }
+    }
+
+    fn estimate_tail_part_duration_ms(&self) -> u64 {
+        let Some(start) = self.part_start_ms else {
+            return self.last_video_frame_dur_ms;
+        };
+        if let Some(last_v) = self.last_video_pts_ms {
+            last_v
+                .saturating_sub(start)
+                .saturating_add(self.last_video_frame_dur_ms)
+        } else if let Some(last_a) = self.last_audio_pts_ms {
+            last_a
+                .saturating_sub(start)
+                .saturating_add(self.last_audio_frame_dur_ms)
+        } else {
+            self.last_video_frame_dur_ms
+        }
+    }
+}
+
+#[derive(Debug)]
+enum StreamState {
+    Open(Box<SegmentBuilder>),
+    Finished,
+}
+
 /// Sans-I/O Low-Latency HLS / CMAF packager built directly on top of [`Fmp4Muxer`].
 #[derive(Debug)]
 pub struct LlHlsPackager {
     fmp4_config: Fmp4Config,
     hls_config: HlsConfig,
-    muxer: Fmp4Muxer,
     init_segment: Vec<u8>,
     segments: VecDeque<HlsSegment>,
     current_msn: u64,
     media_sequence: u64,
-    current_seg_start_ms: Option<u64>,
-    current_seg_independent: bool,
-    current_seg_parts: Vec<HlsPart>,
-    current_seg_data: Vec<u8>,
-    current_seg_duration_secs: f64,
-    current_part_start_ms: Option<u64>,
-    current_part_independent: bool,
-    last_video_pts_ms: Option<u64>,
-    last_video_frame_dur_ms: u64,
-    last_audio_pts_ms: Option<u64>,
-    last_audio_frame_dur_ms: u64,
-    finished: bool,
+    state: StreamState,
 }
 
 impl LlHlsPackager {
@@ -382,23 +470,11 @@ impl LlHlsPackager {
         Ok(Self {
             fmp4_config,
             hls_config,
-            muxer,
             init_segment,
             segments: VecDeque::new(),
             current_msn: 0,
             media_sequence: 0,
-            current_seg_start_ms: None,
-            current_seg_independent: true,
-            current_seg_parts: Vec::new(),
-            current_seg_data: Vec::new(),
-            current_seg_duration_secs: 0.0,
-            current_part_start_ms: None,
-            current_part_independent: true,
-            last_video_pts_ms: None,
-            last_video_frame_dur_ms: 33,
-            last_audio_pts_ms: None,
-            last_audio_frame_dur_ms: 20,
-            finished: false,
+            state: StreamState::Open(Box::new(SegmentBuilder::new(muxer))),
         })
     }
 
@@ -423,7 +499,10 @@ impl LlHlsPackager {
     /// Returns the next partial segment index (`p`) that will be emitted for [`Self::current_msn`].
     #[must_use]
     pub fn next_part_index(&self) -> u32 {
-        self.current_seg_parts.len() as u32
+        match &self.state {
+            StreamState::Open(b) => b.seg_parts.len() as u32,
+            StreamState::Finished => 0,
+        }
     }
 
     /// Returns the `#EXT-X-MEDIA-SEQUENCE` value (MSN of the oldest segment in the window).
@@ -435,7 +514,7 @@ impl LlHlsPackager {
     /// Returns `true` if [`Self::finish`] has been called and `#EXT-X-ENDLIST` is active.
     #[must_use]
     pub const fn is_finished(&self) -> bool {
-        self.finished
+        matches!(self.state, StreamState::Finished)
     }
 
     /// Returns all completed full segments currently retained in the sliding window.
@@ -447,7 +526,10 @@ impl LlHlsPackager {
     /// Returns the completed partial segments belonging to the in-progress segment (`current_msn`).
     #[must_use]
     pub fn current_parts(&self) -> &[HlsPart] {
-        &self.current_seg_parts
+        match &self.state {
+            StreamState::Open(b) => &b.seg_parts,
+            StreamState::Finished => &[],
+        }
     }
 
     /// Looks up a completed full segment by Media Sequence Number.
@@ -460,11 +542,10 @@ impl LlHlsPackager {
     /// windowed segments and the currently in-progress segment.
     #[must_use]
     pub fn get_part(&self, msn: u64, part_index: u32) -> Option<&HlsPart> {
-        if msn == self.current_msn {
-            return self
-                .current_seg_parts
-                .iter()
-                .find(|p| p.part_index == part_index);
+        if msn == self.current_msn
+            && let StreamState::Open(ref b) = self.state
+        {
+            return b.seg_parts.iter().find(|p| p.part_index == part_index);
         }
         self.segments
             .iter()
@@ -480,9 +561,9 @@ impl LlHlsPackager {
     /// Returns `false` when the HTTP server should hold the request open until more media arrives.
     #[must_use]
     pub fn can_serve_msn_part(&self, requested_msn: u64, requested_part: Option<u32>) -> bool {
-        if self.finished {
+        let StreamState::Open(ref builder) = self.state else {
             return true;
-        }
+        };
         // A full segment with MSN >= requested_msn is already complete.
         if self.current_msn > requested_msn {
             return true;
@@ -490,8 +571,7 @@ impl LlHlsPackager {
         match requested_part {
             None => false,
             Some(part_idx) => {
-                self.current_msn == requested_msn
-                    && (self.current_seg_parts.len() as u32) > part_idx
+                self.current_msn == requested_msn && (builder.seg_parts.len() as u32) > part_idx
             }
         }
     }
@@ -509,80 +589,107 @@ impl LlHlsPackager {
         is_keyframe: bool,
         data: &[u8],
     ) -> Result<Vec<HlsOutput>> {
-        if self.finished {
+        let StreamState::Open(ref mut builder) = self.state else {
             return Err(RecordError::AlreadyFinalized);
-        }
+        };
 
-        if let Some(prev) = self.last_video_pts_ms {
+        if let Some(prev) = builder.last_video_pts_ms {
             let delta = pts_ms.saturating_sub(prev);
             if delta > 0 {
-                self.last_video_frame_dur_ms = delta;
+                builder.last_video_frame_dur_ms = delta;
             }
         }
-        self.last_video_pts_ms = Some(pts_ms);
+        builder.last_video_pts_ms = Some(pts_ms);
 
         let mut outputs = Vec::new();
         let target_ms = secs_to_ms(self.hls_config.target_duration_secs);
         let part_target_ms = secs_to_ms(self.hls_config.part_target_secs);
+        let low_latency = self.hls_config.low_latency;
 
-        let seg_elapsed_ms = self
-            .current_seg_start_ms
+        let seg_elapsed_ms = builder
+            .seg_start_ms
             .map_or(0, |start| pts_ms.saturating_sub(start));
-        let part_elapsed_ms = self
-            .current_part_start_ms
+        let part_elapsed_ms = builder
+            .part_start_ms
             .map_or(0, |start| pts_ms.saturating_sub(start));
 
         let should_rotate_segment = is_keyframe
-            && self.current_seg_start_ms.is_some()
+            && builder.seg_start_ms.is_some()
             && seg_elapsed_ms >= target_ms
-            && (self.muxer.has_buffered_samples() || !self.current_seg_data.is_empty());
+            && (builder.muxer.has_buffered_samples() || !builder.seg_data.is_empty());
 
         let should_flush_part = !is_keyframe
-            && self.hls_config.low_latency
-            && self.muxer.has_buffered_samples()
+            && low_latency
+            && builder.muxer.has_buffered_samples()
             && part_elapsed_ms >= part_target_ms;
 
         if should_flush_part {
-            if let Some(frag) = self.muxer.flush_fragment()? {
+            if let Some(frag) = builder.muxer.flush_fragment()? {
                 let dur_secs = ms_to_secs(part_elapsed_ms.max(1));
-                self.record_fragment(frag, dur_secs, &mut outputs);
+                builder.record_fragment(
+                    self.current_msn,
+                    low_latency,
+                    frag,
+                    dur_secs,
+                    &mut outputs,
+                );
             }
-            self.current_part_start_ms = Some(pts_ms);
-            self.current_part_independent = false;
+            builder.part_start_ms = Some(pts_ms);
+            builder.part_independent = false;
         }
 
         // Write the frame to the underlying Fmp4Muxer. When `is_keyframe` is true and samples
         // were already buffered, Fmp4Muxer flushes the previous fragment with exact sample duration!
-        let flushed = self.muxer.write_video_frame_ms(pts_ms, is_keyframe, data)?;
+        let flushed = builder
+            .muxer
+            .write_video_frame_ms(pts_ms, is_keyframe, data)?;
 
         if let Some(frag) = flushed {
-            let dur_ms = self
-                .current_part_start_ms
-                .map_or(self.last_video_frame_dur_ms, |s| pts_ms.saturating_sub(s))
+            let dur_ms = builder
+                .part_start_ms
+                .map_or(builder.last_video_frame_dur_ms, |s| {
+                    pts_ms.saturating_sub(s)
+                })
                 .max(1);
-            self.record_fragment(frag, ms_to_secs(dur_ms), &mut outputs);
+            builder.record_fragment(
+                self.current_msn,
+                low_latency,
+                frag,
+                ms_to_secs(dur_ms),
+                &mut outputs,
+            );
 
             if should_rotate_segment {
-                let seg = self.finalize_current_segment();
+                let seg = builder.take_segment(self.current_msn);
+                self.push_completed_segment(seg.clone());
                 outputs.push(HlsOutput::Segment(seg));
-                self.current_seg_start_ms = Some(pts_ms);
-                self.current_seg_independent = is_keyframe;
+                let StreamState::Open(ref mut b) = self.state else {
+                    unreachable!("state is Open");
+                };
+                b.seg_start_ms = Some(pts_ms);
+                b.seg_independent = is_keyframe;
+                b.part_start_ms = Some(pts_ms);
+                b.part_independent = is_keyframe;
+            } else {
+                builder.part_start_ms = Some(pts_ms);
+                builder.part_independent = is_keyframe;
             }
-
-            self.current_part_start_ms = Some(pts_ms);
-            self.current_part_independent = is_keyframe;
         } else if should_rotate_segment {
-            let seg = self.finalize_current_segment();
+            let seg = builder.take_segment(self.current_msn);
+            self.push_completed_segment(seg.clone());
             outputs.push(HlsOutput::Segment(seg));
-            self.current_seg_start_ms = Some(pts_ms);
-            self.current_seg_independent = is_keyframe;
-            self.current_part_start_ms = Some(pts_ms);
-            self.current_part_independent = is_keyframe;
-        } else if self.current_seg_start_ms.is_none() {
-            self.current_seg_start_ms = Some(pts_ms);
-            self.current_seg_independent = is_keyframe;
-            self.current_part_start_ms = Some(pts_ms);
-            self.current_part_independent = is_keyframe;
+            let StreamState::Open(ref mut b) = self.state else {
+                unreachable!("state is Open");
+            };
+            b.seg_start_ms = Some(pts_ms);
+            b.seg_independent = is_keyframe;
+            b.part_start_ms = Some(pts_ms);
+            b.part_independent = is_keyframe;
+        } else if builder.seg_start_ms.is_none() {
+            builder.seg_start_ms = Some(pts_ms);
+            builder.seg_independent = is_keyframe;
+            builder.part_start_ms = Some(pts_ms);
+            builder.part_independent = is_keyframe;
         }
 
         Ok(outputs)
@@ -597,62 +704,79 @@ impl LlHlsPackager {
     ///
     /// Fails if already finalized, no audio track is configured, or `data` is empty.
     pub fn push_audio_frame_ms(&mut self, pts_ms: u64, data: &[u8]) -> Result<Vec<HlsOutput>> {
-        if self.finished {
+        let StreamState::Open(ref mut builder) = self.state else {
             return Err(RecordError::AlreadyFinalized);
-        }
+        };
 
-        if let Some(prev) = self.last_audio_pts_ms {
+        if let Some(prev) = builder.last_audio_pts_ms {
             let delta = pts_ms.saturating_sub(prev);
             if delta > 0 {
-                self.last_audio_frame_dur_ms = delta;
+                builder.last_audio_frame_dur_ms = delta;
             }
         }
-        self.last_audio_pts_ms = Some(pts_ms);
+        builder.last_audio_pts_ms = Some(pts_ms);
 
         let mut outputs = Vec::new();
         let is_audio_only = self.fmp4_config.video.is_none();
+        let low_latency = self.hls_config.low_latency;
 
         if is_audio_only {
             let target_ms = secs_to_ms(self.hls_config.target_duration_secs);
             let part_target_ms = secs_to_ms(self.hls_config.part_target_secs);
-            let seg_elapsed = self
-                .current_seg_start_ms
-                .map_or(0, |s| pts_ms.saturating_sub(s));
-            let part_elapsed = self
-                .current_part_start_ms
+            let seg_elapsed = builder.seg_start_ms.map_or(0, |s| pts_ms.saturating_sub(s));
+            let part_elapsed = builder
+                .part_start_ms
                 .map_or(0, |s| pts_ms.saturating_sub(s));
 
-            if self.current_seg_start_ms.is_some()
+            if builder.seg_start_ms.is_some()
                 && seg_elapsed >= target_ms
-                && self.muxer.has_buffered_samples()
+                && builder.muxer.has_buffered_samples()
             {
-                if let Some(frag) = self.muxer.flush_fragment()? {
-                    self.record_fragment(frag, ms_to_secs(part_elapsed.max(1)), &mut outputs);
+                if let Some(frag) = builder.muxer.flush_fragment()? {
+                    builder.record_fragment(
+                        self.current_msn,
+                        low_latency,
+                        frag,
+                        ms_to_secs(part_elapsed.max(1)),
+                        &mut outputs,
+                    );
                 }
-                let seg = self.finalize_current_segment();
+                let seg = builder.take_segment(self.current_msn);
+                self.push_completed_segment(seg.clone());
                 outputs.push(HlsOutput::Segment(seg));
-                self.current_seg_start_ms = Some(pts_ms);
-                self.current_seg_independent = true;
-                self.current_part_start_ms = Some(pts_ms);
-                self.current_part_independent = true;
-            } else if self.hls_config.low_latency
-                && self.muxer.has_buffered_samples()
+                let StreamState::Open(ref mut b) = self.state else {
+                    unreachable!("state is Open");
+                };
+                b.seg_start_ms = Some(pts_ms);
+                b.seg_independent = true;
+                b.part_start_ms = Some(pts_ms);
+                b.part_independent = true;
+                b.muxer.write_audio_frame_ms(pts_ms, data)?;
+                return Ok(outputs);
+            } else if low_latency
+                && builder.muxer.has_buffered_samples()
                 && part_elapsed >= part_target_ms
             {
-                if let Some(frag) = self.muxer.flush_fragment()? {
-                    self.record_fragment(frag, ms_to_secs(part_elapsed.max(1)), &mut outputs);
+                if let Some(frag) = builder.muxer.flush_fragment()? {
+                    builder.record_fragment(
+                        self.current_msn,
+                        low_latency,
+                        frag,
+                        ms_to_secs(part_elapsed.max(1)),
+                        &mut outputs,
+                    );
                 }
-                self.current_part_start_ms = Some(pts_ms);
-                self.current_part_independent = true;
-            } else if self.current_seg_start_ms.is_none() {
-                self.current_seg_start_ms = Some(pts_ms);
-                self.current_seg_independent = true;
-                self.current_part_start_ms = Some(pts_ms);
-                self.current_part_independent = true;
+                builder.part_start_ms = Some(pts_ms);
+                builder.part_independent = true;
+            } else if builder.seg_start_ms.is_none() {
+                builder.seg_start_ms = Some(pts_ms);
+                builder.seg_independent = true;
+                builder.part_start_ms = Some(pts_ms);
+                builder.part_independent = true;
             }
         }
 
-        self.muxer.write_audio_frame_ms(pts_ms, data)?;
+        builder.muxer.write_audio_frame_ms(pts_ms, data)?;
         Ok(outputs)
     }
 
@@ -663,21 +787,29 @@ impl LlHlsPackager {
     ///
     /// Returns [`RecordError::AlreadyFinalized`] if already finished.
     pub fn finish(&mut self) -> Result<Vec<HlsOutput>> {
-        if self.finished {
+        let StreamState::Open(mut builder) =
+            std::mem::replace(&mut self.state, StreamState::Finished)
+        else {
             return Err(RecordError::AlreadyFinalized);
-        }
+        };
 
         let mut outputs = Vec::new();
-        if let Some(frag) = self.muxer.finish()? {
-            let tail_ms = self.estimate_tail_part_duration_ms().max(1);
-            self.record_fragment(frag, ms_to_secs(tail_ms), &mut outputs);
+        if let Some(frag) = builder.muxer.finish()? {
+            let tail_ms = builder.estimate_tail_part_duration_ms().max(1);
+            builder.record_fragment(
+                self.current_msn,
+                self.hls_config.low_latency,
+                frag,
+                ms_to_secs(tail_ms),
+                &mut outputs,
+            );
         }
-        if !self.current_seg_data.is_empty() {
-            let seg = self.finalize_current_segment();
+        if !builder.seg_data.is_empty() {
+            let seg = builder.take_segment(self.current_msn);
+            self.push_completed_segment(seg.clone());
             outputs.push(HlsOutput::Segment(seg));
         }
 
-        self.finished = true;
         Ok(outputs)
     }
 
@@ -723,20 +855,24 @@ impl LlHlsPackager {
             out.push('\n');
         }
 
-        if self.hls_config.low_latency && !self.finished {
-            for part in &self.current_seg_parts {
-                self.write_part_tag(&mut out, part);
+        match &self.state {
+            StreamState::Open(builder) => {
+                if self.hls_config.low_latency {
+                    for part in &builder.seg_parts {
+                        self.write_part_tag(&mut out, part);
+                    }
+                    let next_part_uri =
+                        format!("part_{}_{}.m4s", self.current_msn, builder.seg_parts.len());
+                    let _ = writeln!(
+                        out,
+                        "#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"{}\"",
+                        self.full_uri(&next_part_uri)
+                    );
+                }
             }
-            let next_part_uri = format!("part_{}_{}.m4s", self.current_msn, self.next_part_index());
-            let _ = writeln!(
-                out,
-                "#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"{}\"",
-                self.full_uri(&next_part_uri)
-            );
-        }
-
-        if self.finished {
-            out.push_str("#EXT-X-ENDLIST\n");
+            StreamState::Finished => {
+                out.push_str("#EXT-X-ENDLIST\n");
+            }
         }
 
         out
@@ -778,42 +914,8 @@ impl LlHlsPackager {
         }
     }
 
-    fn record_fragment(&mut self, frag: Vec<u8>, dur_secs: f64, outputs: &mut Vec<HlsOutput>) {
-        self.current_seg_data.extend_from_slice(&frag);
-        self.current_seg_duration_secs += dur_secs;
-
-        if self.hls_config.low_latency {
-            let part_index = self.current_seg_parts.len() as u32;
-            let part = HlsPart {
-                msn: self.current_msn,
-                part_index,
-                uri: format!("part_{}_{}.m4s", self.current_msn, part_index),
-                duration_secs: dur_secs,
-                independent: self.current_part_independent,
-                data: frag,
-            };
-            self.current_seg_parts.push(part.clone());
-            outputs.push(HlsOutput::Part(part));
-        }
-    }
-
-    fn finalize_current_segment(&mut self) -> HlsSegment {
-        let msn = self.current_msn;
-        let parts = std::mem::take(&mut self.current_seg_parts);
-        let data = std::mem::take(&mut self.current_seg_data);
-        let duration_secs = self.current_seg_duration_secs;
-        self.current_seg_duration_secs = 0.0;
-
-        let seg = HlsSegment {
-            msn,
-            uri: format!("seg_{msn}.m4s"),
-            duration_secs,
-            independent: self.current_seg_independent,
-            parts,
-            data,
-        };
-
-        self.segments.push_back(seg.clone());
+    fn push_completed_segment(&mut self, seg: HlsSegment) {
+        self.segments.push_back(seg);
         if self.hls_config.window_segments > 0 {
             while self.segments.len() > self.hls_config.window_segments {
                 self.segments.pop_front();
@@ -823,24 +925,6 @@ impl LlHlsPackager {
             self.media_sequence = first.msn;
         }
         self.current_msn += 1;
-        seg
-    }
-
-    fn estimate_tail_part_duration_ms(&self) -> u64 {
-        let Some(start) = self.current_part_start_ms else {
-            return self.last_video_frame_dur_ms;
-        };
-        if let Some(last_v) = self.last_video_pts_ms {
-            last_v
-                .saturating_sub(start)
-                .saturating_add(self.last_video_frame_dur_ms)
-        } else if let Some(last_a) = self.last_audio_pts_ms {
-            last_a
-                .saturating_sub(start)
-                .saturating_add(self.last_audio_frame_dur_ms)
-        } else {
-            self.last_video_frame_dur_ms
-        }
     }
 }
 
@@ -1026,5 +1110,34 @@ mod tests {
             rfc6381_codecs_string(&Fmp4Config::new(Some(vp9), None)),
             "vp09.00.31.08"
         );
+    }
+
+    #[test]
+    fn b1_hls_finished_holds_no_inprogress_parts_and_rejects_subsequent_pushes() {
+        let mut pkg = LlHlsPackager::new(
+            sample_fmp4_config(),
+            HlsConfig::new()
+                .with_target_duration_secs(1.0)
+                .with_part_target_secs(0.25),
+        )
+        .unwrap();
+        pkg.push_video_frame_ms(0, true, b"KF0").unwrap();
+        pkg.push_video_frame_ms(300, false, b"P1").unwrap();
+        assert!(!pkg.is_finished());
+
+        let _ = pkg.finish().unwrap();
+        assert!(pkg.is_finished());
+        assert!(pkg.current_parts().is_empty());
+        assert_eq!(pkg.next_part_index(), 0);
+        assert!(pkg.can_serve_msn_part(0, Some(0)));
+        assert!(matches!(
+            pkg.push_video_frame_ms(400, true, b"LATE"),
+            Err(RecordError::AlreadyFinalized)
+        ));
+        assert!(matches!(
+            pkg.push_audio_frame_ms(400, b"LATE"),
+            Err(RecordError::AlreadyFinalized)
+        ));
+        assert!(matches!(pkg.finish(), Err(RecordError::AlreadyFinalized)));
     }
 }

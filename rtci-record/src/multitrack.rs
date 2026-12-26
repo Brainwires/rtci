@@ -401,6 +401,15 @@ struct ParticipantState {
     individually_redacting: bool,
 }
 
+#[derive(Debug)]
+enum MultiTrackPhase {
+    Active {
+        session_epoch_arrival: Option<Duration>,
+        call_redaction: Option<String>,
+    },
+    Finalized,
+}
+
 /// Multi-participant legal recorder managing `N` independent per-participant [`Recorder`]
 /// tracks under a shared synchronized wall-clock/NTP origin and unified PCI-DSS compliance
 /// audit chain.
@@ -409,12 +418,9 @@ pub struct MultiTrackRecorder {
     config: MultiTrackConfig,
     participants: BTreeMap<String, ParticipantState>,
     ssrc_index: BTreeMap<u32, String>,
-    session_epoch_arrival: Option<Duration>,
-    call_wide_redacting: bool,
-    call_wide_reason: Option<String>,
+    phase: MultiTrackPhase,
     sealed_segments: Vec<ManifestSegmentEntry>,
     audit_log: ComplianceAuditLog,
-    finalized: bool,
 }
 
 impl MultiTrackRecorder {
@@ -434,12 +440,12 @@ impl MultiTrackRecorder {
             config,
             participants: BTreeMap::new(),
             ssrc_index: BTreeMap::new(),
-            session_epoch_arrival: None,
-            call_wide_redacting: false,
-            call_wide_reason: None,
+            phase: MultiTrackPhase::Active {
+                session_epoch_arrival: None,
+                call_redaction: None,
+            },
             sealed_segments: Vec::new(),
             audit_log,
-            finalized: false,
         }
     }
 
@@ -506,12 +512,12 @@ impl MultiTrackRecorder {
         }
 
         let mut recorder = Recorder::new(participant.recorder_config)?;
-        if self.call_wide_redacting {
-            let reason = self
-                .call_wide_reason
-                .as_deref()
-                .unwrap_or("call-wide-redaction");
-            recorder.pause_redaction(reason, 0);
+        if let MultiTrackPhase::Active {
+            call_redaction: Some(ref reason),
+            ..
+        } = self.phase
+        {
+            recorder.pause_redaction(reason.clone(), 0);
         }
 
         if let Some(v_ssrc) = participant.video_ssrc {
@@ -579,6 +585,7 @@ impl MultiTrackRecorder {
     /// Fails with [`RecordError::AlreadyFinalized`] or [`RecordError::UnknownParticipant`].
     pub fn resume_participant_redaction(&mut self, participant_id: &str, ts_ms: u64) -> Result<()> {
         self.ensure_open()?;
+        let call_wide = self.is_call_wide_redacting();
         let state = self
             .participants
             .get_mut(participant_id)
@@ -587,7 +594,7 @@ impl MultiTrackRecorder {
             return Ok(());
         }
         state.individually_redacting = false;
-        if !self.call_wide_redacting {
+        if !call_wide {
             state.recorder.resume_redaction(ts_ms);
         }
         self.audit_log.append(
@@ -614,12 +621,14 @@ impl MultiTrackRecorder {
 
     /// Pauses recording across all participants simultaneously (call-wide PCI-DSS redaction).
     pub fn pause_all_redaction(&mut self, reason: impl Into<String>, ts_ms: u64) {
-        if self.finalized || self.call_wide_redacting {
+        let MultiTrackPhase::Active { call_redaction, .. } = &mut self.phase else {
+            return;
+        };
+        if call_redaction.is_some() {
             return;
         }
         let reason = reason.into();
-        self.call_wide_redacting = true;
-        self.call_wide_reason = Some(reason.clone());
+        *call_redaction = Some(reason.clone());
         for state in self.participants.values_mut() {
             state.recorder.pause_redaction(reason.clone(), ts_ms);
         }
@@ -632,11 +641,12 @@ impl MultiTrackRecorder {
 
     /// Resumes call-wide recording across all participants not individually redacted.
     pub fn resume_all_redaction(&mut self, ts_ms: u64) {
-        if self.finalized || !self.call_wide_redacting {
+        let MultiTrackPhase::Active { call_redaction, .. } = &mut self.phase else {
+            return;
+        };
+        if call_redaction.take().is_none() {
             return;
         }
-        self.call_wide_redacting = false;
-        self.call_wide_reason = None;
         for state in self.participants.values_mut() {
             if !state.individually_redacting {
                 state.recorder.resume_redaction(ts_ms);
@@ -649,7 +659,13 @@ impl MultiTrackRecorder {
     /// Returns `true` if call-wide redaction is currently active.
     #[must_use]
     pub fn is_call_wide_redacting(&self) -> bool {
-        self.call_wide_redacting
+        matches!(
+            self.phase,
+            MultiTrackPhase::Active {
+                call_redaction: Some(_),
+                ..
+            }
+        )
     }
 
     /// Pushes a video frame for `participant_id` using a raw 32-bit RTP timestamp.
@@ -690,8 +706,14 @@ impl MultiTrackRecorder {
         is_keyframe: bool,
         data: &[u8],
     ) -> Result<Option<ParticipantSegment>> {
-        self.ensure_open()?;
-        let session_epoch = *self.session_epoch_arrival.get_or_insert(arrival);
+        let MultiTrackPhase::Active {
+            session_epoch_arrival,
+            ..
+        } = &mut self.phase
+        else {
+            return Err(RecordError::AlreadyFinalized);
+        };
+        let session_epoch = *session_epoch_arrival.get_or_insert(arrival);
         let offset_ms = u64::try_from(arrival.saturating_sub(session_epoch).as_millis())
             .map_err(|_| RecordError::TimestampOverflow)?;
         let state = self
@@ -739,8 +761,14 @@ impl MultiTrackRecorder {
         arrival: Duration,
         data: &[u8],
     ) -> Result<Option<ParticipantSegment>> {
-        self.ensure_open()?;
-        let session_epoch = *self.session_epoch_arrival.get_or_insert(arrival);
+        let MultiTrackPhase::Active {
+            session_epoch_arrival,
+            ..
+        } = &mut self.phase
+        else {
+            return Err(RecordError::AlreadyFinalized);
+        };
+        let session_epoch = *session_epoch_arrival.get_or_insert(arrival);
         let offset_ms = u64::try_from(arrival.saturating_sub(session_epoch).as_millis())
             .map_err(|_| RecordError::TimestampOverflow)?;
         let state = self
@@ -848,21 +876,29 @@ impl MultiTrackRecorder {
     /// Returns [`RecordError::AlreadyFinalized`] if already finalized, or any underlying
     /// muxing error.
     pub fn finish(&mut self, ts_ms: u64) -> Result<(Vec<ParticipantSegment>, SessionManifest)> {
-        self.ensure_open()?;
-        self.finalized = true;
+        let MultiTrackPhase::Active { call_redaction, .. } =
+            std::mem::replace(&mut self.phase, MultiTrackPhase::Finalized)
+        else {
+            return Err(RecordError::AlreadyFinalized);
+        };
 
         let ids: Vec<String> = self.participants.keys().cloned().collect();
         let mut final_segments = Vec::new();
         for id in &ids {
-            let seg_opt = self
+            let state = self
                 .participants
                 .get_mut(id)
-                .ok_or_else(|| RecordError::UnknownParticipant(id.clone()))?
-                .recorder
-                .finish()?;
+                .ok_or_else(|| RecordError::UnknownParticipant(id.clone()))?;
+            state.individually_redacting = false;
+            let seg_opt = state.recorder.finish()?;
             if let Some(seg) = seg_opt {
                 final_segments.push(self.record_sealed_segment(id, seg));
             }
+        }
+
+        if call_redaction.is_some() {
+            self.audit_log
+                .append(ts_ms, AuditEventKind::RedactionResumed, "scope=call_wide");
         }
 
         self.audit_log.append(
@@ -910,10 +946,9 @@ impl MultiTrackRecorder {
     }
 
     fn ensure_open(&self) -> Result<()> {
-        if self.finalized {
-            Err(RecordError::AlreadyFinalized)
-        } else {
-            Ok(())
+        match self.phase {
+            MultiTrackPhase::Active { .. } => Ok(()),
+            MultiTrackPhase::Finalized => Err(RecordError::AlreadyFinalized),
         }
     }
 
@@ -1311,5 +1346,46 @@ mod tests {
                 .windows(11)
                 .any(|w| w == b"DAVE-SECRET")
         );
+    }
+
+    #[test]
+    fn b1_multitrack_finish_while_redacting_clears_call_wide_and_blocks_post_finish_ops() {
+        let mut session =
+            MultiTrackRecorder::new(MultiTrackConfig::new("call-b1", 1_750_000_000_000));
+        let cfg = RecorderConfig::new(
+            ContainerFormat::Webm,
+            None,
+            Some(AudioTrackConfig::opus(48_000, 1)),
+        );
+        session
+            .add_participant(ParticipantConfig::new("p1", cfg))
+            .unwrap();
+        session.push_audio_frame("p1", 0, b"HELLO").unwrap();
+        session.pause_all_redaction("pci-call-wide", 100);
+        session
+            .pause_participant_redaction("p1", "pci-single", 120)
+            .unwrap();
+        assert!(session.is_call_wide_redacting());
+        assert!(session.is_participant_redacting("p1").unwrap());
+
+        let (_segs, manifest) = session.finish(200).unwrap();
+        assert_eq!(manifest.verify(), Ok(()));
+        assert!(!session.is_call_wide_redacting());
+        assert!(!session.is_participant_redacting("p1").unwrap());
+        let log_len = session.audit_log().len();
+
+        // Post-finish redaction calls must not flip state or append to audit log.
+        session.pause_all_redaction("post-finish", 300);
+        session.resume_all_redaction(400);
+        assert!(!session.is_call_wide_redacting());
+        assert_eq!(session.audit_log().len(), log_len);
+        assert!(matches!(
+            session.pause_participant_redaction("p1", "post", 500),
+            Err(RecordError::AlreadyFinalized)
+        ));
+        assert!(matches!(
+            session.resume_participant_redaction("p1", 600),
+            Err(RecordError::AlreadyFinalized)
+        ));
     }
 }
