@@ -11,7 +11,8 @@ the released sections below stay byte for byte what their tags have
 definitions at the end of the file belong to the upstream entries under "Upstream changes
 merged"; the first definition of a label is the one that counts. -->
 
-[Unreleased]: https://github.com/rtci-dev/rtci/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/rtci-dev/rtci/compare/v1.5.1...HEAD
+[1.5.1]: https://github.com/rtci-dev/rtci/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/rtci-dev/rtci/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/rtci-dev/rtci/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/rtci-dev/rtci/compare/v1.2.0...v1.3.0
@@ -57,6 +58,30 @@ merged"; the first definition of a label is the one that counts. -->
 [0.21.1+brainwires.1]: https://github.com/rtci-dev/rtci/releases/tag/v0.21.1+brainwires.1
 
 ## [Unreleased]
+
+## [1.5.1] - 2026-12-26
+
+Hardening and bug-fix patch release across all 31 published crates under Semantic Versioning 2.0.0 (100% backwards compatible with `1.5.0`, `1.4.x`, `1.3.x`, `1.2.x`, `1.1.x`, and `1.0.x`).
+
+### Fixed
+- **State-machine bug fixes via data-carrying Rust enums (`rtci-record`, `rtci-sdp`, `rtci-ingest`, `rtci-moq`, `rtci`, `#233`):**
+  - `rtci-record`: Post-`finish()` `pause_redaction()` / `resume_redaction()` are strict no-ops (never mutate state or append to `ComplianceAuditLog` after `RecordingFinalized`), `finish()` while redacting closes redaction cleanly before finalizing, and `maybe_rotate()` allocates the next muxer before swapping the open segment; unified `MultiTrackRecorder` and `LlHlsPackager` lifecycle enums.
+  - `rtci-sdp` (SIP): `SipCallSession` now enforces role-specific UAC/UAS dialog phases (`ConfirmedDialog` requires non-empty `To;tag=`), rejects INVITE responses on UAS/terminated sessions, requires `AcceptedAwaitingAck` before `ACK -> Established`, and makes `Terminated` strictly absorbing.
+  - `rtci-ingest`: `RtmpIngest` rejects `MSG_VIDEO` / `MSG_AUDIO` outside `Publishing` (blocking pre-publish media injection); `SrtIngest` / `SrtSender` validate Conclusion extensions (`SRT_CMD_SID`, `SRT_CMD_KMREQ`) transactionally before committing `stream_id` or `Connected`; `RtspClient` strictly gates interleaved `$` RTP/RTCP framing to `Playing` and bounds repeated `401 stale=true` Digest retries (`MAX_STALE_DIGEST_RETRIES = 3`).
+  - `rtci-moq`: `MoqSession` enforces `GOAWAY` / `Draining` semantics by rejecting new `Subscribe` / `Announce` / `Fetch` / `publish_object` while allowing cleanup and draining outbound objects.
+  - `rtci`: `FlightRecorder` caches per-record encoded sizes and strictly enforces `used_bytes() <= config.max_bytes` across both pinned and rolling records without byte-accounting drift.
+- **SFU, video & audio state-machine fixes (`rtci-sfu`, `rtci-video`, `rtci-audio`, `#234`):**
+  - `rtci-sfu`: Made audio / simulcast / SVC subscription routing mutually exclusive (`RoutingMode`), unified the four pause booleans into `ForwardingState` + `PauseReasons` (eliminating stale BWE pause lockouts and black-screen unpause without PLI), reconciled `RoomManager::drain_status()` against live peer counts, fixed duplicate `(room_id, track_id)` origin eviction in `FederationRouter`, and cleared stale `up_since` / `last_keyframe_request` in `layers.rs`.
+  - `rtci-video` & `rtci-audio`: Unified `SendPipeline` bitrate pause state, replaced mutually exclusive `ReceivePipeline` pending RPSI fields with token-keyed H.265 POC tracking, and unified `VoiceAgentPipeline` onset buffer + NTP capture anchors.
+- **`rtci-turn-ebpf` IPv4 length validation panic (`#231`):** Added `ip_tot_len == IP_LEN + udp_len` validation in IPv4 `rewrite_client_to_peer` and `rewrite_peer_to_client` (caught immediately by the new `rewrite_v4_v6` libFuzzer target), preventing `u16` subtraction underflow and out-of-bounds slice panics on malformed packets.
+
+### Changed
+- **Core protocol internal typestate refactors (`rtci-srtp`, `rtci-dtls`, `rtci-ice`, `rtci-sctp`, `rtci-turn`, `rtci`, `#235`):** Replaced parallel lifecycle booleans and `Option` flags with airtight internal Rust enums across `rtci-srtp` (`ContextDirection` enforcing RFC 3711 §3.2 unidirectional usage + additive `Error::ContextDirectionMismatch`, split `SrtpSsrcRole`/`SrtcpSsrcRole`), `rtci-dtls` (`VersionEngine`, `ConnLifecycle`, `AckSchedule`, `KeyExchangeMode`, `Tls13State` −8 B), `rtci` (`SrtpKeyState` −8 B, `DtlsRenewalRequest`, `PendingDtlsAction` −16 B, `DirectApiState`, `TurnLink::Retirement`, `DataConnPhase`), `rtci-ice` (`PairAvailability`, coupled media paths), `rtci-sctp` (`InFlightReconfig` removing `HashMap` allocation, `PendingShutdownChunk`, `StreamReliability`), and `rtci-turn` (`SlotState`, `AllocationSlots`, `MobilityState`, `BindingPhase`).
+
+### Verification & Hardening
+- **17/17 Lean 4 modules wired into `rtci-oracle` (`#232`):** Added 5 pure-kernel IPv6 `TurnEbpf` theorems (**193** audited theorems total, 0 `sorry`, 0 custom axioms) and wired all 17 Lean 4 modules into `rtci-oracle` + Rust differential tests across `rtci-turn`, `rtci-turn-ebpf`, `rtci-sfu`, `rtci-sframe`, `rtci-dtls`, and `rtci-ice`.
+- **Full sanitizer coverage & `v1.5.x` wire-parser fuzzing (`#231`):** Expanded ASan/LSan across all **30/30** library crates (covering 100% of unsafe crates including `rtci-c`, `rtci-video`, `rtci-capture`, and `rtci-turn-ebpf`), expanded TSan (`ShardPool`, `TurnTlsListeners`, `rtci-sfu`, `rtci-audio`) and Miri (`protocols`), and expanded the fuzz registry from **16 → 21 fuzz crates (170 → 184 targets)** covering SIP, SDES, TURN proxy/WS/mobility, FlightRecorder, RTMP/SRT/RTSP/MPEG-TS, captions/LL-HLS, MoQ, MAVLink/ROS2 telemetry, and eBPF v4/v6 rewriters.
+- **E2E `rtci-simnet`, real-UDP mobility/proxy & memory-soak suites (`#236`):** Added `tests/simnet_peer_connection.rs` (RFC 4787 NATs, L4S ECN AQM, `rate_schedule`, `path_mtu`, burst loss), `rtci-turn/tests/mobility_real_udp.rs` (real loopback UDP RFC 8016 mobility migration + `405` + HTTP `CONNECT` & SOCKS5 proxies), `tests/soak_memory_invariants.rs` (120k+ `FlightRecorder` soak + PC/DataChannel churn), and headless-safe `rtci-capture/tests/screen_smoke.rs`.
 
 ## [1.5.0] - 2026-12-26
 
