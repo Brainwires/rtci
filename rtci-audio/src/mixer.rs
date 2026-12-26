@@ -412,4 +412,83 @@ mod tests {
             assert!(b <= 10);
         }
     }
+
+    #[test]
+    fn memory_churn_soak_10000_frames_with_continuous_speaker_churn() {
+        let cfg = AudioMixerConfig {
+            max_mixed_sources: 4,
+            ..AudioMixerConfig::for_20ms(16_000)
+        };
+        let mut mixer = AudioMixer::new(cfg);
+        let frames_pool: Vec<Vec<i16>> = (0..8)
+            .map(|i| {
+                tone(
+                    16_000,
+                    250.0 + (i as f64) * 110.0,
+                    0.15 + (i as f64) * 0.08,
+                    320,
+                )
+            })
+            .collect();
+        let silence = vec![0i16; 320];
+
+        let mut next_ssrc = 1u32;
+        let mut active_ssrcs: Vec<u32> = Vec::new();
+        let mut peak_ranked_cap = 0usize;
+
+        // 10,000 mixing ticks (~200 seconds of conference audio) with continuous speaker joins,
+        // departures, silence gating, and N-minus-1 mixing.
+        for tick in 0..10_000usize {
+            // Churn speakers every tick: retire oldest when > 8, introduce a fresh SSRC.
+            if active_ssrcs.len() >= 8 {
+                let departed = active_ssrcs.remove(0);
+                mixer.remove_participant(departed);
+            }
+            let joined = next_ssrc;
+            next_ssrc = next_ssrc.wrapping_add(1).max(1);
+            active_ssrcs.push(joined);
+
+            // Submit fresh frames for all currently active speakers (mix of loud + silent).
+            for (idx, &ssrc) in active_ssrcs.iter().enumerate() {
+                if (tick + idx) % 5 == 0 {
+                    mixer.push_frame(ssrc, &silence);
+                } else {
+                    mixer.push_frame(ssrc, &frames_pool[(tick + idx) % frames_pool.len()]);
+                }
+            }
+
+            assert!(mixer.participant_count() <= 8);
+            let all = mixer.mix_all();
+            assert_eq!(all.pcm.len(), 320);
+            assert!(all.csrcs.len() <= 4);
+
+            // Sample N-minus-1 mix for the first active speaker.
+            if let Some(&first) = active_ssrcs.first() {
+                let n_minus_1 = mixer.mix_for(first);
+                assert_eq!(n_minus_1.pcm.len(), 320);
+                assert!(n_minus_1.csrcs.len() <= 4);
+                assert!(!n_minus_1.csrc_ids().contains(&first));
+            }
+
+            peak_ranked_cap = peak_ranked_cap.max(mixer.ranked_active.capacity());
+            assert!(
+                mixer.ranked_active.len() <= 8,
+                "ranked_active grew unexpectedly: {}",
+                mixer.ranked_active.len()
+            );
+
+            // Clear frame buffer at end of 20 ms tick (normal MCU cadence).
+            mixer.clear_frames();
+            assert_eq!(mixer.participant_count(), 0);
+            assert!(mixer.frames.is_empty());
+            assert!(mixer.ranked_active.is_empty());
+        }
+
+        // Internal ranking scratch capacity must stay strictly bounded by peak active speakers
+        // rather than growing linearly with the 10,000 unique SSRCs seen.
+        assert!(
+            peak_ranked_cap <= 32,
+            "unbounded ranked_active capacity growth detected: {peak_ranked_cap}"
+        );
+    }
 }

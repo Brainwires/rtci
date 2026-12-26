@@ -442,31 +442,195 @@ struct TrackState {
     last_pli: HashMap<String, Instant>,
 }
 
+/// Bitflag of active reasons why a [`Subscription`] is currently paused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct PauseReasons(u8);
+
+impl PauseReasons {
+    const USER: Self = Self(1 << 0);
+    const BWE: Self = Self(1 << 1);
+    const LAST_N: Self = Self(1 << 2);
+
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) != 0
+    }
+
+    fn insert(&mut self, flag: Self) {
+        self.0 |= flag.0;
+    }
+
+    fn remove(&mut self, flag: Self) {
+        self.0 &= !flag.0;
+    }
+}
+
+/// Forwarding lifecycle state of a [`Subscription`].
+///
+/// Enforces two structural invariants:
+/// 1. [`Paused`](Self::Paused) always holds a non-empty [`PauseReasons`] mask.
+/// 2. `needs_resume_pli` only exists while [`Active`](Self::Active) and is set automatically
+///    whenever a video subscription resumes from any pause reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForwardingState {
+    Active { needs_resume_pli: bool },
+    Paused(PauseReasons),
+}
+
+impl ForwardingState {
+    fn is_paused(self) -> bool {
+        matches!(self, Self::Paused(_))
+    }
+
+    fn is_paused_by(self, flag: PauseReasons) -> bool {
+        match self {
+            Self::Paused(reasons) => reasons.contains(flag),
+            Self::Active { .. } => false,
+        }
+    }
+
+    fn needs_resume_pli(self) -> bool {
+        matches!(
+            self,
+            Self::Active {
+                needs_resume_pli: true
+            }
+        )
+    }
+
+    fn clear_resume_pli(&mut self) {
+        if let Self::Active { needs_resume_pli } = self {
+            *needs_resume_pli = false;
+        }
+    }
+
+    /// Updates `flag` in the pause mask, returning `(flag_changed, resumed_to_active)`.
+    fn set_reason(
+        &mut self,
+        flag: PauseReasons,
+        paused: bool,
+        request_pli_on_resume: bool,
+    ) -> (bool, bool) {
+        if paused {
+            match *self {
+                Self::Active { .. } => {
+                    *self = Self::Paused(flag);
+                    (true, false)
+                }
+                Self::Paused(mut reasons) => {
+                    if reasons.contains(flag) {
+                        (false, false)
+                    } else {
+                        reasons.insert(flag);
+                        *self = Self::Paused(reasons);
+                        (true, false)
+                    }
+                }
+            }
+        } else {
+            match *self {
+                Self::Active { .. } => (false, false),
+                Self::Paused(mut reasons) => {
+                    if !reasons.contains(flag) {
+                        return (false, false);
+                    }
+                    reasons.remove(flag);
+                    if reasons.is_empty() {
+                        *self = Self::Active {
+                            needs_resume_pli: request_pli_on_resume,
+                        };
+                        (true, true)
+                    } else {
+                        *self = Self::Paused(reasons);
+                        (true, false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exclusive per-subscription media routing mode.
+///
+/// Replaces dual simulcast + SVC fields so audio, simulcast video, and single-SSRC SVC video
+/// subscriptions can never mix incompatible control state.
+enum RoutingMode {
+    Audio,
+    Simulcast(SubscriberLayers),
+    Svc {
+        router: SvcLayerRouter,
+        selector: Option<DecodeTargetSelector>,
+        initialized: bool,
+    },
+}
+
 struct Subscription {
     track_id: TrackId,
     priority: TrackPriority,
-    paused_by_user: bool,
-    paused_by_bwe: bool,
-    paused_by_last_n: bool,
-    needs_resume_pli: bool,
-    layers: SubscriberLayers,
-    svc_router: SvcLayerRouter,
-    svc_selector: Option<DecodeTargetSelector>,
-    svc_enabled: bool,
-    svc_initialized: bool,
+    forwarding: ForwardingState,
+    routing: RoutingMode,
     rewriter: StreamRewriter,
 }
 
 impl Subscription {
+    fn is_audio(&self) -> bool {
+        matches!(self.routing, RoutingMode::Audio)
+    }
+
     fn is_paused(&self) -> bool {
-        self.paused_by_user || self.paused_by_bwe || self.paused_by_last_n
+        self.forwarding.is_paused()
+    }
+
+    fn is_paused_by(&self, reason: PauseReasons) -> bool {
+        self.forwarding.is_paused_by(reason)
+    }
+
+    fn set_pause_reason(&mut self, reason: PauseReasons, paused: bool) -> (bool, bool) {
+        // Audio tracks structurally cannot be paused by BWE or Last-N.
+        if self.is_audio() && reason != PauseReasons::USER {
+            return (false, false);
+        }
+        let was_paused = self.forwarding.is_paused();
+        let (changed, resumed) = self.forwarding.set_reason(reason, paused, !self.is_audio());
+        if was_paused != self.forwarding.is_paused() {
+            self.reset_forwarding_state();
+        }
+        (changed, resumed)
+    }
+
+    fn reset_forwarding_state(&mut self) {
+        match &mut self.routing {
+            RoutingMode::Audio => {}
+            RoutingMode::Simulcast(layers) => layers.reset(),
+            RoutingMode::Svc {
+                router, selector, ..
+            } => {
+                router.reset();
+                *selector = None;
+            }
+        }
+        self.rewriter.reset_source();
+    }
+
+    fn rid_hint(&self) -> String {
+        match &self.routing {
+            RoutingMode::Audio | RoutingMode::Svc { .. } => String::new(),
+            RoutingMode::Simulcast(layers) => layers
+                .target()
+                .or_else(|| layers.manual())
+                .unwrap_or("")
+                .to_owned(),
+        }
     }
 }
 
 struct ParticipantState {
     published: HashSet<TrackId>,
     subscriptions: HashMap<TrackId, Subscription>,
-    bwe_estimate_bps: Option<f64>,
+    bwe_estimate: Option<(f64, Instant)>,
 }
 
 /// A single multi-publisher SFU room.
@@ -615,7 +779,7 @@ impl Room {
             ParticipantState {
                 published: HashSet::new(),
                 subscriptions: HashMap::new(),
-                bwe_estimate_bps: None,
+                bwe_estimate: None,
             },
         );
         self.events.push(RoomEvent::ParticipantJoined {
@@ -651,6 +815,9 @@ impl Room {
 
     /// Publishes a track owned by `track.publisher_id`. Auto-joins the publisher if absent.
     pub fn publish_track(&mut self, track: PublishedTrack) {
+        if self.tracks.contains_key(&track.track_id) {
+            self.unpublish_inner(&track.track_id);
+        }
         if !self.participants.contains_key(&track.publisher_id) {
             self.join(track.publisher_id.clone());
         }
@@ -683,9 +850,18 @@ impl Room {
 
     /// Unpublishes `track_id` and removes every subscription to it.
     pub fn unpublish_track(&mut self, track_id: &str) -> bool {
+        let affected_subs: Vec<ParticipantId> = self
+            .participants
+            .iter()
+            .filter(|(_, p)| p.subscriptions.contains_key(track_id) && p.bwe_estimate.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
         let removed = self.unpublish_inner(track_id);
         if removed {
             self.reconcile_last_n(None);
+            for sub_id in affected_subs {
+                self.reconcile_bwe_for_subscriber(&sub_id, None);
+            }
         }
         removed
     }
@@ -756,10 +932,15 @@ impl Room {
 
     /// Configures single-SSRC SVC operating points (`(spatial, temporal)` + cumulative bitrate)
     /// for `track_id` (AV1 Dependency Descriptor or VP9 L1T3–L3T3 / K-SVC).
+    ///
+    /// Returns `false` if `track_id` does not exist or is not a video track.
     pub fn set_track_svc_layers(&mut self, track_id: &str, mut layers: Vec<SvcLayer>) -> bool {
         let Some(track) = self.tracks.get_mut(track_id) else {
             return false;
         };
+        if track.meta.kind != RtpCodecKind::Video {
+            return false;
+        }
         layers.sort_by(|a, b| {
             a.bitrate_bps
                 .total_cmp(&b.bitrate_bps)
@@ -767,8 +948,14 @@ impl Room {
         });
         track.svc_layers = Some(layers);
         for p in self.participants.values_mut() {
-            if let Some(sub) = p.subscriptions.get_mut(track_id) {
-                sub.svc_enabled = true;
+            if let Some(sub) = p.subscriptions.get_mut(track_id)
+                && matches!(sub.routing, RoutingMode::Simulcast(_))
+            {
+                sub.routing = RoutingMode::Svc {
+                    router: SvcLayerRouter::new(),
+                    selector: None,
+                    initialized: false,
+                };
             }
         }
         true
@@ -779,11 +966,12 @@ impl Room {
     #[must_use]
     pub fn is_track_svc(&self, track_id: &str) -> bool {
         self.tracks.get(track_id).is_some_and(|track| {
-            track.svc_layers.is_some()
-                || track
-                    .dd_reader
-                    .structure()
-                    .is_some_and(|s| s.num_decode_targets > 1)
+            track.meta.kind == RtpCodecKind::Video
+                && (track.svc_layers.is_some()
+                    || track
+                        .dd_reader
+                        .structure()
+                        .is_some_and(|s| s.num_decode_targets > 1))
         })
     }
 
@@ -799,7 +987,7 @@ impl Room {
         };
         let clock_rate = track.meta.clock_rate;
         let codec = track.meta.codec_rewriter;
-        let svc_enabled = track.svc_layers.is_some();
+        let routing = initial_routing_mode(track);
         let Some(sub) = self.participants.get_mut(subscriber_id) else {
             return false;
         };
@@ -808,15 +996,10 @@ impl Room {
             Subscription {
                 track_id: track_id.to_owned(),
                 priority,
-                paused_by_user: false,
-                paused_by_bwe: false,
-                paused_by_last_n: false,
-                needs_resume_pli: false,
-                layers: SubscriberLayers::default(),
-                svc_router: SvcLayerRouter::new(),
-                svc_selector: None,
-                svc_enabled,
-                svc_initialized: false,
+                forwarding: ForwardingState::Active {
+                    needs_resume_pli: false,
+                },
+                routing,
                 rewriter: StreamRewriter::with_codec(clock_rate, codec),
             },
         );
@@ -832,11 +1015,16 @@ impl Room {
             .is_some_and(|p| p.subscriptions.remove(track_id).is_some());
         if removed {
             self.reconcile_last_n(None);
+            self.reconcile_bwe_for_subscriber(subscriber_id, None);
         }
         removed
     }
 
     /// Pauses or resumes a subscriber's subscription to `track_id`.
+    ///
+    /// Resuming a video subscription resets layer switching and stream rewriting and flags a
+    /// resume PLI so the subscriber restarts cleanly on a keyframe. Both pause and resume
+    /// reconcile Last-N and BWE eligibility so `paused_by_bwe` is never left stale.
     pub fn set_subscription_paused(
         &mut self,
         subscriber_id: &str,
@@ -850,12 +1038,26 @@ impl Room {
         else {
             return false;
         };
-        sub.paused_by_user = paused;
+        if paused {
+            sub.set_pause_reason(PauseReasons::USER, true);
+            sub.set_pause_reason(PauseReasons::BWE, false);
+            sub.set_pause_reason(PauseReasons::LAST_N, false);
+        } else {
+            // Clear any stale BWE pause flag before lifting USER pause so unpausing transitions
+            // cleanly to Active { needs_resume_pli: !is_audio }; BWE eligibility is then
+            // re-evaluated against the subscriber's latest estimate below.
+            sub.set_pause_reason(PauseReasons::BWE, false);
+            sub.set_pause_reason(PauseReasons::USER, false);
+        }
         self.reconcile_last_n(None);
+        self.reconcile_bwe_for_subscriber(subscriber_id, None);
         true
     }
 
     /// Pins or unpins a manual simulcast RID for a subscriber's subscription.
+    ///
+    /// Returns `false` if the subscription does not exist or targets an audio or single-SSRC
+    /// SVC track.
     pub fn set_subscription_layer(
         &mut self,
         subscriber_id: &str,
@@ -869,12 +1071,19 @@ impl Room {
         else {
             return false;
         };
-        sub.layers.set_manual(rid);
-        true
+        match &mut sub.routing {
+            RoutingMode::Simulcast(layers) => {
+                layers.set_manual(rid);
+                true
+            }
+            RoutingMode::Audio | RoutingMode::Svc { .. } => false,
+        }
     }
 
     /// Pins or unpins a manual single-SSRC SVC `(spatial, temporal)` target for a subscriber's
     /// subscription (`None` returns control to BWE adaptation).
+    ///
+    /// Returns `false` if the subscription does not exist or targets an audio or non-SVC track.
     pub fn set_subscription_svc_target(
         &mut self,
         subscriber_id: &str,
@@ -888,20 +1097,28 @@ impl Room {
         else {
             return false;
         };
-        sub.svc_enabled = true;
-        match target {
-            Some(t) => {
-                sub.svc_router.pin_target(t);
-                sub.svc_initialized = true;
-                if let Some(sel) = &mut sub.svc_selector {
-                    sel.set_target(t.spatial, t.temporal);
+        match &mut sub.routing {
+            RoutingMode::Svc {
+                router,
+                selector,
+                initialized,
+            } => {
+                match target {
+                    Some(t) => {
+                        router.pin_target(t);
+                        *initialized = true;
+                        if let Some(sel) = selector {
+                            sel.set_target(t.spatial, t.temporal);
+                        }
+                    }
+                    None => {
+                        router.set_manual(None);
+                    }
                 }
+                true
             }
-            None => {
-                sub.svc_router.set_manual(None);
-            }
+            RoutingMode::Audio | RoutingMode::Simulcast(_) => false,
         }
-        true
     }
 
     /// Returns `(current, target)` [`SvcTarget`] for an SVC subscription, or `None` if the
@@ -918,18 +1135,21 @@ impl Room {
             .subscriptions
             .get(track_id)?;
         let track = self.tracks.get(track_id)?;
-        if !sub.svc_enabled && track.svc_layers.is_none() && sub.svc_selector.is_none() {
+        let RoutingMode::Svc {
+            router, selector, ..
+        } = &sub.routing
+        else {
             return None;
-        }
-        let target = sub.svc_router.target();
-        let current = if let Some(ref sel) = sub.svc_selector
+        };
+        let target = router.target();
+        let current = if let Some(sel) = selector
             && let Some(dt) = sel.current_decode_target()
             && let Some(structure) = track.dd_reader.structure()
             && let Some(&(spatial, temporal)) = structure.decode_target_layers().get(dt)
         {
             SvcTarget { spatial, temporal }
         } else {
-            sub.svc_router.current()
+            router.current()
         };
         Some((current, target))
     }
@@ -941,7 +1161,7 @@ impl Room {
         self.participants
             .get(subscriber_id)
             .and_then(|p| p.subscriptions.get(track_id))
-            .is_some_and(|s| s.paused_by_last_n)
+            .is_some_and(|s| s.is_paused_by(PauseReasons::LAST_N))
     }
 
     /// Returns the sorted list of video tracks currently actively forwarded (not paused by user,
@@ -1007,10 +1227,24 @@ impl Room {
             let Some(p) = self.participants.get_mut(subscriber_id) else {
                 return Vec::new();
             };
-            p.bwe_estimate_bps = Some(estimate_bps);
+            p.bwe_estimate = Some((estimate_bps, now));
+            // Clear stale BWE pause on any subscription that is excluded from offers (audio,
+            // user-paused, or Last-N paused) so `PauseReasons::BWE` can never stick.
+            for sub in p.subscriptions.values_mut() {
+                if sub.is_audio()
+                    || sub.is_paused_by(PauseReasons::USER)
+                    || sub.is_paused_by(PauseReasons::LAST_N)
+                {
+                    sub.set_pause_reason(PauseReasons::BWE, false);
+                }
+            }
             p.subscriptions
                 .values()
-                .filter(|s| !s.paused_by_user && !s.paused_by_last_n)
+                .filter(|s| {
+                    !s.is_audio()
+                        && !s.is_paused_by(PauseReasons::USER)
+                        && !s.is_paused_by(PauseReasons::LAST_N)
+                })
                 .filter_map(|s| {
                     let track = self.tracks.get_mut(&s.track_id)?;
                     if track.meta.kind != RtpCodecKind::Video {
@@ -1022,29 +1256,37 @@ impl Room {
                     {
                         priority = TrackPriority::ActiveSpeaker;
                     }
-                    if let Some(ref svc_layers) = track.svc_layers {
-                        let layers = svc_layers
-                            .iter()
-                            .map(|l| Layer {
-                                rid: svc_layer_rid(l.target),
-                                bitrate_bps: l.bitrate_bps,
+                    match &s.routing {
+                        RoutingMode::Audio => None,
+                        RoutingMode::Svc { router, .. } => {
+                            let layers = if let Some(ref svc_layers) = track.svc_layers {
+                                svc_layers
+                                    .iter()
+                                    .map(|l| Layer {
+                                        rid: svc_layer_rid(l.target),
+                                        bitrate_bps: l.bitrate_bps,
+                                    })
+                                    .collect()
+                            } else {
+                                track_layers(track, now, self.config.layer_policy.window)
+                            };
+                            let manual_rid = router.manual().map(svc_layer_rid);
+                            Some(TrackOffer {
+                                track_id: s.track_id.clone(),
+                                priority,
+                                layers,
+                                manual_rid,
                             })
-                            .collect();
-                        let manual_rid = s.svc_router.manual().map(svc_layer_rid);
-                        Some(TrackOffer {
-                            track_id: s.track_id.clone(),
-                            priority,
-                            layers,
-                            manual_rid,
-                        })
-                    } else {
-                        let layers = track_layers(track, now, self.config.layer_policy.window);
-                        Some(TrackOffer {
-                            track_id: s.track_id.clone(),
-                            priority,
-                            layers,
-                            manual_rid: s.layers.manual().map(str::to_owned),
-                        })
+                        }
+                        RoutingMode::Simulcast(layers_state) => {
+                            let layers = track_layers(track, now, self.config.layer_policy.window);
+                            Some(TrackOffer {
+                                track_id: s.track_id.clone(),
+                                priority,
+                                layers,
+                                manual_rid: layers_state.manual().map(str::to_owned),
+                            })
+                        }
                     }
                 })
                 .collect()
@@ -1054,34 +1296,44 @@ impl Room {
         if let Some(p) = self.participants.get_mut(subscriber_id) {
             for alloc in &allocations {
                 if let Some(sub) = p.subscriptions.get_mut(&alloc.track_id) {
-                    sub.paused_by_bwe = alloc.paused;
+                    sub.set_pause_reason(PauseReasons::BWE, alloc.paused);
                     if let Some(track) = self.tracks.get_mut(&alloc.track_id) {
                         let effective_est = if alloc.paused {
                             None
                         } else {
                             Some(alloc.allocated_bps / self.config.layer_policy.headroom.max(0.1))
                         };
-                        if let Some(ref svc_layers) = track.svc_layers {
-                            sub.svc_enabled = true;
-                            sub.svc_initialized = true;
-                            sub.svc_router.update(
-                                now,
-                                svc_layers,
-                                effective_est,
-                                &self.config.layer_policy,
-                            );
-                            if let Some(sel) = &mut sub.svc_selector {
-                                let tgt = sub.svc_router.target();
-                                sel.set_target(tgt.spatial, tgt.temporal);
+                        match &mut sub.routing {
+                            RoutingMode::Audio => {}
+                            RoutingMode::Svc {
+                                router,
+                                selector,
+                                initialized,
+                            } => {
+                                if let Some(ref svc_layers) = track.svc_layers {
+                                    *initialized = true;
+                                    router.update(
+                                        now,
+                                        svc_layers,
+                                        effective_est,
+                                        &self.config.layer_policy,
+                                    );
+                                    if let Some(sel) = selector {
+                                        let tgt = router.target();
+                                        sel.set_target(tgt.spatial, tgt.temporal);
+                                    }
+                                }
                             }
-                        } else {
-                            let layers = track_layers(track, now, self.config.layer_policy.window);
-                            sub.layers.update(
-                                now,
-                                &layers,
-                                effective_est,
-                                &self.config.layer_policy,
-                            );
+                            RoutingMode::Simulcast(layers_state) => {
+                                let layers =
+                                    track_layers(track, now, self.config.layer_policy.window);
+                                layers_state.update(
+                                    now,
+                                    &layers,
+                                    effective_est,
+                                    &self.config.layer_policy,
+                                );
+                            }
                         }
                     }
                 }
@@ -1089,6 +1341,17 @@ impl Room {
         }
         self.reconcile_dynacast(now);
         allocations
+    }
+
+    fn reconcile_bwe_for_subscriber(&mut self, subscriber_id: &str, now: Option<Instant>) {
+        let Some((est, last_at)) = self
+            .participants
+            .get(subscriber_id)
+            .and_then(|p| p.bwe_estimate)
+        else {
+            return;
+        };
+        let _ = self.update_subscriber_bwe(subscriber_id, now.unwrap_or(last_at), est);
     }
 
     /// Feeds an audio-level extension sample for `participant_id` (RFC 6464), updating active
@@ -1204,10 +1467,13 @@ impl Room {
                 && self.participants.values().any(|p| {
                     p.subscriptions.get(track_id).is_some_and(|s| {
                         !s.is_paused()
-                            && (s.layers.target().is_none()
-                                || s.layers
-                                    .manual()
-                                    .is_some_and(|m| s.layers.target() != Some(m)))
+                            && match &s.routing {
+                                RoutingMode::Simulcast(ls) => {
+                                    ls.target().is_none()
+                                        || ls.manual().is_some_and(|m| ls.target() != Some(m))
+                                }
+                                RoutingMode::Audio | RoutingMode::Svc { .. } => false,
+                            }
                     })
                 });
             let layers = if needs_layers {
@@ -1238,91 +1504,59 @@ impl Room {
             if sub.is_paused() {
                 continue;
             }
-            if kind == RtpCodecKind::Audio {
-                let mut out = packet.clone();
-                if sub.rewriter.source() != Some(packet.header.ssrc) {
-                    sub.rewriter.switch(now, &mut out);
-                } else if !sub.rewriter.rewrite(now, &mut out) {
-                    continue;
-                }
-                forwarded.push(ForwardedPacket {
-                    subscriber_id: sub_id.clone(),
-                    track_id: track_id.to_owned(),
-                    packet: out,
-                });
-                continue;
+            // Promote a simulcast video subscription to SVC if a multi-target Dependency
+            // Descriptor structure is dynamically observed on this video track.
+            if kind == RtpCodecKind::Video
+                && track_is_svc
+                && matches!(sub.routing, RoutingMode::Simulcast(_))
+            {
+                sub.routing = RoutingMode::Svc {
+                    router: SvcLayerRouter::new(),
+                    selector: None,
+                    initialized: false,
+                };
             }
 
-            // Single-SSRC SVC path (Dependency Descriptor or VP9 SVC via SvcLayerRouter +
-            // DecodeTargetSelector).
-            if track_is_svc || sub.svc_enabled {
-                if !sub.svc_initialized
-                    && let Some(ref svc_layers) = track_svc_layers
-                {
-                    sub.svc_router.update(
-                        now,
-                        svc_layers,
-                        participant.bwe_estimate_bps,
-                        &self.config.layer_policy,
-                    );
-                    sub.svc_initialized = true;
-                }
-
-                if let Some(ref descriptor) = dd {
-                    let selector = sub.svc_selector.get_or_insert_with(|| {
-                        if sub.svc_initialized || sub.svc_router.manual().is_some() {
-                            let tgt = sub.svc_router.target();
-                            DecodeTargetSelector::new(tgt.spatial, tgt.temporal)
-                        } else {
-                            DecodeTargetSelector::new(u8::MAX, u8::MAX)
-                        }
+            let bwe_estimate_bps = participant.bwe_estimate.map(|(bps, _)| bps);
+            match &mut sub.routing {
+                RoutingMode::Audio => {
+                    let mut out = packet.clone();
+                    if sub.rewriter.source() != Some(packet.header.ssrc) {
+                        sub.rewriter.switch(now, &mut out);
+                    } else if !sub.rewriter.rewrite(now, &mut out) {
+                        continue;
+                    }
+                    forwarded.push(ForwardedPacket {
+                        subscriber_id: sub_id.clone(),
+                        track_id: track_id.to_owned(),
+                        packet: out,
                     });
-                    if sub.svc_initialized || sub.svc_router.manual().is_some() {
-                        let tgt = sub.svc_router.target();
-                        selector.set_target(tgt.spatial, tgt.temporal);
+                }
+                RoutingMode::Svc {
+                    router,
+                    selector,
+                    initialized,
+                } => {
+                    if !*initialized && let Some(ref svc_layers) = track_svc_layers {
+                        router.update(now, svc_layers, bwe_estimate_bps, &self.config.layer_policy);
+                        *initialized = true;
                     }
-                    let forward = selector.forward(descriptor, &track_ref.dd_reader);
-                    if forward {
-                        let mut out = packet.clone();
-                        let ok = if sub.rewriter.source() != Some(packet.header.ssrc) {
-                            sub.rewriter.switch(now, &mut out);
-                            true
-                        } else {
-                            sub.rewriter.rewrite(now, &mut out)
-                        };
-                        if ok {
-                            sub.needs_resume_pli = false;
-                            forwarded.push(ForwardedPacket {
-                                subscriber_id: sub_id.clone(),
-                                track_id: track_id.to_owned(),
-                                packet: out,
-                            });
+
+                    if let Some(ref descriptor) = dd {
+                        let sel = selector.get_or_insert_with(|| {
+                            if *initialized || router.manual().is_some() {
+                                let tgt = router.target();
+                                DecodeTargetSelector::new(tgt.spatial, tgt.temporal)
+                            } else {
+                                DecodeTargetSelector::new(u8::MAX, u8::MAX)
+                            }
+                        });
+                        if *initialized || router.manual().is_some() {
+                            let tgt = router.target();
+                            sel.set_target(tgt.spatial, tgt.temporal);
                         }
-                    } else {
-                        sub.rewriter.skip(packet);
-                    }
-                    if selector.switch_pending(&track_ref.dd_reader)
-                        || !selector.chain_intact(&track_ref.dd_reader)
-                        || sub.needs_resume_pli
-                    {
-                        sub.needs_resume_pli = false;
-                        wanted_rids.insert(rid.to_owned());
-                    }
-                } else {
-                    let (sid, tid, kf, switching_up) = match vp9_ids {
-                        Some(ids) => {
-                            let (s, t) = ids.layer_indices.unwrap_or((0, 0));
-                            (
-                                s,
-                                t,
-                                keyframe_start || ids.is_keyframe_start(),
-                                ids.switching_up_point,
-                            )
-                        }
-                        None => (0, 0, keyframe_start, false),
-                    };
-                    match sub.svc_router.on_packet(sid, tid, kf, switching_up) {
-                        Decision::Switch | Decision::Forward => {
+                        let forward = sel.forward(descriptor, &track_ref.dd_reader);
+                        if forward {
                             let mut out = packet.clone();
                             let ok = if sub.rewriter.source() != Some(packet.header.ssrc) {
                                 sub.rewriter.switch(now, &mut out);
@@ -1331,7 +1565,100 @@ impl Room {
                                 sub.rewriter.rewrite(now, &mut out)
                             };
                             if ok {
-                                sub.needs_resume_pli = false;
+                                if keyframe_start {
+                                    sub.forwarding.clear_resume_pli();
+                                }
+                                forwarded.push(ForwardedPacket {
+                                    subscriber_id: sub_id.clone(),
+                                    track_id: track_id.to_owned(),
+                                    packet: out,
+                                });
+                            }
+                        } else {
+                            sub.rewriter.skip(packet);
+                        }
+                        if sel.switch_pending(&track_ref.dd_reader)
+                            || !sel.chain_intact(&track_ref.dd_reader)
+                            || sub.forwarding.needs_resume_pli()
+                        {
+                            sub.forwarding.clear_resume_pli();
+                            wanted_rids.insert(rid.to_owned());
+                        }
+                    } else {
+                        let (sid, tid, kf, switching_up) = match vp9_ids {
+                            Some(ids) => {
+                                let (s, t) = ids.layer_indices.unwrap_or((0, 0));
+                                (
+                                    s,
+                                    t,
+                                    keyframe_start || ids.is_keyframe_start(),
+                                    ids.switching_up_point,
+                                )
+                            }
+                            None => (0, 0, keyframe_start, false),
+                        };
+                        match router.on_packet(sid, tid, kf, switching_up) {
+                            Decision::Switch | Decision::Forward => {
+                                let mut out = packet.clone();
+                                let ok = if sub.rewriter.source() != Some(packet.header.ssrc) {
+                                    sub.rewriter.switch(now, &mut out);
+                                    true
+                                } else {
+                                    sub.rewriter.rewrite(now, &mut out)
+                                };
+                                if ok {
+                                    if kf {
+                                        sub.forwarding.clear_resume_pli();
+                                    }
+                                    forwarded.push(ForwardedPacket {
+                                        subscriber_id: sub_id.clone(),
+                                        track_id: track_id.to_owned(),
+                                        packet: out,
+                                    });
+                                }
+                            }
+                            Decision::Drop => {
+                                sub.rewriter.skip(packet);
+                            }
+                        }
+                        if router.keyframe_wanted(now, &self.config.layer_policy)
+                            || sub.forwarding.needs_resume_pli()
+                        {
+                            sub.forwarding.clear_resume_pli();
+                            wanted_rids.insert(rid.to_owned());
+                        }
+                    }
+                }
+                RoutingMode::Simulcast(layers_state) => {
+                    if layers_state.target().is_none()
+                        || layers_state
+                            .manual()
+                            .is_some_and(|m| layers_state.target() != Some(m))
+                    {
+                        layers_state.update(
+                            now,
+                            &layers,
+                            bwe_estimate_bps,
+                            &self.config.layer_policy,
+                        );
+                    }
+                    match layers_state.on_packet(rid, keyframe_start) {
+                        Decision::Switch => {
+                            let mut out = packet.clone();
+                            sub.rewriter.switch(now, &mut out);
+                            sub.forwarding.clear_resume_pli();
+                            forwarded.push(ForwardedPacket {
+                                subscriber_id: sub_id.clone(),
+                                track_id: track_id.to_owned(),
+                                packet: out,
+                            });
+                        }
+                        Decision::Forward => {
+                            let mut out = packet.clone();
+                            if sub.rewriter.rewrite(now, &mut out) {
+                                if keyframe_start {
+                                    sub.forwarding.clear_resume_pli();
+                                }
                                 forwarded.push(ForwardedPacket {
                                     subscriber_id: sub_id.clone(),
                                     track_id: track_id.to_owned(),
@@ -1339,72 +1666,24 @@ impl Room {
                                 });
                             }
                         }
-                        Decision::Drop => {
-                            sub.rewriter.skip(packet);
-                        }
+                        Decision::Drop => {}
                     }
-                    if sub
-                        .svc_router
-                        .keyframe_wanted(now, &self.config.layer_policy)
-                        || sub.needs_resume_pli
+                    if let Some(target_rid) =
+                        layers_state.keyframe_wanted(now, &self.config.layer_policy)
                     {
-                        sub.needs_resume_pli = false;
-                        wanted_rids.insert(rid.to_owned());
+                        sub.forwarding.clear_resume_pli();
+                        wanted_rids.insert(target_rid);
+                    } else if sub.forwarding.needs_resume_pli() {
+                        sub.forwarding.clear_resume_pli();
+                        wanted_rids.insert(
+                            layers_state
+                                .target()
+                                .or_else(|| layers_state.manual())
+                                .unwrap_or(rid)
+                                .to_owned(),
+                        );
                     }
                 }
-                continue;
-            }
-
-            // Simulcast / single-layer video path.
-            if sub.layers.target().is_none()
-                || sub
-                    .layers
-                    .manual()
-                    .is_some_and(|m| sub.layers.target() != Some(m))
-            {
-                sub.layers.update(
-                    now,
-                    &layers,
-                    participant.bwe_estimate_bps,
-                    &self.config.layer_policy,
-                );
-            }
-            match sub.layers.on_packet(rid, keyframe_start) {
-                Decision::Switch => {
-                    let mut out = packet.clone();
-                    sub.rewriter.switch(now, &mut out);
-                    sub.needs_resume_pli = false;
-                    forwarded.push(ForwardedPacket {
-                        subscriber_id: sub_id.clone(),
-                        track_id: track_id.to_owned(),
-                        packet: out,
-                    });
-                }
-                Decision::Forward => {
-                    let mut out = packet.clone();
-                    if sub.rewriter.rewrite(now, &mut out) {
-                        sub.needs_resume_pli = false;
-                        forwarded.push(ForwardedPacket {
-                            subscriber_id: sub_id.clone(),
-                            track_id: track_id.to_owned(),
-                            packet: out,
-                        });
-                    }
-                }
-                Decision::Drop => {}
-            }
-            if let Some(target_rid) = sub.layers.keyframe_wanted(now, &self.config.layer_policy) {
-                sub.needs_resume_pli = false;
-                wanted_rids.insert(target_rid);
-            } else if sub.needs_resume_pli {
-                sub.needs_resume_pli = false;
-                wanted_rids.insert(
-                    sub.layers
-                        .target()
-                        .or_else(|| sub.layers.manual())
-                        .unwrap_or(rid)
-                        .to_owned(),
-                );
             }
         }
 
@@ -1451,26 +1730,28 @@ impl Room {
     fn reconcile_last_n(&mut self, now: Option<Instant>) {
         let Some(cap) = self.options.max_forwarded_video_tracks else {
             // If Last-N was previously enabled and is now cleared, unpause any Last-N paused
-            // subscriptions cleanly.
+            // subscriptions cleanly and reconcile BWE eligibility for affected subscribers.
             let mut resume_plis: BTreeSet<(TrackId, String)> = BTreeSet::new();
-            for p in self.participants.values_mut() {
+            let mut bwe_dirty_subs: Vec<ParticipantId> = Vec::new();
+            for (sub_id, p) in &mut self.participants {
+                let mut sub_changed = false;
                 for sub in p.subscriptions.values_mut() {
-                    if sub.paused_by_last_n {
-                        sub.paused_by_last_n = false;
-                        sub.layers.reset();
-                        sub.svc_router.reset();
-                        sub.svc_selector = None;
-                        sub.rewriter.reset_source();
-                        sub.needs_resume_pli = true;
-                        let rid_hint = sub
-                            .layers
-                            .target()
-                            .or_else(|| sub.layers.manual())
-                            .unwrap_or("")
-                            .to_owned();
-                        resume_plis.insert((sub.track_id.clone(), rid_hint));
+                    if sub.is_paused_by(PauseReasons::LAST_N) {
+                        sub.set_pause_reason(PauseReasons::BWE, false);
+                        let (_, resumed) = sub.set_pause_reason(PauseReasons::LAST_N, false);
+                        sub_changed = true;
+                        if resumed {
+                            resume_plis.insert((sub.track_id.clone(), sub.rid_hint()));
+                        }
                     }
                 }
+                if sub_changed {
+                    bwe_dirty_subs.push(sub_id.clone());
+                }
+            }
+            bwe_dirty_subs.sort();
+            for sub_id in bwe_dirty_subs {
+                self.reconcile_bwe_for_subscriber(&sub_id, now);
             }
             if let Some(t) = now {
                 for (track_id, rid) in resume_plis {
@@ -1497,12 +1778,13 @@ impl Room {
         sub_ids.sort();
 
         let mut resume_plis: BTreeSet<(TrackId, String)> = BTreeSet::new();
+        let mut bwe_dirty_subs: Vec<ParticipantId> = Vec::new();
 
         for sub_id in sub_ids {
             let mut candidates = Vec::new();
             if let Some(p) = self.participants.get(&sub_id) {
                 for sub in p.subscriptions.values() {
-                    if sub.paused_by_user {
+                    if sub.is_audio() || sub.is_paused_by(PauseReasons::USER) {
                         continue;
                     }
                     let Some(track) = self.tracks.get(&sub.track_id) else {
@@ -1532,7 +1814,7 @@ impl Room {
                         recent,
                         Reverse(active_rank),
                         sub.priority,
-                        !sub.paused_by_last_n,
+                        !sub.is_paused_by(PauseReasons::LAST_N),
                         Reverse(sub.track_id.clone()),
                     ));
                 }
@@ -1551,36 +1833,29 @@ impl Room {
 
             if let Some(p) = self.participants.get_mut(&sub_id) {
                 for sub in p.subscriptions.values_mut() {
+                    if sub.is_audio() {
+                        continue;
+                    }
                     let Some(track) = self.tracks.get(&sub.track_id) else {
                         continue;
                     };
                     if track.meta.kind != RtpCodecKind::Video {
                         continue;
                     }
-                    let should_pause = !sub.paused_by_user && !active_set.contains(&sub.track_id);
-                    if sub.paused_by_last_n != should_pause {
+                    let user_paused = sub.is_paused_by(PauseReasons::USER);
+                    let should_pause = !user_paused && !active_set.contains(&sub.track_id);
+                    if sub.is_paused_by(PauseReasons::LAST_N) != should_pause {
                         changed = true;
-                        sub.paused_by_last_n = should_pause;
-                        sub.layers.reset();
-                        sub.svc_router.reset();
-                        sub.svc_selector = None;
-                        sub.rewriter.reset_source();
-                        if !should_pause {
-                            sub.needs_resume_pli = true;
-                            let rid_hint = if track.svc_layers.is_some() || sub.svc_enabled {
-                                String::new()
-                            } else {
-                                sub.layers
-                                    .target()
-                                    .or_else(|| sub.layers.manual())
-                                    .unwrap_or("")
-                                    .to_owned()
-                            };
-                            resume_plis.insert((sub.track_id.clone(), rid_hint));
+                        // Clear any stale BWE flag on Last-N transitions; BWE eligibility is
+                        // recomputed cleanly below for affected subscribers.
+                        sub.set_pause_reason(PauseReasons::BWE, false);
+                        let (_, resumed) = sub.set_pause_reason(PauseReasons::LAST_N, should_pause);
+                        if resumed {
+                            resume_plis.insert((sub.track_id.clone(), sub.rid_hint()));
                         }
                     }
-                    if !sub.paused_by_user {
-                        if sub.paused_by_last_n {
+                    if !user_paused {
+                        if sub.is_paused_by(PauseReasons::LAST_N) {
                             paused_video_tracks.push(sub.track_id.clone());
                         } else {
                             active_video_tracks.push(sub.track_id.clone());
@@ -1590,6 +1865,7 @@ impl Room {
             }
 
             if changed {
+                bwe_dirty_subs.push(sub_id.clone());
                 active_video_tracks.sort();
                 paused_video_tracks.sort();
                 self.events.push(RoomEvent::LastNChanged {
@@ -1599,6 +1875,10 @@ impl Room {
                     paused_video_tracks,
                 });
             }
+        }
+
+        for sub_id in bwe_dirty_subs {
+            self.reconcile_bwe_for_subscriber(&sub_id, now);
         }
 
         if let Some(t) = now {
@@ -1771,8 +2051,35 @@ impl Room {
     }
 }
 
+fn initial_routing_mode(track: &TrackState) -> RoutingMode {
+    if track.meta.kind == RtpCodecKind::Audio {
+        return RoutingMode::Audio;
+    }
+    let is_svc = track.svc_layers.is_some()
+        || track
+            .dd_reader
+            .structure()
+            .is_some_and(|s| s.num_decode_targets > 1)
+        || (matches!(
+            track.meta.codec_rewriter,
+            CodecRewriter::DependencyDescriptor { .. }
+        ) && track.announced_layers.is_none());
+    if is_svc {
+        RoutingMode::Svc {
+            router: SvcLayerRouter::new(),
+            selector: None,
+            initialized: false,
+        }
+    } else {
+        RoutingMode::Simulcast(SubscriberLayers::default())
+    }
+}
+
 fn sub_demanded_rid<'a>(sub: &'a Subscription, track: &TrackState) -> Option<&'a str> {
-    if let Some(manual) = sub.layers.manual()
+    let RoutingMode::Simulcast(layers) = &sub.routing else {
+        return None;
+    };
+    if let Some(manual) = layers.manual()
         && track
             .announced_layers
             .as_ref()
@@ -1780,7 +2087,7 @@ fn sub_demanded_rid<'a>(sub: &'a Subscription, track: &TrackState) -> Option<&'a
     {
         return Some(manual);
     }
-    sub.layers.target().or_else(|| sub.layers.current())
+    layers.target().or_else(|| layers.current())
 }
 
 fn svc_layer_rid(target: SvcTarget) -> String {
@@ -1801,6 +2108,30 @@ fn track_layers(track: &mut TrackState, now: Instant, window: Duration) -> Vec<L
     layers
 }
 
+/// Internal single-source-of-truth drain state for [`RoomManager`].
+///
+/// Couples `target_node`, timestamps, and migration counters inside the active drain lifecycle
+/// so no duplicate `drain_target_node` field can drift.
+#[derive(Debug, Clone, Default)]
+enum DrainTracker {
+    #[default]
+    Active,
+    Draining {
+        target_node: Option<String>,
+        started_at: Instant,
+        deadline: Option<Instant>,
+        initial_peers: usize,
+        migrated_peers: usize,
+    },
+    Drained {
+        target_node: Option<String>,
+        started_at: Instant,
+        deadline: Option<Instant>,
+        initial_peers: usize,
+        migrated_peers: usize,
+    },
+}
+
 /// Manages multiple independent [`Room`]s with zero-downtime node drain & participant migration
 /// support.
 #[derive(Default)]
@@ -1808,10 +2139,7 @@ pub struct RoomManager {
     default_config: RoomConfig,
     default_options: RoomOptions,
     rooms: HashMap<RoomId, Room>,
-    drain_state: DrainState,
-    drain_target_node: Option<String>,
-    drain_initial_peers: usize,
-    migrated_peers: usize,
+    drain: DrainTracker,
 }
 
 impl RoomManager {
@@ -1830,10 +2158,7 @@ impl RoomManager {
             default_config,
             default_options,
             rooms: HashMap::new(),
-            drain_state: DrainState::Active,
-            drain_target_node: None,
-            drain_initial_peers: 0,
-            migrated_peers: 0,
+            drain: DrainTracker::Active,
         }
     }
 
@@ -1871,11 +2196,14 @@ impl RoomManager {
     /// departed.
     pub fn remove_room(&mut self, room_id: &str) -> Option<Room> {
         let removed = self.rooms.remove(room_id);
-        if let Some(ref room) = removed
-            && matches!(self.drain_state, DrainState::Draining { .. })
-        {
-            self.migrated_peers = self.migrated_peers.saturating_add(room.participant_count());
-            self.maybe_finish_drain();
+        if let Some(ref room) = removed {
+            let count = room.participant_count();
+            if let DrainTracker::Draining { migrated_peers, .. }
+            | DrainTracker::Drained { migrated_peers, .. } = &mut self.drain
+            {
+                *migrated_peers = migrated_peers.saturating_add(count);
+            }
+            self.reconcile_drain_state();
         }
         removed
     }
@@ -1895,12 +2223,13 @@ impl RoomManager {
         room_id: impl Into<RoomId>,
         participant_id: impl Into<ParticipantId>,
     ) -> Result<bool, RoomError> {
-        if !matches!(self.drain_state, DrainState::Active) {
-            return Err(RoomError::NodeDraining {
-                target_node: self.drain_target_node.clone(),
-            });
+        match &self.drain {
+            DrainTracker::Active => Ok(self.room_mut(room_id).join(participant_id)),
+            DrainTracker::Draining { target_node, .. }
+            | DrainTracker::Drained { target_node, .. } => Err(RoomError::NodeDraining {
+                target_node: target_node.clone(),
+            }),
         }
-        Ok(self.room_mut(room_id).join(participant_id))
     }
 
     /// Removes `participant_id` from `room_id` at `now`, advancing drain migration progress and
@@ -1911,9 +2240,13 @@ impl RoomManager {
             .rooms
             .get_mut(room_id)
             .is_some_and(|room| room.leave(participant_id, now));
-        if left && matches!(self.drain_state, DrainState::Draining { .. }) {
-            self.migrated_peers = self.migrated_peers.saturating_add(1);
-            self.maybe_finish_drain();
+        if left {
+            if let DrainTracker::Draining { migrated_peers, .. }
+            | DrainTracker::Drained { migrated_peers, .. } = &mut self.drain
+            {
+                *migrated_peers = migrated_peers.saturating_add(1);
+            }
+            self.reconcile_drain_state();
         }
         left
     }
@@ -1931,9 +2264,6 @@ impl RoomManager {
         now: Instant,
         deadline: Option<Instant>,
     ) -> Vec<MigrationDirective> {
-        self.drain_target_node = target_node.clone();
-        self.migrated_peers = 0;
-
         let mut directives = Vec::new();
         for room in self.rooms.values() {
             directives.extend(room.collect_migration_directives(&target_node));
@@ -1946,14 +2276,21 @@ impl RoomManager {
         });
 
         let remaining_peers = directives.len();
-        self.drain_initial_peers = remaining_peers;
         if remaining_peers == 0 {
-            self.drain_state = DrainState::Drained;
-        } else {
-            self.drain_state = DrainState::Draining {
+            self.drain = DrainTracker::Drained {
                 target_node,
                 started_at: now,
                 deadline,
+                initial_peers: 0,
+                migrated_peers: 0,
+            };
+        } else {
+            self.drain = DrainTracker::Draining {
+                target_node,
+                started_at: now,
+                deadline,
+                initial_peers: remaining_peers,
+                migrated_peers: 0,
             };
         }
         directives
@@ -1962,19 +2299,19 @@ impl RoomManager {
     /// Cancels an active or completed drain, returning this node to [`DrainState::Active`] so
     /// new room joins are accepted again.
     pub fn cancel_drain(&mut self) {
-        self.drain_state = DrainState::Active;
-        self.drain_target_node = None;
-        self.drain_initial_peers = 0;
-        self.migrated_peers = 0;
+        self.drain = DrainTracker::Active;
     }
 
     /// Returns `true` if this node is currently draining or already drained.
     #[must_use]
     pub fn is_draining(&self) -> bool {
-        !matches!(self.drain_state, DrainState::Active)
+        !matches!(self.drain, DrainTracker::Active)
     }
 
     /// Returns a live [`DrainStatus`] snapshot across all managed rooms.
+    ///
+    /// Always reflects live ground truth: never reports [`DrainState::Drained`] while
+    /// `remaining_peers > 0` even if a room was mutated directly via [`Self::room_mut`].
     #[must_use]
     pub fn drain_status(&self) -> DrainStatus {
         let mut remaining_rooms = 0usize;
@@ -1986,15 +2323,34 @@ impl RoomManager {
                 remaining_peers += count;
             }
         }
-        let state = match &self.drain_state {
-            DrainState::Draining { .. } if remaining_peers == 0 => DrainState::Drained,
-            other => other.clone(),
-        };
-        let migrated_peers = match self.drain_state {
-            DrainState::Active => 0,
-            DrainState::Draining { .. } | DrainState::Drained => self
-                .migrated_peers
-                .max(self.drain_initial_peers.saturating_sub(remaining_peers)),
+        let (state, migrated_peers) = match &self.drain {
+            DrainTracker::Active => (DrainState::Active, 0),
+            DrainTracker::Draining {
+                target_node,
+                started_at,
+                deadline,
+                initial_peers,
+                migrated_peers,
+            }
+            | DrainTracker::Drained {
+                target_node,
+                started_at,
+                deadline,
+                initial_peers,
+                migrated_peers,
+            } => {
+                let state = if remaining_peers == 0 {
+                    DrainState::Drained
+                } else {
+                    DrainState::Draining {
+                        target_node: target_node.clone(),
+                        started_at: *started_at,
+                        deadline: *deadline,
+                    }
+                };
+                let migrated = (*migrated_peers).max(initial_peers.saturating_sub(remaining_peers));
+                (state, migrated)
+            }
         };
         DrainStatus {
             state,
@@ -2004,11 +2360,43 @@ impl RoomManager {
         }
     }
 
-    fn maybe_finish_drain(&mut self) {
+    fn reconcile_drain_state(&mut self) {
         let remaining_peers: usize = self.rooms.values().map(Room::participant_count).sum();
-        if remaining_peers == 0 && matches!(self.drain_state, DrainState::Draining { .. }) {
-            self.drain_state = DrainState::Drained;
-        }
+        self.drain = match std::mem::take(&mut self.drain) {
+            DrainTracker::Active => DrainTracker::Active,
+            DrainTracker::Draining {
+                target_node,
+                started_at,
+                deadline,
+                initial_peers,
+                migrated_peers,
+            }
+            | DrainTracker::Drained {
+                target_node,
+                started_at,
+                deadline,
+                initial_peers,
+                migrated_peers,
+            } => {
+                if remaining_peers == 0 {
+                    DrainTracker::Drained {
+                        target_node,
+                        started_at,
+                        deadline,
+                        initial_peers,
+                        migrated_peers,
+                    }
+                } else {
+                    DrainTracker::Draining {
+                        target_node,
+                        started_at,
+                        deadline,
+                        initial_peers,
+                        migrated_peers,
+                    }
+                }
+            }
+        };
     }
 }
 
@@ -2854,5 +3242,559 @@ mod tests {
         let raw_dd = t0_pkt.packet.header.get_extension(ext_id).unwrap();
         let (_, _, _, wire_fn) = DependencyDescriptor::unmarshal_mandatory(&raw_dd).unwrap();
         assert_eq!(wire_fn, 101);
+    }
+
+    #[test]
+    fn b6_routing_mode_rejects_cross_mode_pinning_on_audio_simulcast_and_svc() {
+        let mut room = Room::new("b6-routing", RoomConfig::default());
+        room.publish_track(PublishedTrack {
+            track_id: "mic".into(),
+            publisher_id: "alice".into(),
+            kind: RtpCodecKind::Audio,
+            clock_rate: 48_000,
+            codec_rewriter: CodecRewriter::None,
+            muted: false,
+        });
+        room.publish_track(PublishedTrack {
+            track_id: "cam-sim".into(),
+            publisher_id: "alice".into(),
+            kind: RtpCodecKind::Video,
+            clock_rate: 90_000,
+            codec_rewriter: CodecRewriter::None,
+            muted: false,
+        });
+        room.publish_track(PublishedTrack {
+            track_id: "cam-svc".into(),
+            publisher_id: "alice".into(),
+            kind: RtpCodecKind::Video,
+            clock_rate: 90_000,
+            codec_rewriter: CodecRewriter::Vp9,
+            muted: false,
+        });
+        assert!(!room.set_track_svc_layers(
+            "mic",
+            vec![SvcLayer {
+                target: SvcTarget {
+                    spatial: 0,
+                    temporal: 0,
+                },
+                bitrate_bps: 64_000.0,
+            }],
+        ));
+        assert!(room.set_track_svc_layers(
+            "cam-svc",
+            vec![SvcLayer {
+                target: SvcTarget {
+                    spatial: 0,
+                    temporal: 0,
+                },
+                bitrate_bps: 150_000.0,
+            }],
+        ));
+
+        room.join("bob");
+        assert!(room.subscribe("bob", "mic", TrackPriority::Normal));
+        assert!(room.subscribe("bob", "cam-sim", TrackPriority::Normal));
+        assert!(room.subscribe("bob", "cam-svc", TrackPriority::Normal));
+
+        // Audio rejects BOTH simulcast RID and SVC target pinning.
+        assert!(!room.set_subscription_layer("bob", "mic", Some("f".into())));
+        assert!(!room.set_subscription_svc_target(
+            "bob",
+            "mic",
+            Some(SvcTarget {
+                spatial: 0,
+                temporal: 0,
+            })
+        ));
+        assert_eq!(room.subscription_svc_target("bob", "mic"), None);
+
+        // Simulcast video accepts RID pinning and rejects SVC target pinning.
+        assert!(room.set_subscription_layer("bob", "cam-sim", Some("q".into())));
+        assert!(!room.set_subscription_svc_target(
+            "bob",
+            "cam-sim",
+            Some(SvcTarget {
+                spatial: 0,
+                temporal: 0,
+            })
+        ));
+        assert_eq!(room.subscription_svc_target("bob", "cam-sim"), None);
+
+        // SVC video accepts SVC target pinning and rejects simulcast RID pinning.
+        assert!(!room.set_subscription_layer("bob", "cam-svc", Some("q".into())));
+        assert!(room.set_subscription_svc_target(
+            "bob",
+            "cam-svc",
+            Some(SvcTarget {
+                spatial: 0,
+                temporal: 0,
+            })
+        ));
+        assert!(room.subscription_svc_target("bob", "cam-svc").is_some());
+    }
+
+    #[test]
+    fn b6_bwe_pause_never_sticks_across_user_pause_and_unpause_requests_resume_pli() {
+        let t0 = Instant::now();
+        let mut room = Room::new("b6-bwe-pause", RoomConfig::default());
+        room.publish_track(PublishedTrack {
+            track_id: "alice-vid".into(),
+            publisher_id: "alice".into(),
+            kind: RtpCodecKind::Video,
+            clock_rate: 90_000,
+            codec_rewriter: CodecRewriter::None,
+            muted: false,
+        });
+        room.publish_track(PublishedTrack {
+            track_id: "bob-vid".into(),
+            publisher_id: "bob".into(),
+            kind: RtpCodecKind::Video,
+            clock_rate: 90_000,
+            codec_rewriter: CodecRewriter::None,
+            muted: false,
+        });
+        let layers = vec![
+            Layer {
+                rid: "q".into(),
+                bitrate_bps: 150_000.0,
+            },
+            Layer {
+                rid: "f".into(),
+                bitrate_bps: 1_200_000.0,
+            },
+        ];
+        room.set_track_layers("alice-vid", layers.clone());
+        room.set_track_layers("bob-vid", layers);
+
+        room.join("carol");
+        assert!(room.subscribe("carol", "alice-vid", TrackPriority::Pinned));
+        assert!(room.subscribe("carol", "bob-vid", TrackPriority::Background));
+
+        // 1. Tight BWE pauses bob-vid.
+        let allocs = room.update_subscriber_bwe("carol", t0, 260_000.0);
+        assert!(
+            allocs
+                .iter()
+                .find(|a| a.track_id == "bob-vid")
+                .unwrap()
+                .paused
+        );
+        assert_eq!(room.forwarded_video_tracks("carol"), vec!["alice-vid"]);
+
+        // 2. User pauses bob-vid, then BWE recovers to 5 Mbps while bob-vid is user-paused.
+        assert!(room.set_subscription_paused("carol", "bob-vid", true));
+        let _ = room.update_subscriber_bwe("carol", t0 + Duration::from_secs(1), 5_000_000.0);
+
+        // 3. User unpauses bob-vid -> MUST NOT be stuck paused_by_bwe AND must request a resume PLI!
+        assert!(room.set_subscription_paused("carol", "bob-vid", false));
+        assert_eq!(
+            room.forwarded_video_tracks("carol"),
+            vec!["alice-vid".to_owned(), "bob-vid".to_owned()]
+        );
+
+        let delta_pkt = rtp::Packet {
+            header: rtp::header::Header {
+                ssrc: 2002,
+                sequence_number: 10,
+                timestamp: 30_000,
+                ..Default::default()
+            },
+            payload: Bytes::from_static(&[1, 2, 3, 4]),
+        };
+        let (fwd_delta, plis) = room.ingest_rtp(
+            t0 + Duration::from_secs(2),
+            "bob-vid",
+            "q",
+            false,
+            &delta_pkt,
+        );
+        assert!(fwd_delta.is_empty(), "must wait for keyframe after unpause");
+        assert_eq!(
+            plis,
+            vec![KeyframeRequest {
+                publisher_id: "bob".into(),
+                track_id: "bob-vid".into(),
+                rid: "q".into(),
+            }]
+        );
+
+        // Keyframe arrives -> switches and forwards cleanly with zero black-screen.
+        let kf_pkt = rtp::Packet {
+            header: rtp::header::Header {
+                ssrc: 2002,
+                sequence_number: 11,
+                timestamp: 33_000,
+                ..Default::default()
+            },
+            payload: Bytes::from_static(&[9, 9, 9, 9]),
+        };
+        let (fwd_kf, _) =
+            room.ingest_rtp(t0 + Duration::from_secs(2), "bob-vid", "q", true, &kf_pkt);
+        assert_eq!(fwd_kf.len(), 1);
+        assert_eq!(fwd_kf[0].subscriber_id, "carol");
+    }
+
+    #[test]
+    fn b6_drain_status_never_reports_drained_with_remaining_peers() {
+        let t0 = Instant::now();
+        let mut mgr = RoomManager::new(RoomConfig::default());
+        assert!(mgr.begin_drain(Some("sfu-2".into()), t0, None).is_empty());
+        assert_eq!(mgr.drain_status().state, DrainState::Drained);
+        assert_eq!(mgr.drain_status().remaining_peers, 0);
+
+        // Even if a caller accesses a room directly via room_mut() and joins a peer,
+        // drain_status() MUST reflect ground truth (Draining, never Drained with peers > 0!).
+        assert!(mgr.room_mut("backdoor").join("sneaky-peer"));
+        let status = mgr.drain_status();
+        assert_eq!(status.remaining_peers, 1);
+        assert_eq!(status.remaining_rooms, 1);
+        assert!(
+            matches!(
+                status.state,
+                DrainState::Draining {
+                    target_node: Some(ref n),
+                    ..
+                } if n == "sfu-2"
+            ),
+            "expected Draining when remaining_peers > 0, got {:?}",
+            status.state
+        );
+
+        // Once the peer leaves, DrainState transitions cleanly back to Drained.
+        assert!(mgr.leave_room("backdoor", "sneaky-peer", t0 + Duration::from_secs(1)));
+        let done = mgr.drain_status();
+        assert_eq!(done.state, DrainState::Drained);
+        assert_eq!(done.remaining_peers, 0);
+    }
+
+    #[test]
+    fn randomized_5000_op_room_and_manager_invariant_fuzz() {
+        let t0 = Instant::now();
+        let mut mgr = RoomManager::new(RoomConfig::default())
+            .with_default_max_forwarded_video_tracks(Some(2));
+        let peers = ["p0", "p1", "p2", "p3", "p4"];
+        let layers = vec![
+            Layer {
+                rid: "q".into(),
+                bitrate_bps: 150_000.0,
+            },
+            Layer {
+                rid: "h".into(),
+                bitrate_bps: 500_000.0,
+            },
+            Layer {
+                rid: "f".into(),
+                bitrate_bps: 1_200_000.0,
+            },
+        ];
+        let svc_layers = vec![
+            SvcLayer {
+                target: SvcTarget {
+                    spatial: 0,
+                    temporal: 0,
+                },
+                bitrate_bps: 150_000.0,
+            },
+            SvcLayer {
+                target: SvcTarget {
+                    spatial: 1,
+                    temporal: 1,
+                },
+                bitrate_bps: 1_000_000.0,
+            },
+        ];
+
+        let mut seed: u64 = 0xB6B6_CAFE_1234_5678;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let mut now = t0;
+        let mut seq = 1u16;
+
+        for step in 0..5_000u64 {
+            now += Duration::from_millis(50);
+            let op = next_u64() % 13;
+            let p_idx = (next_u64() as usize) % peers.len();
+            let q_idx = (next_u64() as usize) % peers.len();
+            let peer = peers[p_idx];
+            let other = peers[q_idx];
+            let track_kind = next_u64() % 3;
+            let track_id = match track_kind {
+                0 => format!("{other}-aud"),
+                1 => format!("{other}-sim"),
+                _ => format!("{other}-svc"),
+            };
+
+            match op {
+                0 => {
+                    let _ = mgr.join_room("main", peer);
+                }
+                1 => {
+                    let _ = mgr.leave_room("main", peer, now);
+                }
+                2 => {
+                    let room = mgr.room_mut("main");
+                    let kind = if track_kind == 0 {
+                        RtpCodecKind::Audio
+                    } else {
+                        RtpCodecKind::Video
+                    };
+                    let codec_rewriter = if track_kind == 2 {
+                        CodecRewriter::Vp9
+                    } else {
+                        CodecRewriter::None
+                    };
+                    room.publish_track(PublishedTrack {
+                        track_id: track_id.clone(),
+                        publisher_id: other.to_owned(),
+                        kind,
+                        clock_rate: if kind == RtpCodecKind::Audio {
+                            48_000
+                        } else {
+                            90_000
+                        },
+                        codec_rewriter,
+                        muted: false,
+                    });
+                    if track_kind == 1 {
+                        room.set_track_layers(&track_id, layers.clone());
+                    } else if track_kind == 2 {
+                        room.set_track_svc_layers(&track_id, svc_layers.clone());
+                    }
+                }
+                3 => {
+                    let _ = mgr.room_mut("main").unpublish_track(&track_id);
+                }
+                4 => {
+                    let prio = match next_u64() % 3 {
+                        0 => TrackPriority::Pinned,
+                        1 => TrackPriority::Normal,
+                        _ => TrackPriority::Background,
+                    };
+                    let _ = mgr.room_mut("main").subscribe(peer, &track_id, prio);
+                }
+                5 => {
+                    let _ = mgr.room_mut("main").unsubscribe(peer, &track_id);
+                }
+                6 => {
+                    let pause = (next_u64() % 2) == 0;
+                    let _ = mgr
+                        .room_mut("main")
+                        .set_subscription_paused(peer, &track_id, pause);
+                }
+                7 => {
+                    let est = match next_u64() % 4 {
+                        0 => 100_000.0,
+                        1 => 260_000.0,
+                        2 => 800_000.0,
+                        _ => 5_000_000.0,
+                    };
+                    let _ = mgr.room_mut("main").update_subscriber_bwe(peer, now, est);
+                }
+                8 => {
+                    let level = (next_u64() % 60) as u8;
+                    let voice = (next_u64() % 2) == 0;
+                    mgr.room_mut("main").observe_audio_level(
+                        peer,
+                        AudioLevelExtension { level, voice },
+                        now,
+                    );
+                }
+                9 => {
+                    // Attempt both layer & SVC pinning (wrong modes must be rejected cleanly).
+                    let room = mgr.room_mut("main");
+                    let _ = room.set_subscription_layer(peer, &track_id, Some("q".into()));
+                    let _ = room.set_subscription_svc_target(
+                        peer,
+                        &track_id,
+                        Some(SvcTarget {
+                            spatial: 0,
+                            temporal: 0,
+                        }),
+                    );
+                }
+                10 => {
+                    seq = seq.wrapping_add(1);
+                    let pkt = rtp::Packet {
+                        header: rtp::header::Header {
+                            ssrc: 1000 + q_idx as u32,
+                            sequence_number: seq,
+                            timestamp: u32::from(seq) * 3000,
+                            ..Default::default()
+                        },
+                        payload: Bytes::from_static(&[0x90, 0x01, 0x02, 0x03]),
+                    };
+                    let rid = if track_kind == 1 { "q" } else { "" };
+                    let _ =
+                        mgr.room_mut("main")
+                            .ingest_rtp(now, &track_id, rid, step % 5 == 0, &pkt);
+                }
+                11 => {
+                    mgr.room_mut("main").tick(now);
+                }
+                _ => {
+                    if step % 2 == 0 {
+                        let _ = mgr.begin_drain(Some("sfu-next".into()), now, None);
+                    } else {
+                        mgr.cancel_drain();
+                    }
+                }
+            }
+
+            // Assert ALL invariants after EVERY single op!
+            let status = mgr.drain_status();
+            if status.state == DrainState::Drained {
+                assert_eq!(
+                    status.remaining_peers, 0,
+                    "step {step}: Drained reported with {} remaining peers",
+                    status.remaining_peers
+                );
+            }
+            if let Some(room) = mgr.room("main") {
+                for (pid, pstate) in &room.participants {
+                    for (tid, sub) in &pstate.subscriptions {
+                        let track = room
+                            .tracks
+                            .get(tid)
+                            .expect("subscription references existing track");
+                        // Audio tracks are NEVER paused by BWE or Last-N, and always RoutingMode::Audio.
+                        if track.meta.kind == RtpCodecKind::Audio {
+                            assert!(
+                                sub.is_audio(),
+                                "step {step}: audio sub {pid}/{tid} not Audio"
+                            );
+                            assert!(
+                                !sub.is_paused_by(PauseReasons::BWE),
+                                "step {step}: audio sub paused by BWE"
+                            );
+                            assert!(
+                                !sub.is_paused_by(PauseReasons::LAST_N),
+                                "step {step}: audio sub paused by Last-N"
+                            );
+                        }
+                        // Excluded (USER or LAST_N paused) subscriptions must never retain stuck BWE pause.
+                        if sub.is_paused_by(PauseReasons::USER)
+                            || sub.is_paused_by(PauseReasons::LAST_N)
+                        {
+                            assert!(
+                                !sub.is_paused_by(PauseReasons::BWE),
+                                "step {step}: stuck PauseReasons::BWE alongside USER/LAST_N on {pid}/{tid}"
+                            );
+                        }
+                        // ForwardingState::Paused must never hold empty PauseReasons.
+                        if let ForwardingState::Paused(reasons) = sub.forwarding {
+                            assert!(!reasons.is_empty(), "step {step}: empty Paused mask");
+                        }
+                    }
+                    // Active forwarded video tracks must never exceed Last-N cap (2).
+                    let active_vids = room.forwarded_video_tracks(pid).len();
+                    assert!(
+                        active_vids <= 2,
+                        "step {step}: peer {pid} exceeded Last-N cap ({active_vids} > 2)"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn memory_churn_soak_1000_cycles_room_leaves_zero_map_leaks() {
+        let t0 = Instant::now();
+        let mut room = Room::with_options(
+            "soak-room",
+            RoomConfig::default(),
+            RoomOptions::new()
+                .with_max_forwarded_video_tracks(Some(2))
+                .with_dynacast_pause_delay(Duration::from_millis(500)),
+        );
+        let layers = vec![
+            Layer {
+                rid: "q".into(),
+                bitrate_bps: 150_000.0,
+            },
+            Layer {
+                rid: "f".into(),
+                bitrate_bps: 1_200_000.0,
+            },
+        ];
+
+        let mut now = t0;
+        for cycle in 0..1_000u64 {
+            now += Duration::from_millis(100);
+            let pub_id = format!("pub-{cycle}");
+            let sub_id = format!("sub-{cycle}");
+            let vid_id = format!("vid-{cycle}");
+            let aud_id = format!("aud-{cycle}");
+
+            assert!(room.join(pub_id.clone()));
+            assert!(room.join(sub_id.clone()));
+            room.publish_track(PublishedTrack {
+                track_id: vid_id.clone(),
+                publisher_id: pub_id.clone(),
+                kind: RtpCodecKind::Video,
+                clock_rate: 90_000,
+                codec_rewriter: CodecRewriter::None,
+                muted: false,
+            });
+            room.publish_track(PublishedTrack {
+                track_id: aud_id.clone(),
+                publisher_id: pub_id.clone(),
+                kind: RtpCodecKind::Audio,
+                clock_rate: 48_000,
+                codec_rewriter: CodecRewriter::None,
+                muted: false,
+            });
+            room.set_track_layers(&vid_id, layers.clone());
+            room.set_track_layer_ssrc(&vid_id, "q", (cycle as u32) * 2 + 1);
+            room.set_track_layer_ssrc(&vid_id, "f", (cycle as u32) * 2 + 2);
+
+            assert!(room.subscribe(&sub_id, &vid_id, TrackPriority::Normal));
+            assert!(room.subscribe(&sub_id, &aud_id, TrackPriority::Normal));
+            assert!(room.set_subscription_layer(&sub_id, &vid_id, Some("f".into())));
+            let _ = room.update_subscriber_bwe(&sub_id, now, 1_500_000.0);
+            room.observe_audio_level(
+                &pub_id,
+                AudioLevelExtension {
+                    level: 20,
+                    voice: true,
+                },
+                now,
+            );
+
+            let pkt = rtp::Packet {
+                header: rtp::header::Header {
+                    ssrc: (cycle as u32) * 2 + 2,
+                    sequence_number: (cycle & 0xFFFF) as u16,
+                    timestamp: (cycle as u32).wrapping_mul(3000),
+                    ..Default::default()
+                },
+                payload: Bytes::from_static(&[1, 2, 3, 4]),
+            };
+            let (fwd, _) = room.ingest_rtp(now, &vid_id, "f", true, &pkt);
+            assert_eq!(fwd.len(), 1);
+            let _ = room.poll_dynacast(now + Duration::from_secs(1));
+
+            // Tear down both peers cleanly.
+            assert!(room.leave(&sub_id, now + Duration::from_secs(1)));
+            assert!(room.leave(&pub_id, now + Duration::from_secs(1)));
+            let _ = room.drain_events();
+            let _ = room.drain_layer_directives();
+            let _ = room.drain_keyframe_requests();
+        }
+
+        // After 1,000 full join/publish/subscribe/switch/leave cycles, ALL internal maps must
+        // return to len() == 0 with zero leaks!
+        assert_eq!(room.participants.len(), 0);
+        assert_eq!(room.tracks.len(), 0);
+        assert_eq!(room.recent_speakers.len(), 0);
+        assert_eq!(room.dominant_speaker(), None);
+        assert_eq!(room.events.len(), 0);
+        assert_eq!(room.layer_directives.len(), 0);
+        assert_eq!(room.pending_keyframe_requests.len(), 0);
     }
 }
