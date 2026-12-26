@@ -23,9 +23,11 @@ std = ["bytes/std", "thiserror/std"]
 rtp = ["std", "dep:rtp"]
 
 [dependencies]
-bytes = { workspace = true, default-features = false }
+# Pinned directly (matching workspace versions) rather than `workspace = true` so Cargo 1.89
+# (MSRV) allows `default-features = false` for `#![no_std]` + `alloc` builds.
+bytes = { version = "1.12.0", default-features = false }
 rtp = { workspace = true, optional = true }
-thiserror = { workspace = true, default-features = false }
+thiserror = { version = "2.0.18", default-features = false }
 
 [[test]]
 name = "end_to_end"
