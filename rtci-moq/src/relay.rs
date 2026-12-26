@@ -163,13 +163,18 @@ struct QueuedObject {
     enqueue_seq: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionPhase {
+    AwaitingSetup,
+    Established { version: SetupVersion, role: Role },
+    Draining { version: SetupVersion, role: Role },
+}
+
 /// Per-peer MoQ Transport session state and bounded outbound queues.
 #[derive(Debug, Clone)]
 pub struct MoqSession {
     id: SessionId,
-    state: SessionState,
-    negotiated_version: Option<SetupVersion>,
-    peer_role: Option<Role>,
+    phase: SessionPhase,
     max_subscribe_id: u64,
     announced_namespaces: BTreeSet<TrackNamespace>,
     subscribed_announce_prefixes: BTreeSet<TrackNamespace>,
@@ -186,9 +191,7 @@ impl MoqSession {
     fn new(id: SessionId, max_subscribe_id: u64, queue_capacity: usize) -> Self {
         Self {
             id,
-            state: SessionState::AwaitingSetup,
-            negotiated_version: None,
-            peer_role: None,
+            phase: SessionPhase::AwaitingSetup,
             max_subscribe_id,
             announced_namespaces: BTreeSet::new(),
             subscribed_announce_prefixes: BTreeSet::new(),
@@ -211,19 +214,33 @@ impl MoqSession {
     /// Returns the current [`SessionState`].
     #[must_use]
     pub const fn state(&self) -> SessionState {
-        self.state
+        match self.phase {
+            SessionPhase::AwaitingSetup => SessionState::AwaitingSetup,
+            SessionPhase::Established { .. } => SessionState::Established,
+            SessionPhase::Draining { .. } => SessionState::Draining,
+        }
     }
 
     /// Returns the negotiated [`SetupVersion`] once setup completes.
     #[must_use]
     pub const fn negotiated_version(&self) -> Option<SetupVersion> {
-        self.negotiated_version
+        match self.phase {
+            SessionPhase::AwaitingSetup => None,
+            SessionPhase::Established { version, .. } | SessionPhase::Draining { version, .. } => {
+                Some(version)
+            }
+        }
     }
 
     /// Returns the peer's advertised [`Role`] once setup completes.
     #[must_use]
     pub const fn peer_role(&self) -> Option<Role> {
-        self.peer_role
+        match self.phase {
+            SessionPhase::AwaitingSetup => None,
+            SessionPhase::Established { role, .. } | SessionPhase::Draining { role, .. } => {
+                Some(role)
+            }
+        }
     }
 
     /// Returns the active `MAX_SUBSCRIBE_ID` limit enforced for this session.
@@ -475,8 +492,10 @@ impl MoqRelay {
 
         match msg {
             ControlMessage::ClientSetup(setup) => {
-                let state = self.sessions[&session_id].state;
-                if state != SessionState::AwaitingSetup {
+                if !matches!(
+                    self.sessions[&session_id].phase,
+                    SessionPhase::AwaitingSetup
+                ) {
                     return Err(MoqError::SessionNotReady {
                         session_id: session_id.0,
                         expected: "AwaitingSetup",
@@ -491,9 +510,10 @@ impl MoqRelay {
                     .ok_or(MoqError::VersionNegotiationFailed)?;
 
                 let session = self.sessions.get_mut(&session_id).expect("checked");
-                session.negotiated_version = Some(selected);
-                session.peer_role = Some(setup.role);
-                session.state = SessionState::Established;
+                session.phase = SessionPhase::Established {
+                    version: selected,
+                    role: setup.role,
+                };
                 let server_setup = ServerSetup::new(selected, Role::PubSub)
                     .with_max_subscribe_id(session.max_subscribe_id);
                 session
@@ -502,10 +522,8 @@ impl MoqRelay {
                 Ok(())
             }
             ControlMessage::Announce(announce) => {
-                self.require_established(session_id)?;
-                if let Some(role) = self.sessions[&session_id].peer_role
-                    && !role.can_publish()
-                {
+                let (_, role) = self.require_active_established(session_id)?;
+                if !role.can_publish() {
                     let err_msg = AnnounceError::new(
                         announce.namespace,
                         0x01,
@@ -548,7 +566,7 @@ impl MoqRelay {
                 Ok(())
             }
             ControlMessage::Unannounce(unannounce) => {
-                self.require_established(session_id)?;
+                self.require_established_or_draining(session_id)?;
                 if self.announcements.get(&unannounce.namespace) != Some(&session_id) {
                     return Err(MoqError::NamespaceNotAnnounced);
                 }
@@ -561,18 +579,15 @@ impl MoqRelay {
                 Ok(())
             }
             ControlMessage::Subscribe(sub) => {
-                self.require_established(session_id)?;
-                let (role, max_id, already_used) = {
+                let (_, role) = self.require_active_established(session_id)?;
+                let (max_id, already_used) = {
                     let s = &self.sessions[&session_id];
                     (
-                        s.peer_role,
                         s.max_subscribe_id,
                         s.active_subscribe_ids.contains(&sub.subscribe_id),
                     )
                 };
-                if let Some(r) = role
-                    && !r.can_subscribe()
-                {
+                if !role.can_subscribe() {
                     self.sessions
                         .get_mut(&session_id)
                         .expect("checked")
@@ -665,7 +680,7 @@ impl MoqRelay {
                 Ok(())
             }
             ControlMessage::Unsubscribe(unsub) => {
-                self.require_established(session_id)?;
+                self.require_established_or_draining(session_id)?;
                 let removed = self
                     .sessions
                     .get_mut(&session_id)
@@ -684,10 +699,8 @@ impl MoqRelay {
                 Ok(())
             }
             ControlMessage::Fetch(fetch) => {
-                self.require_established(session_id)?;
-                if let Some(role) = self.sessions[&session_id].peer_role
-                    && !role.can_subscribe()
-                {
+                let (_, role) = self.require_active_established(session_id)?;
+                if !role.can_subscribe() {
                     self.sessions
                         .get_mut(&session_id)
                         .expect("checked")
@@ -777,7 +790,7 @@ impl MoqRelay {
                 Ok(())
             }
             ControlMessage::FetchCancel(cancel) => {
-                self.require_established(session_id)?;
+                self.require_established_or_draining(session_id)?;
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     session
                         .outbound_objects
@@ -786,7 +799,7 @@ impl MoqRelay {
                 Ok(())
             }
             ControlMessage::SubscribeUpdate(upd) => {
-                self.require_established(session_id)?;
+                self.require_established_or_draining(session_id)?;
                 let mut found = false;
                 let new_filter = if upd.end_group == 0 {
                     FilterType::AbsoluteStart {
@@ -815,10 +828,8 @@ impl MoqRelay {
                 Ok(())
             }
             ControlMessage::SubscribeAnnounces(sa) => {
-                self.require_established(session_id)?;
-                if let Some(role) = self.sessions[&session_id].peer_role
-                    && !role.can_subscribe()
-                {
+                let (_, role) = self.require_active_established(session_id)?;
+                if !role.can_subscribe() {
                     self.sessions
                         .get_mut(&session_id)
                         .expect("checked")
@@ -875,7 +886,7 @@ impl MoqRelay {
                 Ok(())
             }
             ControlMessage::UnsubscribeAnnounces(ua) => {
-                self.require_established(session_id)?;
+                self.require_established_or_draining(session_id)?;
                 let removed = self
                     .sessions
                     .get_mut(&session_id)
@@ -888,7 +899,7 @@ impl MoqRelay {
                 Ok(())
             }
             ControlMessage::TrackStatusRequest(req) => {
-                self.require_established(session_id)?;
+                self.require_established_or_draining(session_id)?;
                 let has_pub = self.find_publisher_for(&req.track.namespace).is_some();
                 let largest = self
                     .caches
@@ -915,7 +926,7 @@ impl MoqRelay {
                 Ok(())
             }
             ControlMessage::MaxSubscribeId(max_msg) => {
-                self.require_established(session_id)?;
+                self.require_established_or_draining(session_id)?;
                 let session = self.sessions.get_mut(&session_id).expect("checked");
                 if max_msg.subscribe_id > session.max_subscribe_id {
                     session.max_subscribe_id = max_msg.subscribe_id;
@@ -923,9 +934,9 @@ impl MoqRelay {
                 Ok(())
             }
             ControlMessage::GoAway(_) => {
-                self.require_established(session_id)?;
+                let (version, role) = self.require_established_or_draining(session_id)?;
                 let session = self.sessions.get_mut(&session_id).expect("checked");
-                session.state = SessionState::Draining;
+                session.phase = SessionPhase::Draining { version, role };
                 Ok(())
             }
             ControlMessage::ServerSetup(_)
@@ -955,7 +966,7 @@ impl MoqRelay {
         track: &FullTrackName,
         object: MoqObject,
     ) -> Result<usize> {
-        self.require_established(publisher)?;
+        self.require_active_established(publisher)?;
         let owner = self
             .find_publisher_for(&track.namespace)
             .ok_or(MoqError::NamespaceNotAnnounced)?;
@@ -1043,14 +1054,34 @@ impl MoqRelay {
         }
     }
 
-    fn require_established(&self, session_id: SessionId) -> Result<()> {
+    fn require_active_established(&self, session_id: SessionId) -> Result<(SetupVersion, Role)> {
         let session = self
             .sessions
             .get(&session_id)
             .ok_or(MoqError::UnknownSession(session_id.0))?;
-        match session.state {
-            SessionState::Established | SessionState::Draining => Ok(()),
-            SessionState::AwaitingSetup | SessionState::Closed => Err(MoqError::SessionNotReady {
+        match session.phase {
+            SessionPhase::Established { version, role } => Ok((version, role)),
+            SessionPhase::AwaitingSetup | SessionPhase::Draining { .. } => {
+                Err(MoqError::SessionNotReady {
+                    session_id: session_id.0,
+                    expected: "Established",
+                })
+            }
+        }
+    }
+
+    fn require_established_or_draining(
+        &self,
+        session_id: SessionId,
+    ) -> Result<(SetupVersion, Role)> {
+        let session = self
+            .sessions
+            .get(&session_id)
+            .ok_or(MoqError::UnknownSession(session_id.0))?;
+        match session.phase {
+            SessionPhase::Established { version, role }
+            | SessionPhase::Draining { version, role } => Ok((version, role)),
+            SessionPhase::AwaitingSetup => Err(MoqError::SessionNotReady {
                 session_id: session_id.0,
                 expected: "Established",
             }),
@@ -1648,5 +1679,278 @@ mod tests {
             }
         }
         assert!(!saw_unannounce);
+    }
+
+    #[test]
+    fn b5_regression_goaway_draining_rejects_new_ops_but_allows_teardown_and_drain() {
+        use crate::wire::{FetchCancel, GoAway, SubscribeAnnounces};
+
+        let mut relay = MoqRelay::new(RelayConfig::new()).unwrap();
+        let pub_id = SessionId(1);
+        let sub_id = SessionId(2);
+        setup_session(&mut relay, pub_id, Role::PubSub);
+        setup_session(&mut relay, sub_id, Role::PubSub);
+
+        let ns = TrackNamespace::from_parts(["live", "draining"]).unwrap();
+        let ns2 = TrackNamespace::from_parts(["live", "new-after-goaway"]).unwrap();
+        let track = FullTrackName::new(ns.clone(), b"video");
+
+        relay
+            .handle_control(pub_id, ControlMessage::Announce(Announce::new(ns.clone())))
+            .unwrap();
+        relay
+            .handle_control(
+                sub_id,
+                ControlMessage::Subscribe(Subscribe::new(1, 10, track.clone())),
+            )
+            .unwrap();
+        relay
+            .publish_object(
+                pub_id,
+                &track,
+                MoqObject::new(1, 0, 0, 0, 16, Bytes::from_static(b"obj-0")),
+            )
+            .unwrap();
+
+        // Both sessions enter Draining via GOAWAY.
+        relay
+            .handle_control(pub_id, ControlMessage::GoAway(GoAway::new("")))
+            .unwrap();
+        relay
+            .handle_control(sub_id, ControlMessage::GoAway(GoAway::new("")))
+            .unwrap();
+        assert_eq!(
+            relay.session(pub_id).unwrap().state(),
+            SessionState::Draining
+        );
+        assert_eq!(
+            relay.session(sub_id).unwrap().state(),
+            SessionState::Draining
+        );
+        assert!(
+            relay
+                .session(pub_id)
+                .unwrap()
+                .negotiated_version()
+                .is_some()
+        );
+        assert!(relay.session(pub_id).unwrap().peer_role().is_some());
+
+        // New Announce, Subscribe, SubscribeAnnounces, Fetch, and publish_object MUST be rejected!
+        assert!(matches!(
+            relay.handle_control(pub_id, ControlMessage::Announce(Announce::new(ns2.clone()))),
+            Err(MoqError::SessionNotReady { .. })
+        ));
+        assert!(matches!(
+            relay.handle_control(
+                sub_id,
+                ControlMessage::Subscribe(Subscribe::new(2, 20, track.clone()))
+            ),
+            Err(MoqError::SessionNotReady { .. })
+        ));
+        assert!(matches!(
+            relay.handle_control(
+                sub_id,
+                ControlMessage::SubscribeAnnounces(SubscribeAnnounces::new(ns2))
+            ),
+            Err(MoqError::SessionNotReady { .. })
+        ));
+        assert!(matches!(
+            relay.handle_control(
+                sub_id,
+                ControlMessage::Fetch(Fetch::new(3, track.clone(), 0, 0, 0, 0))
+            ),
+            Err(MoqError::SessionNotReady { .. })
+        ));
+        assert!(matches!(
+            relay.publish_object(
+                pub_id,
+                &track,
+                MoqObject::new(1, 0, 0, 1, 16, Bytes::from_static(b"blocked"))
+            ),
+            Err(MoqError::SessionNotReady { .. })
+        ));
+
+        // Existing queued outbound objects CAN still be drained while Draining!
+        let drained = relay.poll_outbound_object(sub_id).unwrap();
+        assert_eq!(drained.payload, Bytes::from_static(b"obj-0"));
+
+        // Teardown operations (Unsubscribe, FetchCancel, SubscribeDone, Unannounce) remain allowed!
+        relay
+            .handle_control(sub_id, ControlMessage::FetchCancel(FetchCancel::new(99)))
+            .unwrap();
+        relay
+            .handle_control(
+                sub_id,
+                ControlMessage::SubscribeDone(SubscribeDone::new(1, 0, 1, "done")),
+            )
+            .unwrap();
+        relay
+            .handle_control(sub_id, ControlMessage::Unsubscribe(Unsubscribe::new(1)))
+            .unwrap();
+        relay
+            .handle_control(pub_id, ControlMessage::Unannounce(Unannounce::new(ns)))
+            .unwrap();
+    }
+
+    #[test]
+    fn b5_randomized_moq_relay_state_machine_invariants() {
+        use crate::wire::{FetchCancel, GoAway, SubscribeAnnounces};
+
+        let mut seed: u64 = 0xB5_AA00_9876_5432;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        let mut total_steps = 0usize;
+        let ns_list = [
+            TrackNamespace::from_parts(["live", "a"]).unwrap(),
+            TrackNamespace::from_parts(["live", "b"]).unwrap(),
+        ];
+
+        for _ in 0..25 {
+            let mut relay =
+                MoqRelay::new(RelayConfig::new().with_subscriber_queue_capacity(8)).unwrap();
+            let sids = [SessionId(1), SessionId(2), SessionId(3)];
+            let mut sub_seq = 0u64;
+            let mut grp_seq = 0u64;
+
+            for _ in 0..220 {
+                total_steps += 1;
+                let sid = sids[(next_u64() % 3) as usize];
+                let ns = &ns_list[(next_u64() % 2) as usize];
+                let track = FullTrackName::new(ns.clone(), b"video");
+                let prev_state = relay.session(sid).map(MoqSession::state);
+
+                match next_u64() % 13 {
+                    0 => {
+                        let _ = relay.add_session(sid);
+                    }
+                    1 => {
+                        let role = match next_u64() % 3 {
+                            0 => Role::Publisher,
+                            1 => Role::Subscriber,
+                            _ => Role::PubSub,
+                        };
+                        let res = relay.handle_control(
+                            sid,
+                            ControlMessage::ClientSetup(ClientSetup::new(
+                                vec![SetupVersion::DRAFT_12],
+                                role,
+                            )),
+                        );
+                        if matches!(
+                            prev_state,
+                            Some(SessionState::Established | SessionState::Draining)
+                        ) {
+                            assert!(res.is_err());
+                        }
+                    }
+                    2 => {
+                        let res = relay.handle_control(
+                            sid,
+                            ControlMessage::Announce(Announce::new(ns.clone())),
+                        );
+                        if prev_state == Some(SessionState::Draining) {
+                            assert!(matches!(res, Err(MoqError::SessionNotReady { .. })));
+                        }
+                    }
+                    3 => {
+                        let _ = relay.handle_control(
+                            sid,
+                            ControlMessage::Unannounce(Unannounce::new(ns.clone())),
+                        );
+                    }
+                    4 => {
+                        sub_seq += 1;
+                        let res = relay.handle_control(
+                            sid,
+                            ControlMessage::Subscribe(Subscribe::new(sub_seq, sub_seq, track)),
+                        );
+                        if prev_state == Some(SessionState::Draining) {
+                            assert!(matches!(res, Err(MoqError::SessionNotReady { .. })));
+                        }
+                    }
+                    5 => {
+                        let target = (next_u64() % (sub_seq + 1)).max(1);
+                        let _ = relay.handle_control(
+                            sid,
+                            ControlMessage::Unsubscribe(Unsubscribe::new(target)),
+                        );
+                    }
+                    6 => {
+                        let res = relay.handle_control(
+                            sid,
+                            ControlMessage::SubscribeAnnounces(SubscribeAnnounces::new(ns.clone())),
+                        );
+                        if prev_state == Some(SessionState::Draining) {
+                            assert!(matches!(res, Err(MoqError::SessionNotReady { .. })));
+                        }
+                    }
+                    7 => {
+                        sub_seq += 1;
+                        let res = relay.handle_control(
+                            sid,
+                            ControlMessage::Fetch(Fetch::new(sub_seq, track, 0, 0, 5, 0)),
+                        );
+                        if prev_state == Some(SessionState::Draining) {
+                            assert!(matches!(res, Err(MoqError::SessionNotReady { .. })));
+                        }
+                    }
+                    8 => {
+                        let _ = relay
+                            .handle_control(sid, ControlMessage::FetchCancel(FetchCancel::new(1)));
+                    }
+                    9 => {
+                        grp_seq += 1;
+                        let res = relay.publish_object(
+                            sid,
+                            &track,
+                            MoqObject::new(1, grp_seq, 0, 0, 32, Bytes::from_static(b"pkt")),
+                        );
+                        if prev_state == Some(SessionState::Draining) {
+                            assert!(matches!(res, Err(MoqError::SessionNotReady { .. })));
+                        }
+                    }
+                    10 => {
+                        let _ = relay.handle_control(sid, ControlMessage::GoAway(GoAway::new("")));
+                    }
+                    11 => {
+                        let _ = relay.poll_outbound_object(sid);
+                        let _ = relay.poll_outbound_control(sid);
+                    }
+                    _ => {
+                        if (next_u64() % 4) == 0 {
+                            let _ = relay.remove_session(sid);
+                        }
+                    }
+                }
+
+                // Invariants verified after EVERY step:
+                for &check_sid in &sids {
+                    if let Some(sess) = relay.session(check_sid) {
+                        match sess.state() {
+                            SessionState::AwaitingSetup => {
+                                assert!(sess.negotiated_version().is_none());
+                                assert!(sess.peer_role().is_none());
+                            }
+                            SessionState::Established | SessionState::Draining => {
+                                assert!(sess.negotiated_version().is_some());
+                                assert!(sess.peer_role().is_some());
+                            }
+                            SessionState::Closed => {
+                                panic!("active session in relay must never be Closed");
+                            }
+                        }
+                        assert!(sess.pending_object_count() <= 8);
+                    }
+                }
+            }
+        }
+
+        assert!(total_steps >= 5_000);
     }
 }

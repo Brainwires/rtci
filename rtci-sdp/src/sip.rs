@@ -1691,24 +1691,154 @@ pub struct SipCallStep {
     pub events: Vec<SipCallEvent>,
 }
 
+/// Confirmed RFC 3261 dialog parameters. Constructed ONLY once both local and remote
+/// dialog tags are established, making an `Established` session with `remote_tag == None`
+/// unrepresentable at compile time.
+#[derive(Debug, Clone)]
+struct ConfirmedDialog {
+    call_id: String,
+    remote_uri: SipUri,
+    remote_contact: Option<SipUri>,
+    remote_tag: String,
+    remote_sdp: Option<SessionDescription>,
+}
+
+/// Pending inbound `INVITE` transaction state owned exclusively by a UAS session.
+#[derive(Debug, Clone)]
+struct PendingUasInvite {
+    call_id: String,
+    remote_uri: SipUri,
+    remote_contact: Option<SipUri>,
+    remote_tag: String,
+    remote_sdp: Option<SessionDescription>,
+    vias: Vec<SipVia>,
+    cseq: SipCSeq,
+    from: SipNameAddr,
+}
+
+impl PendingUasInvite {
+    fn into_confirmed_dialog(self) -> ConfirmedDialog {
+        ConfirmedDialog {
+            call_id: self.call_id,
+            remote_uri: self.remote_uri,
+            remote_contact: self.remote_contact,
+            remote_tag: self.remote_tag,
+            remote_sdp: self.remote_sdp,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingUacInvite {
+    call_id: String,
+    remote_uri: SipUri,
+    remote_contact: Option<SipUri>,
+    remote_tag: Option<String>,
+    last_offer_sdp: Option<SessionDescription>,
+    auth_retries: u8,
+}
+
+#[derive(Debug, Clone)]
+enum UacPhase {
+    Idle {
+        call_id: String,
+        remote_uri: Box<SipUri>,
+    },
+    Inviting(Box<PendingUacInvite>),
+    Ringing(Box<PendingUacInvite>),
+    Established(Box<ConfirmedDialog>),
+    Terminating(Box<ConfirmedDialog>),
+    Terminated {
+        call_id: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum UasPhase {
+    Idle {
+        call_id: String,
+    },
+    /// Inbound `INVITE` received and `100 Trying` sent; awaiting local `accept_invite()`.
+    Ringing(Box<PendingUasInvite>),
+    /// Local `accept_invite()` emitted `200 OK`; awaiting `ACK` from remote UAC.
+    AcceptedAwaitingAck(Box<PendingUasInvite>),
+    Established(Box<ConfirmedDialog>),
+    Terminating(Box<ConfirmedDialog>),
+    Terminated {
+        call_id: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum CallPhase {
+    Uac(UacPhase),
+    Uas(UasPhase),
+}
+
+impl CallPhase {
+    const fn role(&self) -> SipCallRole {
+        match self {
+            Self::Uac(_) => SipCallRole::Uac,
+            Self::Uas(_) => SipCallRole::Uas,
+        }
+    }
+
+    const fn state(&self) -> SipCallState {
+        match self {
+            Self::Uac(uac) => match uac {
+                UacPhase::Idle { .. } => SipCallState::Idle,
+                UacPhase::Inviting { .. } => SipCallState::Inviting,
+                UacPhase::Ringing { .. } => SipCallState::Ringing,
+                UacPhase::Established(_) => SipCallState::Established,
+                UacPhase::Terminating(_) => SipCallState::Terminating,
+                UacPhase::Terminated { .. } => SipCallState::Terminated,
+            },
+            Self::Uas(uas) => match uas {
+                UasPhase::Idle { .. } => SipCallState::Idle,
+                UasPhase::Ringing(_) | UasPhase::AcceptedAwaitingAck(_) => SipCallState::Ringing,
+                UasPhase::Established(_) => SipCallState::Established,
+                UasPhase::Terminating(_) => SipCallState::Terminating,
+                UasPhase::Terminated { .. } => SipCallState::Terminated,
+            },
+        }
+    }
+
+    fn call_id(&self) -> &str {
+        match self {
+            Self::Uac(uac) => match uac {
+                UacPhase::Idle { call_id, .. } | UacPhase::Terminated { call_id } => call_id,
+                UacPhase::Inviting(p) | UacPhase::Ringing(p) => &p.call_id,
+                UacPhase::Established(d) | UacPhase::Terminating(d) => &d.call_id,
+            },
+            Self::Uas(uas) => match uas {
+                UasPhase::Idle { call_id } | UasPhase::Terminated { call_id } => call_id,
+                UasPhase::Ringing(p) | UasPhase::AcceptedAwaitingAck(p) => &p.call_id,
+                UasPhase::Established(d) | UasPhase::Terminating(d) => &d.call_id,
+            },
+        }
+    }
+
+    fn into_terminated(self) -> Self {
+        match self {
+            Self::Uac(_) => {
+                let call_id = self.call_id().to_owned();
+                Self::Uac(UacPhase::Terminated { call_id })
+            }
+            Self::Uas(_) => {
+                let call_id = self.call_id().to_owned();
+                Self::Uas(UasPhase::Terminated { call_id })
+            }
+        }
+    }
+}
+
 /// Pure sans-I/O RFC 3261 SIP call signaling state machine.
 #[derive(Debug, Clone)]
 pub struct SipCallSession {
-    role: SipCallRole,
-    state: SipCallState,
     config: SipCallConfig,
-    remote_uri: Option<SipUri>,
-    remote_contact: Option<SipUri>,
-    remote_tag: Option<String>,
-    call_id: String,
+    phase: CallPhase,
     local_cseq: u32,
     branch_counter: u32,
-    auth_retries: u8,
-    last_offer_sdp: Option<SessionDescription>,
-    remote_sdp: Option<SessionDescription>,
-    pending_invite_vias: Vec<SipVia>,
-    pending_invite_cseq: Option<SipCSeq>,
-    pending_invite_from: Option<SipNameAddr>,
 }
 
 impl SipCallSession {
@@ -1717,21 +1847,13 @@ impl SipCallSession {
     pub fn new_uac(config: SipCallConfig, remote_uri: SipUri) -> Self {
         let call_id = config.call_id.clone();
         Self {
-            role: SipCallRole::Uac,
-            state: SipCallState::Idle,
             config,
-            remote_uri: Some(remote_uri),
-            remote_contact: None,
-            remote_tag: None,
-            call_id,
+            phase: CallPhase::Uac(UacPhase::Idle {
+                call_id,
+                remote_uri: Box::new(remote_uri),
+            }),
             local_cseq: 0,
             branch_counter: 0,
-            auth_retries: 0,
-            last_offer_sdp: None,
-            remote_sdp: None,
-            pending_invite_vias: Vec::new(),
-            pending_invite_cseq: None,
-            pending_invite_from: None,
         }
     }
 
@@ -1740,40 +1862,29 @@ impl SipCallSession {
     pub fn new_uas(config: SipCallConfig) -> Self {
         let call_id = config.call_id.clone();
         Self {
-            role: SipCallRole::Uas,
-            state: SipCallState::Idle,
             config,
-            remote_uri: None,
-            remote_contact: None,
-            remote_tag: None,
-            call_id,
+            phase: CallPhase::Uas(UasPhase::Idle { call_id }),
             local_cseq: 0,
             branch_counter: 0,
-            auth_retries: 0,
-            last_offer_sdp: None,
-            remote_sdp: None,
-            pending_invite_vias: Vec::new(),
-            pending_invite_cseq: None,
-            pending_invite_from: None,
         }
     }
 
     /// Returns the session role (`Uac` or `Uas`).
     #[must_use]
     pub const fn role(&self) -> SipCallRole {
-        self.role
+        self.phase.role()
     }
 
     /// Returns the current [`SipCallState`].
     #[must_use]
     pub const fn state(&self) -> SipCallState {
-        self.state
+        self.phase.state()
     }
 
     /// Returns the active dialog `Call-ID`.
     #[must_use]
     pub fn call_id(&self) -> &str {
-        &self.call_id
+        self.phase.call_id()
     }
 
     /// Initiates an outbound `INVITE` (UAC only, from [`SipCallState::Idle`]).
@@ -1781,39 +1892,58 @@ impl SipCallSession {
         &mut self,
         offer_sdp: Option<&SessionDescription>,
     ) -> Result<SipMessage, SipError> {
-        if self.role != SipCallRole::Uac {
-            return Err(SipError::InvalidState(
-                "only UAC sessions can start INVITE".to_owned(),
-            ));
-        }
-        if self.state != SipCallState::Idle {
-            return Err(SipError::InvalidState(format!(
-                "cannot start INVITE from {:?}",
-                self.state
-            )));
-        }
-        self.last_offer_sdp = offer_sdp.cloned();
-        self.state = SipCallState::Inviting;
-        Ok(self.build_invite_request(None))
+        let (call_id, remote_uri) = match &self.phase {
+            CallPhase::Uas(_) => {
+                return Err(SipError::InvalidState(
+                    "only UAC sessions can start INVITE".to_owned(),
+                ));
+            }
+            CallPhase::Uac(UacPhase::Idle {
+                call_id,
+                remote_uri,
+            }) => (call_id.clone(), (**remote_uri).clone()),
+            CallPhase::Uac(_) => {
+                return Err(SipError::InvalidState(format!(
+                    "cannot start INVITE from {:?}",
+                    self.state()
+                )));
+            }
+        };
+
+        let last_offer_sdp = offer_sdp.cloned();
+        let req = self.build_invite_request(&call_id, &remote_uri, last_offer_sdp.as_ref(), None);
+        self.phase = CallPhase::Uac(UacPhase::Inviting(Box::new(PendingUacInvite {
+            call_id,
+            remote_uri,
+            remote_contact: None,
+            remote_tag: None,
+            last_offer_sdp,
+            auth_retries: 0,
+        })));
+        Ok(req)
     }
 
-    /// Sends a `180 Ringing` provisional response (UAS only, from [`SipCallState::Ringing`]).
+    /// Sends a `180 Ringing` provisional response (UAS only, from [`SipCallState::Ringing`]
+    /// prior to [`Self::accept_invite`]).
     pub fn send_ringing(
         &mut self,
         early_sdp: Option<&SessionDescription>,
     ) -> Result<SipMessage, SipError> {
-        if self.role != SipCallRole::Uas {
-            return Err(SipError::InvalidState(
-                "only UAS sessions send 180 Ringing".to_owned(),
-            ));
-        }
-        if self.state != SipCallState::Ringing {
-            return Err(SipError::InvalidState(format!(
-                "cannot send 180 Ringing from {:?}",
-                self.state
-            )));
-        }
-        let mut resp = self.build_invite_response(180, "Ringing", true)?;
+        let pending = match &self.phase {
+            CallPhase::Uac(_) => {
+                return Err(SipError::InvalidState(
+                    "only UAS sessions send 180 Ringing".to_owned(),
+                ));
+            }
+            CallPhase::Uas(UasPhase::Ringing(pending)) => pending,
+            CallPhase::Uas(_) => {
+                return Err(SipError::InvalidState(format!(
+                    "cannot send 180 Ringing from {:?}",
+                    self.state()
+                )));
+            }
+        };
+        let mut resp = self.build_invite_response(pending, 180, "Ringing", true);
         if let Some(sdp) = early_sdp {
             resp = resp.with_sdp(sdp);
         }
@@ -1821,51 +1951,77 @@ impl SipCallSession {
     }
 
     /// Accepts an inbound `INVITE` by emitting `200 OK` with optional answer SDP (UAS only).
+    ///
+    /// Transitions the UAS from awaiting accept to awaiting the peer's `ACK`.
     pub fn accept_invite(
         &mut self,
         answer_sdp: Option<&SessionDescription>,
     ) -> Result<SipMessage, SipError> {
-        if self.role != SipCallRole::Uas {
+        let CallPhase::Uas(ref uas) = self.phase else {
             return Err(SipError::InvalidState(
                 "only UAS sessions accept INVITE".to_owned(),
             ));
-        }
-        if self.state != SipCallState::Ringing {
+        };
+        if !matches!(uas, UasPhase::Ringing(_)) {
             return Err(SipError::InvalidState(format!(
                 "cannot accept INVITE from {:?}",
-                self.state
+                self.state()
             )));
         }
-        let mut resp = self.build_invite_response(200, "OK", true)?;
+
+        let placeholder = CallPhase::Uas(UasPhase::Terminated {
+            call_id: String::new(),
+        });
+        let CallPhase::Uas(UasPhase::Ringing(pending)) =
+            std::mem::replace(&mut self.phase, placeholder)
+        else {
+            unreachable!("checked above");
+        };
+
+        let mut resp = self.build_invite_response(&pending, 200, "OK", true);
         if let Some(sdp) = answer_sdp {
             resp = resp.with_sdp(sdp);
         }
+        self.phase = CallPhase::Uas(UasPhase::AcceptedAwaitingAck(pending));
         Ok(SipMessage::Response(resp))
     }
 
     /// Sends an in-dialog `BYE` to terminate an established call.
     pub fn send_bye(&mut self) -> Result<SipMessage, SipError> {
-        if self.state != SipCallState::Established {
-            return Err(SipError::InvalidState(format!(
-                "cannot send BYE from {:?}",
-                self.state
-            )));
-        }
-        let req = self.build_in_dialog_request(SipMethod::Bye)?;
-        self.state = SipCallState::Terminating;
+        let dialog = match &self.phase {
+            CallPhase::Uac(UacPhase::Established(d)) | CallPhase::Uas(UasPhase::Established(d)) => {
+                d.clone()
+            }
+            _ => {
+                return Err(SipError::InvalidState(format!(
+                    "cannot send BYE from {:?}",
+                    self.state()
+                )));
+            }
+        };
+        let req = self.build_in_dialog_request(&dialog, SipMethod::Bye);
+        self.phase = match &self.phase {
+            CallPhase::Uac(_) => CallPhase::Uac(UacPhase::Terminating(dialog)),
+            CallPhase::Uas(_) => CallPhase::Uas(UasPhase::Terminating(dialog)),
+        };
         Ok(SipMessage::Request(req))
     }
 
     /// Sends an RFC 3515 `REFER` blind transfer request to transfer the peer to `refer_to`.
     pub fn send_refer(&mut self, refer_to: SipUri) -> Result<SipMessage, SipError> {
-        if self.state != SipCallState::Established {
-            return Err(SipError::InvalidState(format!(
-                "cannot send REFER from {:?}",
-                self.state
-            )));
-        }
+        let dialog = match &self.phase {
+            CallPhase::Uac(UacPhase::Established(d)) | CallPhase::Uas(UasPhase::Established(d)) => {
+                d.clone()
+            }
+            _ => {
+                return Err(SipError::InvalidState(format!(
+                    "cannot send REFER from {:?}",
+                    self.state()
+                )));
+            }
+        };
         let req = self
-            .build_in_dialog_request(SipMethod::Refer)?
+            .build_in_dialog_request(&dialog, SipMethod::Refer)
             .with_header("Refer-To", SipNameAddr::new(refer_to).to_string())
             .with_header(
                 "Referred-By",
@@ -1888,16 +2044,32 @@ impl SipCallSession {
         req: &SipRequest,
         msg: &SipMessage,
     ) -> Result<SipCallStep, SipError> {
+        if self.state() == SipCallState::Terminated {
+            return Err(SipError::InvalidState(format!(
+                "session is Terminated; rejecting inbound {}",
+                req.method
+            )));
+        }
+
         let mut step = SipCallStep::default();
         match req.method {
             SipMethod::Invite => {
-                if self.role != SipCallRole::Uas || self.state != SipCallState::Idle {
+                if !matches!(self.phase, CallPhase::Uas(UasPhase::Idle { .. })) {
                     return Err(SipError::InvalidState(format!(
                         "unexpected INVITE in role {:?} state {:?}",
-                        self.role, self.state
+                        self.role(),
+                        self.state()
                     )));
                 }
                 let from = msg.from()?;
+                let remote_tag = from
+                    .tag()
+                    .filter(|t| !t.is_empty())
+                    .ok_or_else(|| SipError::Syntax {
+                        context: "From",
+                        detail: "INVITE missing required From tag parameter".to_owned(),
+                    })?
+                    .to_owned();
                 let cseq = msg.cseq()?;
                 let call_id = msg.call_id()?;
                 let vias = msg.vias()?;
@@ -1907,29 +2079,59 @@ impl SipCallSession {
                 let contact = msg.contact()?;
                 let sdp = msg.sdp_body()?;
 
-                self.call_id = call_id.0;
-                self.remote_uri = Some(from.uri.clone());
-                self.remote_tag = from.tag().map(str::to_owned);
-                self.remote_contact = contact.map(|c| c.uri);
-                self.remote_sdp = sdp.clone();
-                self.pending_invite_vias = vias;
-                self.pending_invite_cseq = Some(cseq);
-                self.pending_invite_from = Some(from.clone());
-                self.state = SipCallState::Ringing;
-
-                let trying = self.build_invite_response(100, "Trying", false)?;
+                let pending = Box::new(PendingUasInvite {
+                    call_id: call_id.0,
+                    remote_uri: from.uri.clone(),
+                    remote_contact: contact.map(|c| c.uri),
+                    remote_tag,
+                    remote_sdp: sdp.clone(),
+                    vias,
+                    cseq,
+                    from: from.clone(),
+                });
+                let trying = self.build_invite_response(&pending, 100, "Trying", false);
+                self.phase = CallPhase::Uas(UasPhase::Ringing(pending));
                 step.outbound.push(SipMessage::Response(trying));
                 step.events.push(SipCallEvent::IncomingInvite { from, sdp });
             }
             SipMethod::Ack => {
-                if self.role == SipCallRole::Uas && self.state == SipCallState::Ringing {
-                    self.state = SipCallState::Established;
-                    step.events.push(SipCallEvent::Established {
-                        remote_sdp: self.remote_sdp.clone(),
-                    });
+                if !matches!(self.phase, CallPhase::Uas(UasPhase::AcceptedAwaitingAck(_))) {
+                    return Err(SipError::InvalidState(format!(
+                        "unexpected ACK in role {:?} state {:?} (UAS must send 200 OK via accept_invite first)",
+                        self.role(),
+                        self.state()
+                    )));
                 }
+                let placeholder = CallPhase::Uas(UasPhase::Terminated {
+                    call_id: String::new(),
+                });
+                let CallPhase::Uas(UasPhase::AcceptedAwaitingAck(pending)) =
+                    std::mem::replace(&mut self.phase, placeholder)
+                else {
+                    unreachable!("checked above");
+                };
+                let dialog = Box::new(pending.into_confirmed_dialog());
+                let remote_sdp = dialog.remote_sdp.clone();
+                self.phase = CallPhase::Uas(UasPhase::Established(dialog));
+                step.events.push(SipCallEvent::Established { remote_sdp });
             }
             SipMethod::Bye => {
+                let can_bye = matches!(
+                    self.phase,
+                    CallPhase::Uac(UacPhase::Established(_) | UacPhase::Terminating(_))
+                        | CallPhase::Uas(
+                            UasPhase::AcceptedAwaitingAck(_)
+                                | UasPhase::Established(_)
+                                | UasPhase::Terminating(_)
+                        )
+                );
+                if !can_bye {
+                    return Err(SipError::InvalidState(format!(
+                        "unexpected BYE in role {:?} state {:?}",
+                        self.role(),
+                        self.state()
+                    )));
+                }
                 let ok = build_response_for_request(
                     msg,
                     200,
@@ -1937,26 +2139,53 @@ impl SipCallSession {
                     Some(&self.config.local_tag),
                     Some(&self.config.local_contact),
                 )?;
-                self.state = SipCallState::Terminated;
+                let placeholder = CallPhase::Uac(UacPhase::Terminated {
+                    call_id: String::new(),
+                });
+                let prev = std::mem::replace(&mut self.phase, placeholder);
+                self.phase = prev.into_terminated();
                 step.outbound.push(SipMessage::Response(ok));
                 step.events.push(SipCallEvent::Terminated {
                     reason: "peer sent BYE".to_owned(),
                 });
             }
             SipMethod::Cancel => {
+                if !matches!(self.phase, CallPhase::Uas(UasPhase::Ringing(_))) {
+                    return Err(SipError::InvalidState(format!(
+                        "unexpected CANCEL in role {:?} state {:?}",
+                        self.role(),
+                        self.state()
+                    )));
+                }
                 let ok =
                     build_response_for_request(msg, 200, "OK", Some(&self.config.local_tag), None)?;
+                let placeholder = CallPhase::Uas(UasPhase::Terminated {
+                    call_id: String::new(),
+                });
+                let CallPhase::Uas(UasPhase::Ringing(pending)) =
+                    std::mem::replace(&mut self.phase, placeholder)
+                else {
+                    unreachable!("checked above");
+                };
+                let terminated =
+                    self.build_invite_response(&pending, 487, "Request Terminated", true);
+                self.phase = CallPhase::Uas(UasPhase::Terminated {
+                    call_id: pending.call_id,
+                });
                 step.outbound.push(SipMessage::Response(ok));
-                if self.role == SipCallRole::Uas && self.state == SipCallState::Ringing {
-                    let terminated = self.build_invite_response(487, "Request Terminated", true)?;
-                    step.outbound.push(SipMessage::Response(terminated));
-                }
-                self.state = SipCallState::Terminated;
+                step.outbound.push(SipMessage::Response(terminated));
                 step.events.push(SipCallEvent::Terminated {
                     reason: "peer sent CANCEL".to_owned(),
                 });
             }
             SipMethod::Refer => {
+                if self.state() != SipCallState::Established {
+                    return Err(SipError::InvalidState(format!(
+                        "unexpected REFER in role {:?} state {:?}",
+                        self.role(),
+                        self.state()
+                    )));
+                }
                 let cseq = msg.cseq()?;
                 let refer_to = msg.refer_to()?.ok_or(SipError::MissingHeader("Refer-To"))?;
                 let accepted = build_response_for_request(
@@ -1972,7 +2201,45 @@ impl SipCallSession {
                     cseq: cseq.seq,
                 });
             }
+            SipMethod::Options => {
+                let ok = build_response_for_request(
+                    msg,
+                    200,
+                    "OK",
+                    Some(&self.config.local_tag),
+                    Some(&self.config.local_contact),
+                )?;
+                step.outbound.push(SipMessage::Response(ok));
+            }
+            SipMethod::Update => {
+                if !matches!(
+                    self.state(),
+                    SipCallState::Ringing | SipCallState::Established
+                ) {
+                    return Err(SipError::InvalidState(format!(
+                        "unexpected UPDATE in role {:?} state {:?}",
+                        self.role(),
+                        self.state()
+                    )));
+                }
+                let ok = build_response_for_request(
+                    msg,
+                    200,
+                    "OK",
+                    Some(&self.config.local_tag),
+                    Some(&self.config.local_contact),
+                )?;
+                step.outbound.push(SipMessage::Response(ok));
+            }
             _ => {
+                if self.state() != SipCallState::Established {
+                    return Err(SipError::InvalidState(format!(
+                        "unexpected {} in role {:?} state {:?}",
+                        req.method,
+                        self.role(),
+                        self.state()
+                    )));
+                }
                 let ok = build_response_for_request(
                     msg,
                     200,
@@ -1991,12 +2258,30 @@ impl SipCallSession {
         resp: &SipResponse,
         msg: &SipMessage,
     ) -> Result<SipCallStep, SipError> {
+        if self.state() == SipCallState::Terminated {
+            return Err(SipError::InvalidState(format!(
+                "session is Terminated; rejecting inbound {} response",
+                resp.status_code
+            )));
+        }
+
         let mut step = SipCallStep::default();
         let cseq = msg.cseq()?;
 
         if cseq.method == SipMethod::Bye {
+            if self.state() != SipCallState::Terminating {
+                return Err(SipError::InvalidState(format!(
+                    "unexpected BYE response ({}) in state {:?}",
+                    resp.status_code,
+                    self.state()
+                )));
+            }
             if resp.status_code >= 200 {
-                self.state = SipCallState::Terminated;
+                let placeholder = CallPhase::Uac(UacPhase::Terminated {
+                    call_id: String::new(),
+                });
+                let prev = std::mem::replace(&mut self.phase, placeholder);
+                self.phase = prev.into_terminated();
                 step.events.push(SipCallEvent::Terminated {
                     reason: format!("BYE completed ({})", resp.status_code),
                 });
@@ -2005,43 +2290,128 @@ impl SipCallSession {
         }
 
         if cseq.method == SipMethod::Refer {
+            if self.state() != SipCallState::Established {
+                return Err(SipError::InvalidState(format!(
+                    "unexpected REFER response ({}) in state {:?}",
+                    resp.status_code,
+                    self.state()
+                )));
+            }
             return Ok(step);
         }
 
         if cseq.method != SipMethod::Invite {
-            return Ok(step);
+            return Err(SipError::InvalidState(format!(
+                "unexpected {} response ({}) in role {:?} state {:?}",
+                cseq.method,
+                resp.status_code,
+                self.role(),
+                self.state()
+            )));
         }
 
-        if let Ok(to_hdr) = msg.to()
-            && let Some(tag) = to_hdr.tag()
-        {
-            self.remote_tag = Some(tag.to_owned());
+        // Only a UAC in Inviting or Ringing may process INVITE responses.
+        if !matches!(
+            self.phase,
+            CallPhase::Uac(UacPhase::Inviting(_) | UacPhase::Ringing(_))
+        ) {
+            return Err(SipError::InvalidState(format!(
+                "unexpected INVITE response ({}) in role {:?} state {:?}",
+                resp.status_code,
+                self.role(),
+                self.state()
+            )));
+        }
+
+        let placeholder = CallPhase::Uac(UacPhase::Terminated {
+            call_id: String::new(),
+        });
+        let (mut pending, was_ringing) = match std::mem::replace(&mut self.phase, placeholder) {
+            CallPhase::Uac(UacPhase::Inviting(p)) => (p, false),
+            CallPhase::Uac(UacPhase::Ringing(p)) => (p, true),
+            _ => unreachable!("checked above"),
+        };
+
+        let to_tag_opt = msg
+            .to()
+            .ok()
+            .and_then(|to_hdr| to_hdr.tag().filter(|t| !t.is_empty()).map(str::to_owned));
+        if let Some(ref tag) = to_tag_opt {
+            pending.remote_tag = Some(tag.clone());
         }
         if let Ok(Some(contact)) = msg.contact() {
-            self.remote_contact = Some(contact.uri);
+            pending.remote_contact = Some(contact.uri);
         }
+
+        let restore_pending = |was_ringing: bool, p: Box<PendingUacInvite>| {
+            if was_ringing {
+                CallPhase::Uac(UacPhase::Ringing(p))
+            } else {
+                CallPhase::Uac(UacPhase::Inviting(p))
+            }
+        };
 
         match resp.status_code {
             100 => {
+                self.phase = restore_pending(was_ringing, pending);
                 step.events.push(SipCallEvent::Trying);
             }
             101..=199 => {
-                self.state = SipCallState::Ringing;
-                let sdp = msg.sdp_body()?;
+                let sdp = match msg.sdp_body() {
+                    Ok(sdp) => sdp,
+                    Err(err) => {
+                        self.phase = restore_pending(was_ringing, pending);
+                        return Err(err);
+                    }
+                };
+                self.phase = CallPhase::Uac(UacPhase::Ringing(pending));
                 step.events.push(SipCallEvent::Ringing { sdp });
             }
             200..=299 => {
-                let sdp = msg.sdp_body()?;
-                self.remote_sdp = sdp.clone();
-                let ack = self.build_ack_for_invite(cseq.seq)?;
-                self.state = SipCallState::Established;
+                // RFC 3261 §12.1.1: 2xx INVITE responses MUST carry a non-empty To tag to
+                // establish a confirmed dialog.
+                let Some(confirmed_tag) = to_tag_opt else {
+                    self.phase = restore_pending(was_ringing, pending);
+                    return Err(SipError::Syntax {
+                        context: "To",
+                        detail: "2xx INVITE response missing required To tag parameter".to_owned(),
+                    });
+                };
+                let sdp = match msg.sdp_body() {
+                    Ok(sdp) => sdp,
+                    Err(err) => {
+                        self.phase = restore_pending(was_ringing, pending);
+                        return Err(err);
+                    }
+                };
+                let ack = self.build_ack_for_invite(
+                    &pending.call_id,
+                    &pending.remote_uri,
+                    pending.remote_contact.as_ref(),
+                    Some(confirmed_tag.as_str()),
+                    cseq.seq,
+                );
+                let dialog = Box::new(ConfirmedDialog {
+                    call_id: pending.call_id,
+                    remote_uri: pending.remote_uri,
+                    remote_contact: pending.remote_contact,
+                    remote_tag: confirmed_tag,
+                    remote_sdp: sdp.clone(),
+                });
+                self.phase = CallPhase::Uac(UacPhase::Established(dialog));
                 step.outbound.push(SipMessage::Request(ack));
                 step.events
                     .push(SipCallEvent::Established { remote_sdp: sdp });
             }
             401 | 407 => {
                 // ACK the 401/407 response first (RFC 3261 §17.1.1.3).
-                let ack = self.build_ack_for_invite(cseq.seq)?;
+                let ack = self.build_ack_for_invite(
+                    &pending.call_id,
+                    &pending.remote_uri,
+                    pending.remote_contact.as_ref(),
+                    pending.remote_tag.as_deref(),
+                    cseq.seq,
+                );
                 step.outbound.push(SipMessage::Request(ack));
 
                 let challenge_hdr = if resp.status_code == 401 {
@@ -2052,16 +2422,20 @@ impl SipCallSession {
 
                 if let (Some(raw_challenge), Some(creds)) =
                     (challenge_hdr, &self.config.credentials)
-                    && self.auth_retries < 2
+                    && pending.auth_retries < 2
                 {
-                    let challenge = SipDigestChallenge::parse(raw_challenge)?;
-                    let target_uri = self
-                        .remote_uri
-                        .as_ref()
-                        .map(ToString::to_string)
-                        .unwrap_or_default();
-                    self.auth_retries += 1;
-                    let cnonce = format!("cnonce-{}", self.auth_retries);
+                    let challenge = match SipDigestChallenge::parse(raw_challenge) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            self.phase = CallPhase::Uac(UacPhase::Terminated {
+                                call_id: pending.call_id,
+                            });
+                            return Err(err);
+                        }
+                    };
+                    let target_uri = pending.remote_uri.to_string();
+                    pending.auth_retries += 1;
+                    let cnonce = format!("cnonce-{}", pending.auth_retries);
                     let auth = SipDigestAuth::respond(
                         &challenge,
                         &creds.username,
@@ -2069,22 +2443,31 @@ impl SipCallSession {
                         SipMethod::Invite,
                         &target_uri,
                         &cnonce,
-                        u32::from(self.auth_retries),
+                        u32::from(pending.auth_retries),
                     );
                     let auth_hdr_name = if resp.status_code == 401 {
                         "Authorization"
                     } else {
                         "Proxy-Authorization"
                     };
-                    let retry =
-                        self.build_invite_request(Some((auth_hdr_name, auth.to_header_value())));
+                    let retry = self.build_invite_request(
+                        &pending.call_id,
+                        &pending.remote_uri,
+                        pending.last_offer_sdp.as_ref(),
+                        Some((auth_hdr_name, auth.to_header_value())),
+                    );
+                    pending.remote_contact = None;
+                    pending.remote_tag = None;
+                    self.phase = CallPhase::Uac(UacPhase::Inviting(pending));
                     step.outbound.push(retry);
                     step.events.push(SipCallEvent::AuthChallenge {
                         status_code: resp.status_code,
                         realm: challenge.realm,
                     });
                 } else {
-                    self.state = SipCallState::Terminated;
+                    self.phase = CallPhase::Uac(UacPhase::Terminated {
+                        call_id: pending.call_id,
+                    });
                     step.events.push(SipCallEvent::Rejected {
                         status_code: resp.status_code,
                         reason_phrase: resp.reason_phrase.clone(),
@@ -2092,15 +2475,25 @@ impl SipCallSession {
                 }
             }
             300..=699 => {
-                let ack = self.build_ack_for_invite(cseq.seq)?;
-                self.state = SipCallState::Terminated;
+                let ack = self.build_ack_for_invite(
+                    &pending.call_id,
+                    &pending.remote_uri,
+                    pending.remote_contact.as_ref(),
+                    pending.remote_tag.as_deref(),
+                    cseq.seq,
+                );
+                self.phase = CallPhase::Uac(UacPhase::Terminated {
+                    call_id: pending.call_id,
+                });
                 step.outbound.push(SipMessage::Request(ack));
                 step.events.push(SipCallEvent::Rejected {
                     status_code: resp.status_code,
                     reason_phrase: resp.reason_phrase.clone(),
                 });
             }
-            _ => {}
+            _ => {
+                self.phase = restore_pending(was_ringing, pending);
+            }
         }
 
         Ok(step)
@@ -2114,13 +2507,15 @@ impl SipCallSession {
         )
     }
 
-    fn build_invite_request(&mut self, auth_header: Option<(&str, String)>) -> SipMessage {
+    fn build_invite_request(
+        &mut self,
+        call_id: &str,
+        target: &SipUri,
+        offer_sdp: Option<&SessionDescription>,
+        auth_header: Option<(&str, String)>,
+    ) -> SipMessage {
         self.local_cseq += 1;
         let branch = self.next_branch();
-        let target = self
-            .remote_uri
-            .clone()
-            .unwrap_or_else(|| self.config.local_uri.clone());
         let via = SipVia::new(
             &self.config.transport,
             &self.config.via_host,
@@ -2133,12 +2528,12 @@ impl SipCallSession {
             seq: self.local_cseq,
             method: SipMethod::Invite,
         };
-        let mut req = SipRequest::new(SipMethod::Invite, target)
+        let mut req = SipRequest::new(SipMethod::Invite, target.clone())
             .with_header("Via", via.to_string())
             .with_header("Max-Forwards", "70")
             .with_header("From", from.to_string())
             .with_header("To", to.to_string())
-            .with_header("Call-ID", self.call_id.clone())
+            .with_header("Call-ID", call_id)
             .with_header("CSeq", cseq.to_string())
             .with_header(
                 "Contact",
@@ -2147,20 +2542,21 @@ impl SipCallSession {
         if let Some((hdr_name, hdr_val)) = auth_header {
             req = req.with_header(hdr_name, hdr_val);
         }
-        if let Some(ref sdp) = self.last_offer_sdp {
+        if let Some(sdp) = offer_sdp {
             req = req.with_sdp(sdp);
         }
         SipMessage::Request(req)
     }
 
-    fn build_ack_for_invite(&mut self, invite_cseq: u32) -> Result<SipRequest, SipError> {
-        let target = self
-            .remote_contact
-            .clone()
-            .or_else(|| self.remote_uri.clone())
-            .ok_or_else(|| {
-                SipError::InvalidState("missing remote target URI for ACK".to_owned())
-            })?;
+    fn build_ack_for_invite(
+        &mut self,
+        call_id: &str,
+        remote_uri: &SipUri,
+        remote_contact: Option<&SipUri>,
+        remote_tag: Option<&str>,
+        invite_cseq: u32,
+    ) -> SipRequest {
+        let target = remote_contact.unwrap_or(remote_uri).clone();
         let branch = self.next_branch();
         let via = SipVia::new(
             &self.config.transport,
@@ -2169,29 +2565,33 @@ impl SipCallSession {
             branch,
         );
         let from = SipNameAddr::new(self.config.local_uri.clone()).with_tag(&self.config.local_tag);
-        let mut to = SipNameAddr::new(self.remote_uri.clone().unwrap_or_else(|| target.clone()));
-        if let Some(ref tag) = self.remote_tag {
+        let mut to = SipNameAddr::new(remote_uri.clone());
+        if let Some(tag) = remote_tag {
             to = to.with_tag(tag);
         }
         let cseq = SipCSeq {
             seq: invite_cseq,
             method: SipMethod::Ack,
         };
-        Ok(SipRequest::new(SipMethod::Ack, target)
+        SipRequest::new(SipMethod::Ack, target)
             .with_header("Via", via.to_string())
             .with_header("Max-Forwards", "70")
             .with_header("From", from.to_string())
             .with_header("To", to.to_string())
-            .with_header("Call-ID", self.call_id.clone())
-            .with_header("CSeq", cseq.to_string()))
+            .with_header("Call-ID", call_id)
+            .with_header("CSeq", cseq.to_string())
     }
 
-    fn build_in_dialog_request(&mut self, method: SipMethod) -> Result<SipRequest, SipError> {
-        let target = self
+    fn build_in_dialog_request(
+        &mut self,
+        dialog: &ConfirmedDialog,
+        method: SipMethod,
+    ) -> SipRequest {
+        let target = dialog
             .remote_contact
-            .clone()
-            .or_else(|| self.remote_uri.clone())
-            .ok_or_else(|| SipError::InvalidState("missing remote target URI".to_owned()))?;
+            .as_ref()
+            .unwrap_or(&dialog.remote_uri)
+            .clone();
         self.local_cseq += 1;
         let branch = self.next_branch();
         let via = SipVia::new(
@@ -2201,60 +2601,51 @@ impl SipCallSession {
             branch,
         );
         let from = SipNameAddr::new(self.config.local_uri.clone()).with_tag(&self.config.local_tag);
-        let mut to = SipNameAddr::new(self.remote_uri.clone().unwrap_or_else(|| target.clone()));
-        if let Some(ref tag) = self.remote_tag {
-            to = to.with_tag(tag);
-        }
+        let to = SipNameAddr::new(dialog.remote_uri.clone()).with_tag(&dialog.remote_tag);
         let cseq = SipCSeq {
             seq: self.local_cseq,
             method,
         };
-        Ok(SipRequest::new(method, target)
+        SipRequest::new(method, target)
             .with_header("Via", via.to_string())
             .with_header("Max-Forwards", "70")
             .with_header("From", from.to_string())
             .with_header("To", to.to_string())
-            .with_header("Call-ID", self.call_id.clone())
+            .with_header("Call-ID", &dialog.call_id)
             .with_header("CSeq", cseq.to_string())
             .with_header(
                 "Contact",
                 SipNameAddr::new(self.config.local_contact.clone()).to_string(),
-            ))
+            )
     }
 
     fn build_invite_response(
         &self,
+        pending: &PendingUasInvite,
         status_code: u16,
         reason_phrase: &str,
         include_to_tag: bool,
-    ) -> Result<SipResponse, SipError> {
-        let cseq = self
-            .pending_invite_cseq
-            .ok_or_else(|| SipError::InvalidState("no pending INVITE to answer".to_owned()))?;
-        let from = self
-            .pending_invite_from
-            .as_ref()
-            .ok_or_else(|| SipError::InvalidState("no pending INVITE From header".to_owned()))?;
+    ) -> SipResponse {
         let mut to = SipNameAddr::new(self.config.local_uri.clone());
         if include_to_tag {
             to = to.with_tag(&self.config.local_tag);
         }
         let mut resp = SipResponse::new(status_code, reason_phrase);
-        for via in &self.pending_invite_vias {
+        for via in &pending.vias {
             resp = resp.with_header("Via", via.to_string());
         }
         resp = resp
-            .with_header("From", from.to_string())
+            .with_header("From", pending.from.to_string())
             .with_header("To", to.to_string())
-            .with_header("Call-ID", self.call_id.clone())
-            .with_header("CSeq", cseq.to_string());
+            .with_header("Call-ID", &pending.call_id)
+            .with_header("CSeq", pending.cseq.to_string());
         if status_code >= 180 {
             resp = resp.with_header(
                 "Contact",
                 SipNameAddr::new(self.config.local_contact.clone()).to_string(),
             );
         }
-        Ok(resp)
+        resp
     }
 }
 
@@ -3160,5 +3551,304 @@ mod tests {
         let unreg = reg.build_unregister();
         assert_eq!(unreg.header("Expires"), Some("0"));
         assert_eq!(reg.state(), SipRegisterState::Unregistered);
+    }
+
+    fn make_test_cfg(user: &str, host: &str, tag: &str) -> SipCallConfig {
+        SipCallConfig {
+            local_uri: SipUri::new(Some(user), host, None),
+            local_contact: SipUri::new(Some(user), host, Some(5060)),
+            via_host: host.to_owned(),
+            via_port: Some(5060),
+            transport: "UDP".to_owned(),
+            local_tag: tag.to_owned(),
+            call_id: format!("call-{tag}@{host}"),
+            branch_prefix: tag.to_owned(),
+            credentials: None,
+        }
+    }
+
+    #[test]
+    fn b2_regression_sip_call_session_phase_guards_and_absorbing_terminated() {
+        let mut uac = SipCallSession::new_uac(
+            make_test_cfg("alice", "192.0.2.1", "uac1"),
+            SipUri::new(Some("bob"), "198.51.100.2", None),
+        );
+        let mut uas = SipCallSession::new_uas(make_test_cfg("bob", "198.51.100.2", "uas1"));
+
+        let invite = uac.start_invite(None).unwrap();
+        let _ = uas.handle_message(&invite).unwrap();
+        assert_eq!(uas.state(), SipCallState::Ringing);
+
+        // 1. UAS must NOT transition to Established on ACK before accept_invite() (200 OK) is sent!
+        let premature_ack = SipMessage::Request(
+            SipRequest::new(
+                SipMethod::Ack,
+                SipUri::new(Some("bob"), "198.51.100.2", None),
+            )
+            .with_header("Via", "SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK-ack0")
+            .with_header("From", "<sip:alice@192.0.2.1>;tag=uac1")
+            .with_header("To", "<sip:bob@198.51.100.2>;tag=uas1")
+            .with_header("Call-ID", uac.call_id())
+            .with_header("CSeq", "1 ACK"),
+        );
+        assert!(matches!(
+            uas.handle_message(&premature_ack),
+            Err(SipError::InvalidState(_))
+        ));
+        assert_eq!(uas.state(), SipCallState::Ringing);
+
+        // 2. UAC must reject 200 OK without a To;tag= (no Established with remote_tag == None!).
+        let ok_no_tag = SipMessage::Response(
+            SipResponse::new(200, "OK")
+                .with_header("Via", "SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK-uac1-1")
+                .with_header("From", "<sip:alice@192.0.2.1>;tag=uac1")
+                .with_header("To", "<sip:bob@198.51.100.2>")
+                .with_header("Call-ID", uac.call_id())
+                .with_header("CSeq", "1 INVITE"),
+        );
+        assert!(matches!(
+            uac.handle_message(&ok_no_tag),
+            Err(SipError::Syntax { context: "To", .. })
+        ));
+        assert_eq!(uac.state(), SipCallState::Inviting);
+
+        // 3. UAS must reject responses to INVITE.
+        let ok_with_tag = uas.accept_invite(None).unwrap();
+        assert!(matches!(
+            uas.handle_message(&ok_with_tag),
+            Err(SipError::InvalidState(_))
+        ));
+        // Double accept_invite is rejected (already AcceptedAwaitingAck).
+        assert!(matches!(
+            uas.accept_invite(None),
+            Err(SipError::InvalidState(_))
+        ));
+
+        // 4. Complete dialog normally, then terminate -> 200 OK / REFER / BYE / CANCEL can NEVER revive Terminated!
+        let uac_step = uac.handle_message(&ok_with_tag).unwrap();
+        assert_eq!(uac.state(), SipCallState::Established);
+        let ack = &uac_step.outbound[0];
+        let _ = uas.handle_message(ack).unwrap();
+        assert_eq!(uas.state(), SipCallState::Established);
+
+        let bye = uac.send_bye().unwrap();
+        let uas_bye = uas.handle_message(&bye).unwrap();
+        assert_eq!(uas.state(), SipCallState::Terminated);
+        let _ = uac.handle_message(&uas_bye.outbound[0]).unwrap();
+        assert_eq!(uac.state(), SipCallState::Terminated);
+
+        // Terminated is strictly absorbing for both UAC and UAS.
+        assert!(matches!(
+            uac.handle_message(&ok_with_tag),
+            Err(SipError::InvalidState(_))
+        ));
+        assert_eq!(uac.state(), SipCallState::Terminated);
+        assert!(matches!(
+            uas.handle_message(&bye),
+            Err(SipError::InvalidState(_))
+        ));
+        assert_eq!(uas.state(), SipCallState::Terminated);
+    }
+
+    #[test]
+    fn b2_randomized_sip_call_session_state_machine_invariants() {
+        let mut seed: u64 = 0xB2_5190_CAFE_BABE;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        let mut total_steps = 0usize;
+        let refer_target = SipUri::new(Some("transfer"), "198.51.100.99", None);
+
+        for round in 0..80usize {
+            let is_uac = round % 2 == 0;
+            let mut sess = if is_uac {
+                SipCallSession::new_uac(
+                    make_test_cfg("alice", "192.0.2.1", "uac"),
+                    SipUri::new(Some("bob"), "198.51.100.2", None),
+                )
+            } else {
+                SipCallSession::new_uas(make_test_cfg("bob", "198.51.100.2", "uas"))
+            };
+
+            let mut uas_accepted = false;
+            let mut was_terminated = false;
+
+            for step_i in 0..70u32 {
+                total_steps += 1;
+                let prev_state = sess.state();
+
+                match next_u64() % 13 {
+                    0 => {
+                        let _ = sess.start_invite(None);
+                    }
+                    1 => {
+                        let _ = sess.send_ringing(None);
+                    }
+                    2 => {
+                        if sess.accept_invite(None).is_ok() {
+                            uas_accepted = true;
+                        }
+                    }
+                    3 => {
+                        let _ = sess.send_bye();
+                    }
+                    4 => {
+                        let _ = sess.send_refer(refer_target.clone());
+                    }
+                    5 => {
+                        // Inbound INVITE (randomly with or without From tag)
+                        let from = if (next_u64() & 1) == 0 {
+                            "<sip:alice@192.0.2.1>;tag=rem-tag"
+                        } else {
+                            "<sip:alice@192.0.2.1>"
+                        };
+                        let msg = SipMessage::Request(
+                            SipRequest::new(
+                                SipMethod::Invite,
+                                SipUri::new(Some("bob"), "198.51.100.2", None),
+                            )
+                            .with_header("Via", "SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK-1")
+                            .with_header("From", from)
+                            .with_header("To", "<sip:bob@198.51.100.2>")
+                            .with_header("Call-ID", "fuzz-call-id")
+                            .with_header("CSeq", "1 INVITE"),
+                        );
+                        let _ = sess.handle_message(&msg);
+                    }
+                    6 => {
+                        // Inbound ACK
+                        let msg = SipMessage::Request(
+                            SipRequest::new(
+                                SipMethod::Ack,
+                                SipUri::new(Some("bob"), "198.51.100.2", None),
+                            )
+                            .with_header("Via", "SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK-2")
+                            .with_header("From", "<sip:alice@192.0.2.1>;tag=rem-tag")
+                            .with_header("To", "<sip:bob@198.51.100.2>;tag=uas")
+                            .with_header("Call-ID", "fuzz-call-id")
+                            .with_header("CSeq", "1 ACK"),
+                        );
+                        let res = sess.handle_message(&msg);
+                        if !is_uac && !uas_accepted {
+                            assert!(res.is_err());
+                        }
+                    }
+                    7 => {
+                        // Inbound 180 / 200 (randomly missing To tag) / 486 to INVITE
+                        let (code, reason) = match next_u64() % 3 {
+                            0 => (180, "Ringing"),
+                            1 => (200, "OK"),
+                            _ => (486, "Busy Here"),
+                        };
+                        let to = if (next_u64() & 1) == 0 {
+                            "<sip:bob@198.51.100.2>;tag=srv-tag"
+                        } else {
+                            "<sip:bob@198.51.100.2>"
+                        };
+                        let msg = SipMessage::Response(
+                            SipResponse::new(code, reason)
+                                .with_header("Via", "SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK-1")
+                                .with_header("From", "<sip:alice@192.0.2.1>;tag=uac")
+                                .with_header("To", to)
+                                .with_header("Call-ID", "call-uac@192.0.2.1")
+                                .with_header("CSeq", "1 INVITE"),
+                        );
+                        let _ = sess.handle_message(&msg);
+                    }
+                    8 => {
+                        // Inbound 200 OK to BYE
+                        let msg = SipMessage::Response(
+                            SipResponse::new(200, "OK")
+                                .with_header("Via", "SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK-b")
+                                .with_header("From", "<sip:alice@192.0.2.1>;tag=uac")
+                                .with_header("To", "<sip:bob@198.51.100.2>;tag=srv-tag")
+                                .with_header("Call-ID", "call-uac@192.0.2.1")
+                                .with_header("CSeq", format!("{} BYE", step_i + 2)),
+                        );
+                        let _ = sess.handle_message(&msg);
+                    }
+                    9 => {
+                        // Inbound BYE
+                        let msg = SipMessage::Request(
+                            SipRequest::new(
+                                SipMethod::Bye,
+                                SipUri::new(Some("bob"), "198.51.100.2", None),
+                            )
+                            .with_header("Via", "SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK-bye")
+                            .with_header("From", "<sip:alice@192.0.2.1>;tag=rem-tag")
+                            .with_header("To", "<sip:bob@198.51.100.2>;tag=uas")
+                            .with_header("Call-ID", "fuzz-call-id")
+                            .with_header("CSeq", "2 BYE"),
+                        );
+                        let _ = sess.handle_message(&msg);
+                    }
+                    10 => {
+                        // Inbound CANCEL
+                        let msg = SipMessage::Request(
+                            SipRequest::new(
+                                SipMethod::Cancel,
+                                SipUri::new(Some("bob"), "198.51.100.2", None),
+                            )
+                            .with_header("Via", "SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK-1")
+                            .with_header("From", "<sip:alice@192.0.2.1>;tag=rem-tag")
+                            .with_header("To", "<sip:bob@198.51.100.2>")
+                            .with_header("Call-ID", "fuzz-call-id")
+                            .with_header("CSeq", "1 CANCEL"),
+                        );
+                        let _ = sess.handle_message(&msg);
+                    }
+                    _ => {
+                        // Inbound REFER
+                        let msg = SipMessage::Request(
+                            SipRequest::new(
+                                SipMethod::Refer,
+                                SipUri::new(Some("bob"), "198.51.100.2", None),
+                            )
+                            .with_header("Via", "SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK-ref")
+                            .with_header("From", "<sip:alice@192.0.2.1>;tag=rem-tag")
+                            .with_header("To", "<sip:bob@198.51.100.2>;tag=uas")
+                            .with_header("Call-ID", "fuzz-call-id")
+                            .with_header("CSeq", "3 REFER")
+                            .with_header("Refer-To", "<sip:transfer@198.51.100.99>"),
+                        );
+                        let _ = sess.handle_message(&msg);
+                    }
+                }
+
+                // Invariants verified after EVERY step:
+                if was_terminated {
+                    assert_eq!(
+                        sess.state(),
+                        SipCallState::Terminated,
+                        "Terminated must be strictly absorbing (prev={prev_state:?})"
+                    );
+                }
+                if sess.state() == SipCallState::Terminated {
+                    was_terminated = true;
+                }
+                if sess.state() == SipCallState::Established {
+                    match &sess.phase {
+                        CallPhase::Uac(UacPhase::Established(d))
+                        | CallPhase::Uas(UasPhase::Established(d)) => {
+                            assert!(!d.remote_tag.is_empty());
+                            assert!(!d.call_id.is_empty());
+                        }
+                        _ => panic!("Established state must carry ConfirmedDialog"),
+                    }
+                    if !is_uac {
+                        assert!(
+                            uas_accepted,
+                            "UAS reached Established without accept_invite"
+                        );
+                    }
+                }
+            }
+        }
+
+        assert!(total_steps >= 5_000);
     }
 }

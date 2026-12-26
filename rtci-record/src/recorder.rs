@@ -309,6 +309,57 @@ impl ActiveSegmentMuxer {
     }
 }
 
+#[derive(Debug)]
+struct OpenSegment<M> {
+    muxer: M,
+    start_ms: Option<u64>,
+    max_ms: u64,
+    video_frames: u64,
+    audio_frames: u64,
+}
+
+impl<M> OpenSegment<M> {
+    fn new(muxer: M) -> Self {
+        Self {
+            muxer,
+            start_ms: None,
+            max_ms: 0,
+            video_frames: 0,
+            audio_frames: 0,
+        }
+    }
+
+    fn has_frames(&self) -> bool {
+        self.video_frames > 0 || self.audio_frames > 0
+    }
+}
+
+#[derive(Debug)]
+enum RecorderPhase<M> {
+    /// Actively recording incoming frames into an open segment.
+    Active {
+        segment: Box<OpenSegment<M>>,
+        /// Set after resuming from redaction so the next written frame flushes the prior
+        /// cluster/fragment boundary before starting a fresh post-redaction GOP/cluster.
+        gap_pending: bool,
+    },
+    /// Suppressing incoming frames for PCI-DSS / PII redaction while retaining the open
+    /// segment for seamless resumption.
+    Redacting { segment: Box<OpenSegment<M>> },
+    /// Recording has been finalized; no further media or redaction transitions are possible.
+    Finalized,
+}
+
+impl<M> RecorderPhase<M> {
+    fn is_finalized(&self) -> bool {
+        matches!(self, Self::Finalized)
+    }
+
+    fn is_redacting(&self) -> bool {
+        matches!(self, Self::Redacting { .. })
+    }
+}
+
 /// Server-side A/V synchronized segmenting recorder.
 ///
 /// Accepts encoded video and audio frames (with either raw 32-bit RTP timestamps or
@@ -320,19 +371,12 @@ impl ActiveSegmentMuxer {
 pub struct Recorder {
     config: RecorderConfig,
     sync: TimelineSync,
-    active: Option<ActiveSegmentMuxer>,
+    phase: RecorderPhase<ActiveSegmentMuxer>,
     next_sequence: u64,
-    segment_start_ms: Option<u64>,
-    segment_max_ms: u64,
     last_ts_ms: u64,
-    segment_video_frames: u64,
-    segment_audio_frames: u64,
-    redacting: bool,
-    redaction_gap_pending: bool,
     redacted_video_frames: u64,
     redacted_audio_frames: u64,
     audit_log: ComplianceAuditLog,
-    finalized: bool,
 }
 
 impl Recorder {
@@ -346,7 +390,7 @@ impl Recorder {
     /// configuration.
     pub fn new(config: RecorderConfig) -> Result<Self> {
         let sync = build_timeline_sync(&config)?;
-        let active = ActiveSegmentMuxer::new(&config)?;
+        let muxer = ActiveSegmentMuxer::new(&config)?;
 
         let mut audit_log = ComplianceAuditLog::new();
         audit_log.append(
@@ -358,19 +402,15 @@ impl Recorder {
         Ok(Self {
             config,
             sync,
-            active: Some(active),
+            phase: RecorderPhase::Active {
+                segment: Box::new(OpenSegment::new(muxer)),
+                gap_pending: false,
+            },
             next_sequence: 0,
-            segment_start_ms: None,
-            segment_max_ms: 0,
             last_ts_ms: 0,
-            segment_video_frames: 0,
-            segment_audio_frames: 0,
-            redacting: false,
-            redaction_gap_pending: false,
             redacted_video_frames: 0,
             redacted_audio_frames: 0,
             audit_log,
-            finalized: false,
         })
     }
 
@@ -403,13 +443,18 @@ impl Recorder {
     ///
     /// While redacting, incoming audio and video frames are suppressed and never written
     /// to RAM buffers or disk, while RTP timeline synchronization continues smoothly so
-    /// recording resumes monotonically without timestamp drift.
+    /// recording resumes monotonically without timestamp drift. Calling this after
+    /// [`Self::finish`] is a no-op and never appends to the compliance audit log.
     pub fn pause_redaction(&mut self, reason: impl Into<String>, ts_ms: u64) {
-        if self.redacting {
+        if !matches!(self.phase, RecorderPhase::Active { .. }) {
             return;
         }
-        self.redacting = true;
-        self.redaction_gap_pending = true;
+        let RecorderPhase::Active { segment, .. } =
+            std::mem::replace(&mut self.phase, RecorderPhase::Finalized)
+        else {
+            unreachable!("checked above");
+        };
+        self.phase = RecorderPhase::Redacting { segment };
         self.last_ts_ms = self.last_ts_ms.max(ts_ms);
         self.audit_log.append(
             ts_ms,
@@ -421,11 +466,21 @@ impl Recorder {
     }
 
     /// Resumes media recording after a PCI-DSS / PII redaction window.
+    ///
+    /// Calling this when not redacting or after [`Self::finish`] is a no-op.
     pub fn resume_redaction(&mut self, ts_ms: u64) {
-        if !self.redacting {
+        if !matches!(self.phase, RecorderPhase::Redacting { .. }) {
             return;
         }
-        self.redacting = false;
+        let RecorderPhase::Redacting { segment } =
+            std::mem::replace(&mut self.phase, RecorderPhase::Finalized)
+        else {
+            unreachable!("checked above");
+        };
+        self.phase = RecorderPhase::Active {
+            segment,
+            gap_pending: true,
+        };
         self.last_ts_ms = self.last_ts_ms.max(ts_ms);
         self.audit_log
             .append(ts_ms, AuditEventKind::RedactionResumed, "");
@@ -434,7 +489,7 @@ impl Recorder {
     /// Returns `true` if the recorder is currently suppressing frames for redaction.
     #[must_use]
     pub fn is_redacting(&self) -> bool {
-        self.redacting
+        self.phase.is_redacting()
     }
 
     /// Returns the total number of video frames suppressed during redaction windows.
@@ -582,51 +637,45 @@ impl Recorder {
     ///
     /// Returns `Ok(None)` if no frames were recorded in the current segment. Subsequent
     /// calls to push frames or `finish()` return [`RecordError::AlreadyFinalized`].
+    /// If redaction is active when `finish()` is called, a `RedactionResumed` audit entry
+    /// is recorded prior to `RecordingFinalized` and [`Self::is_redacting`] becomes `false`.
     ///
     /// # Errors
     ///
     /// Returns [`RecordError::AlreadyFinalized`] if already finalized, or any muxing error.
     pub fn finish(&mut self) -> Result<Option<RecordedSegment>> {
-        self.ensure_open()?;
-        self.finalized = true;
+        let prev = std::mem::replace(&mut self.phase, RecorderPhase::Finalized);
+        let (segment, was_redacting) = match prev {
+            RecorderPhase::Active { segment, .. } => (segment, false),
+            RecorderPhase::Redacting { segment } => (segment, true),
+            RecorderPhase::Finalized => return Err(RecordError::AlreadyFinalized),
+        };
 
-        let active = self.active.take().ok_or(RecordError::AlreadyFinalized)?;
-        let segment = if self.segment_has_frames() {
-            let start_ms = self.segment_start_ms.unwrap_or(0);
-            let duration_ms = self.segment_max_ms.saturating_sub(start_ms);
-            Some(self.build_segment(active, start_ms, duration_ms)?)
+        let final_ts = self.last_ts_ms.max(segment.max_ms);
+        if was_redacting {
+            self.audit_log
+                .append(final_ts, AuditEventKind::RedactionResumed, "");
+        }
+
+        let recorded = if segment.has_frames() {
+            let start_ms = segment.start_ms.unwrap_or(0);
+            let duration_ms = segment.max_ms.saturating_sub(start_ms);
+            Some(self.build_segment(*segment, start_ms, duration_ms)?)
         } else {
             None
         };
 
-        let final_ts = self.last_ts_ms.max(self.segment_max_ms);
         self.audit_log
             .append(final_ts, AuditEventKind::RecordingFinalized, "");
-        Ok(segment)
+        Ok(recorded)
     }
 
     fn ensure_open(&self) -> Result<()> {
-        if self.finalized {
+        if self.phase.is_finalized() {
             Err(RecordError::AlreadyFinalized)
         } else {
             Ok(())
         }
-    }
-
-    fn segment_has_frames(&self) -> bool {
-        self.segment_video_frames > 0 || self.segment_audio_frames > 0
-    }
-
-    fn flush_pending_redaction_boundary(&mut self) -> Result<()> {
-        if self.redaction_gap_pending {
-            self.redaction_gap_pending = false;
-            if self.segment_has_frames()
-                && let Some(active) = self.active.as_mut()
-            {
-                active.flush_boundary()?;
-            }
-        }
-        Ok(())
     }
 
     fn push_video_internal(
@@ -637,9 +686,13 @@ impl Recorder {
         data: &[u8],
     ) -> Result<Option<RecordedSegment>> {
         self.last_ts_ms = self.last_ts_ms.max(pts_ms);
-        if self.redacting {
-            self.redacted_video_frames += 1;
-            return Ok(None);
+        match &mut self.phase {
+            RecorderPhase::Finalized => return Err(RecordError::AlreadyFinalized),
+            RecorderPhase::Redacting { .. } => {
+                self.redacted_video_frames += 1;
+                return Ok(None);
+            }
+            RecorderPhase::Active { .. } => {}
         }
         if data.is_empty() {
             return Err(RecordError::InvalidFramePayload(
@@ -650,15 +703,19 @@ impl Recorder {
         self.flush_pending_redaction_boundary()?;
         let emitted = self.maybe_rotate(pts_ms, is_keyframe)?;
 
-        let seg_start = *self.segment_start_ms.get_or_insert(pts_ms);
-        if pts_ms > self.segment_max_ms {
-            self.segment_max_ms = pts_ms;
+        let RecorderPhase::Active { segment, .. } = &mut self.phase else {
+            return Err(RecordError::AlreadyFinalized);
+        };
+        let seg_start = *segment.start_ms.get_or_insert(pts_ms);
+        if pts_ms > segment.max_ms {
+            segment.max_ms = pts_ms;
         }
         let rel_ms = pts_ms.saturating_sub(seg_start);
 
-        let active = self.active.as_mut().ok_or(RecordError::AlreadyFinalized)?;
-        active.write_video(rel_ms, track_ticks, is_keyframe, data)?;
-        self.segment_video_frames += 1;
+        segment
+            .muxer
+            .write_video(rel_ms, track_ticks, is_keyframe, data)?;
+        segment.video_frames += 1;
 
         Ok(emitted)
     }
@@ -670,9 +727,13 @@ impl Recorder {
         data: &[u8],
     ) -> Result<Option<RecordedSegment>> {
         self.last_ts_ms = self.last_ts_ms.max(pts_ms);
-        if self.redacting {
-            self.redacted_audio_frames += 1;
-            return Ok(None);
+        match &mut self.phase {
+            RecorderPhase::Finalized => return Err(RecordError::AlreadyFinalized),
+            RecorderPhase::Redacting { .. } => {
+                self.redacted_audio_frames += 1;
+                return Ok(None);
+            }
+            RecorderPhase::Active { .. } => {}
         }
         if data.is_empty() {
             return Err(RecordError::InvalidFramePayload(
@@ -683,17 +744,34 @@ impl Recorder {
         self.flush_pending_redaction_boundary()?;
         let emitted = self.maybe_rotate(pts_ms, false)?;
 
-        let seg_start = *self.segment_start_ms.get_or_insert(pts_ms);
-        if pts_ms > self.segment_max_ms {
-            self.segment_max_ms = pts_ms;
+        let RecorderPhase::Active { segment, .. } = &mut self.phase else {
+            return Err(RecordError::AlreadyFinalized);
+        };
+        let seg_start = *segment.start_ms.get_or_insert(pts_ms);
+        if pts_ms > segment.max_ms {
+            segment.max_ms = pts_ms;
         }
         let rel_ms = pts_ms.saturating_sub(seg_start);
 
-        let active = self.active.as_mut().ok_or(RecordError::AlreadyFinalized)?;
-        active.write_audio(rel_ms, track_ticks, data)?;
-        self.segment_audio_frames += 1;
+        segment.muxer.write_audio(rel_ms, track_ticks, data)?;
+        segment.audio_frames += 1;
 
         Ok(emitted)
+    }
+
+    fn flush_pending_redaction_boundary(&mut self) -> Result<()> {
+        if let RecorderPhase::Active {
+            segment,
+            gap_pending,
+        } = &mut self.phase
+            && *gap_pending
+        {
+            *gap_pending = false;
+            if segment.has_frames() {
+                segment.muxer.flush_boundary()?;
+            }
+        }
+        Ok(())
     }
 
     fn maybe_rotate(
@@ -701,22 +779,23 @@ impl Recorder {
         incoming_pts_ms: u64,
         is_video_keyframe: bool,
     ) -> Result<Option<RecordedSegment>> {
-        if !self.segment_has_frames() {
+        let RecorderPhase::Active { segment, .. } = &mut self.phase else {
+            return Err(RecordError::AlreadyFinalized);
+        };
+        if !segment.has_frames() {
             return Ok(None);
         }
 
-        let seg_start = self.segment_start_ms.unwrap_or(0);
+        let seg_start = segment.start_ms.unwrap_or(0);
         let policy = &self.config.segment_policy;
 
         let duration_reached = policy
             .max_duration_ms
             .is_some_and(|max_dur| incoming_pts_ms.saturating_sub(seg_start) >= max_dur);
 
-        let bytes_reached = policy.max_bytes.is_some_and(|max_bytes| {
-            self.active
-                .as_ref()
-                .is_some_and(|m| m.estimated_bytes() >= max_bytes)
-        });
+        let bytes_reached = policy
+            .max_bytes
+            .is_some_and(|max_bytes| segment.muxer.estimated_bytes() >= max_bytes);
 
         if !duration_reached && !bytes_reached {
             return Ok(None);
@@ -727,27 +806,23 @@ impl Recorder {
             return Ok(None);
         }
 
-        let old_active = self.active.take().ok_or(RecordError::AlreadyFinalized)?;
+        // Allocate the replacement muxer BEFORE moving the current segment out so an
+        // allocation/initialization failure never leaves the recorder without an OpenSegment.
+        let next_muxer = ActiveSegmentMuxer::new(&self.config)?;
+        let old_segment = std::mem::replace(segment.as_mut(), OpenSegment::new(next_muxer));
         let duration_ms = incoming_pts_ms.saturating_sub(seg_start);
-        let completed = self.build_segment(old_active, seg_start, duration_ms)?;
-
-        // Prepare fresh self-contained muxer for the next segment.
-        self.active = Some(ActiveSegmentMuxer::new(&self.config)?);
-        self.segment_start_ms = None;
-        self.segment_max_ms = 0;
-        self.segment_video_frames = 0;
-        self.segment_audio_frames = 0;
+        let completed = self.build_segment(old_segment, seg_start, duration_ms)?;
 
         Ok(Some(completed))
     }
 
     fn build_segment(
         &mut self,
-        muxer: ActiveSegmentMuxer,
+        segment: OpenSegment<ActiveSegmentMuxer>,
         start_ms: u64,
         duration_ms: u64,
     ) -> Result<RecordedSegment> {
-        let data = muxer.finish()?;
+        let data = segment.muxer.finish()?;
         let sequence = self.next_sequence;
         self.next_sequence += 1;
         let digest = sha256(&data);
@@ -771,8 +846,8 @@ impl Recorder {
             duration_ms,
             format: self.config.format,
             data,
-            video_frames: self.segment_video_frames,
-            audio_frames: self.segment_audio_frames,
+            video_frames: segment.video_frames,
+            audio_frames: segment.audio_frames,
         })
     }
 }
@@ -1166,19 +1241,12 @@ pub struct StreamingRecorder {
     config: RecorderConfig,
     sink: CrashSafeFileSink,
     sync: TimelineSync,
-    active: Option<ActiveStreamingMuxer>,
+    phase: RecorderPhase<Option<ActiveStreamingMuxer>>,
     next_sequence: u64,
-    segment_start_ms: Option<u64>,
-    segment_max_ms: u64,
     last_ts_ms: u64,
-    segment_video_frames: u64,
-    segment_audio_frames: u64,
-    redacting: bool,
-    redaction_gap_pending: bool,
     redacted_video_frames: u64,
     redacted_audio_frames: u64,
     audit_log: ComplianceAuditLog,
-    finalized: bool,
 }
 
 impl StreamingRecorder {
@@ -1203,19 +1271,15 @@ impl StreamingRecorder {
             config,
             sink,
             sync,
-            active: None,
+            phase: RecorderPhase::Active {
+                segment: Box::new(OpenSegment::new(None)),
+                gap_pending: false,
+            },
             next_sequence: 0,
-            segment_start_ms: None,
-            segment_max_ms: 0,
             last_ts_ms: 0,
-            segment_video_frames: 0,
-            segment_audio_frames: 0,
-            redacting: false,
-            redaction_gap_pending: false,
             redacted_video_frames: 0,
             redacted_audio_frames: 0,
             audit_log,
-            finalized: false,
         })
     }
 
@@ -1240,21 +1304,31 @@ impl StreamingRecorder {
     /// Returns the path of the currently open `.inprogress` segment file, if one is active.
     #[must_use]
     pub fn active_inprogress_path(&self) -> Option<&Path> {
-        self.active
-            .as_ref()
-            .map(ActiveStreamingMuxer::inprogress_path)
+        match &self.phase {
+            RecorderPhase::Active { segment, .. } | RecorderPhase::Redacting { segment } => segment
+                .muxer
+                .as_ref()
+                .map(ActiveStreamingMuxer::inprogress_path),
+            RecorderPhase::Finalized => None,
+        }
     }
 
     /// Pauses media recording for PCI-DSS / PII redaction.
     ///
     /// While redacting, incoming frames are completely suppressed (never written to disk
     /// or buffered in memory), while RTP timeline synchronization continues smoothly.
+    /// Calling this after [`Self::finish`] is a no-op and never appends to the compliance
+    /// audit log.
     pub fn pause_redaction(&mut self, reason: impl Into<String>, ts_ms: u64) {
-        if self.redacting {
+        if !matches!(self.phase, RecorderPhase::Active { .. }) {
             return;
         }
-        self.redacting = true;
-        self.redaction_gap_pending = true;
+        let RecorderPhase::Active { segment, .. } =
+            std::mem::replace(&mut self.phase, RecorderPhase::Finalized)
+        else {
+            unreachable!("checked above");
+        };
+        self.phase = RecorderPhase::Redacting { segment };
         self.last_ts_ms = self.last_ts_ms.max(ts_ms);
         self.audit_log.append(
             ts_ms,
@@ -1266,11 +1340,21 @@ impl StreamingRecorder {
     }
 
     /// Resumes media recording after a PCI-DSS / PII redaction window.
+    ///
+    /// Calling this when not redacting or after [`Self::finish`] is a no-op.
     pub fn resume_redaction(&mut self, ts_ms: u64) {
-        if !self.redacting {
+        if !matches!(self.phase, RecorderPhase::Redacting { .. }) {
             return;
         }
-        self.redacting = false;
+        let RecorderPhase::Redacting { segment } =
+            std::mem::replace(&mut self.phase, RecorderPhase::Finalized)
+        else {
+            unreachable!("checked above");
+        };
+        self.phase = RecorderPhase::Active {
+            segment,
+            gap_pending: true,
+        };
         self.last_ts_ms = self.last_ts_ms.max(ts_ms);
         self.audit_log
             .append(ts_ms, AuditEventKind::RedactionResumed, "");
@@ -1279,7 +1363,7 @@ impl StreamingRecorder {
     /// Returns `true` if the recorder is currently suppressing frames for redaction.
     #[must_use]
     pub fn is_redacting(&self) -> bool {
-        self.redacting
+        self.phase.is_redacting()
     }
 
     /// Returns the total number of video frames suppressed during redaction windows.
@@ -1308,11 +1392,15 @@ impl StreamingRecorder {
     ///
     /// Fails if finalized or on I/O / muxing error.
     pub fn flush_fragment(&mut self) -> Result<()> {
-        self.ensure_open()?;
-        if let Some(active) = self.active.as_mut() {
-            active.flush_fragment()?;
+        match &mut self.phase {
+            RecorderPhase::Active { segment, .. } | RecorderPhase::Redacting { segment } => {
+                if let Some(active) = segment.muxer.as_mut() {
+                    active.flush_fragment()?;
+                }
+                Ok(())
+            }
+            RecorderPhase::Finalized => Err(RecordError::AlreadyFinalized),
         }
-        Ok(())
     }
 
     /// Pushes an encoded video frame using its 32-bit RTP timestamp.
@@ -1436,21 +1524,39 @@ impl StreamingRecorder {
     /// calling `sync_all()`, and atomically renaming the active `.inprogress` segment file
     /// to its final path.
     ///
-    /// Returns `Ok(None)` if no frames were recorded in the active segment.
+    /// Returns `Ok(None)` if no frames were recorded in the active segment. If redaction is
+    /// active when `finish()` is called, a `RedactionResumed` audit entry is recorded prior
+    /// to `RecordingFinalized` and [`Self::is_redacting`] becomes `false`.
     ///
     /// # Errors
     ///
     /// Returns [`RecordError::AlreadyFinalized`] if already finalized, or any I/O or
     /// muxing error.
     pub fn finish(&mut self) -> Result<Option<SealedSegment>> {
-        self.ensure_open()?;
-        self.finalized = true;
+        let prev = std::mem::replace(&mut self.phase, RecorderPhase::Finalized);
+        let (mut segment, was_redacting) = match prev {
+            RecorderPhase::Active { segment, .. } => (segment, false),
+            RecorderPhase::Redacting { segment } => (segment, true),
+            RecorderPhase::Finalized => return Err(RecordError::AlreadyFinalized),
+        };
 
-        let sealed = if let Some(active) = self.active.take() {
-            if self.segment_has_frames() {
-                let start_ms = self.segment_start_ms.unwrap_or(0);
-                let duration_ms = self.segment_max_ms.saturating_sub(start_ms);
-                Some(self.seal_active(active, start_ms, duration_ms)?)
+        let final_ts = self.last_ts_ms.max(segment.max_ms);
+        if was_redacting {
+            self.audit_log
+                .append(final_ts, AuditEventKind::RedactionResumed, "");
+        }
+
+        let sealed = if let Some(active) = segment.muxer.take() {
+            if segment.has_frames() {
+                let start_ms = segment.start_ms.unwrap_or(0);
+                let duration_ms = segment.max_ms.saturating_sub(start_ms);
+                Some(self.seal_active(
+                    active,
+                    start_ms,
+                    duration_ms,
+                    segment.video_frames,
+                    segment.audio_frames,
+                )?)
             } else {
                 let stale = active.inprogress_path().to_path_buf();
                 drop(active);
@@ -1461,44 +1567,29 @@ impl StreamingRecorder {
             None
         };
 
-        let final_ts = self.last_ts_ms.max(self.segment_max_ms);
         self.audit_log
             .append(final_ts, AuditEventKind::RecordingFinalized, "");
         Ok(sealed)
     }
 
     fn ensure_open(&self) -> Result<()> {
-        if self.finalized {
+        if self.phase.is_finalized() {
             Err(RecordError::AlreadyFinalized)
         } else {
             Ok(())
         }
     }
 
-    fn segment_has_frames(&self) -> bool {
-        self.segment_video_frames > 0 || self.segment_audio_frames > 0
-    }
-
-    fn ensure_active_muxer(&mut self) -> Result<&mut ActiveStreamingMuxer> {
-        if self.active.is_none() {
-            let inprogress_path = self
-                .sink
-                .inprogress_path(self.next_sequence, self.config.format);
-            let muxer = ActiveStreamingMuxer::new(
-                &self.config,
-                inprogress_path,
-                self.sink.sync_per_fragment,
-            )?;
-            self.active = Some(muxer);
-        }
-        self.active.as_mut().ok_or(RecordError::AlreadyFinalized)
-    }
-
     fn flush_pending_redaction_boundary(&mut self) -> Result<()> {
-        if self.redaction_gap_pending {
-            self.redaction_gap_pending = false;
-            if self.segment_has_frames()
-                && let Some(active) = self.active.as_mut()
+        if let RecorderPhase::Active {
+            segment,
+            gap_pending,
+        } = &mut self.phase
+            && *gap_pending
+        {
+            *gap_pending = false;
+            if segment.has_frames()
+                && let Some(active) = segment.muxer.as_mut()
             {
                 active.flush_fragment()?;
             }
@@ -1514,9 +1605,13 @@ impl StreamingRecorder {
         data: &[u8],
     ) -> Result<Option<SealedSegment>> {
         self.last_ts_ms = self.last_ts_ms.max(pts_ms);
-        if self.redacting {
-            self.redacted_video_frames += 1;
-            return Ok(None);
+        match &mut self.phase {
+            RecorderPhase::Finalized => return Err(RecordError::AlreadyFinalized),
+            RecorderPhase::Redacting { .. } => {
+                self.redacted_video_frames += 1;
+                return Ok(None);
+            }
+            RecorderPhase::Active { .. } => {}
         }
         if data.is_empty() {
             return Err(RecordError::InvalidFramePayload(
@@ -1527,15 +1622,29 @@ impl StreamingRecorder {
         self.flush_pending_redaction_boundary()?;
         let emitted = self.maybe_rotate(pts_ms, is_keyframe)?;
 
-        let seg_start = *self.segment_start_ms.get_or_insert(pts_ms);
-        if pts_ms > self.segment_max_ms {
-            self.segment_max_ms = pts_ms;
+        let inprogress_path = self
+            .sink
+            .inprogress_path(self.next_sequence, self.config.format);
+        let sync_per_fragment = self.sink.sync_per_fragment;
+        let RecorderPhase::Active { segment, .. } = &mut self.phase else {
+            return Err(RecordError::AlreadyFinalized);
+        };
+        if segment.muxer.is_none() {
+            segment.muxer = Some(ActiveStreamingMuxer::new(
+                &self.config,
+                inprogress_path,
+                sync_per_fragment,
+            )?);
+        }
+        let seg_start = *segment.start_ms.get_or_insert(pts_ms);
+        if pts_ms > segment.max_ms {
+            segment.max_ms = pts_ms;
         }
         let rel_ms = pts_ms.saturating_sub(seg_start);
 
-        let active = self.ensure_active_muxer()?;
+        let active = segment.muxer.as_mut().expect("initialized above");
         active.write_video(rel_ms, track_ticks, is_keyframe, data)?;
-        self.segment_video_frames += 1;
+        segment.video_frames += 1;
 
         Ok(emitted)
     }
@@ -1547,9 +1656,13 @@ impl StreamingRecorder {
         data: &[u8],
     ) -> Result<Option<SealedSegment>> {
         self.last_ts_ms = self.last_ts_ms.max(pts_ms);
-        if self.redacting {
-            self.redacted_audio_frames += 1;
-            return Ok(None);
+        match &mut self.phase {
+            RecorderPhase::Finalized => return Err(RecordError::AlreadyFinalized),
+            RecorderPhase::Redacting { .. } => {
+                self.redacted_audio_frames += 1;
+                return Ok(None);
+            }
+            RecorderPhase::Active { .. } => {}
         }
         if data.is_empty() {
             return Err(RecordError::InvalidFramePayload(
@@ -1560,15 +1673,29 @@ impl StreamingRecorder {
         self.flush_pending_redaction_boundary()?;
         let emitted = self.maybe_rotate(pts_ms, false)?;
 
-        let seg_start = *self.segment_start_ms.get_or_insert(pts_ms);
-        if pts_ms > self.segment_max_ms {
-            self.segment_max_ms = pts_ms;
+        let inprogress_path = self
+            .sink
+            .inprogress_path(self.next_sequence, self.config.format);
+        let sync_per_fragment = self.sink.sync_per_fragment;
+        let RecorderPhase::Active { segment, .. } = &mut self.phase else {
+            return Err(RecordError::AlreadyFinalized);
+        };
+        if segment.muxer.is_none() {
+            segment.muxer = Some(ActiveStreamingMuxer::new(
+                &self.config,
+                inprogress_path,
+                sync_per_fragment,
+            )?);
+        }
+        let seg_start = *segment.start_ms.get_or_insert(pts_ms);
+        if pts_ms > segment.max_ms {
+            segment.max_ms = pts_ms;
         }
         let rel_ms = pts_ms.saturating_sub(seg_start);
 
-        let active = self.ensure_active_muxer()?;
+        let active = segment.muxer.as_mut().expect("initialized above");
         active.write_audio(rel_ms, track_ticks, data)?;
-        self.segment_audio_frames += 1;
+        segment.audio_frames += 1;
 
         Ok(emitted)
     }
@@ -1578,11 +1705,14 @@ impl StreamingRecorder {
         incoming_pts_ms: u64,
         is_video_keyframe: bool,
     ) -> Result<Option<SealedSegment>> {
-        if !self.segment_has_frames() {
+        let RecorderPhase::Active { segment, .. } = &mut self.phase else {
+            return Err(RecordError::AlreadyFinalized);
+        };
+        if !segment.has_frames() {
             return Ok(None);
         }
 
-        let seg_start = self.segment_start_ms.unwrap_or(0);
+        let seg_start = segment.start_ms.unwrap_or(0);
         let policy = &self.config.segment_policy;
 
         let duration_reached = policy
@@ -1590,7 +1720,8 @@ impl StreamingRecorder {
             .is_some_and(|max_dur| incoming_pts_ms.saturating_sub(seg_start) >= max_dur);
 
         let bytes_reached = policy.max_bytes.is_some_and(|max_bytes| {
-            self.active
+            segment
+                .muxer
                 .as_ref()
                 .is_some_and(|m| m.estimated_bytes() >= max_bytes)
         });
@@ -1603,14 +1734,19 @@ impl StreamingRecorder {
             return Ok(None);
         }
 
-        let old_active = self.active.take().ok_or(RecordError::AlreadyFinalized)?;
+        let mut old_segment = std::mem::replace(segment.as_mut(), OpenSegment::new(None));
+        let old_active = old_segment
+            .muxer
+            .take()
+            .ok_or(RecordError::AlreadyFinalized)?;
         let duration_ms = incoming_pts_ms.saturating_sub(seg_start);
-        let sealed = self.seal_active(old_active, seg_start, duration_ms)?;
-
-        self.segment_start_ms = None;
-        self.segment_max_ms = 0;
-        self.segment_video_frames = 0;
-        self.segment_audio_frames = 0;
+        let sealed = self.seal_active(
+            old_active,
+            seg_start,
+            duration_ms,
+            old_segment.video_frames,
+            old_segment.audio_frames,
+        )?;
 
         Ok(Some(sealed))
     }
@@ -1620,6 +1756,8 @@ impl StreamingRecorder {
         muxer: ActiveStreamingMuxer,
         start_ms: u64,
         duration_ms: u64,
+        video_frames: u64,
+        audio_frames: u64,
     ) -> Result<SealedSegment> {
         let sequence = self.next_sequence;
         let final_path = self.sink.segment_path(sequence, self.config.format);
@@ -1651,8 +1789,8 @@ impl StreamingRecorder {
             path: final_path,
             bytes,
             sha256: digest,
-            video_frames: self.segment_video_frames,
-            audio_frames: self.segment_audio_frames,
+            video_frames,
+            audio_frames,
         })
     }
 }
@@ -2465,5 +2603,217 @@ mod tests {
                 Err(AuditError::HashMismatch { seq: 1 })
             );
         }
+    }
+
+    #[test]
+    fn b1_regression_redaction_cannot_mutate_finalized_recorder_or_audit_log() {
+        for (format, codec) in [
+            (ContainerFormat::Webm, VideoCodec::Vp9),
+            (ContainerFormat::Fmp4, VideoCodec::H264),
+        ] {
+            // 1. Recorder finished while redacting -> is_redacting() MUST be false,
+            //    and post-finish pause/resume MUST be no-ops that never touch audit_log.
+            let config = RecorderConfig::new(
+                format,
+                Some(VideoTrackConfig::new(codec, 640, 360)),
+                Some(AudioTrackConfig::opus(48_000, 1)),
+            );
+            let mut rec = Recorder::new(config.clone()).unwrap();
+            rec.push_video_frame(0, true, b"KEY0").unwrap();
+            rec.pause_redaction("pci-window", 50);
+            assert!(rec.is_redacting());
+            rec.push_video_frame(100, false, b"SECRET").unwrap();
+            assert_eq!(rec.redacted_video_frames(), 1);
+
+            let seg = rec.finish().unwrap().expect("segment");
+            assert_eq!(seg.video_frames, 1);
+            assert!(
+                !rec.is_redacting(),
+                "is_redacting must be false after finish"
+            );
+            let log_len_after_finish = rec.audit_log().len();
+            assert!(matches!(
+                rec.audit_log().entries().last().map(|e| &e.kind),
+                Some(AuditEventKind::RecordingFinalized)
+            ));
+
+            rec.pause_redaction("post-finish-attempt", 500);
+            assert!(!rec.is_redacting());
+            assert_eq!(rec.audit_log().len(), log_len_after_finish);
+
+            rec.resume_redaction(600);
+            assert!(!rec.is_redacting());
+            assert_eq!(rec.audit_log().len(), log_len_after_finish);
+            assert_eq!(rec.audit_log().verify_chain(), Ok(()));
+
+            // 2. Same check for StreamingRecorder.
+            let dir = unique_temp_dir(&format!("b1_stream_{}", format.file_extension()));
+            let sink = CrashSafeFileSink::new(&dir, "rec").with_sync_per_fragment(false);
+            let mut srec = StreamingRecorder::new(config, sink).unwrap();
+            srec.push_video_frame(0, true, b"KEY0").unwrap();
+            srec.pause_redaction("pci-stream", 50);
+            assert!(srec.is_redacting());
+            srec.push_audio_frame(80, b"SECRET-AUD").unwrap();
+            assert_eq!(srec.redacted_audio_frames(), 1);
+
+            let sealed = srec.finish().unwrap().expect("sealed");
+            assert_eq!(sealed.video_frames, 1);
+            assert!(!srec.is_redacting());
+            assert!(srec.active_inprogress_path().is_none());
+            let slog_len = srec.audit_log().len();
+            assert!(matches!(
+                srec.audit_log().entries().last().map(|e| &e.kind),
+                Some(AuditEventKind::RecordingFinalized)
+            ));
+
+            srec.pause_redaction("post-finish", 900);
+            srec.resume_redaction(950);
+            assert!(!srec.is_redacting());
+            assert_eq!(srec.audit_log().len(), slog_len);
+            assert_eq!(srec.audit_log().verify_chain(), Ok(()));
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn b1_randomized_recorder_and_streaming_state_machine_invariants() {
+        let mut seed: u64 = 0xB1_5EED_1234_5678;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        // Run 5,000+ randomized operations across multiple fresh Recorder & StreamingRecorder sessions.
+        let mut total_steps = 0usize;
+        let dir = unique_temp_dir("b1_fuzz");
+
+        for session_idx in 0..40usize {
+            let format = if session_idx % 2 == 0 {
+                ContainerFormat::Webm
+            } else {
+                ContainerFormat::Fmp4
+            };
+            let codec = if format == ContainerFormat::Webm {
+                VideoCodec::Vp9
+            } else {
+                VideoCodec::H264
+            };
+            let cfg = RecorderConfig::new(
+                format,
+                Some(VideoTrackConfig::new(codec, 640, 360)),
+                Some(AudioTrackConfig::opus(48_000, 1)),
+            )
+            .with_segment_policy(
+                SegmentPolicy::default()
+                    .with_max_duration_ms(200)
+                    .with_align_to_keyframe(session_idx % 3 != 0),
+            );
+
+            let mut rec = Recorder::new(cfg.clone()).unwrap();
+            let sink = CrashSafeFileSink::new(&dir, format!("s{session_idx}"))
+                .with_sync_per_fragment(false);
+            let mut srec = StreamingRecorder::new(cfg, sink).unwrap();
+
+            let mut pts_ms = 0u64;
+            let mut finalized = false;
+            let mut finalized_rec_log_len = 0usize;
+            let mut finalized_srec_log_len = 0usize;
+
+            for _ in 0..140 {
+                total_steps += 1;
+                let op = next_u64() % 10;
+                pts_ms += (next_u64() % 45) + 1;
+
+                match op {
+                    0..=3 => {
+                        let kf = (next_u64() % 3) == 0;
+                        let payload: &[u8] = if (next_u64() % 16) == 0 {
+                            b""
+                        } else {
+                            b"VIDEO-FRAME"
+                        };
+                        let r1 = rec.push_video_frame(pts_ms, kf, payload);
+                        let r2 = srec.push_video_frame(pts_ms, kf, payload);
+                        if finalized {
+                            assert!(matches!(r1, Err(RecordError::AlreadyFinalized)));
+                            assert!(matches!(r2, Err(RecordError::AlreadyFinalized)));
+                        }
+                    }
+                    4..=5 => {
+                        let payload: &[u8] = if (next_u64() % 16) == 0 {
+                            b""
+                        } else {
+                            b"AUDIO-FRAME"
+                        };
+                        let r1 = rec.push_audio_frame(pts_ms, payload);
+                        let r2 = srec.push_audio_frame(pts_ms, payload);
+                        if finalized {
+                            assert!(matches!(r1, Err(RecordError::AlreadyFinalized)));
+                            assert!(matches!(r2, Err(RecordError::AlreadyFinalized)));
+                        }
+                    }
+                    6 => {
+                        rec.pause_redaction("fuzz-redact", pts_ms);
+                        srec.pause_redaction("fuzz-redact", pts_ms);
+                    }
+                    7 => {
+                        rec.resume_redaction(pts_ms);
+                        srec.resume_redaction(pts_ms);
+                    }
+                    8 => {
+                        let r = srec.flush_fragment();
+                        if finalized {
+                            assert!(matches!(r, Err(RecordError::AlreadyFinalized)));
+                        } else {
+                            assert!(r.is_ok());
+                        }
+                    }
+                    _ => {
+                        let r1 = rec.finish();
+                        let r2 = srec.finish();
+                        if finalized {
+                            assert!(matches!(r1, Err(RecordError::AlreadyFinalized)));
+                            assert!(matches!(r2, Err(RecordError::AlreadyFinalized)));
+                        } else {
+                            assert!(r1.is_ok());
+                            assert!(r2.is_ok());
+                            finalized = true;
+                            finalized_rec_log_len = rec.audit_log().len();
+                            finalized_srec_log_len = srec.audit_log().len();
+                        }
+                    }
+                }
+
+                // Invariants verified after EVERY step:
+                assert_eq!(rec.is_redacting(), srec.is_redacting());
+                assert_eq!(rec.next_sequence(), srec.next_sequence());
+                assert_eq!(rec.redacted_video_frames(), srec.redacted_video_frames());
+                assert_eq!(rec.redacted_audio_frames(), srec.redacted_audio_frames());
+                assert_eq!(rec.audit_log().verify_chain(), Ok(()));
+                assert_eq!(srec.audit_log().verify_chain(), Ok(()));
+
+                if finalized {
+                    assert!(!rec.is_redacting());
+                    assert!(!srec.is_redacting());
+                    assert!(srec.active_inprogress_path().is_none());
+                    assert_eq!(rec.audit_log().len(), finalized_rec_log_len);
+                    assert_eq!(srec.audit_log().len(), finalized_srec_log_len);
+                    assert!(matches!(
+                        rec.audit_log().entries().last().map(|e| &e.kind),
+                        Some(AuditEventKind::RecordingFinalized)
+                    ));
+                    assert!(matches!(
+                        srec.audit_log().entries().last().map(|e| &e.kind),
+                        Some(AuditEventKind::RecordingFinalized)
+                    ));
+                }
+            }
+        }
+
+        assert!(total_steps >= 5_000);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

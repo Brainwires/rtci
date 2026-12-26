@@ -726,6 +726,22 @@ fn zero_after(bytes: &mut [u8], keep: usize) {
     }
 }
 
+#[derive(Debug, Clone)]
+struct StoredRecord {
+    record: FlightRecord,
+    encoded_size: usize,
+}
+
+impl StoredRecord {
+    fn new(record: FlightRecord) -> Self {
+        let encoded_size = record.encoded_size();
+        Self {
+            record,
+            encoded_size,
+        }
+    }
+}
+
 /// Bounded-memory ring-buffered production flight recorder.
 ///
 /// Keeps [`FlightRecord::SessionHeader`] and initial signaling/SDP records in a pinned prefix
@@ -734,9 +750,9 @@ fn zero_after(bytes: &mut [u8], keep: usize) {
 #[derive(Debug, Clone)]
 pub struct FlightRecorder {
     config: FlightRecorderConfig,
-    pinned: Vec<FlightRecord>,
+    pinned: Vec<StoredRecord>,
     pinned_bytes: usize,
-    rolling: VecDeque<FlightRecord>,
+    rolling: VecDeque<StoredRecord>,
     rolling_bytes: usize,
     evicted_records: u64,
     evicted_bytes: u64,
@@ -879,19 +895,64 @@ impl FlightRecorder {
     }
 
     fn push_prepared(&mut self, record: FlightRecord) {
-        let rec_size = record.encoded_size();
-        match &record {
+        let stored = StoredRecord::new(record);
+        let rec_size = stored.encoded_size;
+        match &stored.record {
             FlightRecord::SessionHeader(_) => {
-                // Replace any existing SessionHeader at index 0, keeping it pinned first.
-                if let Some(FlightRecord::SessionHeader(_)) = self.pinned.first() {
-                    let old_size = self.pinned[0].encoded_size();
-                    self.pinned_bytes = self.pinned_bytes.saturating_sub(old_size);
-                    self.pinned[0] = record;
+                // Enforce used_bytes() <= config.max_bytes strictly even for SessionHeader.
+                // If SessionHeader alone exceeds the configured budget, drop it and count it
+                // as evicted rather than violating the memory invariant.
+                if rec_size > self.config.max_bytes {
+                    self.evicted_records = self.evicted_records.saturating_add(1);
+                    self.evicted_bytes = self.evicted_bytes.saturating_add(rec_size as u64);
+                    return;
+                }
+
+                // Compute bytes held by non-header pinned records.
+                let has_existing_header = matches!(
+                    self.pinned.first().map(|s| &s.record),
+                    Some(FlightRecord::SessionHeader(_))
+                );
+                let existing_header_size = if has_existing_header {
+                    self.pinned[0].encoded_size
                 } else {
-                    self.pinned.insert(0, record);
+                    0
+                };
+                let mut non_header_pinned_bytes =
+                    self.pinned_bytes.saturating_sub(existing_header_size);
+
+                // If adding/growing SessionHeader would exceed max_bytes alongside other pinned
+                // records, evict newest non-header pinned records first so SessionHeader remains
+                // pinned at index 0 while maintaining pinned_bytes <= config.max_bytes.
+                let header_floor = usize::from(has_existing_header);
+                while non_header_pinned_bytes.saturating_add(rec_size) > self.config.max_bytes
+                    && self.pinned.len() > header_floor
+                {
+                    if let Some(evicted) = self.pinned.pop() {
+                        non_header_pinned_bytes =
+                            non_header_pinned_bytes.saturating_sub(evicted.encoded_size);
+                        self.pinned_bytes = self.pinned_bytes.saturating_sub(evicted.encoded_size);
+                        self.evicted_records = self.evicted_records.saturating_add(1);
+                        self.evicted_bytes = self
+                            .evicted_bytes
+                            .saturating_add(evicted.encoded_size as u64);
+                    }
+                }
+
+                // Replace or insert SessionHeader at index 0.
+                if has_existing_header {
+                    self.pinned_bytes = self.pinned_bytes.saturating_sub(existing_header_size);
+                    self.pinned[0] = stored;
+                } else {
+                    self.pinned.insert(0, stored);
                 }
                 self.pinned_bytes = self.pinned_bytes.saturating_add(rec_size);
                 self.evict_rolling_to_budget(0);
+                debug_assert_eq!(
+                    self.pinned_bytes,
+                    self.pinned.iter().map(|s| s.encoded_size).sum::<usize>()
+                );
+                debug_assert!(self.used_bytes() <= self.config.max_bytes);
                 return;
             }
             FlightRecord::ApiCall { kind, .. }
@@ -899,8 +960,9 @@ impl FlightRecorder {
                     && self.pinned_bytes.saturating_add(rec_size) <= self.config.max_bytes =>
             {
                 self.evict_rolling_to_budget(rec_size);
-                self.pinned.push(record);
+                self.pinned.push(stored);
                 self.pinned_bytes = self.pinned_bytes.saturating_add(rec_size);
+                debug_assert!(self.used_bytes() <= self.config.max_bytes);
                 return;
             }
             _ => {}
@@ -913,8 +975,13 @@ impl FlightRecorder {
             return;
         }
         self.evict_rolling_to_budget(rec_size);
-        self.rolling.push_back(record);
+        self.rolling.push_back(stored);
         self.rolling_bytes = self.rolling_bytes.saturating_add(rec_size);
+        debug_assert_eq!(
+            self.rolling_bytes,
+            self.rolling.iter().map(|s| s.encoded_size).sum::<usize>()
+        );
+        debug_assert!(self.used_bytes() <= self.config.max_bytes);
     }
 
     fn evict_rolling_to_budget(&mut self, incoming_bytes: usize) {
@@ -927,7 +994,7 @@ impl FlightRecorder {
             let Some(evicted) = self.rolling.pop_front() else {
                 break;
             };
-            let sz = evicted.encoded_size();
+            let sz = evicted.encoded_size;
             self.rolling_bytes = self.rolling_bytes.saturating_sub(sz);
             self.evicted_records = self.evicted_records.saturating_add(1);
             self.evicted_bytes = self.evicted_bytes.saturating_add(sz as u64);
@@ -988,8 +1055,8 @@ impl FlightRecorder {
     /// draining the ring buffer.
     pub fn snapshot(&self) -> FlightTrace {
         let mut records = Vec::with_capacity(self.len());
-        records.extend(self.pinned.iter().cloned());
-        records.extend(self.rolling.iter().cloned());
+        records.extend(self.pinned.iter().map(|s| s.record.clone()));
+        records.extend(self.rolling.iter().map(|s| s.record.clone()));
         FlightTrace {
             scrubbed: self.config.scrub_payloads,
             pinned_count: self.pinned.len(),
@@ -2630,5 +2697,169 @@ mod tests {
             e,
             RTCPeerConnectionEvent::OnSignalingStateChangeEvent(RTCSignalingState::Stable)
         )));
+    }
+
+    #[test]
+    fn b8_regression_session_header_strictly_respects_max_bytes_budget() {
+        let header = SessionHeader {
+            seed: 42,
+            role: FlightRole::Offerer,
+            created_unix_ms: 1_765_100_000_000,
+            profile: "a-very-long-profile-name-exceeding-tiny-budget".to_owned(),
+        };
+
+        // 1. max_bytes == 0 or smaller than SessionHeader: must NEVER violate used_bytes <= max_bytes.
+        for budget in [0usize, 1, 8, 16, 32] {
+            let rec =
+                FlightRecorder::with_header(FlightRecorderConfig::new(budget), header.clone());
+            assert!(
+                rec.used_bytes() <= budget,
+                "budget={budget}, used={}",
+                rec.used_bytes()
+            );
+            assert_eq!(rec.pinned_len(), 0);
+            assert_eq!(rec.evicted_records(), 1);
+            assert!(rec.evicted_bytes() > budget as u64);
+        }
+
+        // 2. Pinned signaling fills budget first, then SessionHeader arrives or grows ->
+        //    must evict excess pinned/rolling records so used_bytes <= max_bytes ALWAYS holds.
+        let mut rec = FlightRecorder::new(FlightRecorderConfig::new(80));
+        rec.record_api_call(10, ApiCallKind::CreateOffer);
+        rec.record_api_call(
+            20,
+            ApiCallKind::SetLocalDescription("v=0\r\ns=pinned-sdp-body-padding".to_owned()),
+        );
+        assert!(rec.used_bytes() <= 80);
+
+        rec.record_header(SessionHeader {
+            seed: 1,
+            role: FlightRole::Sfu,
+            created_unix_ms: 100,
+            profile: "medium-profile-string-1234567890".to_owned(),
+        });
+        assert!(rec.used_bytes() <= 80);
+        assert!(matches!(
+            rec.snapshot().records().first(),
+            Some(FlightRecord::SessionHeader(_))
+        ));
+
+        // Growing an existing SessionHeader beyond remaining pinned space must also stay bounded.
+        rec.record_header(SessionHeader {
+            seed: 2,
+            role: FlightRole::Sfu,
+            created_unix_ms: 200,
+            profile: "x".repeat(50),
+        });
+        assert!(rec.used_bytes() <= 80);
+        assert_eq!(
+            rec.pinned_bytes(),
+            rec.snapshot()
+                .pinned_records()
+                .iter()
+                .map(FlightRecord::encoded_size)
+                .sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn b8_randomized_flight_recorder_budget_and_accounting_invariants() {
+        let mut seed: u64 = 0xB8_F116_4700_1234;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        let budgets = [0usize, 12, 32, 64, 128, 512, 2048];
+        let mut total_steps = 0usize;
+
+        for &budget in &budgets {
+            let mut rec = FlightRecorder::new(
+                FlightRecorderConfig::new(budget)
+                    .with_scrub_payloads((next_u64() & 1) == 1)
+                    .with_max_header_prefix(32),
+            );
+            let mut ts_us = 0u64;
+
+            for _ in 0..800 {
+                total_steps += 1;
+                ts_us += (next_u64() % 5_000) + 1;
+                match next_u64() % 7 {
+                    0 => {
+                        let plen = (next_u64() % 64) as usize;
+                        rec.record_header(SessionHeader {
+                            seed: next_u64(),
+                            role: FlightRole::Offerer,
+                            created_unix_ms: ts_us,
+                            profile: "p".repeat(plen),
+                        });
+                    }
+                    1 => {
+                        let sdp_len = (next_u64() % 96) as usize;
+                        rec.record_api_call(
+                            ts_us,
+                            ApiCallKind::SetLocalDescription("v".repeat(sdp_len)),
+                        );
+                    }
+                    2 => {
+                        rec.record_api_call(ts_us, ApiCallKind::CreateOffer);
+                    }
+                    3 => {
+                        let len = (next_u64() % 180) as usize;
+                        let payload = vec![0x80u8; len];
+                        rec.record_inbound_datagram(ts_us, 1, 2, None, &payload);
+                    }
+                    4 => {
+                        let len = (next_u64() % 180) as usize;
+                        let payload = vec![0x80u8; len];
+                        rec.record_outbound_datagram(
+                            ts_us,
+                            2,
+                            1,
+                            Some(EcnCodepoint::Ect1),
+                            &payload,
+                        );
+                    }
+                    5 => {
+                        rec.record_bwe_sample(ts_us, 1_000_000, 20_000, 5, 1);
+                    }
+                    _ => {
+                        rec.record_state_marker(ts_us, "ice", "connected");
+                    }
+                }
+
+                // Exact byte accounting & hard upper bound verified after EVERY step!
+                assert!(
+                    rec.used_bytes() <= budget,
+                    "budget={budget}, used={}",
+                    rec.used_bytes()
+                );
+                assert_eq!(rec.used_bytes(), rec.pinned_bytes() + rec.rolling_bytes());
+                let snap = rec.snapshot();
+                let exact_pinned: usize = snap
+                    .pinned_records()
+                    .iter()
+                    .map(FlightRecord::encoded_size)
+                    .sum();
+                let exact_rolling: usize = snap
+                    .rolling_records()
+                    .iter()
+                    .map(FlightRecord::encoded_size)
+                    .sum();
+                assert_eq!(rec.pinned_bytes(), exact_pinned);
+                assert_eq!(rec.rolling_bytes(), exact_rolling);
+                assert_eq!(rec.pinned_len(), snap.pinned_records().len());
+                assert_eq!(rec.rolling_len(), snap.rolling_records().len());
+            }
+
+            // Encode/decode roundtrip must succeed cleanly on final snapshot.
+            let encoded = rec.encode();
+            let decoded = FlightTrace::decode(&encoded).unwrap();
+            assert_eq!(decoded, rec.snapshot());
+        }
+
+        assert!(total_steps >= 5_000);
     }
 }
