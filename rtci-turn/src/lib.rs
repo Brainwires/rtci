@@ -81,6 +81,8 @@ pub mod error;
 /// supported API.
 #[cfg(all(fuzzing, any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
 pub mod fuzzing;
+#[cfg(test)]
+mod lean_oracle_test;
 pub mod proto;
 pub mod rest;
 #[cfg(feature = "server")]

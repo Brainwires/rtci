@@ -798,4 +798,321 @@ theorem rewriteLengths_p2c_c2p_roundtrip
       omega
   · cases h
 
+/-! ## 6. IPv6 UDP Incremental Checksum & ChannelData Length Conservation (RFC 8200 / RFC 1624) -/
+
+/-- IPv6 fixed header length in bytes (`IPV6_LEN = 40`). -/
+def ipv6LenBytes : Nat := 40
+
+/-- 128-bit IPv6 address (equivalently 8×16-bit hextets / 4×32-bit network words). -/
+abbrev Ipv6Addr128 := BitVec 128
+
+/-- Packs four 32-bit words `(w0, w1, w2, w3)` (matching `ipv6_bytes_to_be32_words`) into a
+    128-bit IPv6 address. -/
+def packIpv6Words (w0 w1 w2 w3 : BitVec 32) : Ipv6Addr128 :=
+  (w0.zeroExtend 128 <<< 96) |||
+  (w1.zeroExtend 128 <<< 64) |||
+  (w2.zeroExtend 128 <<< 32) |||
+  w3.zeroExtend 128
+
+def ipv6Word0 (ip : Ipv6Addr128) : BitVec 32 := ip.extractLsb' 96 32
+def ipv6Word1 (ip : Ipv6Addr128) : BitVec 32 := ip.extractLsb' 64 32
+def ipv6Word2 (ip : Ipv6Addr128) : BitVec 32 := ip.extractLsb' 32 32
+def ipv6Word3 (ip : Ipv6Addr128) : BitVec 32 := ip.extractLsb' 0 32
+
+/-- List of the four 32-bit words comprising an IPv6 address. -/
+def ipv6ToWords32 (ip : Ipv6Addr128) : List (BitVec 32) :=
+  [ipv6Word0 ip, ipv6Word1 ip, ipv6Word2 ip, ipv6Word3 ip]
+
+/-- Full RFC 8200 §8.1 / RFC 768 UDP-over-IPv6 one's-complement sum over unchanged
+    pseudo-header/payload sum `rest` plus 128-bit `saddr`, 128-bit `daddr`, `sport`,
+    `dport`, dual `len` (IPv6 upper-layer length + UDP header length), and the two
+    16-bit ChannelData words `cd0`, `cd1`. -/
+def fullUdpIpv6Sum
+    (rest : BitVec 16)
+    (saddr daddr : Ipv6Addr128)
+    (sport dport len cd0 cd1 : BitVec 16) : BitVec 16 :=
+  let s1 := addWords16 rest (ipv6ToWords32 saddr)
+  let s2 := addWords16 s1 (ipv6ToWords32 daddr)
+  let s3 := onesAdd16 (onesAdd16 s2 sport) dport
+  let s4 := onesAdd16 (onesAdd16 s3 len) len
+  onesAdd16 (onesAdd16 s4 cd0) cd1
+
+/-- Full RFC 8200 §8.1 UDP-over-IPv6 checksum with mandatory `0x0000 -> 0xFFFF` mapping. -/
+def fullUdpIpv6Csum
+    (rest : BitVec 16)
+    (saddr daddr : Ipv6Addr128)
+    (sport dport len cd0 cd1 : BitVec 16) : BitVec 16 :=
+  let res := csumFold16 (BitVec.zeroExtend 32 (fullUdpIpv6Sum rest saddr daddr sport dport len cd0 cd1))
+  if res == 0#16 then 0xFFFF#16 else res
+
+/-- Exact mirror of `incremental_udp_ipv6_csum_be` (`rtci-turn-ebpf/src/rewrite.rs`).
+    RFC 8200 §8.1 forbids zero UDP checksums over IPv6, so `0x0000` is always mapped to `0xFFFF`. -/
+def incrementalUdpIpv6Csum
+    (oldCheckBe : BitVec 16)
+    (oldSaddr newSaddr oldDaddr newDaddr : Ipv6Addr128)
+    (oldSportBe newSportBe oldDportBe newDportBe : BitVec 16)
+    (oldLenBe newLenBe : BitVec 16)
+    (oldCd0Be newCd0Be oldCd1Be newCd1Be : BitVec 16) : BitVec 16 :=
+  let oldVals :=
+    ipv6ToWords32 oldSaddr ++
+    ipv6ToWords32 oldDaddr ++
+    [ pack16 oldSportBe oldDportBe,
+      pack16 oldLenBe oldLenBe,
+      pack16 oldCd0Be oldCd1Be ]
+  let newVals :=
+    ipv6ToWords32 newSaddr ++
+    ipv6ToWords32 newDaddr ++
+    [ pack16 newSportBe newDportBe,
+      pack16 newLenBe newLenBe,
+      pack16 newCd0Be newCd1Be ]
+  let seed := (~~~(BitVec.zeroExtend 32 oldCheckBe)) &&& 0xFFFF#32
+  let res := csumFold16 (csumDiffBe32 oldVals newVals seed)
+  if res == 0#16 then 0xFFFF#16 else res
+
+/-- **Headline Theorem (RFC 8200 §8.1 Non-Zero IPv6 UDP Checksum Invariant):**
+    `incrementalUdpIpv6Csum` never produces `0x0000` (mapping `0x0000` to `0xFFFF`). -/
+theorem incrementalUdpIpv6Csum_never_zero
+    (oldCheckBe : BitVec 16)
+    (oldSaddr newSaddr oldDaddr newDaddr : Ipv6Addr128)
+    (oldSportBe newSportBe oldDportBe newDportBe : BitVec 16)
+    (oldLenBe newLenBe oldCd0Be newCd0Be oldCd1Be newCd1Be : BitVec 16) :
+    incrementalUdpIpv6Csum oldCheckBe
+        oldSaddr newSaddr oldDaddr newDaddr
+        oldSportBe newSportBe oldDportBe newDportBe
+        oldLenBe newLenBe oldCd0Be newCd0Be oldCd1Be newCd1Be ≠ 0#16 := by
+  unfold incrementalUdpIpv6Csum
+  dsimp only
+  split
+  · decide
+  · rename_i hne
+    intro heq
+    exact hne (beq_iff_eq.mpr heq)
+
+private theorem addWords16_append (init : BitVec 16) (xs ys : List (BitVec 32)) :
+    addWords16 init (xs ++ ys) = addWords16 (addWords16 init xs) ys := by
+  unfold addWords16
+  exact List.foldl_append
+
+private theorem addWords16_udp_ipv6
+    (rest : BitVec 16)
+    (saddr daddr : Ipv6Addr128)
+    (sport dport len cd0 cd1 : BitVec 16) :
+    addWords16 rest
+      (ipv6ToWords32 saddr ++ ipv6ToWords32 daddr ++
+        [pack16 sport dport, pack16 len len, pack16 cd0 cd1]) =
+      fullUdpIpv6Sum rest saddr daddr sport dport len cd0 cd1 := by
+  rw [addWords16_append, addWords16_append]
+  simp only [addWords16, fullUdpIpv6Sum, List.foldl, lo16_pack16, hi16_pack16]
+
+/-- **Headline Theorem (RFC 1624 / RFC 8200 IPv6 UDP Incremental Checksum Exactness):**
+    For ALL unchanged payload/pseudo-header sums `rest : BitVec 16` and ALL old/new
+    128-bit IPv6 addresses, UDP ports, UDP lengths, and 4-byte ChannelData words,
+    `incrementalUdpIpv6Csum` equals full RFC 8200 / RFC 768 recomputation bit-for-bit
+    (including the mandatory `0x0000 -> 0xFFFF` mapping). -/
+theorem ipv6_udp_csum_incremental_eq_full
+    (rest : BitVec 16)
+    (oldSaddr newSaddr oldDaddr newDaddr : Ipv6Addr128)
+    (oldSport newSport oldDport newDport : BitVec 16)
+    (oldLen newLen oldCd0 newCd0 oldCd1 newCd1 : BitVec 16) :
+    incrementalUdpIpv6Csum
+        (fullUdpIpv6Csum rest oldSaddr oldDaddr oldSport oldDport oldLen oldCd0 oldCd1)
+        oldSaddr newSaddr oldDaddr newDaddr
+        oldSport newSport oldDport newDport
+        oldLen newLen oldCd0 newCd0 oldCd1 newCd1 =
+      fullUdpIpv6Csum rest newSaddr newDaddr newSport newDport newLen newCd0 newCd1 := by
+  let oldVals :=
+    ipv6ToWords32 oldSaddr ++ ipv6ToWords32 oldDaddr ++
+      [pack16 oldSport oldDport, pack16 oldLen oldLen, pack16 oldCd0 oldCd1]
+  unfold incrementalUdpIpv6Csum
+  dsimp only
+  rw [seed_eq_zeroExtend_inv, csumDiffBe32_zeroExtend, csumFold16_zeroExtend]
+  rw [← udp_final_map_ffff]
+  rw [← addWords16_ffff, ← subWords16_ffff]
+  have hseed :
+      onesAdd16 (~~~(fullUdpIpv6Csum rest oldSaddr oldDaddr oldSport oldDport oldLen oldCd0 oldCd1)) 0xFFFF#16 =
+        onesAdd16 (fullUdpIpv6Sum rest oldSaddr oldDaddr oldSport oldDport oldLen oldCd0 oldCd1) 0xFFFF#16 := by
+    unfold fullUdpIpv6Csum
+    rw [csumFold16_zeroExtend]
+    exact udp_seed_inv_ffff (fullUdpIpv6Sum rest oldSaddr oldDaddr oldSport oldDport oldLen oldCd0 oldCd1)
+  rw [hseed, subWords16_ffff, addWords16_ffff]
+  rw [← addWords16_udp_ipv6 rest oldSaddr oldDaddr oldSport oldDport oldLen oldCd0 oldCd1]
+  have hne : oldVals ≠ [] := by simp [oldVals, ipv6ToWords32]
+  rw [subWords16_addWords16 rest oldVals hne]
+  rw [addWords16_ffff, onesAdd16_assoc, onesAdd16_ffff_ffff]
+  rw [addWords16_udp_ipv6 rest newSaddr newDaddr newSport newDport newLen newCd0 newCd1]
+  rw [udp_final_map_ffff]
+  unfold fullUdpIpv6Csum
+  rw [csumFold16_zeroExtend]
+
+/-- IPv6 client-to-peer length rewrite (`rewrite_client_to_peer_v6`):
+    requires `ipv6PayloadLen == udpLen` (no extension headers) and valid ChannelData
+    framing; strips the 4-byte ChannelData header, returning
+    `(newIpv6PayloadLen, newUdpLen, payloadLen)`. -/
+def rewriteLengthsC2PV6 (ipv6PayloadLen udpLen cdCh cdLen : BitVec 16) :
+    Option (BitVec 16 × BitVec 16 × BitVec 16) :=
+  if channelDataHeaderValid cdCh udpLen cdLen && ipv6PayloadLen == udpLen then
+    some (ipv6PayloadLen - 4#16, udpLen - 4#16, cdLen)
+  else
+    none
+
+/-- IPv6 peer-to-client length rewrite (`rewrite_peer_to_client_v6`):
+    requires `ipv6PayloadLen == udpLen`, `udpLen ≥ 8`, valid channel number, and
+    no 16-bit overflow (`ipv6PayloadLen ≤ 65531`); prepends the 4-byte ChannelData
+    header, returning `(newIpv6PayloadLen, newUdpLen, cdLen)`. -/
+def rewriteLengthsP2CV6 (ipv6PayloadLen udpLen cdCh : BitVec 16) :
+    Option (BitVec 16 × BitVec 16 × BitVec 16) :=
+  if isValidChannelNumber cdCh &&
+     ipv6PayloadLen == udpLen &&
+     udpLen.toNat ≥ udpLenBytes &&
+     ipv6PayloadLen.toNat ≤ 65531 then
+    some (ipv6PayloadLen + 4#16, udpLen + 4#16, udpLen - 8#16)
+  else
+    none
+
+theorem rewriteLengthsC2PV6_reduces_by_four
+    (ipv6PayloadLen udpLen cdCh cdLen newPay newUdp payloadLen : BitVec 16)
+    (h : rewriteLengthsC2PV6 ipv6PayloadLen udpLen cdCh cdLen = some (newPay, newUdp, payloadLen)) :
+    newPay = newUdp ∧
+    newPay.toNat + 4 = ipv6PayloadLen.toNat ∧
+    newUdp.toNat + 4 = udpLen.toNat ∧
+    payloadLen = cdLen ∧
+    newUdp.toNat = udpLenBytes + payloadLen.toNat := by
+  unfold rewriteLengthsC2PV6 at h
+  split at h
+  · rename_i hcond
+    injection h with hpair
+    injection hpair with hpay1 hrest
+    injection hrest with hudp hpay2
+    subst hpay1; subst hudp; subst hpay2
+    simp only [channelDataHeaderValid, Bool.and_eq_true, beq_iff_eq,
+      udpLenBytes, cdLenBytes] at hcond
+    rcases hcond with ⟨⟨_, hulen⟩, hpeq⟩
+    have hudp_lt : udpLen.toNat < 65536 := udpLen.isLt
+    have hsub_udp : (udpLen - 4#16).toNat = udpLen.toNat - 4 := by
+      rw [BitVec.toNat_sub]
+      change (65536 - 4 + udpLen.toNat) % 65536 = udpLen.toNat - 4
+      omega
+    subst hpeq
+    dsimp only [udpLenBytes]
+    refine ⟨rfl, by omega, by omega, rfl, by omega⟩
+  · cases h
+
+theorem rewriteLengthsP2CV6_increases_by_four
+    (ipv6PayloadLen udpLen cdCh newPay newUdp cdLen : BitVec 16)
+    (h : rewriteLengthsP2CV6 ipv6PayloadLen udpLen cdCh = some (newPay, newUdp, cdLen)) :
+    newPay = newUdp ∧
+    newPay.toNat = ipv6PayloadLen.toNat + 4 ∧
+    newUdp.toNat = udpLen.toNat + 4 ∧
+    cdLen.toNat + udpLenBytes = udpLen.toNat ∧
+    newUdp.toNat = udpLenBytes + cdLenBytes + cdLen.toNat := by
+  unfold rewriteLengthsP2CV6 at h
+  split at h
+  · rename_i hcond
+    injection h with hpair
+    injection hpair with hpay1 hrest
+    injection hrest with hudp hcd
+    subst hpay1; subst hudp; subst hcd
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq,
+      udpLenBytes, cdLenBytes] at hcond
+    rcases hcond with ⟨⟨⟨_, hpeq⟩, hudp_ge⟩, hpay_le⟩
+    subst hpeq
+    have hadd_udp : (ipv6PayloadLen + 4#16).toNat = ipv6PayloadLen.toNat + 4 := by
+      rw [BitVec.toNat_add]
+      change (ipv6PayloadLen.toNat + 4) % 65536 = ipv6PayloadLen.toNat + 4
+      omega
+    have hsub_cd : (ipv6PayloadLen - 8#16).toNat = ipv6PayloadLen.toNat - 8 := by
+      rw [BitVec.toNat_sub]
+      change (65536 - 8 + ipv6PayloadLen.toNat) % 65536 = ipv6PayloadLen.toNat - 8
+      omega
+    dsimp only [udpLenBytes, cdLenBytes]
+    refine ⟨rfl, by omega, by omega, by omega, by omega⟩
+  · cases h
+
+/-- **Headline Theorem (IPv6 ChannelData 4-Byte Strip/Add Length Conservation):**
+    1. C2P -> P2C: stripping a 4-byte ChannelData header (`rewriteLengthsC2PV6`) and
+       re-adding it (`rewriteLengthsP2CV6`) restores the exact original IPv6 payload
+       length, UDP length, and media payload length.
+    2. P2C -> C2P: prepending a 4-byte ChannelData header (`rewriteLengthsP2CV6`) and
+       stripping it (`rewriteLengthsC2PV6`) restores the exact original IPv6 payload
+       length, UDP length, and media payload length. -/
+theorem ipv6_channeldata_length_conserved :
+    (∀ ipv6PayloadLen udpLen cdCh cdLen newPay newUdp payloadLen : BitVec 16,
+      rewriteLengthsC2PV6 ipv6PayloadLen udpLen cdCh cdLen = some (newPay, newUdp, payloadLen) →
+      rewriteLengthsP2CV6 newPay newUdp cdCh = some (ipv6PayloadLen, udpLen, cdLen)) ∧
+    (∀ ipv6PayloadLen udpLen cdCh newPay newUdp cdLen : BitVec 16,
+      rewriteLengthsP2CV6 ipv6PayloadLen udpLen cdCh = some (newPay, newUdp, cdLen) →
+      rewriteLengthsC2PV6 newPay newUdp cdCh cdLen = some (ipv6PayloadLen, udpLen, cdLen)) := by
+  constructor
+  · intro ipv6PayloadLen udpLen cdCh cdLen newPay newUdp payloadLen h
+    have hred := rewriteLengthsC2PV6_reduces_by_four ipv6PayloadLen udpLen cdCh cdLen newPay newUdp payloadLen h
+    unfold rewriteLengthsC2PV6 at h
+    split at h
+    · rename_i hcond
+      injection h with hpair
+      injection hpair with hpay1 hrest
+      injection hrest with hudp hpay2
+      subst hpay1; subst hudp; subst hpay2
+      simp only [channelDataHeaderValid, Bool.and_eq_true, beq_iff_eq,
+        udpLenBytes, cdLenBytes] at hcond
+      rcases hcond with ⟨⟨hch, _⟩, hpeq⟩
+      subst hpeq
+      have hlt : ipv6PayloadLen.toNat < 65536 := ipv6PayloadLen.isLt
+      unfold rewriteLengthsP2CV6
+      have hp2c :
+          (isValidChannelNumber cdCh &&
+            (ipv6PayloadLen - 4#16 == ipv6PayloadLen - 4#16) &&
+            (ipv6PayloadLen - 4#16).toNat ≥ udpLenBytes &&
+            (ipv6PayloadLen - 4#16).toNat ≤ 65531) = true := by
+        simp only [hch, beq_self_eq_true, Bool.true_and, Bool.and_eq_true,
+          decide_eq_true_eq, udpLenBytes]
+        omega
+      rw [hp2c]
+      simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq]
+      refine ⟨?_, ?_, ?_⟩
+      · apply BitVec.eq_of_toNat_eq
+        rw [BitVec.toNat_add]
+        change ((ipv6PayloadLen - 4#16).toNat + 4) % 65536 = ipv6PayloadLen.toNat
+        omega
+      · apply BitVec.eq_of_toNat_eq
+        rw [BitVec.toNat_add]
+        change ((ipv6PayloadLen - 4#16).toNat + 4) % 65536 = ipv6PayloadLen.toNat
+        omega
+      · apply BitVec.eq_of_toNat_eq
+        rw [BitVec.toNat_sub]
+        change (65536 - 8 + (ipv6PayloadLen - 4#16).toNat) % 65536 = cdLen.toNat
+        have := cdLen.isLt
+        omega
+    · cases h
+  · intro ipv6PayloadLen udpLen cdCh newPay newUdp cdLen h
+    have hinc := rewriteLengthsP2CV6_increases_by_four ipv6PayloadLen udpLen cdCh newPay newUdp cdLen h
+    unfold rewriteLengthsP2CV6 at h
+    split at h
+    · rename_i hcond
+      injection h with hpair
+      injection hpair with hpay1 hrest
+      injection hrest with hudp hcd
+      subst hpay1; subst hudp; subst hcd
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, udpLenBytes] at hcond
+      rcases hcond with ⟨⟨⟨hch, hpeq⟩, hudp_ge⟩, hpay_le⟩
+      subst hpeq
+      unfold rewriteLengthsC2PV6
+      have hc2p :
+          (channelDataHeaderValid cdCh (ipv6PayloadLen + 4#16) (ipv6PayloadLen - 8#16) &&
+            (ipv6PayloadLen + 4#16 == ipv6PayloadLen + 4#16)) = true := by
+        simp only [channelDataHeaderValid, hch, beq_self_eq_true, Bool.true_and,
+          Bool.and_true, beq_iff_eq, udpLenBytes, cdLenBytes] at hinc ⊢
+        omega
+      rw [hc2p]
+      simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq, and_true]
+      refine ⟨?_, ?_⟩
+      · apply BitVec.eq_of_toNat_eq
+        rw [BitVec.toNat_sub]
+        change (65536 - 4 + (ipv6PayloadLen + 4#16).toNat) % 65536 = ipv6PayloadLen.toNat
+        omega
+      · apply BitVec.eq_of_toNat_eq
+        rw [BitVec.toNat_sub]
+        change (65536 - 4 + (ipv6PayloadLen + 4#16).toNat) % 65536 = ipv6PayloadLen.toNat
+        omega
+    · cases h
+
 end RtciFormal.TurnEbpf

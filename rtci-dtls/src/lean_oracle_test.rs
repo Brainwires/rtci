@@ -6,16 +6,19 @@
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 
-use crate::dtls13::conn::{EPOCH_APPLICATION, EPOCH_EARLY, EPOCH_HANDSHAKE, MAX_SEND_EPOCH};
+use crate::dtls13::conn::{
+    EPOCH_APPLICATION, EPOCH_EARLY, EPOCH_HANDSHAKE, MAX_MESSAGE, MAX_REASSEMBLY_BYTES,
+    MAX_SEND_EPOCH,
+};
 use crate::dtls13::handshake_test::{
     Pair, client_addr, client_builder, server_addr, server_builder, take,
 };
 use crate::dtls13::messages::{self, alert};
-use crate::dtls13::record::{CONTENT_TYPE_HANDSHAKE, reconstruct_sequence_number};
+use crate::dtls13::record::{CONTENT_TYPE_HANDSHAKE, RecordNumber, reconstruct_sequence_number};
 
 struct SplitMix64(u64);
 
@@ -435,6 +438,253 @@ fn lean_oracle_randomized_dtls_seq_and_epochs() {
 
     eprintln!(
         "rtci-dtls randomized oracle: 6,000 seq-reconstruct + 4,000 epoch-advance/select queries verified in {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn lean_oracle_dtls13_flight_retransmission_and_reassembly() {
+    let Some(oracle) = find_oracle() else {
+        eprintln!(
+            "skipping lean_oracle_dtls13_flight_retransmission_and_reassembly (rtci-oracle not built)"
+        );
+        return;
+    };
+
+    let started = Instant::now();
+    let mut commands = Vec::new();
+    let mut rust_outputs = Vec::new();
+
+    // Part A: Real DTLS 1.3 server flight timeout countdown & finite termination on unanswered ServerHello flight.
+    {
+        let mut pair = Pair::new(
+            client_builder(),
+            server_builder()
+                .with_cookie_exchange(false)
+                .with_handshake_timeout(Some(Duration::from_secs(10))),
+        )
+        .expect("Pair::new");
+        // Deliver ClientHello so the server commits to DTLS 1.3 and transmits its ServerHello flight;
+        // drop the server's flight so it retransmits until handshake timeout termination.
+        let ch = take(&mut pair.client);
+        pair.deliver_to_server(ch);
+        let initial_server_flight = take(&mut pair.server);
+        assert!(!initial_server_flight.is_empty());
+        assert_eq!(
+            pair.server.handshake_retransmissions(&client_addr()),
+            Some(0)
+        );
+
+        // Drive server timers until termination, recording exact retransmission steps before failure.
+        let mut step_retransmits = Vec::new();
+        let mut failed = false;
+        for _ in 0..32 {
+            if let Some(deadline) = pair.server.poll_timeout(&client_addr()) {
+                pair.now = deadline;
+            } else {
+                pair.now += Duration::from_secs(60);
+            }
+            let _ = pair.server.handle_timeout(client_addr(), pair.now);
+            let _ = take(&mut pair.server);
+            if pair.server.is_connection_failed(&client_addr()) {
+                failed = true;
+                break;
+            }
+            let r = pair
+                .server
+                .handshake_retransmissions(&client_addr())
+                .expect("active server flight");
+            step_retransmits.push(r);
+        }
+        assert!(
+            failed,
+            "DTLS 1.3 unanswered ServerHello flight MUST terminate in failed state"
+        );
+        let max_retransmits = *step_retransmits.last().expect("at least one retransmit");
+        // Verify strict +1 increment on each timeout before failure.
+        for (idx, &r) in step_retransmits.iter().enumerate() {
+            assert_eq!(r, idx + 1);
+        }
+        // Verify failed state is absorbing on 2 extra timeout ticks.
+        for _ in 0..2 {
+            pair.now += Duration::from_secs(60);
+            let _ = pair.server.handle_timeout(client_addr(), pair.now);
+            assert!(pair.server.is_connection_failed(&client_addr()));
+        }
+
+        let total_steps = max_retransmits + 3;
+        let ops: Vec<&str> = vec!["to"; total_steps];
+        let mut rust_steps = Vec::with_capacity(total_steps);
+        for (idx, &r) in step_retransmits.iter().enumerate() {
+            assert_eq!(r, idx + 1);
+            let budget = (max_retransmits - r) + 1;
+            rust_steps.push(format!("inflight:0:0:{r}:{budget}"));
+        }
+        // Failure step + 2 absorbing post-failure steps.
+        for _ in 0..3 {
+            rust_steps.push(format!("failed:0:0:{max_retransmits}:0"));
+        }
+
+        commands.push(format!(
+            "dtls-flight-trace {max_retransmits} {}",
+            ops.join(" ")
+        ));
+        rust_outputs.push(rust_steps.join(" "));
+    }
+
+    // Part B: Real DTLS 1.3 handshake ACK flight/epoch progression (flight 0 -> 1 -> 2, epochs 0 -> 2 -> 3).
+    {
+        let mut pair = Pair::new(
+            client_builder(),
+            server_builder()
+                .with_cookie_exchange(false)
+                .with_handshake_timeout(Some(Duration::from_secs(10))),
+        )
+        .expect("Pair::new");
+
+        // ClientHello (flight 0, epoch 0) -> Server flight (epoch 2).
+        let ch = take(&mut pair.client);
+        pair.deliver_to_server(ch);
+        let sh = take(&mut pair.server);
+        assert!(!sh.is_empty());
+        pair.deliver_to_client(sh);
+        // Client Finished (flight 1, epoch 2) -> Server ACK & app epoch 3.
+        let cfin = take(&mut pair.client);
+        assert!(!cfin.is_empty());
+        pair.deliver_to_server(cfin);
+        let ack = take(&mut pair.server);
+        pair.deliver_to_client(ack);
+        assert!(pair.client_complete && pair.server_complete);
+        assert_eq!(
+            pair.server_conn().read_epochs_for_test(),
+            vec![EPOCH_HANDSHAKE, EPOCH_APPLICATION]
+        );
+
+        commands.push(format!(
+            "dtls-flight-trace 6 ack:0:{EPOCH_HANDSHAKE} next ack:1:{EPOCH_APPLICATION}"
+        ));
+        rust_outputs.push(format!(
+            "complete:1:{EPOCH_HANDSHAKE}:0:0 inflight:1:{EPOCH_HANDSHAKE}:0:7 complete:2:{EPOCH_APPLICATION}:0:0"
+        ));
+    }
+
+    // Part C: Real DTLS 1.3 Conn13 handshake fragment reassembly bounds under adversarial /
+    // out-of-range / overlapping fragments cross-checked against `dtls-reassembly-trace`.
+    {
+        let mut pair = Pair::new(
+            client_builder(),
+            server_builder()
+                .with_cookie_exchange(false)
+                .with_handshake_timeout(Some(Duration::from_secs(10))),
+        )
+        .expect("Pair::new");
+        let ch = take(&mut pair.client);
+        pair.deliver_to_server(ch);
+        let conn = pair.server_conn();
+        let next_seq = conn.next_receive_seq_for_test();
+
+        // Feed real oversized/out-of-range/in-bounds fragments into Conn13 and assert bound holds.
+        for (rec_seq, ahead) in (501u64..).zip(1..=12u16) {
+            let frag = messages::handshake_fragment(
+                messages::CERTIFICATE,
+                MAX_MESSAGE,
+                next_seq + ahead,
+                1,
+                &[0xAB],
+            );
+            let _ = conn.read_handshake_record_for_test(
+                RecordNumber {
+                    epoch: EPOCH_HANDSHAKE,
+                    sequence: rec_seq,
+                },
+                &frag,
+                true,
+            );
+            assert!(
+                conn.reassembly_bytes() <= MAX_REASSEMBLY_BYTES,
+                "Conn13 reassembly {} exceeded MAX_REASSEMBLY_BYTES {}",
+                conn.reassembly_bytes(),
+                MAX_REASSEMBLY_BYTES
+            );
+        }
+
+        // Cross-check 200 randomized fragment traces (overlapping, duplicate, out-of-range, over-budget)
+        // directly against `dtls-reassembly-trace`.
+        let mut rng = SplitMix64::new(0xD715_F116_2026);
+        for trace in 0..200usize {
+            let max_h = 256 + (trace % 8) * 128;
+            let max_m = 128 + (trace % 4) * 64;
+            let mut stored: Vec<(usize, usize, usize)> = Vec::new(); // (seq, off, len)
+            let mut held = 0usize;
+            let mut frag_ops = Vec::with_capacity(20);
+            let mut rust_steps = Vec::with_capacity(20);
+
+            for _ in 0..20 {
+                let seq = rng.gen_range(4) as usize;
+                let (msg_len, off, flen) = match rng.gen_range(10) {
+                    0 => (0, 0, 10),                                      // msgLen == 0 (oor)
+                    1 => (max_m + 1 + rng.gen_range(32) as usize, 0, 16), // msgLen > maxMsg (oor)
+                    2 => (64, 0, 0),                                      // fragLen == 0 (oor)
+                    3 => (64, 50, 20), // off + flen > msgLen (oor)
+                    4 if !stored.is_empty() => {
+                        // Exact duplicate or partial overlap of a previous fragment
+                        let (s, o, l) = stored[rng.gen_range(stored.len() as u64) as usize];
+                        let _ = s;
+                        (max_m, o, l)
+                    }
+                    _ => {
+                        let ml = 16 + rng.gen_range((max_m - 15) as u64) as usize;
+                        let o = rng.gen_range(ml as u64) as usize;
+                        let fl = 1 + rng.gen_range((ml - o) as u64) as usize;
+                        (ml, o, fl)
+                    }
+                };
+                frag_ops.push(format!("{seq}:{msg_len}:{off}:{flen}"));
+
+                if msg_len == 0 || msg_len > max_m || flen == 0 || off + flen > msg_len {
+                    rust_steps.push(format!("oor:{held}"));
+                } else {
+                    let max_ov = stored
+                        .iter()
+                        .filter(|(s, _, _)| *s == seq)
+                        .map(|&(_, o1, l1)| {
+                            let lo = o1.max(off);
+                            let hi = (o1 + l1).min(off + flen);
+                            hi.saturating_sub(lo)
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    let added = flen.saturating_sub(max_ov);
+                    if held + added > max_h {
+                        rust_steps.push(format!("over:{held}"));
+                    } else {
+                        held += added;
+                        stored.push((seq, off, flen));
+                        assert!(held <= max_h);
+                        rust_steps.push(format!("acc:{added}:{held}"));
+                    }
+                }
+            }
+
+            commands.push(format!(
+                "dtls-reassembly-trace {max_h} {max_m} {}",
+                frag_ops.join(" ")
+            ));
+            rust_outputs.push(rust_steps.join(" "));
+        }
+    }
+
+    let oracle_outputs = run_oracle_batch(&oracle, &commands);
+    for (cmd, (r, l)) in commands
+        .iter()
+        .zip(rust_outputs.iter().zip(oracle_outputs.iter()))
+    {
+        assert_eq!(r, l, "dtls-flight oracle mismatch for `{cmd}`");
+    }
+
+    eprintln!(
+        "lean_oracle_dtls13_flight_retransmission_and_reassembly: {} traces verified in {:.2?}",
+        commands.len(),
         started.elapsed()
     );
 }

@@ -11,6 +11,7 @@ on:
       - 'rtci-dtls/**'
       - 'rtci-ice/**'
       - 'rtci-sctp/**'
+      - 'rtci-turn/**'
       - 'rtci-turn-ebpf/**'
       - 'rtci-record/**'
       - 'rtci-sfu/**'
@@ -29,6 +30,7 @@ on:
       - 'rtci-dtls/**'
       - 'rtci-ice/**'
       - 'rtci-sctp/**'
+      - 'rtci-turn/**'
       - 'rtci-turn-ebpf/**'
       - 'rtci-record/**'
       - 'rtci-sfu/**'
@@ -78,6 +80,6 @@ jobs:
         run: |
           test -x "$RTCI_LEAN_ORACLE"
           cargo test -p rtci-sframe -p rtci-srtp -p rtci-dtls -p rtci-sctp -p rtci-ice \
-            -p rtci-turn-ebpf -p rtci-record -p rtci-sfu -p rtci-moq -p rtci-terminal --lib lean_oracle -- --nocapture
+            -p rtci-turn -p rtci-turn-ebpf -p rtci-record -p rtci-sfu -p rtci-moq -p rtci-terminal --lib lean_oracle -- --nocapture
           cargo test -p rtci --lib peer_connection::state::lean_oracle -- --nocapture
           cargo test -p rtci --test lean_trace_conformance_rtc2rtc -- --nocapture

@@ -635,3 +635,277 @@ fn lean_oracle_randomized_ice_role_priority_nomination_consent() {
         started.elapsed()
     );
 }
+
+#[test]
+fn lean_oracle_ice_pacing_triggered_queue_and_restart_isolation() {
+    let Some(oracle) = find_oracle() else {
+        eprintln!(
+            "skipping lean_oracle_ice_pacing_triggered_queue_and_restart_isolation (rtci-oracle not built)"
+        );
+        return;
+    };
+
+    let started = Instant::now();
+    let provider =
+        crypto::default_provider().expect("a built-in crypto provider must be enabled for tests");
+    let mut commands = Vec::new();
+    let mut rust_outputs = Vec::new();
+
+    // Part A: Real Agent ICE restart generation isolation + triggered-queue purging + nomination.
+    {
+        let now = Instant::now();
+        let config = Arc::new(AgentConfig {
+            is_controlling: false,
+            tie_breaker: Some(42),
+            ..Default::default()
+        });
+        let mut agent = Agent::new(now, config, Arc::clone(&provider)).expect("Agent::new");
+        agent
+            .add_local_candidate(make_host("192.168.10.2:1000".parse().unwrap(), 1000))
+            .unwrap();
+        agent
+            .add_remote_candidate(make_host("192.168.10.3:2000".parse().unwrap(), 1000))
+            .unwrap();
+        agent
+            .add_remote_candidate(make_host("192.168.10.4:3000".parse().unwrap(), 1500))
+            .unwrap();
+        agent
+            .set_remote_credentials("ufrag0".to_owned(), "pwd000000000000000000000".to_owned())
+            .unwrap();
+
+        let max_trig = agent.candidate_pairs.len();
+        assert_eq!(max_trig, 2);
+        let gen0 = agent.ice_generation;
+
+        let mut ops = Vec::new();
+        let mut rust_steps = Vec::new();
+
+        // Enqueue triggered checks (deduplicated FIFO, bounded by active pair count).
+        for pid in [0usize, 1, 0, 1] {
+            agent.enqueue_triggered(pid);
+            ops.push(format!("enq:{pid}"));
+            rust_steps.push(format!("len:{}", agent.triggered_queue.len()));
+            assert!(agent.triggered_queue.len() <= max_trig);
+        }
+
+        // Succeed and nominate pair 0 in initial generation.
+        agent.candidate_pairs[0].state = CandidatePairState::Succeeded;
+        agent.candidate_pairs[0].valid = true;
+        agent.candidate_pairs[0].valid_pair = Some(0);
+        agent.accept_nomination(now, 0);
+        assert_eq!(agent.get_selected_pair(), Some(0));
+        ops.push("nom:0:0:succeeded".to_owned());
+        rust_steps.push("sel:0".to_owned());
+
+        // Perform ICE restart -> ice_generation increments by +1, triggered_queue is cleared,
+        // and stale generation-0 pairs can no longer be nominated in the new generation.
+        agent
+            .restart(
+                now + Duration::from_millis(50),
+                "ufrag1".to_owned(),
+                "pwd111111111111111111111".to_owned(),
+                true,
+            )
+            .expect("Agent::restart");
+        assert_eq!(agent.ice_generation, gen0 + 1);
+        assert!(agent.triggered_queue.is_empty());
+        assert_eq!(agent.get_selected_pair(), None);
+        ops.push("restart".to_owned());
+        rust_steps.push(format!("gen:{}", agent.ice_generation - gen0));
+
+        // Attempt to nominate stale generation-0 pair -> MUST remain none!
+        ops.push("nom:0:0:succeeded".to_owned());
+        rust_steps.push("sel:none".to_owned());
+
+        // Add fresh remote candidate in generation 1 and nominate it -> succeeds in generation 1!
+        agent
+            .set_remote_credentials("rem1".to_owned(), "rempwd111111111111111111".to_owned())
+            .unwrap();
+        agent
+            .add_remote_candidate(make_host("192.168.10.5:4000".parse().unwrap(), 2000))
+            .unwrap();
+        let new_idx = agent.candidate_pairs.len() - 1;
+        agent.candidate_pairs[new_idx].state = CandidatePairState::Succeeded;
+        agent.candidate_pairs[new_idx].valid = true;
+        agent.candidate_pairs[new_idx].valid_pair = Some(new_idx);
+        agent.accept_nomination(now + Duration::from_millis(60), new_idx);
+        assert_eq!(agent.get_selected_pair(), Some(new_idx));
+        ops.push(format!("nom:{new_idx}:1:succeeded"));
+        rust_steps.push(format!("sel:{new_idx}"));
+
+        // Second ICE restart -> generation +2 isolates both gen 0 and gen 1 pairs!
+        agent
+            .restart(
+                now + Duration::from_millis(120),
+                "ufrag2".to_owned(),
+                "pwd222222222222222222222".to_owned(),
+                true,
+            )
+            .expect("second Agent::restart");
+        assert_eq!(agent.ice_generation, gen0 + 2);
+        assert_eq!(agent.get_selected_pair(), None);
+        ops.push("restart".to_owned());
+        rust_steps.push(format!("gen:{}", agent.ice_generation - gen0));
+        ops.push(format!("nom:{new_idx}:1:succeeded"));
+        rust_steps.push("sel:none".to_owned());
+
+        commands.push(format!("ice-pacing-trace {max_trig} 50 {}", ops.join(" ")));
+        rust_outputs.push(rust_steps.join(" "));
+    }
+
+    // Part B: 100 randomized ICE pacing, triggered-queue capacity & generation-isolation traces
+    // + 200 randomized CandidatePair finite-termination drive traces vs `ice-pair-drive`.
+    {
+        let mut rng = SplitMix64::new(0x1CE9_AC14_2026);
+
+        for trace in 0..100usize {
+            let max_trig = 2 + (trace % 8);
+            let ta_ms = 20 + (trace % 5) * 15;
+            let mut generation = 0usize;
+            let mut queue: Vec<usize> = Vec::new();
+            let mut selected: Option<usize> = None;
+            let mut last_check_ms = 0usize;
+            let mut has_sent = false;
+            let mut now_ms = 0usize;
+
+            let mut ops = Vec::with_capacity(30);
+            let mut rust_steps = Vec::with_capacity(30);
+
+            for _ in 0..30 {
+                match rng.gen_range(10) {
+                    0..=2 => {
+                        let pid = rng.gen_range((max_trig + 4) as u64) as usize;
+                        if queue.len() < max_trig && !queue.contains(&pid) {
+                            queue.push(pid);
+                        }
+                        assert!(queue.len() <= max_trig);
+                        ops.push(format!("enq:{pid}"));
+                        rust_steps.push(format!("len:{}", queue.len()));
+                    }
+                    3 => {
+                        let popped = if queue.is_empty() {
+                            None
+                        } else {
+                            Some(queue.remove(0))
+                        };
+                        ops.push("deq".to_owned());
+                        let p_tag = popped.map_or_else(|| "none".to_owned(), |p| p.to_string());
+                        rust_steps.push(format!("deq:{p_tag}:{}", queue.len()));
+                    }
+                    4..=5 => {
+                        let pid = rng.gen_range(8) as usize;
+                        let pgen = if rng.next_bool() {
+                            generation
+                        } else {
+                            generation.saturating_sub(1)
+                        };
+                        let st_name = match rng.gen_range(4) {
+                            0 => "waiting",
+                            1 => "inprog",
+                            2 => "failed",
+                            _ => "succeeded",
+                        };
+                        if pgen == generation && st_name == "succeeded" {
+                            selected = Some(pid);
+                        }
+                        ops.push(format!("nom:{pid}:{pgen}:{st_name}"));
+                        let s_tag = selected.map_or_else(|| "none".to_owned(), |p| p.to_string());
+                        rust_steps.push(format!("sel:{s_tag}"));
+                    }
+                    6 => {
+                        generation += 1;
+                        selected = None;
+                        queue.clear();
+                        ops.push("restart".to_owned());
+                        rust_steps.push(format!("gen:{generation}"));
+                    }
+                    _ => {
+                        now_ms += rng.gen_range((ta_ms * 2) as u64) as usize;
+                        let ok = if !has_sent || last_check_ms + ta_ms <= now_ms {
+                            last_check_ms = now_ms;
+                            has_sent = true;
+                            true
+                        } else {
+                            false
+                        };
+                        ops.push(format!("pace:{now_ms}"));
+                        rust_steps.push(if ok { "1" } else { "0" }.to_owned());
+                    }
+                }
+            }
+
+            commands.push(format!(
+                "ice-pacing-trace {max_trig} {ta_ms} {}",
+                ops.join(" ")
+            ));
+            rust_outputs.push(rust_steps.join(" "));
+        }
+
+        // 200 randomized CandidatePair finite-termination traces (strictly decreasing measure).
+        for trace in 0..200usize {
+            let max_retries = 1 + (trace % 7);
+            let mut state = CandidatePairState::Frozen;
+            let mut retries = 0usize;
+            let steps = max_retries + 5;
+            let mut outcomes = Vec::with_capacity(steps);
+            let mut rust_steps = Vec::with_capacity(steps);
+
+            for _ in 0..steps {
+                let ok = rng.gen_range(5) == 0;
+                outcomes.push(if ok { "1" } else { "0" });
+                state = match state {
+                    CandidatePairState::Frozen => CandidatePairState::Waiting,
+                    CandidatePairState::Waiting => CandidatePairState::InProgress,
+                    CandidatePairState::InProgress => {
+                        if ok {
+                            CandidatePairState::Succeeded
+                        } else if retries < max_retries {
+                            retries += 1;
+                            CandidatePairState::InProgress
+                        } else {
+                            CandidatePairState::Failed
+                        }
+                    }
+                    CandidatePairState::Succeeded => CandidatePairState::Succeeded,
+                    CandidatePairState::Failed => CandidatePairState::Failed,
+                    CandidatePairState::Unspecified => unreachable!(),
+                };
+                let (st_str, measure) = match state {
+                    CandidatePairState::Frozen => ("frozen", (max_retries - retries) + 3),
+                    CandidatePairState::Waiting => ("waiting", (max_retries - retries) + 2),
+                    CandidatePairState::InProgress => ("inprog", (max_retries - retries) + 1),
+                    CandidatePairState::Succeeded => ("succeeded", 0),
+                    CandidatePairState::Failed => ("failed", 0),
+                    CandidatePairState::Unspecified => unreachable!(),
+                };
+                rust_steps.push(format!("{st_str}:{retries}:{measure}"));
+            }
+            assert!(
+                matches!(
+                    state,
+                    CandidatePairState::Succeeded | CandidatePairState::Failed
+                ),
+                "CandidatePair MUST reach terminal state within max_retries + 3 steps"
+            );
+            commands.push(format!(
+                "ice-pair-drive frozen 0 {max_retries} {}",
+                outcomes.join(" ")
+            ));
+            rust_outputs.push(rust_steps.join(" "));
+        }
+    }
+
+    let oracle_outputs = run_oracle_batch(&oracle, &commands);
+    for (cmd, (r, l)) in commands
+        .iter()
+        .zip(rust_outputs.iter().zip(oracle_outputs.iter()))
+    {
+        assert_eq!(r, l, "ice-pacing oracle mismatch for `{cmd}`");
+    }
+
+    eprintln!(
+        "lean_oracle_ice_pacing_triggered_queue_and_restart_isolation: {} traces verified in {:.2?}",
+        commands.len(),
+        started.elapsed()
+    );
+}

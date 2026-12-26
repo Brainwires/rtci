@@ -1,8 +1,8 @@
 # `rtci` Lean 4 Formal Verification (`formal/lean/`)
 
-Machine-checked **Lean 4** proofs (zero `sorry`, zero custom axioms, zero Mathlib dependency) of the security-critical RFC state machines, wire codecs, kernel-offload checksum arithmetic, federation routing invariants, and end-to-end WebRTC session trace monitor in `rtci`, coupled with an executable differential oracle (`rtci-oracle`) tested against 10 Rust crates (111,000+ randomized & boundary operations) plus end-to-end `RTCPeerConnection` session traces in CI.
+Machine-checked **Lean 4** proofs (zero `sorry`, zero custom axioms, zero Mathlib dependency) of the security-critical RFC state machines, wire codecs, kernel-offload checksum arithmetic, federation routing invariants, and end-to-end WebRTC session trace monitor in `rtci`, coupled with an executable differential oracle (`rtci-oracle`) tested against all 11 Rust crates (17/17 Lean modules, 120,000+ randomized & boundary operations) plus end-to-end `RTCPeerConnection` session traces in CI.
 
-## Proved Modules & Theorems (188 Headline Theorems)
+## Proved Modules & Theorems (193 Headline Theorems)
 
 | Crate | Lean Module | RFCs | Key Machine-Checked Invariants |
 |---|---|---|---|
@@ -14,7 +14,7 @@ Machine-checked **Lean 4** proofs (zero `sorry`, zero custom axioms, zero Mathli
 | `rtci-ice` | [`RtciFormal/Ice.lean`](RtciFormal/Ice.lean) | RFC 8445 §6.1.2.3, §6.1.2.6, §7.2.5.1, §7.3.1.1, §8.1.1; RFC 7675 §5.1 | `roleConflict_resolves_in_one_rtt` & `roleConflict_simultaneous_antisymmetry` (no role-conflict livelock for any distinct 64-bit tie-breakers); `CandidatePairState.failed_absorbing` (`Failed` pairs never resurrect); `ConsentState.{hard_stop_after_30s,unauth_never_refreshes,stale_response_never_revives}` & `ConsentSession.expired_permanently_revokes_5tuple` (permanent 5-tuple revocation after 30s consent loss); `pairPriority_role_agreement` & `pairPriority_tie_breaking_injective`; `nomination_highestPriority_{monotonic,finality}` & `nomination_latest_renomination_monotonic` |
 | `rtci-ice` | [`RtciFormal/IcePacing.lean`](RtciFormal/IcePacing.lean) | RFC 8445 §7.3.1.4, §9.1.1, §14.2 | `triggered_queue_bounded` (triggered-check queue never exceeds `maxTriggered` across arbitrary enqueue/dequeue/clear traces); `checklist_finite_termination` (strictly decreasing measure guarantees every candidate pair and the full checklist reach absorbing `Succeeded`/`Failed` states in finitely many steps); `restart_generation_isolated` (after `iceRestart`, stale-generation pairs can never be nominated); `pacing_enforces_ta_interval` |
 | `rtci-sctp` | [`RtciFormal/Sctp.lean`](RtciFormal/Sctp.lean) | RFC 9260 §3.3.4, §7.2; RFC 1982 | `sna32lt_irrefl`, `sna32lt_asymm`, `sna32gt_iff_sna32lt_non_antipodal`, `sna32lt_trans_window`, `sna16lt_*` (`bv_decide` over the full `2^32 × 2^32` / `2^16 × 2^16` space); SACK gap-ack block validity & `advanceCumulativeTsn_monotonic`; `FlightState.flight_size_conserved` across arbitrary send/ack/timeout/retransmit traces |
-| `rtci-turn-ebpf` | [`RtciFormal/TurnEbpf.lean`](RtciFormal/TurnEbpf.lean) | RFC 1071; RFC 1624; RFC 768; RFC 8656 | `onesAdd16_{comm,assoc}`, `csumAdd32_order_independent` (endianness invariance); `incrementalIpCsum_eq_full` & `incrementalUdpCsum_eq_full` (RFC 1624 incremental checksum equivalence to full RFC 791/768 recomputation via `bv_decide`); `incrementalUdpCsum_zero_preserved` & `incrementalUdpCsum_never_zero_when_nonzero`; TURN `ChannelData` range `0x4000..=0x7FFF` and 4-byte strip/add length round-trip conservation |
+| `rtci-turn-ebpf` | [`RtciFormal/TurnEbpf.lean`](RtciFormal/TurnEbpf.lean) | RFC 1071; RFC 1624; RFC 768; RFC 8200; RFC 8656 | `onesAdd16_{comm,assoc}`, `csumAdd32_order_independent` (endianness invariance); `incrementalIpCsum_eq_full`, `incrementalUdpCsum_eq_full`, & `ipv6_udp_csum_incremental_eq_full` (RFC 1624 incremental checksum equivalence to full RFC 791/768/8200 recomputation via `bv_decide`); `incrementalUdpCsum_zero_preserved`, `incrementalUdpCsum_never_zero_when_nonzero`, & `incrementalUdpIpv6Csum_never_zero`; IPv4 & IPv6 TURN `ChannelData` range `0x4000..=0x7FFF` and 4-byte strip/add length round-trip conservation (`ipv6_channeldata_length_conserved`) |
 | `rtci-turn` | [`RtciFormal/TurnSecurity.lean`](RtciFormal/TurnSecurity.lean) | RFC 8656; RFC 6890; RFC 4291; RFC 6052; RFC 3056 | `ssrf_ipv4_blocked`, `ssrf_ipv4_named_ranges_blocked`, `ssrf_ipv6_direct_blocked`, `ssrf_ipv6_named_ranges_blocked`, `ssrf_embedded_ipv6_blocked` & `ssrf_all_three_embeddings_blocked` (blocks all RFC 6890 special ranges directly and inside `::ffff:0:0/96` IPv4-mapped, `64:ff9b::/96` NAT64, and `2002::/16` 6to4 addresses); `relay_requires_valid_alloc_and_perm`; `draining_never_creates_allocation`; `prefixKeyOf_v6_ignores_host64` & `unauth_amplification_bounded` (`(burst + rate * Δt) * maxChallengeBytes`) |
 | `rtci-record` | [`RtciFormal/RtpSync.lean`](RtciFormal/RtpSync.lean) | RFC 3550 | `rtpClockUpdate_highwater_monotonic`, `rtpClockUpdate_wraparound_continuity` (`u32::MAX → 0` advances by `+1`), `rtpClockUpdate_out_of_order_preserves_highwater` (half-space reorderings never regress high-water and clamp safely at `0`), 16-bit `rtpSeqUnwrap_*`, `ticksToNs_monotonic` & `ticksToMs_monotonic` |
 | `rtci` | [`RtciFormal/Jsep.lean`](RtciFormal/Jsep.lean) | RFC 9429 §5.6–5.7; RFC 3264 | Exact equivalence between `nextSignalingState` and `checkNextSignalingState`; `closed_is_absorbing`; local & remote offer/answer round-trips; `answer_always_lands_stable`; `rollback_always_lands_stable` & `rollback_only_from_pending_offer`; `glare_remote_answer_rejected_in_stable`; `no_sdp_trace_reaches_closed`; `transition_deterministic` |
@@ -29,13 +29,13 @@ Machine-checked **Lean 4** proofs (zero `sorry`, zero custom axioms, zero Mathli
 Install [elan](https://github.com/leanprover/elan) (the Lean version manager — `lean-toolchain` pins `leanprover/lean4:v4.20.0`), then:
 
 ```bash
-# 1. Build all 17 Lean proof modules + rtci-oracle binary + run the 188-theorem axiom audit
+# 1. Build all 17 Lean proof modules + rtci-oracle binary + run the 193-theorem axiom audit
 ./formal/lean/verify.sh
 
-# 2. Run Rust differential oracle tests across all 10 crates + end-to-end session trace conformance
+# 2. Run Rust differential oracle tests across all 11 crates (17/17 modules) + end-to-end session trace conformance
 RTCI_LEAN_ORACLE="$PWD/formal/lean/.lake/build/bin/rtci-oracle" \
   cargo test -p rtci-dtls -p rtci-sframe -p rtci-srtp -p rtci-sctp -p rtci-ice \
-             -p rtci-turn-ebpf -p rtci-record -p rtci-sfu -p rtci-moq --lib lean_oracle
+             -p rtci-turn -p rtci-turn-ebpf -p rtci-record -p rtci-sfu -p rtci-moq -p rtci-terminal --lib lean_oracle
 RTCI_LEAN_ORACLE="$PWD/formal/lean/.lake/build/bin/rtci-oracle" \
   cargo test -p rtci --lib peer_connection::state::lean_oracle
 RTCI_LEAN_ORACLE="$PWD/formal/lean/.lake/build/bin/rtci-oracle" \
@@ -48,14 +48,15 @@ Because `formal/lean` uses pure Lean 4 core (no Mathlib), a cold build + full 18
 
 Each crate runs both boundary tests and deterministic high-volume randomized multi-step differential stress tests (10,000+ operations per crate) comparing the production Rust implementation directly against `rtci-oracle` (compiled from the verified Lean 4 definitions in `Main.lean`):
 
-- `rtci-dtls/src/lean_oracle_test.rs` — DTLS 1.3 `reconstruct_sequence_number`, read-epoch window progression & pruning, 2-bit epoch selection, and `KeyUpdateUnderOldKeys` (F-2) rejection (+ 10,000 randomized ops)
-- `rtci-sframe/src/lean_oracle_test.rs` — `Header::encode`, strict `Header::decode` (including truncated & non-minimal inputs), `ReplayWindow::is_fresh`/`accept` (+ 16,000 randomized ops)
+- `rtci-dtls/src/lean_oracle_test.rs` — DTLS 1.3 `reconstruct_sequence_number`, read-epoch window progression & pruning, 2-bit epoch selection, `KeyUpdateUnderOldKeys` (F-2) rejection, flight retransmission countdown/termination, ACK advancement, and handshake fragment reassembly bounds (`Dtls` + `DtlsFlight`)
+- `rtci-sframe/src/lean_oracle_test.rs` — `Header::encode`, strict `Header::decode`, `ReplayWindow::is_fresh`/`accept`, plus `SFrameContext` & `SenderKeyRatchet` counter monotonicity, `2^48 - 1` exhaustion boundary, and multi-sender ratchet uniqueness (`Sframe` + `SframeSender`)
 - `rtci-srtp/src/context/lean_oracle_test.rs` — `PackedSentSlot::pack`/`unpack`, `SrtpSsrcState::next_rollover_count` (+ 10,000 randomized ops)
 - `rtci-sctp/src/lean_oracle_test.rs` — `sna32lt`, `sna32lte`, `sna32gt`, `sna32gte`, `sna16lt` (+ 10,000 randomized ops)
-- `rtci-ice/src/agent/lean_oracle_test.rs` — `Agent::detect_role_conflict`, `CandidatePair::priority`, `Agent::accept_nomination`, and `Agent::validate_selected_pair` consent expiry (+ 10,000 randomized ops)
-- `rtci-turn-ebpf/src/lean_oracle_test.rs` — `incremental_ip_csum_be`, `incremental_udp_csum_be`, `rewrite_client_to_peer`, `rewrite_peer_to_client` (+ 10,000 randomized ops)
+- `rtci-ice/src/agent/lean_oracle_test.rs` — `Agent::detect_role_conflict`, `CandidatePair::priority`, `Agent::accept_nomination`, `Agent::validate_selected_pair` consent expiry, plus `Agent::restart` generation isolation, triggered-check queue bounds, `Ta` pacing, and pair termination (`Ice` + `IcePacing`)
+- `rtci-turn/src/lean_oracle_test.rs` — `PeerPolicy::is_allowed` across IPv4/IPv6/IPv4-mapped/NAT64/6to4, `embedded_ipv4`, `Server::set_draining(true)`, and IPv4 `/32` + IPv6 `/64` unauthenticated 401 amplification rate limiting (`TurnSecurity`)
+- `rtci-turn-ebpf/src/lean_oracle_test.rs` — IPv4 & IPv6 `incremental_ip_csum_be`, `incremental_udp_csum_be`, `incremental_udp_ipv6_csum_be`, `rewrite_client_to_peer{,_v6}`, `rewrite_peer_to_client{,_v6}` (`TurnEbpf`)
 - `rtci-record/src/lean_oracle_test.rs` — `RtpClock::update` 32-bit wraparound & out-of-order clamping, `ticks_to_ns`/`ticks_to_ms` (+ 14,000 randomized ops)
-- `rtci-sfu/src/lean_oracle_test.rs` — `HopPath::new`/`extend`/`contains` split-horizon cycle prevention (+ 10,000 randomized ops)
+- `rtci-sfu/src/lean_oracle_test.rs` — `HopPath::new`/`extend`/`contains` split-horizon cycle prevention, plus `RoomManager` & `Room` multi-room isolation, Dynacast paused-layer suppression, graceful drain join rejection, and `StreamRewriter` monotonic sequence rewriting (`SfuFederation` + `SfuIsolation`)
 - `rtci-moq/src/lean_oracle_test.rs` — RFC 9000 `encode_varint`/`decode_varint` & `GroupCache` bounded eviction (+ 10,500 randomized ops)
 - `src/peer_connection/state/lean_oracle_test.rs` — exhaustive 288-cell JSEP signaling state matrix + 10,000 randomized signaling state-machine steps
 - `tests/lean_trace_conformance_rtc2rtc.rs` — real `RTCPeerConnection` ↔ `RTCPeerConnection` sessions (clean + ICE restart + impaired 5% loss / 45% reordering / 4% dup across RFC 7675 consent expiry & SRTP ROC wraparound) validated through `rtci-oracle trace-check`, plus 6 adversarial violation rejection tests
