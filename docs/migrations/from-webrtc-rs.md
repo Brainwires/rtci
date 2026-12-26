@@ -1,6 +1,6 @@
 # Migrating from `webrtc-rs` 0.17 to `rtci` 1.4+
 
-`rtci` descends from the sans-I/O `rtc` lineage of `webrtc-rs`, so concepts like `MediaEngine`,
+`rtci` descends from the sans-I/O lineage of `webrtc-rs`, so concepts like `MediaEngine`,
 `SettingEngine`, `RTCPeerConnection`, and interceptors feel immediately familiar — while removing
 background tokio tasks, hidden `Arc<Mutex<_>>` locks, and ambient clock calls from the protocol
 core.
