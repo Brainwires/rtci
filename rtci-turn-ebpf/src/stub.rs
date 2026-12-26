@@ -4,7 +4,7 @@
 //! Windows, WebAssembly, iOS, Android, and FreeBSD while preserving the full
 //! public API surface for clean user-space fallback.
 
-use std::net::SocketAddrV4;
+use std::net::{SocketAddr, SocketAddrV4};
 
 use crate::abi::OffloadStats;
 use crate::{ChannelOffloadRoute, OffloadConfig, OffloadEngine, OffloadError};
@@ -73,6 +73,26 @@ impl StubOffload {
     }
 
     pub fn stats(&self) -> Result<OffloadStats, OffloadError> {
+        Err(OffloadError::UnsupportedPlatform)
+    }
+
+    pub fn set_rate_limit(
+        &self,
+        _client: SocketAddr,
+        _server: SocketAddr,
+        _channel: u16,
+        _max_bps: u64,
+        _burst_bytes: u64,
+    ) -> Result<(), OffloadError> {
+        Err(OffloadError::UnsupportedPlatform)
+    }
+
+    pub fn rate_limit(
+        &self,
+        _client: SocketAddr,
+        _server: SocketAddr,
+        _channel: u16,
+    ) -> Result<Option<(u64, u64)>, OffloadError> {
         Err(OffloadError::UnsupportedPlatform)
     }
 }

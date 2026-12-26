@@ -13,6 +13,8 @@
 //! Every decoder in this module checks bounds strictly and returns typed
 //! [`MoqError`] variants rather than panicking on truncated or malformed inputs.
 
+use alloc::vec::Vec;
+
 use crate::error::{MoqError, Result};
 
 /// Maximum value representable in a 1-byte QUIC varint (`2^6 - 1`).

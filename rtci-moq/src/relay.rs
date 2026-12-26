@@ -13,7 +13,9 @@
 //!   by MoQT priority (`0` = highest, `255` = lowest) and [`GroupOrder`], and dropping whole
 //!   oldest low-priority groups under subscriber queue backpressure.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::cache::{GroupCache, GroupCacheConfig};
 use crate::error::{MoqError, Result};
@@ -967,8 +969,8 @@ impl MoqRelay {
 
         // Cache the object for late-joiner catch-up and FETCH.
         let cache = match self.caches.entry(track.clone()) {
-            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => {
+            alloc::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            alloc::collections::btree_map::Entry::Vacant(e) => {
                 e.insert(GroupCache::new(self.config.cache_config.clone())?)
             }
         };

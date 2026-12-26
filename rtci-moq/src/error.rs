@@ -3,7 +3,7 @@
 use thiserror::Error;
 
 /// Convenience result alias for `rtci-moq` operations.
-pub type Result<T> = std::result::Result<T, MoqError>;
+pub type Result<T> = core::result::Result<T, MoqError>;
 
 /// Errors returned by `rtci-moq` encoders, decoders, caches, relays, and RTP bridges.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
