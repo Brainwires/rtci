@@ -85,7 +85,12 @@ class KeysFor(unittest.TestCase):
         self.assertIn("rtci", keys, "the root crate has a fuzz crate and a key of its own")
         self.assertEqual(keys.get("rtci-dtls"), "dtls")
         self.assertEqual(keys.get("rtci-video"), "video")
-        self.assertEqual(len(keys), 16)
+        self.assertEqual(keys.get("rtci-ingest"), "ingest")
+        self.assertEqual(keys.get("rtci-record"), "record")
+        self.assertEqual(keys.get("rtci-moq"), "moq")
+        self.assertEqual(keys.get("rtci-terminal"), "terminal")
+        self.assertEqual(keys.get("rtci-turn-ebpf"), "turn_ebpf")
+        self.assertEqual(len(keys), 21)
 
 
 if __name__ == "__main__":

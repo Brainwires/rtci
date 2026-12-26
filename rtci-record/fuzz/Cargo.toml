@@ -1,0 +1,32 @@
+[package]
+name = "rtci-record-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.rtci-record]
+path = ".."
+
+# Prevent this from interfering with workspaces
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "captions_parse"
+path = "fuzz_targets/captions_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hls_packager"
+path = "fuzz_targets/hls_packager.rs"
+test = false
+doc = false
+bench = false

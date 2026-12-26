@@ -47,3 +47,17 @@ path = "fuzz_targets/server_handle_inputs.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "proxy_parse"
+path = "fuzz_targets/proxy_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ws_tunnel_parse"
+path = "fuzz_targets/ws_tunnel_parse.rs"
+test = false
+doc = false
+bench = false

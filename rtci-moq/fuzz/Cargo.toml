@@ -1,0 +1,25 @@
+[package]
+name = "rtci-moq-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.rtci-moq]
+path = ".."
+
+# Prevent this from interfering with workspaces
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "moq_wire"
+path = "fuzz_targets/moq_wire.rs"
+test = false
+doc = false
+bench = false

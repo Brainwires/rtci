@@ -337,6 +337,11 @@ fn fuzz_srtp_packed_slot(body: &[u8]) {
     );
 }
 
+// NOTE: `rtci_sctp::util::{sna32lt, sna32lte, sna32gt, sna32gte, sna16lt}` are `pub(crate)` in
+// `rtci-sctp/src/util.rs` and not re-exported by `rtci-sctp` (their crate-internal unit test
+// `rtci-sctp/src/lean_oracle_test.rs` calls them directly against the Lean 4 oracle). This
+// external fuzz crate mirrors their exact RFC 1982 definitions so libFuzzer exercises the same
+// algebraic properties and live Lean 4 differential oracle when `RTCI_LEAN_ORACLE` is set.
 #[inline]
 fn sna32lt(i1: u32, i2: u32) -> bool {
     (i1 < i2 && i2 - i1 < (1 << 31)) || (i1 > i2 && i1 - i2 > (1 << 31))

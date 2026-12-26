@@ -30,6 +30,11 @@ FUZZ_CRATES=(
     rtci-shared
     rtci-sframe
     rtci-video
+    rtci-ingest
+    rtci-record
+    rtci-moq
+    rtci-terminal
+    rtci-turn-ebpf
     rtci
 )
 
