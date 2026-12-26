@@ -3,11 +3,13 @@
 # memory-safety workflow runs it on a nightly toolchain pinned by date (NIGHTLY there); locally:
 #
 #   rustup toolchain install <nightly> --component miri,rust-src
-#   RUSTUP_TOOLCHAIN=<nightly> scripts/memory-safety.sh miri codecs   # sdp, rtcp, shared, media
-#   RUSTUP_TOOLCHAIN=<nightly> scripts/memory-safety.sh miri rtp      # rtp, sframe headers, crypto
-#   RUSTUP_TOOLCHAIN=<nightly> scripts/memory-safety.sh miri chunks   # sctp and stun codecs
-#   RUSTUP_TOOLCHAIN=<nightly> scripts/memory-safety.sh asan          # AddressSanitizer (x86_64 Linux)
-#   RUSTUP_TOOLCHAIN=<nightly> scripts/memory-safety.sh tsan          # ThreadSanitizer (x86_64 Linux)
+#   RUSTUP_TOOLCHAIN=<nightly> scripts/memory-safety.sh miri codecs    # sdp, rtcp, shared
+#   RUSTUP_TOOLCHAIN=<nightly> scripts/memory-safety.sh miri media     # media
+#   RUSTUP_TOOLCHAIN=<nightly> scripts/memory-safety.sh miri rtp       # rtp, sframe headers, crypto
+#   RUSTUP_TOOLCHAIN=<nightly> scripts/memory-safety.sh miri chunks    # sctp and stun codecs
+#   RUSTUP_TOOLCHAIN=<nightly> scripts/memory-safety.sh miri protocols # moq, record, ingest, terminal, whip, turn-ebpf
+#   RUSTUP_TOOLCHAIN=<nightly> scripts/memory-safety.sh asan           # AddressSanitizer + LSan (x86_64 Linux)
+#   RUSTUP_TOOLCHAIN=<nightly> scripts/memory-safety.sh tsan           # ThreadSanitizer (x86_64 Linux)
 #
 # Miri runs the unit tests of the pure-Rust crates (each test in its own Miri process, in
 # parallel, through cargo-nextest, with the `miri` profile of .config/nextest.toml: a test that
@@ -102,8 +104,20 @@ miri() {
             # credentials call the provider.
             run "${nextest[@]}" -p rtci-stun --lib -E 'test(/^(addr|xoraddr|error_code|textattrs|uattrs|uri|fingerprint|attributes)::/)'
             ;;
+        protocols)
+            # Pure-Rust v1.5.0 protocol & service crates: MoQ (#![no_std]+alloc), recorder
+            # codecs/muxers/captions/HLS (skipping directory-fsync file-sink tests and the
+            # 10k-step differential oracle test), ingest parsers, terminal fabric, WHIP/WHEP,
+            # and TURN eBPF ABI/rewrite reference math.
+            run "${nextest[@]}" -p rtci-moq --no-default-features --lib
+            run "${nextest[@]}" -p rtci-record --lib -E 'not (test(/^lean_oracle_test::/) | test(=recorder::tests::file_segment_sink_writes_atomically_without_leftover_tmp) | test(=recorder::tests::streaming_recorder_crash_recovery_preserves_flushed_gops_webm_and_fmp4) | test(=recorder::tests::streaming_recorder_normal_rotation_and_seal_matches_audit_sha256))'
+            run "${nextest[@]}" -p rtci-ingest --lib
+            run "${nextest[@]}" -p rtci-terminal --lib -E 'not test(/^lean_oracle_test::/)'
+            run "${nextest[@]}" -p rtci-whip --lib
+            run "${nextest[@]}" -p rtci-turn-ebpf --lib -E 'not test(/^lean_oracle_test::/)'
+            ;;
         *)
-            echo "miri: unknown group '$1' (codecs, rtp, chunks)"
+            echo "miri: unknown group '$1' (codecs, media, rtp, chunks, protocols)"
             exit 2
             ;;
     esac
@@ -124,20 +138,33 @@ case "${1:-}" in
     asan)
         sanitizer_flags address
         export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1}"
+        # Cover every library crate in the workspace, including the four crates holding 86.2% of
+        # rtci's unsafe sites: rtci-c (C11/C++ FFI), rtci-video, rtci-capture, and rtci-turn-ebpf.
         run cargo test --no-fail-fast --target "$HOST" --lib \
-            -p rtci -p rtci-crypto -p rtci-datachannel -p rtci-dtls -p rtci-ice -p rtci-interceptor \
-            -p rtci-mdns -p rtci-media -p rtci-rtcp -p rtci-rtp -p rtci-sctp -p rtci-sdp \
-            -p rtci-sframe -p rtci-shared -p rtci-srtp -p rtci-stun -p rtci-turn -p rtci-stream-driver \
+            -p rtci -p rtci-audio -p rtci-c -p rtci-crypto -p rtci-datachannel -p rtci-dtls \
+            -p rtci-ice -p rtci-ingest -p rtci-interceptor -p rtci-mdns -p rtci-media \
+            -p rtci-moq -p rtci-record -p rtci-rtcp -p rtci-rtp -p rtci-sctp -p rtci-sdp \
+            -p rtci-sframe -p rtci-sfu -p rtci-shared -p rtci-simnet -p rtci-srtp -p rtci-stun \
+            -p rtci-terminal -p rtci-turn -p rtci-turn-ebpf -p rtci-whip -p rtci-stream-driver \
             -- --skip record_stack_erasure_tests
+        # rtci-video: engine + pure-Rust VP8 + dynamically loaded codec backends (no C toolchain or
+        # system libs required at build time; `av1` is omitted here because rav1d 1.1.0 has a known
+        # per-frame leak tracked in rav1d#1522 that trips LSan).
+        run cargo test --no-fail-fast --target "$HOST" --lib -p rtci-video \
+            --features engine,vp8,libvpx,dav1d,vaapi,nvcodec
+        # rtci-capture: synthetic patterns + pure-Rust pixel conversion + SIMD crop/resize scaling
+        # (no X11/PipeWire/V4L2 system libraries required on CI).
+        run cargo test --no-fail-fast --target "$HOST" --lib -p rtci-capture \
+            --features synthetic,convert,scale
         ;;
     tsan)
         sanitizer_flags thread
         # The suppressions cover races ordered by the kernel (epoll) that TSan cannot see, each
         # with its reason in the file; none in rtci's code.
         export TSAN_OPTIONS="${TSAN_OPTIONS:-halt_on_error=1:second_deadlock_stack=1:suppressions=$(pwd)/scripts/tsan-suppressions.txt}"
-        # The three test targets' required features (examples/stream-driver/Cargo.toml):
+        # The four test targets' required features (examples/stream-driver/Cargo.toml):
         # task needs peer + runtime-mock, runtimes peer + runtime-tokio + runtime-smol, loopback
-        # runtime-tokio.
+        # runtime-tokio, shard needs shard (`ShardPool` concurrency).
         # Address-space randomisation off for the test processes (setarch -R): with the high
         # mmap entropy some kernels use (vm.mmap_rnd_bits=32), TSan aborts at start with
         # "incompatible memory layout" (self-hosted runner linux-x64-3, job 147208599846).
@@ -146,8 +173,12 @@ case "${1:-}" in
             norand=(setarch "$(uname -m)" -R)
         fi
         run ${norand[@]+"${norand[@]}"} cargo test --no-fail-fast -Zbuild-std --target "$HOST" -p rtci-stream-driver \
-            --features peer,runtime-mock,runtime-tokio,runtime-smol \
-            --lib --test task --test runtimes --test loopback
+            --features peer,runtime-mock,runtime-tokio,runtime-smol,shard \
+            --lib --test task --test runtimes --test loopback --test shard
+        run ${norand[@]+"${norand[@]}"} cargo test --no-fail-fast -Zbuild-std --target "$HOST" -p rtci-turn \
+            --features tls --lib
+        run ${norand[@]+"${norand[@]}"} cargo test --no-fail-fast -Zbuild-std --target "$HOST" \
+            -p rtci-sfu -p rtci-audio --lib
         ;;
     *)
         sed -n '2,25p' "$0"

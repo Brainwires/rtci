@@ -87,3 +87,10 @@ path = "fuzz_targets/lean_oracle_diff.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "flight_recorder_decode"
+path = "fuzz_targets/flight_recorder_decode.rs"
+test = false
+doc = false
+bench = false

@@ -80,6 +80,7 @@ jobs:
           - { group: rtp, key: miri_rtp, timeout: 90 }
           - { group: chunks, key: miri_chunks, timeout: 40 }
           - { group: media, key: miri_media, timeout: 60 }
+          - { group: protocols, key: miri_protocols, timeout: 60 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -104,8 +105,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: 'AddressSanitizer (library unit tests)', key: asan, mode: asan }
-          - { name: 'ThreadSanitizer (stream driver)', key: tsan, mode: tsan }
+          - { name: 'AddressSanitizer (all library unit tests)', key: asan, mode: asan }
+          - { name: 'ThreadSanitizer (stream driver, TURN TLS, SFU, audio)', key: tsan, mode: tsan }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable

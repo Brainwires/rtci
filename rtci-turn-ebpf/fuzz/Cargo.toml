@@ -1,0 +1,25 @@
+[package]
+name = "rtci-turn-ebpf-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.rtci-turn-ebpf]
+path = ".."
+
+# Prevent this from interfering with workspaces
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "rewrite_v4_v6"
+path = "fuzz_targets/rewrite_v4_v6.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,47 @@
+[package]
+name = "rtci-ingest-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+bytes = "1"
+libfuzzer-sys = "0.4"
+
+[dependencies.rtci-ingest]
+path = ".."
+
+# Prevent this from interfering with workspaces
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "rtmp_ingest"
+path = "fuzz_targets/rtmp_ingest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "srt_ingest"
+path = "fuzz_targets/srt_ingest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtsp_client"
+path = "fuzz_targets/rtsp_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mpegts_demux"
+path = "fuzz_targets/mpegts_demux.rs"
+test = false
+doc = false
+bench = false

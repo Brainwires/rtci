@@ -3,10 +3,10 @@
 //! (section 12.4), and STUN messages decoded with every TURN attribute getter: CHANNEL-NUMBER,
 //! LIFETIME, XOR-PEER-ADDRESS, XOR-RELAYED-ADDRESS, DATA, EVEN-PORT, REQUESTED-TRANSPORT,
 //! REQUESTED-ADDRESS-FAMILY, DONT-FRAGMENT, RESERVATION-TOKEN, ADDITIONAL-ADDRESS-FAMILY,
-//! ADDRESS-ERROR-CODE, ICMP and CONNECTION-ID (RFC 6062).
+//! ADDRESS-ERROR-CODE, ICMP, CONNECTION-ID (RFC 6062), and MOBILITY-TICKET (RFC 8016).
 
 use libfuzzer_sys::fuzz_target;
-use rtci_stun::message::{Getter, Message};
+use rtci_stun::message::{Getter, Message, Setter};
 use rtci_turn::proto::addfamily::AdditionalAddressFamily;
 use rtci_turn::proto::addrerror::AddressErrorCode;
 use rtci_turn::proto::chandata::ChannelData;
@@ -17,6 +17,7 @@ use rtci_turn::proto::dontfrag::DontFragmentAttr;
 use rtci_turn::proto::evenport::EvenPort;
 use rtci_turn::proto::icmp::Icmp;
 use rtci_turn::proto::lifetime::Lifetime;
+use rtci_turn::proto::mobility_ticket::MobilityTicket;
 use rtci_turn::proto::peeraddr::PeerAddress;
 use rtci_turn::proto::relayaddr::RelayedAddress;
 use rtci_turn::proto::reqfamily::RequestedAddressFamily;
@@ -52,4 +53,19 @@ fuzz_target!(|data: &[u8]| {
     let _ = AddressErrorCode::default().get_from(&m);
     let _ = Icmp::default().get_from(&m);
     let _ = ConnectionId::default().get_from(&m);
+
+    // RFC 8016 MOBILITY-TICKET (0x0030) decode + round-trip encode.
+    let mut ticket = MobilityTicket::default();
+    if ticket.get_from(&m).is_ok() {
+        let mut out = Message::new();
+        out.write_header();
+        ticket
+            .add_to(&mut out)
+            .expect("decoded MobilityTicket within limit must re-encode");
+        let mut roundtrip = MobilityTicket::default();
+        roundtrip
+            .get_from(&out)
+            .expect("re-encoded MobilityTicket must decode");
+        assert_eq!(roundtrip, ticket);
+    }
 });
