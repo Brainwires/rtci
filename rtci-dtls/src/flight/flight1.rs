@@ -127,21 +127,21 @@ impl Flight for Flight1 {
         // DTLS 1.3 is offered in the same ClientHello (RFC 9147 section 5.3): its suites
         // ahead of the DTLS 1.2 ones, and supported_versions and key_share among the
         // extensions. The key shares are kept until the server has answered.
-        state.tls13_offer = None;
+        state.clear_tls13_offer();
         let early_data = state
             .v12_hs
             .as_deref_mut()
             .map_or_else(Vec::new, |hs| std::mem::take(&mut hs.early_data));
         if cfg.supports_dtls13() {
             match crate::dtls13::hello::ClientOffer::new(cfg, state.clock, &early_data) {
-                Ok(offer) => state.tls13_offer = Some(Box::new(offer)),
+                Ok(offer) => state.set_tls13_offer(Box::new(offer)),
                 Err(error) => return Err((None, Some(error))),
             }
         }
         // RFC 9146 section 3: the connection id this client wants in the records it
         // receives. A ClientHello that also offers DTLS 1.3 carries one extension for both
         // versions (RFC 9147 section 5.1), the one of that offer.
-        let cid_offer = match &state.tls13_offer {
+        let cid_offer = match state.tls13_offer() {
             Some(offer) => offer.connection_id.clone(),
             None => cfg.connection_id_offer(),
         };
@@ -158,7 +158,7 @@ impl Flight for Flight1 {
         }
         let extensions = client_hello_extensions(
             cfg,
-            state.tls13_offer.as_deref(),
+            state.tls13_offer(),
             state
                 .v12_hs()
                 .and_then(|hs| hs.connection_id_offer.as_deref()),
@@ -179,8 +179,7 @@ impl Flight for Flight1 {
             compression_methods: default_compression_methods(),
             extensions,
         };
-        if let Err(error) = bind_client_hello(cfg, state.tls13_offer.as_deref(), &mut client_hello)
-        {
+        if let Err(error) = bind_client_hello(cfg, state.tls13_offer(), &mut client_hello) {
             return Err((None, Some(error)));
         }
         // RFC 9147 section 6.1: the 0-RTT data, in epoch 1, goes out after the ClientHello.
@@ -188,7 +187,7 @@ impl Flight for Flight1 {
             hs.early_datagrams.clear();
         }
         state.early_data_accepted = None;
-        if let Some(offer) = &state.tls13_offer
+        if let Some(offer) = state.tls13_offer()
             && let (Some(data), Some(psk)) = (&offer.early_data, offer.psks.first())
         {
             let mut body = vec![];

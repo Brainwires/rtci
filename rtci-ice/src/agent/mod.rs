@@ -448,22 +448,42 @@ impl AgentMdnsState {
     }
 }
 
+/// Media path kept from the previous ICE generation while a restart checks new pairs.
+///
+/// Couples `path` with its local `candidate_type` so `candidate_type` can never be orphaned
+/// without a path.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeptMediaPath {
+    pub(crate) path: MediaPath,
+    pub(crate) candidate_type: Option<CandidateType>,
+}
+
+/// Previous-generation media path retired to receive-only grace once the restart selected a pair.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RetiredMediaPath {
+    pub(crate) path: MediaPath,
+    pub(crate) candidate_type: Option<CandidateType>,
+    pub(crate) until: Instant,
+}
+
+/// Pre-nomination media pair (RFC 8445 §12.1) coupled with its RFC 7675 consent schedule so a
+/// consent timer can never linger without an active preselected pair.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PreselectedPair {
+    pub(crate) pair_index: usize,
+    pub(crate) consent_at: Option<Instant>,
+}
+
 /// Lazily-allocated cold state on [`Agent`] for ICE restarts, lite mode, 1:1 NAT mapping,
 /// address ranking plans, candidate-pair proposals, early STUN requests, and non-default
 /// `software` / `candidate_types` / `urls`.
 pub(crate) struct AgentCold {
     /// The selected pair's path at the moment an ICE restart was applied, kept until the
     /// restart selects a pair (or the agent fails or closes). See [`Agent::media_path`].
-    pub(crate) previous_media_path: Option<MediaPath>,
+    pub(crate) previous_media_path: Option<KeptMediaPath>,
     /// `previous_media_path` once the restart selected a pair, with until when data is still
     /// taken on it ([`RETIRED_MEDIA_PATH_GRACE`]). Nothing is sent on it.
-    pub(crate) retired_media_path: Option<(MediaPath, Instant)>,
-    /// The type of the local candidate `previous_media_path` leaves from (a learned one's: its
-    /// base's), so that a later restart can tell whether the candidate types then allowed
-    /// still allow it ([`Agent::set_candidate_types`]).
-    pub(crate) previous_media_path_type: Option<CandidateType>,
-    /// The same for `retired_media_path`.
-    pub(crate) retired_media_path_type: Option<CandidateType>,
+    pub(crate) retired_media_path: Option<RetiredMediaPath>,
     /// Pairs whose nomination the application declined (this ICE session).
     pub(crate) declined_nominations: Vec<usize>,
     /// The pair proposed for nomination, waiting for the application's decision.
@@ -471,13 +491,9 @@ pub(crate) struct AgentCold {
     /// When the controlling agent nominated `nominated_pair`.
     pub(crate) nomination_started: Option<Instant>,
     /// The pair data goes on before any pair is selected, with
-    /// [`AgentConfig::send_data_before_nomination`] (RFC 8445 Section 12.1): the "selected
-    /// candidate pair" of W3C webrtc-pc until the nomination selects one. See
-    /// [`Agent::update_preselection`].
-    pub(crate) preselected_pair: Option<usize>,
-    /// When the next consent request on `preselected_pair` goes (RFC 7675 Section 5.1: data
-    /// goes on the pair, so its consent is kept fresh).
-    pub(crate) preselected_consent_at: Option<Instant>,
+    /// [`AgentConfig::send_data_before_nomination`] (RFC 8445 Section 12.1), coupled with
+    /// when its next consent request goes (RFC 7675 Section 5.1).
+    pub(crate) preselection: Option<PreselectedPair>,
     /// The peer's signalled candidates of this generation that are not paired but whose
     /// checks can still create a pair (each kind once).
     pub(crate) unpaired_remotes: Vec<UnpairedRemote>,
@@ -524,13 +540,10 @@ impl Default for AgentCold {
         Self {
             previous_media_path: None,
             retired_media_path: None,
-            previous_media_path_type: None,
-            retired_media_path_type: None,
             declined_nominations: Vec::new(),
             nomination_proposal: None,
             nomination_started: None,
-            preselected_pair: None,
-            preselected_consent_at: None,
+            preselection: None,
             unpaired_remotes: Vec::new(),
             early_requests: Vec::new(),
             failure_held: None,
@@ -560,13 +573,10 @@ impl AgentCold {
     fn is_default_empty(&self) -> bool {
         self.previous_media_path.is_none()
             && self.retired_media_path.is_none()
-            && self.previous_media_path_type.is_none()
-            && self.retired_media_path_type.is_none()
             && self.declined_nominations.is_empty()
             && self.nomination_proposal.is_none()
             && self.nomination_started.is_none()
-            && self.preselected_pair.is_none()
-            && self.preselected_consent_at.is_none()
+            && self.preselection.is_none()
             && self.unpaired_remotes.is_empty()
             && self.early_requests.is_empty()
             && self.failure_held.is_none()
@@ -1347,12 +1357,14 @@ impl Agent {
 
     #[inline]
     pub(crate) fn preselected_pair(&self) -> Option<usize> {
-        self.cold().and_then(|c| c.preselected_pair)
+        self.cold()
+            .and_then(|c| c.preselection.map(|p| p.pair_index))
     }
 
     #[inline]
     pub(crate) fn previous_media_path(&self) -> Option<MediaPath> {
-        self.cold().and_then(|c| c.previous_media_path)
+        self.cold()
+            .and_then(|c| c.previous_media_path.map(|k| k.path))
     }
 
     #[inline]
@@ -3073,7 +3085,7 @@ impl Agent {
     pub fn get_candidate_pairs(&self) -> Vec<(Candidate, Candidate)> {
         self.candidate_pairs
             .iter()
-            .filter(|p| !p.removed)
+            .filter(|p| !p.is_removed())
             .filter_map(|p| {
                 Some((
                     self.local_candidates.get(p.local_index)?.clone(),
@@ -3085,7 +3097,7 @@ impl Agent {
 
     fn listed_pair(&self, local: &Candidate, remote: &Candidate) -> Option<usize> {
         self.candidate_pairs.iter().position(|p| {
-            !p.removed
+            !p.is_removed()
                 && self
                     .local_candidates
                     .get(p.local_index)
@@ -3292,7 +3304,7 @@ impl Agent {
         for index in 0..self.candidate_pairs.len() {
             let pair = &self.candidate_pairs[index];
             if pair.local_index != local_index
-                || pair.removed
+                || pair.is_removed()
                 || self.selected_pair == Some(index)
                 || self.nominated_pair == Some(index)
             {
@@ -3309,18 +3321,10 @@ impl Agent {
         self.clock = self.clock.max(now);
         let pair = self.candidate_pairs[index];
         self.cancel_pair_checks(pair.local_index, pair.remote_index);
-        {
-            let p = &mut self.candidate_pairs[index];
-            p.state = CandidatePairState::Failed;
-            p.valid = false;
-            p.nominate = false;
-            p.triggered = false;
-            p.nomination_pending = false;
-        }
         if announce {
             self.announce_pair(index, false);
         }
-        self.candidate_pairs[index].removed = true;
+        self.candidate_pairs[index].mark_removed();
         if self.nominated_pair == Some(index) {
             self.nominated_pair = None;
         }
@@ -3329,7 +3333,9 @@ impl Agent {
                 .candidate_pairs
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| p.valid && !p.removed && p.state == CandidatePairState::Succeeded)
+                .filter(|(_, p)| {
+                    p.valid && !p.is_removed() && p.state == CandidatePairState::Succeeded
+                })
                 .max_by_key(|(_, p)| p.priority())
                 .map(|(i, _)| i);
             match next {
@@ -3627,8 +3633,8 @@ impl Agent {
     pub fn retired_media_path(&self) -> Option<MediaPath> {
         self.cold()
             .and_then(|c| c.retired_media_path)
-            .filter(|(_, until)| self.clock < *until)
-            .map(|(path, _)| path)
+            .filter(|r| self.clock < r.until)
+            .map(|r| r.path)
     }
 
     /// The path of the valid pair the controlling agent is nominating, before any pair is
@@ -3644,7 +3650,7 @@ impl Agent {
         let pair = self.candidate_pairs.get(pair_index)?;
         let consent = self.pair_consent(pair_index)?;
         (pair.valid
-            && !pair.removed
+            && !pair.is_removed()
             && pair.state != CandidatePairState::Failed
             && self.clock.saturating_duration_since(consent) < self.consent_expiry())
         .then(|| self.path_of(pair.local_index, pair.remote_index))
@@ -3718,7 +3724,7 @@ impl Agent {
         let p = &self.candidate_pairs[index];
         p.state == CandidatePairState::Succeeded
             && p.valid
-            && !p.removed
+            && !p.is_removed()
             && self.path_local_type(p.local_index) != CandidateType::Relay
             // RFC 7675 Section 5.1: no data once consent has expired.
             && self.consent_alive(index, self.clock)
@@ -3752,10 +3758,8 @@ impl Agent {
         if let Some(pair_index) = self.get_selected_pair().or_else(|| self.preselected_pair()) {
             return Some(self.path_local_type(self.candidate_pairs[pair_index].local_index));
         }
-        if let Some(cold) = self.cold()
-            && cold.previous_media_path.is_some()
-        {
-            return cold.previous_media_path_type;
+        if let Some(kept) = self.cold().and_then(|c| c.previous_media_path) {
+            return kept.candidate_type;
         }
         if self.nominating_media_path().is_some() {
             let pair = self.candidate_pairs[self.nominated_pair?];
@@ -3844,11 +3848,11 @@ impl Agent {
         if self
             .cold()
             .and_then(|c| c.retired_media_path)
-            .is_some_and(|(retired, until)| {
-                self.clock < until
-                    && transport.peer_addr == retired.peer_addr
-                    && transport.local_addr == retired.local_addr
-                    && transport.transport_protocol == retired.transport_protocol
+            .is_some_and(|retired| {
+                self.clock < retired.until
+                    && transport.peer_addr == retired.path.peer_addr
+                    && transport.local_addr == retired.path.local_addr
+                    && transport.transport_protocol == retired.path.transport_protocol
             })
         {
             return Some(DataPath::InUse);
@@ -3947,10 +3951,9 @@ impl Agent {
         if let Some(cold) = self.cold.as_deref_mut() {
             if cold
                 .retired_media_path
-                .is_some_and(|(_, until)| self.clock >= until)
+                .is_some_and(|r| self.clock >= r.until)
             {
                 cold.retired_media_path = None;
-                cold.retired_media_path_type = None;
             }
             if cold.declined_nominations.is_empty() && cold.declined_nominations.capacity() > 0 {
                 cold.declined_nominations = Vec::new();
@@ -4257,12 +4260,11 @@ impl Agent {
             (None, None)
         };
         let drop_retired = self.cold().is_some_and(|c| {
-            c.retired_media_path.is_some()
-                && !allowed(c.retired_media_path_type, self.candidate_types())
+            c.retired_media_path
+                .is_some_and(|r| !allowed(r.candidate_type, self.candidate_types()))
         });
         if drop_retired && let Some(cold) = self.cold.as_deref_mut() {
             cold.retired_media_path = None;
-            cold.retired_media_path_type = None;
         }
 
         if let Some(credentials) = self
@@ -4330,8 +4332,10 @@ impl Agent {
         }
         if previous_media_path.is_some() || self.cold.is_some() {
             let cold = self.cold_mut();
-            cold.previous_media_path = previous_media_path;
-            cold.previous_media_path_type = previous_media_path.and(previous_media_path_type);
+            cold.previous_media_path = previous_media_path.map(|path| KeptMediaPath {
+                path,
+                candidate_type: previous_media_path_type,
+            });
         }
         self.previous_generation = previous_media_path.and(previous_generation);
         self.start(now);
@@ -4524,8 +4528,9 @@ impl Agent {
         }
         // Connected through the pair data goes on before the selection: its next consent
         // request, and the moment its consent expires.
-        if let Some(pair_index) = self.preselected_pair() {
-            if let Some(at) = self.cold().and_then(|c| c.preselected_consent_at) {
+        if let Some(pre) = self.cold().and_then(|c| c.preselection) {
+            let pair_index = pre.pair_index;
+            if let Some(at) = pre.consent_at {
                 by(at);
             }
             let consent = self.pair_consent(pair_index);
@@ -4588,8 +4593,6 @@ impl Agent {
                 if let Some(cold) = self.cold.as_deref_mut() {
                     cold.previous_media_path = None;
                     cold.retired_media_path = None;
-                    cold.previous_media_path_type = None;
-                    cold.retired_media_path_type = None;
                 }
                 self.previous_generation = None;
                 self.pending_binding_requests.clear();
@@ -4630,9 +4633,8 @@ impl Agent {
     pub(crate) fn set_selected_pair(&mut self, now: Option<Instant>, selected_pair: Option<usize>) {
         // The nomination ends the time before the selection (and a cleared selection with it).
         let preselected = if let Some(cold) = self.cold.as_deref_mut() {
-            cold.preselected_consent_at = None;
             cold.nomination_started = None;
-            cold.preselected_pair.take()
+            cold.preselection.take().map(|p| p.pair_index)
         } else {
             None
         };
@@ -4681,8 +4683,11 @@ impl Agent {
                 && let Some(previous) = cold.previous_media_path.take()
             {
                 let now = now.unwrap_or(clock);
-                cold.retired_media_path = Some((previous, now + RETIRED_MEDIA_PATH_GRACE));
-                cold.retired_media_path_type = cold.previous_media_path_type.take();
+                cold.retired_media_path = Some(RetiredMediaPath {
+                    path: previous.path,
+                    candidate_type: previous.candidate_type,
+                    until: now + RETIRED_MEDIA_PATH_GRACE,
+                });
             }
             self.previous_generation = None;
 
@@ -4752,7 +4757,7 @@ impl Agent {
         let retired = self
             .cold()
             .and_then(|c| c.retired_media_path)
-            .map(|(path, _)| path);
+            .map(|r| r.path);
         let mut freed = vec![false; self.local_candidates.len()];
         for (index, c) in self.local_candidates.iter_mut().enumerate() {
             let on_retired_path = retired.is_some_and(|path| {
@@ -4863,7 +4868,10 @@ impl Agent {
         }
         let had = self.preselected_pair().is_some();
         if wanted.is_some() || self.cold.is_some() {
-            self.cold_mut().preselected_pair = wanted;
+            self.cold_mut().preselection = wanted.map(|pair_index| PreselectedPair {
+                pair_index,
+                consent_at: None,
+            });
         }
         self.bump_selected_pair_version();
         if self.selected_pair.is_none() {
@@ -4883,7 +4891,10 @@ impl Agent {
                 let next_at = self
                     .pair_consent(pair_index)
                     .map_or(now, |at| (at + interval).max(now));
-                self.cold_mut().preselected_consent_at = Some(next_at);
+                self.cold_mut().preselection = Some(PreselectedPair {
+                    pair_index,
+                    consent_at: Some(next_at),
+                });
                 if !matches!(
                     self.connection_state,
                     ConnectionState::Connected | ConnectionState::Completed
@@ -4900,9 +4911,6 @@ impl Agent {
                 });
             }
             None => {
-                if let Some(cold) = self.cold.as_deref_mut() {
-                    cold.preselected_consent_at = None;
-                }
                 if had
                     && self.selected_pair.is_none()
                     && matches!(
@@ -5043,7 +5051,7 @@ impl Agent {
                 !(r.consent && r.local_index == local_index && r.remote_index == remote_index)
             });
             self.remove_pair_at(now, pair_index, true);
-            self.candidate_pairs[pair_index].consent_lost = true;
+            self.candidate_pairs[pair_index].mark_consent_lost();
             self.update_preselection(now);
             return false;
         }
@@ -5073,17 +5081,20 @@ impl Agent {
         if self.keepalive_interval == ZERO_DURATION {
             return;
         }
-        let (Some(pair_index), Some(at)) = (
-            self.preselected_pair(),
-            self.cold().and_then(|c| c.preselected_consent_at),
-        ) else {
+        let Some(PreselectedPair {
+            pair_index,
+            consent_at: Some(at),
+        }) = self.cold().and_then(|c| c.preselection)
+        else {
             return;
         };
         if now < at {
             return;
         }
         let next_at = now + self.next_consent_interval();
-        self.cold_mut().preselected_consent_at = Some(next_at);
+        if let Some(pre) = self.cold_mut().preselection.as_mut() {
+            pre.consent_at = Some(next_at);
+        }
         self.consent_unanswered_since.get_or_insert(now);
         self.candidate_pairs[pair_index].on_consent_request_sent_at(now);
         self.send_check(now, pair_index, false, true);
@@ -5118,7 +5129,7 @@ impl Agent {
                         let p = &self.candidate_pairs[index];
                         p.state == CandidatePairState::Succeeded
                             && p.valid
-                            && !p.removed
+                            && !p.is_removed()
                             && self.consent_alive(index, self.clock)
                             && !self.left_silent(index)
                     } else {
@@ -5308,7 +5319,7 @@ impl Agent {
                 && (self
                     .best_valid_pair_where(|i| {
                         i != pair_index
-                            && !self.candidate_pairs[i].removed
+                            && !self.candidate_pairs[i].is_removed()
                             && !self.consent_lost_evidence(i, now)
                     })
                     .is_some()
@@ -5374,7 +5385,7 @@ impl Agent {
         // (whose fallback is for a pair the application removes) selects nothing.
         self.set_selected_pair(Some(now), None);
         self.remove_pair_at(now, pair_index, true);
-        self.candidate_pairs[pair_index].consent_lost = true;
+        self.candidate_pairs[pair_index].mark_consent_lost();
         // The pairs the nomination took out of the checklist are Failed (RFC 8445 Section
         // 8.1.2, `conclude`): not left to check, and none of them could be nominated in this
         // ICE session (Section 8.1.1: "the agent MUST NOT nominate another pair for same
@@ -5487,7 +5498,6 @@ impl Agent {
             );
             if let Some(cold) = self.cold.as_deref_mut() {
                 cold.previous_media_path = None;
-                cold.previous_media_path_type = None;
             }
             self.previous_generation = None;
             // The kept path was what made the agent connected through the restart; without it
@@ -5741,8 +5751,7 @@ impl Agent {
         self.selected_pair = None;
         self.nominated_pair = None;
         if let Some(cold) = self.cold.as_deref_mut() {
-            cold.preselected_pair = None;
-            cold.preselected_consent_at = None;
+            cold.preselection = None;
             cold.nomination_proposal = None;
             cold.declined_nominations.clear();
         }
@@ -6502,7 +6511,7 @@ impl Agent {
             // An authenticated request is answered whatever the pair's state (unless the
             // destination policy refused the pair, or consent was lost on it: RFC 7675
             // Section 5.1, the credentials are not used on that 5-tuple again).
-            if respond && !self.candidate_pairs[pair_index].consent_lost {
+            if respond && !self.candidate_pairs[pair_index].is_consent_lost() {
                 self.send_binding_success(now, m, local_index, remote_addr);
             }
             self.handle_binding_request(now, m, local_index, remote_index);

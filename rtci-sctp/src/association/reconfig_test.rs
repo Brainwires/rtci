@@ -294,7 +294,12 @@ fn one_request_is_in_flight_and_the_others_wait() -> Result<()> {
             "a second request left while the first is not answered"
         );
     }
-    assert_eq!(1, a.reconfig.as_ref().map_or(0, |r| r.reconfigs.len()));
+    assert_eq!(
+        1,
+        a.reconfig
+            .as_ref()
+            .map_or(0, |r| usize::from(r.in_flight.is_some()))
+    );
 
     // "In progress" is not the answer: the others still wait.
     a.handle_reconfig(&response(rsn, ReconfigResult::InProgress))?;
@@ -352,7 +357,7 @@ fn data_written_during_a_reset_waits_for_the_answer() -> Result<()> {
         let rsn = *a
             .reconfig
             .as_ref()
-            .and_then(|r| r.reconfigs.keys().next())
+            .and_then(|r| r.in_flight.as_ref().map(|f| &f.rsn))
             .expect("the request is sent");
 
         a.stream(3)?
@@ -625,7 +630,7 @@ fn both_parameters_of_a_chunk_are_processed() -> Result<()> {
         })),
     })?;
     assert!(
-        a.reconfig.as_ref().is_none_or(|r| r.reconfigs.is_empty()),
+        a.reconfig.as_ref().is_none_or(|r| r.in_flight.is_none()),
         "the response is taken"
     );
     assert!(!a.streams.contains_key(&2), "the request is performed");
@@ -791,7 +796,7 @@ fn an_incoming_reset_request_of_this_side_is_answered_by_the_peers_reset() -> Re
     }))?;
     assert_eq!(vec![(40, 1)], responses(&reply));
     assert!(
-        a.reconfig.as_ref().is_none_or(|r| r.reconfigs.is_empty()),
+        a.reconfig.as_ref().is_none_or(|r| r.in_flight.is_none()),
         "the request is acknowledged"
     );
     assert!(a.timers.get(Timer::Reconfig).is_none());
@@ -860,7 +865,7 @@ fn an_incoming_reset_request_resets_the_stream_end_to_end() {
             peer.conn()
                 .reconfig
                 .as_ref()
-                .is_none_or(|r| r.reconfigs.is_empty()),
+                .is_none_or(|r| r.in_flight.is_none()),
             "{name}"
         );
         assert!(
@@ -1200,14 +1205,14 @@ fn incoming_streams_are_added_by_the_peers_own_request() {
             .conn()
             .reconfig
             .as_ref()
-            .is_none_or(|r| r.reconfigs.is_empty())
+            .is_none_or(|r| r.in_flight.is_none())
     );
     assert!(
         link.server
             .conn()
             .reconfig
             .as_ref()
-            .is_none_or(|r| r.reconfigs.is_empty())
+            .is_none_or(|r| r.in_flight.is_none())
     );
     let now = link.now;
     link.server

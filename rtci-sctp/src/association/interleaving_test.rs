@@ -542,7 +542,7 @@ fn ordered_and_unordered_messages_have_their_own_identifiers() -> Result<()> {
     let rsn = *a
         .reconfig
         .as_ref()
-        .and_then(|r| r.reconfigs.keys().next())
+        .and_then(|r| r.in_flight.as_ref().map(|f| &f.rsn))
         .expect("the reset is asked for");
     a.handle_reconfig(&ChunkReconfig {
         param_a: Some(Box::new(ParamReconfigResponse {

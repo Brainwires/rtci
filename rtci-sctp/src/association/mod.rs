@@ -969,6 +969,20 @@ impl StreamReindexSnapshot {
     }
 }
 
+/// Pending SCTP shutdown control chunk to emit on the next outbound gather.
+///
+/// Replaces three parallel booleans (`will_send_shutdown`, `will_send_shutdown_ack`,
+/// `will_send_shutdown_complete`) so contradictory combinations (e.g., `SHUTDOWN-ACK` and
+/// `SHUTDOWN-COMPLETE` simultaneously) are unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PendingShutdownChunk {
+    #[default]
+    None,
+    Shutdown,
+    ShutdownAck,
+    ShutdownComplete,
+}
+
 ///Association represents an SCTP association
 //13.2.  Parameters Necessary per Association (i.e., the TCB)
 //Peer : Tag value to be sent in every packet and is received
@@ -1006,7 +1020,7 @@ pub struct Association {
     /// The partial delivery point (RFC 6458 8.1.21): see
     /// [`TransportConfig::with_partial_delivery_point`].
     partial_delivery_point: u32,
-    will_send_shutdown: bool,
+    pending_shutdown_chunk: PendingShutdownChunk,
     bytes_received: usize,
     bytes_sent: usize,
 
@@ -1031,9 +1045,6 @@ pub struct Association {
     /// retransmit scan entirely in the steady state, where nothing is ever
     /// marked — that scan was the single hottest function in the send profile.
     t3_retransmit_pending: bool,
-
-    will_send_shutdown_ack: bool,
-    will_send_shutdown_complete: bool,
 
     // Reconfig
     pub(crate) my_next_rsn: u32,
@@ -1358,7 +1369,7 @@ impl Default for Association {
             zero_window_renege: false,
             handshake_timers_back_off_rto: true,
             partial_delivery_point: 1,
-            will_send_shutdown: false,
+            pending_shutdown_chunk: PendingShutdownChunk::None,
             bytes_received: 0,
             bytes_sent: 0,
 
@@ -1374,9 +1385,6 @@ impl Default for Association {
             will_retransmit_reconfig: false,
             restart_reconfig_timer: false,
             t3_retransmit_pending: false,
-
-            will_send_shutdown_ack: false,
-            will_send_shutdown_complete: false,
 
             // Reconfig
             my_next_rsn: 0,
@@ -2261,7 +2269,7 @@ impl Association {
     /// `shutdown()` itself, which with DATA still outstanding cut the association off from the
     /// SACKs it was waiting for.
     fn send_shutdown(&mut self) {
-        self.will_send_shutdown = true;
+        self.pending_shutdown_chunk = PendingShutdownChunk::Shutdown;
         self.awake_write_loop();
         self.set_state(AssociationState::ShutdownSent);
         self.emit_drained();
@@ -3187,7 +3195,7 @@ impl Association {
         if state == AssociationState::ShutdownAckSent {
             // RFC 9260 9.2: an INIT in SHUTDOWN-ACK-SENT (the SHUTDOWN COMPLETE was lost and
             // the peer starts over) is discarded and the SHUTDOWN ACK sent again.
-            self.will_send_shutdown_ack = true;
+            self.pending_shutdown_chunk = PendingShutdownChunk::ShutdownAck;
             self.awake_write_loop();
             return Ok(vec![]);
         }
@@ -3644,7 +3652,7 @@ impl Association {
                 self.side
             );
             self.discard_rest_of_packet = true;
-            self.will_send_shutdown_ack = true;
+            self.pending_shutdown_chunk = PendingShutdownChunk::ShutdownAck;
             self.awake_write_loop();
             return Ok(vec![to_peer(PacketChunk::Error(ChunkError {
                 error_causes: vec![ErrorCause {
@@ -4760,7 +4768,7 @@ impl Association {
             || taken_through_closed_window;
         if self.state() == AssociationState::ShutdownSent {
             immediate_sack = true;
-            self.will_send_shutdown = true;
+            self.pending_shutdown_chunk = PendingShutdownChunk::Shutdown;
             self.awake_write_loop();
         }
 
@@ -5496,13 +5504,13 @@ impl Association {
                 self.set_state(AssociationState::ShutdownReceived);
             } else {
                 // No more outstanding, send shutdown ack.
-                self.will_send_shutdown_ack = true;
+                self.pending_shutdown_chunk = PendingShutdownChunk::ShutdownAck;
                 self.set_state(AssociationState::ShutdownAckSent);
 
                 self.awake_write_loop();
             }
         } else if state == AssociationState::ShutdownSent {
-            self.will_send_shutdown_ack = true;
+            self.pending_shutdown_chunk = PendingShutdownChunk::ShutdownAck;
             self.set_state(AssociationState::ShutdownAckSent);
 
             self.awake_write_loop();
@@ -5539,7 +5547,7 @@ impl Association {
         let state = self.state();
         if state == AssociationState::ShutdownSent || state == AssociationState::ShutdownAckSent {
             self.timers.stop(Timer::T2Shutdown);
-            self.will_send_shutdown_complete = true;
+            self.pending_shutdown_chunk = PendingShutdownChunk::ShutdownComplete;
             // RFC 9260 9.2: the SHUTDOWN ACK ends the association here ("send a SHUTDOWN
             // COMPLETE chunk to its peer, and remove all record of the association"); 6.10:
             // nothing the peer sends comes after it in its packet. DATA bundled after it (ETSI
@@ -6134,7 +6142,7 @@ impl Association {
         } else if state == AssociationState::ShutdownReceived {
             // No more outstanding, send shutdown ack.
             should_awake_write_loop = true;
-            self.will_send_shutdown_ack = true;
+            self.pending_shutdown_chunk = PendingShutdownChunk::ShutdownAck;
             self.set_state(AssociationState::ShutdownAckSent);
         }
 
@@ -6644,7 +6652,7 @@ impl Association {
                     if state == AssociationState::ShutdownPending {
                         self.send_shutdown();
                     } else if state == AssociationState::ShutdownReceived {
-                        self.will_send_shutdown_ack = true;
+                        self.pending_shutdown_chunk = PendingShutdownChunk::ShutdownAck;
                         self.set_state(AssociationState::ShutdownAckSent);
                     }
                 }
@@ -6698,7 +6706,7 @@ impl Association {
             || self
                 .reconfig
                 .as_ref()
-                .is_some_and(|r| !r.reconfigs.is_empty())
+                .is_some_and(|r| r.in_flight.is_some())
             || self.held_write_count > 0
             || self.sending_suspended();
         shutdown || reset_pending
@@ -6754,23 +6762,17 @@ impl Association {
 
         // RFC 6525 5.1.1: the request in flight is sent again when its timer has expired.
         if std::mem::take(&mut self.will_retransmit_reconfig)
-            && let Some(reconfig) = self.reconfig.as_ref()
+            && let Some(in_flight) = self.reconfig.as_ref().and_then(|r| r.in_flight.as_ref())
         {
-            debug!(
-                "[{}] retransmit {} RECONFIG chunk(s)",
-                self.side,
-                reconfig.reconfigs.len()
-            );
-            for c in reconfig.reconfigs.values() {
-                let p = self.create_packet(PacketChunks::single(c.clone()));
-                if let Ok(raw) = self.marshal_packet(&p) {
-                    raw_packets.push(raw);
-                } else {
-                    warn!(
-                        "[{}] failed to serialize a RECONFIG packet to be retransmitted",
-                        self.side,
-                    );
-                }
+            debug!("[{}] retransmit 1 RECONFIG chunk(s)", self.side);
+            let p = self.create_packet(PacketChunks::single(in_flight.chunk.clone()));
+            if let Ok(raw) = self.marshal_packet(&p) {
+                raw_packets.push(raw);
+            } else {
+                warn!(
+                    "[{}] failed to serialize a RECONFIG packet to be retransmitted",
+                    self.side,
+                );
             }
         }
 
@@ -6798,7 +6800,7 @@ impl Association {
         if self
             .reconfig
             .as_ref()
-            .is_some_and(|r| !r.reconfigs.is_empty())
+            .is_some_and(|r| r.in_flight.is_some())
         {
             self.timers
                 .start_if_idle(Timer::Reconfig, now, self.rto_mgr.get_rto());
@@ -7030,62 +7032,61 @@ impl Association {
     ) -> (Vec<Bytes>, bool) {
         let mut ok = true;
 
-        if self.will_send_shutdown {
-            self.will_send_shutdown = false;
+        match std::mem::take(&mut self.pending_shutdown_chunk) {
+            PendingShutdownChunk::None => {}
+            PendingShutdownChunk::Shutdown => {
+                // RFC 9260 9.2: the SHUTDOWN carries the TSN of the last DATA chunk received in
+                // sequence from the peer, which is what a SACK would acknowledge, not this side's
+                // own acknowledgement point.
+                let shutdown = ChunkShutdown {
+                    cumulative_tsn_ack: self.peer_last_tsn,
+                };
+                // RFC 9260 3.3.8: "The sender of the SHUTDOWN chunk MAY bundle a SACK chunk to
+                // indicate any gaps in the received TSNs", which the SHUTDOWN's Cumulative TSN Ack
+                // cannot report: the peer then knows what arrived beyond it and need not send it
+                // again.
+                let mut chunks = PacketChunks::new();
+                if self.payload_queue.has_gap_ack_blocks() {
+                    chunks.push(self.create_selective_ack_chunk());
+                }
+                chunks.push(shutdown);
 
-            // RFC 9260 9.2: the SHUTDOWN carries the TSN of the last DATA chunk received in
-            // sequence from the peer, which is what a SACK would acknowledge, not this side's
-            // own acknowledgement point.
-            let shutdown = ChunkShutdown {
-                cumulative_tsn_ack: self.peer_last_tsn,
-            };
-            // RFC 9260 3.3.8: "The sender of the SHUTDOWN chunk MAY bundle a SACK chunk to
-            // indicate any gaps in the received TSNs", which the SHUTDOWN's Cumulative TSN Ack
-            // cannot report: the peer then knows what arrived beyond it and need not send it
-            // again.
-            let mut chunks = PacketChunks::new();
-            if self.payload_queue.has_gap_ack_blocks() {
-                chunks.push(self.create_selective_ack_chunk());
+                if let Ok(raw) = self.marshal_packet(&self.create_packet(chunks)) {
+                    self.timers
+                        .start(Timer::T2Shutdown, now, self.rto_mgr.get_rto());
+                    self.start_shutdown_guard(now);
+                    raw_packets.push(raw);
+                } else {
+                    warn!("[{}] failed to serialize a Shutdown packet", self.side);
+                }
             }
-            chunks.push(shutdown);
+            PendingShutdownChunk::ShutdownAck => {
+                let shutdown_ack = ChunkShutdownAck {};
 
-            if let Ok(raw) = self.marshal_packet(&self.create_packet(chunks)) {
-                self.timers
-                    .start(Timer::T2Shutdown, now, self.rto_mgr.get_rto());
-                self.start_shutdown_guard(now);
-                raw_packets.push(raw);
-            } else {
-                warn!("[{}] failed to serialize a Shutdown packet", self.side);
+                if let Ok(raw) =
+                    self.marshal_packet(&self.create_packet(PacketChunks::single(shutdown_ack)))
+                {
+                    self.timers
+                        .start(Timer::T2Shutdown, now, self.rto_mgr.get_rto());
+                    raw_packets.push(raw);
+                } else {
+                    warn!("[{}] failed to serialize a ShutdownAck packet", self.side);
+                }
             }
-        } else if self.will_send_shutdown_ack {
-            self.will_send_shutdown_ack = false;
+            PendingShutdownChunk::ShutdownComplete => {
+                let shutdown_complete = ChunkShutdownComplete::default();
 
-            let shutdown_ack = ChunkShutdownAck {};
-
-            if let Ok(raw) =
-                self.marshal_packet(&self.create_packet(PacketChunks::single(shutdown_ack)))
-            {
-                self.timers
-                    .start(Timer::T2Shutdown, now, self.rto_mgr.get_rto());
-                raw_packets.push(raw);
-            } else {
-                warn!("[{}] failed to serialize a ShutdownAck packet", self.side);
-            }
-        } else if self.will_send_shutdown_complete {
-            self.will_send_shutdown_complete = false;
-
-            let shutdown_complete = ChunkShutdownComplete::default();
-
-            if let Ok(raw) =
-                self.marshal_packet(&self.create_packet(PacketChunks::single(shutdown_complete)))
-            {
-                raw_packets.push(raw);
-                ok = false;
-            } else {
-                warn!(
-                    "[{}] failed to serialize a ShutdownComplete packet",
-                    self.side
-                );
+                if let Ok(raw) = self
+                    .marshal_packet(&self.create_packet(PacketChunks::single(shutdown_complete)))
+                {
+                    raw_packets.push(raw);
+                    ok = false;
+                } else {
+                    warn!(
+                        "[{}] failed to serialize a ShutdownComplete packet",
+                        self.side
+                    );
+                }
             }
         }
 
@@ -8328,11 +8329,11 @@ impl Association {
                 let state = self.state();
                 match state {
                     AssociationState::ShutdownSent => {
-                        self.will_send_shutdown = true;
+                        self.pending_shutdown_chunk = PendingShutdownChunk::Shutdown;
                         self.awake_write_loop();
                     }
                     AssociationState::ShutdownAckSent => {
-                        self.will_send_shutdown_ack = true;
+                        self.pending_shutdown_chunk = PendingShutdownChunk::ShutdownAck;
                         self.awake_write_loop();
                     }
                     _ => {}
@@ -8817,7 +8818,7 @@ impl Association {
             let Some(own) = a
                 .reconfig
                 .as_ref()
-                .and_then(|r| r.reconfigs.keys().next().copied())
+                .and_then(|r| r.in_flight.as_ref().map(|f| f.rsn))
             else {
                 continue;
             };

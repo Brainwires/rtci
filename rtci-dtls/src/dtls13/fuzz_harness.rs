@@ -162,10 +162,7 @@ pub(crate) fn conn_handle_datagrams(
     // for at most four epochs: the handshake's, 0-RTT's until the peer's application data,
     // and two application epochs (the one announced by a KeyUpdate and the one before it).
     let read_epochs_bounded = |endpoint: &mut Endpoint, remote: &SocketAddr| {
-        if let Some(v13) = endpoint
-            .connection_mut(remote)
-            .and_then(|conn| conn.v13.as_deref())
-        {
+        if let Some(v13) = endpoint.connection_mut(remote).and_then(|conn| conn.v13()) {
             assert!(
                 v13.read_epoch_count() <= 4,
                 "{} read epochs held",
@@ -209,8 +206,8 @@ pub(crate) fn conn_handle_datagrams(
                 let unfailed_past_hellos = |endpoint: &mut Endpoint| {
                     endpoint
                         .connection_mut(&receiver_remote)
-                        .and_then(|conn| conn.v13.as_deref())
-                        .is_some_and(|v13| v13.past_hellos_for_fuzzing() && !v13.failed)
+                        .and_then(|conn| conn.v13())
+                        .is_some_and(|v13| v13.past_hellos_for_fuzzing() && !v13.is_failed())
                 };
                 let plaintext_first = payload
                     .first()
@@ -228,7 +225,7 @@ pub(crate) fn conn_handle_datagrams(
             2..=4 => {
                 let sealed = sender
                     .connection_mut(&sender_remote)
-                    .and_then(|conn| conn.v13.as_mut())
+                    .and_then(|conn| conn.v13_mut())
                     .and_then(|v13| match payload.split_first() {
                         Some((content_type, content)) => {
                             v13.seal_for_fuzzing(*content_type, content)

@@ -619,8 +619,7 @@ impl Stream<'_> {
                 s.side, !unordered, rel_type, rel_val
             );
             s.unordered = unordered;
-            s.reliability_type = rel_type;
-            s.reliability_value = rel_val;
+            s.reliability = StreamReliability::from_params(rel_type, rel_val);
             Ok(())
         } else {
             Err(Error::ErrStreamClosed)
@@ -712,6 +711,30 @@ impl From<u8> for RecvSendState {
     }
 }
 
+/// PR-SCTP reliability policy for a stream (RFC 3758 / RFC 7496).
+///
+/// Structurally eliminates the contradictory combination `ReliabilityType::Reliable` with
+/// a non-zero `reliability_value`.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamReliability {
+    #[default]
+    Reliable,
+    Rexmit(u32),
+    Timed(u32),
+    Priority(u32),
+}
+
+impl StreamReliability {
+    pub(crate) fn from_params(rel_type: ReliabilityType, rel_val: u32) -> Self {
+        match rel_type {
+            ReliabilityType::Reliable => Self::Reliable,
+            ReliabilityType::Rexmit => Self::Rexmit(rel_val),
+            ReliabilityType::Timed => Self::Timed(rel_val),
+            ReliabilityType::Priority => Self::Priority(rel_val),
+        }
+    }
+}
+
 /// StreamState represents the state of an SCTP stream
 #[derive(Default, Debug)]
 pub struct StreamState {
@@ -724,8 +747,7 @@ pub struct StreamState {
     pub(crate) sequence_number: u16,
     pub(crate) state: RecvSendState,
     pub(crate) unordered: bool,
-    pub(crate) reliability_type: ReliabilityType,
-    pub(crate) reliability_value: u32,
+    pub(crate) reliability: StreamReliability,
     pub(crate) buffered_amount: usize,
     /// Application bytes that have left the send queue: transmitted for the first time, or
     /// abandoned before that. DCEP messages and the placeholder byte of an empty message
@@ -775,8 +797,7 @@ impl StreamState {
             sequence_number: 0,
             state: RecvSendState::ReadWritable,
             unordered: false,
-            reliability_type: ReliabilityType::Reliable,
-            reliability_value: 0,
+            reliability: StreamReliability::Reliable,
             buffered_amount: 0,
             bytes_dequeued: 0,
             buffered_amount_low: 0,
@@ -880,17 +901,15 @@ impl StreamState {
         if ppi == PayloadProtocolIdentifier::Dcep {
             return MessageReliability::Reliable;
         }
-        match self.reliability_type {
-            ReliabilityType::Reliable => MessageReliability::Reliable,
-            ReliabilityType::Rexmit => MessageReliability::Rexmit {
-                max_retransmits: self.reliability_value,
+        match self.reliability {
+            StreamReliability::Reliable => MessageReliability::Reliable,
+            StreamReliability::Rexmit(max_retransmits) => {
+                MessageReliability::Rexmit { max_retransmits }
+            }
+            StreamReliability::Timed(ms) => MessageReliability::Timed {
+                deadline: now + Duration::from_millis(ms as u64),
             },
-            ReliabilityType::Timed => MessageReliability::Timed {
-                deadline: now + Duration::from_millis(self.reliability_value as u64),
-            },
-            ReliabilityType::Priority => MessageReliability::Priority {
-                priority: self.reliability_value,
-            },
+            StreamReliability::Priority(priority) => MessageReliability::Priority { priority },
         }
     }
 
@@ -1039,6 +1058,46 @@ impl StreamState {
     pub(crate) fn get_num_bytes_in_reassembly_queue(&self) -> usize {
         // No lock is required as it reads the size with atomic load function.
         self.reassembly_queue.get_num_bytes()
+    }
+}
+
+#[cfg(test)]
+mod stream_reliability_state_machine_tests {
+    use super::*;
+
+    #[test]
+    fn reliable_policy_never_retains_nonzero_parameter_and_dcep_is_always_reliable() {
+        let now = Instant::now();
+        let mut s = StreamState::new(Side::Client, 1, 1200, PayloadProtocolIdentifier::Binary);
+        for val in [0u32, 1, 5, 1000, u32::MAX] {
+            s.reliability = StreamReliability::from_params(ReliabilityType::Reliable, val);
+            assert_eq!(s.reliability, StreamReliability::Reliable);
+            assert!(matches!(
+                s.message_reliability(now, PayloadProtocolIdentifier::Binary),
+                MessageReliability::Reliable
+            ));
+            // DCEP is always reliable even when the stream is configured unreliable.
+            s.reliability = StreamReliability::from_params(ReliabilityType::Rexmit, val);
+            assert!(matches!(
+                s.message_reliability(now, PayloadProtocolIdentifier::Dcep),
+                MessageReliability::Reliable
+            ));
+            assert!(matches!(
+                s.message_reliability(now, PayloadProtocolIdentifier::Binary),
+                MessageReliability::Rexmit { max_retransmits } if max_retransmits == val
+            ));
+            s.reliability = StreamReliability::from_params(ReliabilityType::Timed, val);
+            assert!(matches!(
+                s.message_reliability(now, PayloadProtocolIdentifier::Binary),
+                MessageReliability::Timed { deadline }
+                    if deadline == now + Duration::from_millis(u64::from(val))
+            ));
+            s.reliability = StreamReliability::from_params(ReliabilityType::Priority, val);
+            assert!(matches!(
+                s.message_reliability(now, PayloadProtocolIdentifier::Binary),
+                MessageReliability::Priority { priority } if priority == val
+            ));
+        }
     }
 }
 

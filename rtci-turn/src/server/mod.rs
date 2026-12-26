@@ -813,25 +813,146 @@ struct UserKeys {
     sha256: Option<SecretVec>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    /// Driver is opening the relay socket.
+    Pending,
+    /// Relay socket opened at this relayed address.
+    Active(SocketAddr),
+    /// Allocation of this address family failed with this STUN error code.
+    Failed(ErrorCode),
+}
+
 struct RelaySlot {
     relay: RelayId,
-    /// `None` while the driver is opening the socket, or if opening failed.
-    relayed: Option<SocketAddr>,
-    /// Set if this family could not be allocated (for `ADDRESS-ERROR-CODE` in dual-stack).
-    failed: Option<ErrorCode>,
+    state: SlotState,
 }
 
 impl RelaySlot {
     fn pending(relay: RelayId) -> Self {
         Self {
             relay,
-            relayed: None,
-            failed: None,
+            state: SlotState::Pending,
+        }
+    }
+
+    fn failed(relay: RelayId, code: ErrorCode) -> Self {
+        Self {
+            relay,
+            state: SlotState::Failed(code),
         }
     }
 
     fn resolved(&self) -> bool {
-        self.relayed.is_some() || self.failed.is_some()
+        !matches!(self.state, SlotState::Pending)
+    }
+
+    fn relayed(&self) -> Option<SocketAddr> {
+        match self.state {
+            SlotState::Active(addr) => Some(addr),
+            SlotState::Pending | SlotState::Failed(_) => None,
+        }
+    }
+
+    fn failed_code(&self) -> Option<ErrorCode> {
+        match self.state {
+            SlotState::Failed(code) => Some(code),
+            SlotState::Pending | SlotState::Active(_) => None,
+        }
+    }
+
+    fn is_failed(&self) -> bool {
+        matches!(self.state, SlotState::Failed(_))
+    }
+}
+
+/// Relay slots held by an [`Allocation`].
+///
+/// Structurally enforces that a single-stack allocation has exactly one slot and a
+/// dual-stack allocation has both IPv4 and IPv6 slots (never `dual_stack` with a missing
+/// slot or an allocation with zero slots).
+enum AllocationSlots {
+    SingleV4(RelaySlot),
+    SingleV6(RelaySlot),
+    DualStack { v4: RelaySlot, v6: RelaySlot },
+}
+
+impl AllocationSlots {
+    fn is_dual_stack(&self) -> bool {
+        matches!(self, Self::DualStack { .. })
+    }
+
+    fn v4(&self) -> Option<&RelaySlot> {
+        match self {
+            Self::SingleV4(s) | Self::DualStack { v4: s, .. } => Some(s),
+            Self::SingleV6(_) => None,
+        }
+    }
+
+    fn v6(&self) -> Option<&RelaySlot> {
+        match self {
+            Self::SingleV6(s) | Self::DualStack { v6: s, .. } => Some(s),
+            Self::SingleV4(_) => None,
+        }
+    }
+
+    fn v4_mut(&mut self) -> Option<&mut RelaySlot> {
+        match self {
+            Self::SingleV4(s) | Self::DualStack { v4: s, .. } => Some(s),
+            Self::SingleV6(_) => None,
+        }
+    }
+
+    fn v6_mut(&mut self) -> Option<&mut RelaySlot> {
+        match self {
+            Self::SingleV6(s) | Self::DualStack { v6: s, .. } => Some(s),
+            Self::SingleV4(_) => None,
+        }
+    }
+
+    /// Removes one family from a dual-stack allocation, downgrading it to single-stack.
+    /// Returns `None` if the allocation is already single-stack.
+    fn remove_family(&mut self, family: AddressFamily) -> Option<RelaySlot> {
+        let placeholder = RelaySlot::failed(RelayId(0), CODE_ADDR_FAMILY_NOT_SUPPORTED);
+        match std::mem::replace(self, Self::SingleV4(placeholder)) {
+            Self::DualStack { v4, v6 } => match family {
+                AddressFamily::Ipv4 => {
+                    *self = Self::SingleV6(v6);
+                    Some(v4)
+                }
+                AddressFamily::Ipv6 => {
+                    *self = Self::SingleV4(v4);
+                    Some(v6)
+                }
+            },
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+}
+
+/// RFC 8016 mobility state for an [`Allocation`].
+///
+/// Structurally prevents holding an active `MOBILITY-TICKET` when mobility was never
+/// requested.
+enum MobilityState {
+    /// Client did not request `MOBILITY-TICKET`.
+    Disabled,
+    /// Client requested `MOBILITY-TICKET` on `Allocate`; ticket will be issued once the
+    /// primary relay slot resolves (or refreshed after migration).
+    Requested,
+    /// Active opaque RFC 8016 `MOBILITY-TICKET` currently bound to this allocation.
+    Active(Vec<u8>),
+}
+
+impl MobilityState {
+    fn ticket(&self) -> Option<&[u8]> {
+        match self {
+            Self::Active(ticket) => Some(ticket.as_slice()),
+            Self::Disabled | Self::Requested => None,
+        }
     }
 }
 
@@ -864,9 +985,7 @@ struct TcpPeerConnection {
 
 struct Allocation {
     transport: RelayTransport,
-    v4: Option<RelaySlot>,
-    v6: Option<RelaySlot>,
-    dual_stack: bool,
+    slots: AllocationSlots,
     allocate_responded: bool,
     username: String,
     quota_key: String,
@@ -887,50 +1006,48 @@ struct Allocation {
     tcp_connections: HashMap<u32, TcpPeerConnection>,
     to_peer: Option<ByteBucket>,
     to_client: Option<ByteBucket>,
-    /// Whether the client requested RFC 8016 mobility (`MOBILITY-TICKET`) on `Allocate`.
-    mobility_requested: bool,
-    /// Active opaque RFC 8016 `MOBILITY-TICKET` currently bound to this allocation.
-    mobility_ticket: Option<Vec<u8>>,
+    /// RFC 8016 mobility state (`Disabled`, `Requested`, or `Active(ticket)`).
+    mobility: MobilityState,
 }
 
 impl Allocation {
     fn slot(&self, family: AddressFamily) -> Option<&RelaySlot> {
         match family {
-            AddressFamily::Ipv4 => self.v4.as_ref(),
-            AddressFamily::Ipv6 => self.v6.as_ref(),
+            AddressFamily::Ipv4 => self.slots.v4(),
+            AddressFamily::Ipv6 => self.slots.v6(),
         }
     }
 
     fn slot_mut(&mut self, family: AddressFamily) -> Option<&mut RelaySlot> {
         match family {
-            AddressFamily::Ipv4 => self.v4.as_mut(),
-            AddressFamily::Ipv6 => self.v6.as_mut(),
+            AddressFamily::Ipv4 => self.slots.v4_mut(),
+            AddressFamily::Ipv6 => self.slots.v6_mut(),
         }
     }
 
     fn any_relayed(&self) -> Option<(RelayId, SocketAddr)> {
-        self.v4
-            .as_ref()
-            .and_then(|s| s.relayed.map(|a| (s.relay, a)))
+        self.slots
+            .v4()
+            .and_then(|s| s.relayed().map(|a| (s.relay, a)))
             .or_else(|| {
-                self.v6
-                    .as_ref()
-                    .and_then(|s| s.relayed.map(|a| (s.relay, a)))
+                self.slots
+                    .v6()
+                    .and_then(|s| s.relayed().map(|a| (s.relay, a)))
             })
     }
 
     fn all_slots_resolved(&self) -> bool {
-        self.v4.as_ref().is_none_or(RelaySlot::resolved)
-            && self.v6.as_ref().is_none_or(RelaySlot::resolved)
+        self.slots.v4().is_none_or(RelaySlot::resolved)
+            && self.slots.v6().is_none_or(RelaySlot::resolved)
     }
 
     fn has_active_family(&self, family: AddressFamily) -> bool {
-        self.slot(family).is_some_and(|s| s.relayed.is_some())
+        self.slot(family).is_some_and(|s| s.relayed().is_some())
     }
 
     fn active_relay_for(&self, family: AddressFamily) -> Option<RelayId> {
         self.slot(family)
-            .filter(|s| s.relayed.is_some())
+            .filter(|s| s.relayed().is_some())
             .map(|s| s.relay)
     }
 
@@ -1384,10 +1501,10 @@ impl Server {
             return Vec::new();
         };
         let mut out = Vec::with_capacity(2);
-        if let Some(addr) = a.v4.as_ref().and_then(|s| s.relayed) {
+        if let Some(addr) = a.slots.v4().and_then(RelaySlot::relayed) {
             out.push(addr);
         }
-        if let Some(addr) = a.v6.as_ref().and_then(|s| s.relayed) {
+        if let Some(addr) = a.slots.v6().and_then(RelaySlot::relayed) {
             out.push(addr);
         }
         out
@@ -1498,10 +1615,10 @@ impl Server {
         }
         match relayed {
             Some(addr) => {
-                slot.relayed = Some(addr);
+                slot.state = SlotState::Active(addr);
             }
             None => {
-                slot.failed = Some(CODE_INSUFFICIENT_CAPACITY);
+                slot.state = SlotState::Failed(CODE_INSUFFICIENT_CAPACITY);
                 self.relays.remove(&relay);
             }
         }
@@ -1515,12 +1632,12 @@ impl Server {
             allocation.allocate_responded = true;
             allocation.expires = now + allocation.lifetime;
             let username = allocation.username.clone();
-            let need_ticket = allocation.mobility_requested && allocation.mobility_ticket.is_none();
+            let need_ticket = matches!(allocation.mobility, MobilityState::Requested);
             if need_ticket {
                 let ticket = self.issue_mobility_ticket(primary_relay, &username);
                 if let Some(ticket) = ticket {
                     if let Some(a) = self.allocations.get_mut(&tuple) {
-                        a.mobility_ticket = Some(ticket.clone());
+                        a.mobility = MobilityState::Active(ticket.clone());
                     }
                     self.ticket_to_tuple.insert(ticket, tuple);
                 }
@@ -2583,17 +2700,17 @@ impl Server {
         let allocation = self.allocations.get(&tuple)?;
         let mut attrs: Vec<Box<dyn Setter + '_>> = Vec::with_capacity(5);
         for (family, slot) in [
-            (AddressFamily::Ipv4, allocation.v4.as_ref()),
-            (AddressFamily::Ipv6, allocation.v6.as_ref()),
+            (AddressFamily::Ipv4, allocation.slots.v4()),
+            (AddressFamily::Ipv6, allocation.slots.v6()),
         ] {
             if let Some(slot) = slot {
-                if let Some(relayed) = slot.relayed {
+                if let Some(relayed) = slot.relayed() {
                     attrs.push(Box::new(RelayedAddress {
                         ip: relayed.ip(),
                         port: relayed.port(),
                     }));
-                } else if allocation.dual_stack
-                    && let Some(code) = slot.failed
+                } else if allocation.slots.is_dual_stack()
+                    && let Some(code) = slot.failed_code()
                 {
                     let reason = ERROR_REASONS
                         .get(&code)
@@ -2612,8 +2729,8 @@ impl Server {
             ip: tuple.client.ip(),
             port: tuple.client.port(),
         }));
-        if let Some(ticket) = &allocation.mobility_ticket {
-            attrs.push(Box::new(MobilityTicket::new(ticket.clone())));
+        if let Some(ticket) = allocation.mobility.ticket() {
+            attrs.push(Box::new(MobilityTicket::new(ticket.to_vec())));
         }
         self.build(
             METHOD_ALLOCATE,
@@ -2784,39 +2901,24 @@ impl Server {
         };
 
         let mut open_outputs = Vec::with_capacity(2);
-        let v4 = if want_v4 {
+        let mut make_slot = |family: AddressFamily, supported: bool| {
             let relay = RelayId(self.next_relay);
             self.next_relay += 1;
-            if can_v4 {
-                self.relays.insert(relay, (tuple, AddressFamily::Ipv4));
-                open_outputs.push((relay, AddressFamily::Ipv4));
-                Some(RelaySlot::pending(relay))
+            if supported {
+                self.relays.insert(relay, (tuple, family));
+                open_outputs.push((relay, family));
+                RelaySlot::pending(relay)
             } else {
-                Some(RelaySlot {
-                    relay,
-                    relayed: None,
-                    failed: Some(CODE_ADDR_FAMILY_NOT_SUPPORTED),
-                })
+                RelaySlot::failed(relay, CODE_ADDR_FAMILY_NOT_SUPPORTED)
             }
-        } else {
-            None
         };
-        let v6 = if want_v6 {
-            let relay = RelayId(self.next_relay);
-            self.next_relay += 1;
-            if can_v6 {
-                self.relays.insert(relay, (tuple, AddressFamily::Ipv6));
-                open_outputs.push((relay, AddressFamily::Ipv6));
-                Some(RelaySlot::pending(relay))
-            } else {
-                Some(RelaySlot {
-                    relay,
-                    relayed: None,
-                    failed: Some(CODE_ADDR_FAMILY_NOT_SUPPORTED),
-                })
-            }
-        } else {
-            None
+        let slots = match (want_v4, want_v6, dual_stack) {
+            (true, true, true) => AllocationSlots::DualStack {
+                v4: make_slot(AddressFamily::Ipv4, can_v4),
+                v6: make_slot(AddressFamily::Ipv6, can_v6),
+            },
+            (true, false, _) => AllocationSlots::SingleV4(make_slot(AddressFamily::Ipv4, can_v4)),
+            _ => AllocationSlots::SingleV6(make_slot(AddressFamily::Ipv6, can_v6)),
         };
 
         let bucket = (self.config.max_bps > 0).then(|| ByteBucket::new(self.config.max_bps, now));
@@ -2825,9 +2927,7 @@ impl Server {
             tuple,
             Allocation {
                 transport: relay_transport,
-                v4,
-                v6,
-                dual_stack,
+                slots,
                 allocate_responded: false,
                 username: auth.username,
                 quota_key: auth.quota_key,
@@ -2845,8 +2945,11 @@ impl Server {
                 tcp_connections: HashMap::new(),
                 to_peer: bucket,
                 to_client: bucket,
-                mobility_requested,
-                mobility_ticket: None,
+                mobility: if mobility_requested {
+                    MobilityState::Requested
+                } else {
+                    MobilityState::Disabled
+                },
             },
         );
         if self.next_sweep.is_none() {
@@ -2898,16 +3001,12 @@ impl Server {
                 });
                 if delete_whole {
                     self.delete_allocation(tuple, DeleteReason::Released);
-                } else if let Some(allocation) = self.allocations.get_mut(&tuple) {
-                    let removed = match family {
-                        AddressFamily::Ipv4 => allocation.v4.take(),
-                        AddressFamily::Ipv6 => allocation.v6.take(),
-                    };
-                    if let Some(slot) = removed {
-                        self.relays.remove(&slot.relay);
-                        self.outputs
-                            .push_back(Output::CloseRelay { relay: slot.relay });
-                    }
+                } else if let Some(allocation) = self.allocations.get_mut(&tuple)
+                    && let Some(slot) = allocation.slots.remove_family(family)
+                {
+                    self.relays.remove(&slot.relay);
+                    self.outputs
+                        .push_back(Output::CloseRelay { relay: slot.relay });
                 }
             } else {
                 self.delete_allocation(tuple, DeleteReason::Released);
@@ -2940,7 +3039,7 @@ impl Server {
         let valid_owner = self.allocations.get(&old_tuple).is_some_and(|a| {
             a.active(now)
                 && a.username == auth.username
-                && a.mobility_ticket.as_deref() == Some(ticket.as_bytes())
+                && a.mobility.ticket() == Some(ticket.as_bytes())
         });
         if !valid_owner {
             return self.signed_mobility_forbidden(tuple, &auth);
@@ -2971,17 +3070,17 @@ impl Server {
         let Some(mut allocation) = self.allocations.remove(&old_tuple) else {
             return self.signed_mobility_forbidden(tuple, &auth);
         };
-        allocation.mobility_ticket = None;
+        allocation.mobility = MobilityState::Requested;
         allocation.key = auth.key.clone();
         allocation.integrity = auth.integrity;
 
         if old_tuple != tuple {
-            if let Some(slot) = &allocation.v4
+            if let Some(slot) = allocation.slots.v4()
                 && let Some(entry) = self.relays.get_mut(&slot.relay)
             {
                 entry.0 = tuple;
             }
-            if let Some(slot) = &allocation.v6
+            if let Some(slot) = allocation.slots.v6()
                 && let Some(entry) = self.relays.get_mut(&slot.relay)
             {
                 entry.0 = tuple;
@@ -3007,11 +3106,7 @@ impl Server {
                     self.delete_allocation(tuple, DeleteReason::Released);
                     deleted = true;
                 } else {
-                    let removed = match family {
-                        AddressFamily::Ipv4 => allocation.v4.take(),
-                        AddressFamily::Ipv6 => allocation.v6.take(),
-                    };
-                    if let Some(slot) = removed {
+                    if let Some(slot) = allocation.slots.remove_family(family) {
                         self.relays.remove(&slot.relay);
                         self.outputs
                             .push_back(Output::CloseRelay { relay: slot.relay });
@@ -3052,7 +3147,7 @@ impl Server {
             && let Some(new_ticket) = self.issue_mobility_ticket(primary_relay, &auth.username)
         {
             if let Some(a) = self.allocations.get_mut(&tuple) {
-                a.mobility_ticket = Some(new_ticket.clone());
+                a.mobility = MobilityState::Active(new_ticket.clone());
             }
             self.ticket_to_tuple.insert(new_ticket.clone(), tuple);
             attrs.push(Box::new(MobilityTicket::new(new_ticket)));
@@ -3347,19 +3442,19 @@ impl Server {
         let Some(allocation) = self.allocations.remove(&tuple) else {
             return;
         };
-        if let Some(ticket) = &allocation.mobility_ticket {
+        if let Some(ticket) = allocation.mobility.ticket() {
             self.ticket_to_tuple.remove(ticket);
         }
         let mut relays_to_close = Vec::with_capacity(2);
-        if let Some(slot) = &allocation.v4 {
+        if let Some(slot) = allocation.slots.v4() {
             self.relays.remove(&slot.relay);
-            if slot.failed.is_none() {
+            if !slot.is_failed() {
                 relays_to_close.push(slot.relay);
             }
         }
-        if let Some(slot) = &allocation.v6 {
+        if let Some(slot) = allocation.slots.v6() {
             self.relays.remove(&slot.relay);
-            if slot.failed.is_none() {
+            if !slot.is_failed() {
                 relays_to_close.push(slot.relay);
             }
         }
@@ -3385,8 +3480,8 @@ impl Server {
         let primary_relay = relays_to_close
             .first()
             .copied()
-            .or_else(|| allocation.v4.as_ref().map(|s| s.relay))
-            .or_else(|| allocation.v6.as_ref().map(|s| s.relay))
+            .or_else(|| allocation.slots.v4().map(|s| s.relay))
+            .or_else(|| allocation.slots.v6().map(|s| s.relay))
             .unwrap_or(RelayId(0));
         for relay in relays_to_close {
             self.outputs.push_back(Output::CloseRelay { relay });

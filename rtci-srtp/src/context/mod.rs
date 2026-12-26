@@ -98,15 +98,66 @@ pub(crate) const MAX_SSRC_STATES: usize = 1024;
 /// How many master keys one context holds at a time (see [`Context::add_master_key`]).
 pub const MAX_MASTER_KEYS: usize = 64;
 
+/// Unidirectional role bound to a [`Context`] upon its first packet protection or
+/// unprotection (RFC 3711 §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ContextDirection {
+    /// No packet has been protected or unprotected yet.
+    #[default]
+    Unassigned,
+    /// Bound to outbound packet protection (`encrypt_*`).
+    Encrypt,
+    /// Bound to inbound packet unprotection (`decrypt_*`).
+    Decrypt,
+}
+
+/// Direction-specific state for a single SRTP SSRC so send and receive bookkeeping can never
+/// coexist or corrupt each other.
+#[derive(Default)]
+pub(crate) enum SrtpSsrcRole {
+    /// Created by `set_roc` before any packet was processed.
+    #[default]
+    Unbound,
+    /// Outbound SSRC tracking protected packet indexes against nonce reuse.
+    Send(SentIndexes),
+    /// Inbound SSRC tracking received sequence numbers against replays.
+    Recv(Option<Box<dyn ReplayDetector>>),
+}
+
 /// Encrypt/Decrypt state for a single SRTP SSRC
 #[derive(Default)]
 pub(crate) struct SrtpSsrcState {
     ssrc: u32,
     index: u64,
     rollover_has_processed: bool,
-    replay_detector: Option<Box<dyn ReplayDetector>>,
-    /// The packet indexes this (sending) context has encrypted, created on first encryption.
-    sent_indexes: Option<SentIndexes>,
+    role: SrtpSsrcRole,
+}
+
+impl SrtpSsrcState {
+    pub(crate) fn sent_indexes_mut(&mut self) -> Result<&mut SentIndexes> {
+        if matches!(self.role, SrtpSsrcRole::Unbound) {
+            self.role = SrtpSsrcRole::Send(SentIndexes::new());
+        }
+        match &mut self.role {
+            SrtpSsrcRole::Send(sent) => Ok(sent),
+            SrtpSsrcRole::Recv(_) => Err(Error::ContextDirectionMismatch),
+            SrtpSsrcRole::Unbound => unreachable!(),
+        }
+    }
+
+    pub(crate) fn replay_detector_mut(
+        &mut self,
+        factory: &ContextOption,
+    ) -> Result<Option<&mut (dyn ReplayDetector + 'static)>> {
+        if matches!(self.role, SrtpSsrcRole::Unbound) {
+            self.role = SrtpSsrcRole::Recv(Some(factory()));
+        }
+        match &mut self.role {
+            SrtpSsrcRole::Recv(detector) => Ok(detector.as_deref_mut()),
+            SrtpSsrcRole::Send(_) => Err(Error::ContextDirectionMismatch),
+            SrtpSsrcRole::Unbound => unreachable!(),
+        }
+    }
 }
 
 /// What an SRTP index may protect, as decided by [`SentIndexes::check`].
@@ -278,15 +329,53 @@ pub(crate) struct SendEpoch {
     pub(crate) settings: SendSettings,
 }
 
+/// Direction-specific state for a single SRTCP SSRC.
+pub(crate) enum SrtcpSsrcRole {
+    /// Outbound SSRC: the index the next SRTCP packet is sent with (modulo 2^31, RFC 3711 §3.4).
+    Send(usize),
+    /// Inbound SSRC: replay detector for received SRTCP indexes.
+    Recv(Option<Box<dyn ReplayDetector>>),
+}
+
+impl Default for SrtcpSsrcRole {
+    fn default() -> Self {
+        Self::Send(0)
+    }
+}
+
 /// Encrypt/Decrypt state for a single SRTCP SSRC
 #[derive(Default)]
 pub(crate) struct SrtcpSsrcState {
-    /// The index the next SRTCP packet of this SSRC is sent with: zero before the first one,
-    /// then one more, modulo 2^31, after each packet (RFC 3711 section 3.4). It is not reset
-    /// when the master key changes.
-    srtcp_index: usize,
     ssrc: u32,
-    replay_detector: Option<Box<dyn ReplayDetector>>,
+    role: SrtcpSsrcRole,
+}
+
+impl SrtcpSsrcState {
+    pub(crate) fn send_index(&self) -> Result<usize> {
+        match self.role {
+            SrtcpSsrcRole::Send(idx) => Ok(idx),
+            SrtcpSsrcRole::Recv(_) => Err(Error::ContextDirectionMismatch),
+        }
+    }
+
+    pub(crate) fn set_send_index(&mut self, index: usize) -> Result<()> {
+        match &mut self.role {
+            SrtcpSsrcRole::Send(idx) => {
+                *idx = index;
+                Ok(())
+            }
+            SrtcpSsrcRole::Recv(_) => Err(Error::ContextDirectionMismatch),
+        }
+    }
+
+    pub(crate) fn replay_detector_mut(
+        &mut self,
+    ) -> Result<Option<&mut (dyn ReplayDetector + 'static)>> {
+        match &mut self.role {
+            SrtcpSsrcRole::Recv(detector) => Ok(detector.as_deref_mut()),
+            SrtcpSsrcRole::Send(_) => Err(Error::ContextDirectionMismatch),
+        }
+    }
 }
 
 /// One master key of a context, as the session keys derived from it, with the number of
@@ -394,6 +483,7 @@ pub struct Context {
 
     srtp_ssrc_states: FastU32Map<SrtpSsrcState>,
     srtcp_ssrc_states: FastU32Map<SrtcpSsrcState>,
+    direction: ContextDirection,
 
     new_srtp_replay_detector: ContextOption,
     new_srtcp_replay_detector: ContextOption,
@@ -528,6 +618,7 @@ impl Context {
             key_lifetime: profile.default_key_lifetime(),
             srtp_ssrc_states: FastU32Map::default(),
             srtcp_ssrc_states: FastU32Map::default(),
+            direction: ContextDirection::Unassigned,
             new_srtp_replay_detector: srtp_ctx_opt
                 .unwrap_or_else(|| srtp_window(DEFAULT_REPLAY_PROTECTION_WINDOW)),
             new_srtcp_replay_detector: srtcp_ctx_opt
@@ -881,24 +972,36 @@ impl Context {
         Ok(())
     }
 
-    fn get_srtp_ssrc_state(&mut self, ssrc: u32) -> Result<&mut SrtpSsrcState> {
+    #[inline]
+    pub(crate) fn ensure_direction(&self, required: ContextDirection) -> Result<()> {
+        if self.direction == ContextDirection::Unassigned || self.direction == required {
+            Ok(())
+        } else {
+            Err(Error::ContextDirectionMismatch)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bind_direction(&mut self, dir: ContextDirection) {
+        if self.direction == ContextDirection::Unassigned {
+            self.direction = dir;
+        }
+    }
+
+    fn get_srtp_ssrc_state_recv(&mut self, ssrc: u32) -> Result<&mut SrtpSsrcState> {
         self.check_srtp_ssrc_capacity(ssrc)?;
-        // `or_insert_with` so the replay detector (a boxed sliding-window
-        // detector backed by a heap-allocated bit buffer) is only constructed on
-        // the first packet for a given SSRC. `or_insert` would build — and then
-        // immediately drop — a fresh detector on every decrypted packet.
         let new_srtp_replay_detector = &self.new_srtp_replay_detector;
         Ok(self
             .srtp_ssrc_states
             .entry(ssrc)
             .or_insert_with(|| SrtpSsrcState {
                 ssrc,
-                replay_detector: Some(new_srtp_replay_detector()),
+                role: SrtpSsrcRole::Recv(Some(new_srtp_replay_detector())),
                 ..Default::default()
             }))
     }
 
-    fn get_srtcp_ssrc_state(&mut self, ssrc: u32) -> Result<&mut SrtcpSsrcState> {
+    fn get_srtcp_ssrc_state_recv(&mut self, ssrc: u32) -> Result<&mut SrtcpSsrcState> {
         self.check_srtcp_ssrc_capacity(ssrc)?;
         let new_srtcp_replay_detector = &self.new_srtcp_replay_detector;
         Ok(self
@@ -906,8 +1009,7 @@ impl Context {
             .entry(ssrc)
             .or_insert_with(|| SrtcpSsrcState {
                 ssrc,
-                replay_detector: Some(new_srtcp_replay_detector()),
-                ..Default::default()
+                role: SrtcpSsrcRole::Recv(Some(new_srtcp_replay_detector())),
             }))
     }
 
@@ -920,7 +1022,14 @@ impl Context {
 
     /// set_roc sets SRTP rollover counter value of specified SSRC.
     fn set_roc(&mut self, ssrc: u32, roc: u32) {
-        if let Ok(state) = self.get_srtp_ssrc_state(ssrc) {
+        if self.check_srtp_ssrc_capacity(ssrc).is_ok() {
+            let state = self
+                .srtp_ssrc_states
+                .entry(ssrc)
+                .or_insert_with(|| SrtpSsrcState {
+                    ssrc,
+                    ..Default::default()
+                });
             state.index = (roc as u64) << 16;
             state.rollover_has_processed = false;
         }
@@ -928,13 +1037,22 @@ impl Context {
 
     /// The SRTCP index the next packet of the specified SSRC is sent with.
     fn get_index(&self, ssrc: u32) -> Option<usize> {
-        self.srtcp_ssrc_states.get(&ssrc).map(|s| s.srtcp_index)
+        self.srtcp_ssrc_states
+            .get(&ssrc)
+            .and_then(|s| s.send_index().ok())
     }
 
     /// Sets the SRTCP index the next packet of the specified SSRC is sent with.
     fn set_index(&mut self, ssrc: u32, index: usize) {
-        if let Ok(state) = self.get_srtcp_ssrc_state(ssrc) {
-            state.srtcp_index = index % (MAX_SRTCP_INDEX + 1);
+        if self.check_srtcp_ssrc_capacity(ssrc).is_ok() {
+            let state = self
+                .srtcp_ssrc_states
+                .entry(ssrc)
+                .or_insert_with(|| SrtcpSsrcState {
+                    ssrc,
+                    role: SrtcpSsrcRole::Send(0),
+                });
+            let _ = state.set_send_index(index % (MAX_SRTCP_INDEX + 1));
         }
     }
 
@@ -958,6 +1076,7 @@ impl Context {
             key_lifetime: profile.default_key_lifetime(),
             srtp_ssrc_states: FastU32Map::default(),
             srtcp_ssrc_states: FastU32Map::default(),
+            direction: ContextDirection::Unassigned,
             new_srtp_replay_detector: srtp_window(DEFAULT_REPLAY_PROTECTION_WINDOW),
             new_srtcp_replay_detector: srtcp_window(DEFAULT_REPLAY_PROTECTION_WINDOW),
             cryptex: Cryptex::default(),
@@ -1054,4 +1173,227 @@ fn build_cipher(
             provider,
         )?)
     })
+}
+
+#[cfg(test)]
+mod direction_state_machine_tests {
+    use super::*;
+    use bytes::BytesMut;
+
+    fn rtp_bytes(ssrc: u32, seq: u16, payload: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(12 + payload.len());
+        buf.extend_from_slice(&[
+            0x80,
+            96,
+            (seq >> 8) as u8,
+            seq as u8,
+            0,
+            0,
+            0,
+            1,
+            (ssrc >> 24) as u8,
+            (ssrc >> 16) as u8,
+            (ssrc >> 8) as u8,
+            ssrc as u8,
+        ]);
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    fn rtcp_bytes(ssrc: u32) -> Vec<u8> {
+        // Minimal RFC 3550 Receiver Report (V=2, PT=201, length=1 word = 8 bytes).
+        vec![
+            0x80,
+            201,
+            0,
+            1,
+            (ssrc >> 24) as u8,
+            (ssrc >> 16) as u8,
+            (ssrc >> 8) as u8,
+            ssrc as u8,
+        ]
+    }
+
+    #[test]
+    fn send_context_rejects_decrypt_without_corrupting_roc_or_sent_indexes() {
+        let provider = crate::test_util::provider();
+        let profile = ProtectionProfile::AeadAes128Gcm;
+        let key = vec![0x11; profile.key_len()];
+        let salt = vec![0x22; profile.salt_len()];
+
+        let mut sender = Context::new(&key, &salt, profile, None, None, provider.crypto()).unwrap();
+        let mut peer_sender =
+            Context::new(&key, &salt, profile, None, None, provider.crypto()).unwrap();
+        let mut receiver =
+            Context::new(&key, &salt, profile, None, None, provider.crypto()).unwrap();
+
+        let p1 = rtp_bytes(0xaaaa_0001, 10, b"hello");
+        let p2 = rtp_bytes(0xaaaa_0001, 11, b"world");
+        let enc1 = sender.encrypt_rtp(&p1).unwrap();
+        let foreign_rtp = peer_sender
+            .encrypt_rtp(&rtp_bytes(0xaaaa_0001, 500, b"peer"))
+            .unwrap();
+        let foreign_rtcp = peer_sender.encrypt_rtcp(&rtcp_bytes(0xaaaa_0001)).unwrap();
+
+        // Attempting decrypt on an Encrypt-bound context must fail cleanly with
+        // ContextDirectionMismatch and never corrupt ROC, sent_indexes, or discard counters.
+        assert_eq!(
+            sender.decrypt_rtp(&foreign_rtp).unwrap_err(),
+            Error::ContextDirectionMismatch
+        );
+        let mut in_place = foreign_rtp.clone();
+        assert_eq!(
+            sender.decrypt_rtp_in_place(&mut in_place).unwrap_err(),
+            Error::ContextDirectionMismatch
+        );
+        assert_eq!(
+            sender.decrypt_rtcp(&foreign_rtcp).unwrap_err(),
+            Error::ContextDirectionMismatch
+        );
+        let mut rtcp_in_place = foreign_rtcp.clone();
+        assert_eq!(
+            sender
+                .decrypt_rtcp_in_place(&mut rtcp_in_place)
+                .unwrap_err(),
+            Error::ContextDirectionMismatch
+        );
+        assert_eq!(sender.discarded_packets(), (0, 0));
+
+        // Sender continues encrypting cleanly and receiver decrypts both packets.
+        let enc2 = sender.encrypt_rtp(&p2).unwrap();
+        assert_eq!(&receiver.decrypt_rtp(&enc1).unwrap()[..], &p1[..]);
+        assert_eq!(&receiver.decrypt_rtp(&enc2).unwrap()[..], &p2[..]);
+
+        // Receiver is now Decrypt-bound and must reject encrypt_rtp / encrypt_rtcp.
+        assert_eq!(
+            receiver.encrypt_rtp(&p1).unwrap_err(),
+            Error::ContextDirectionMismatch
+        );
+        assert_eq!(
+            receiver.encrypt_rtcp(&rtcp_bytes(0xaaaa_0001)).unwrap_err(),
+            Error::ContextDirectionMismatch
+        );
+        let mut rtcp_buf = BytesMut::from(&rtcp_bytes(0xaaaa_0001)[..]);
+        assert_eq!(
+            receiver.encrypt_rtcp_in_place(&mut rtcp_buf).unwrap_err(),
+            Error::ContextDirectionMismatch
+        );
+    }
+
+    #[test]
+    fn randomized_mixed_direction_ops_preserve_unidirectional_invariants() {
+        let provider = crate::test_util::provider();
+        let profile = ProtectionProfile::Aes128CmHmacSha1_80;
+        let key = vec![0x33; profile.key_len()];
+        let salt = vec![0x44; profile.salt_len()];
+
+        // Deterministic xorshift64 PRNG.
+        let mut seed: u64 = 0x5eed_cafe_1234_5678;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for trial in 0..16u32 {
+            let mut ctx =
+                Context::new(&key, &salt, profile, None, None, provider.crypto()).unwrap();
+            let mut oracle_tx =
+                Context::new(&key, &salt, profile, None, None, provider.crypto()).unwrap();
+            let mut oracle_rx =
+                Context::new(&key, &salt, profile, None, None, provider.crypto()).unwrap();
+
+            let mut expected_dir = ContextDirection::Unassigned;
+            let mut tx_seq: u16 = 1;
+            let mut rx_seq: u16 = 1;
+            let ssrc = 0x1000_0000 + trial;
+
+            for _ in 0..80 {
+                match next_u64() % 4 {
+                    0 => {
+                        let pkt = rtp_bytes(ssrc, tx_seq, b"rtp");
+                        let res = ctx.encrypt_rtp(&pkt);
+                        match expected_dir {
+                            ContextDirection::Unassigned | ContextDirection::Encrypt => {
+                                let enc = res.expect("encrypt on unassigned/encrypt context");
+                                assert_eq!(&oracle_rx.decrypt_rtp(&enc).unwrap()[..], &pkt[..]);
+                                expected_dir = ContextDirection::Encrypt;
+                                tx_seq = tx_seq.wrapping_add(1);
+                            }
+                            ContextDirection::Decrypt => {
+                                assert_eq!(res.unwrap_err(), Error::ContextDirectionMismatch);
+                            }
+                        }
+                    }
+                    1 => {
+                        let pkt = rtcp_bytes(ssrc);
+                        let res = ctx.encrypt_rtcp(&pkt);
+                        match expected_dir {
+                            ContextDirection::Unassigned | ContextDirection::Encrypt => {
+                                let enc = res.expect("encrypt_rtcp on unassigned/encrypt context");
+                                assert_eq!(&oracle_rx.decrypt_rtcp(&enc).unwrap()[..], &pkt[..]);
+                                expected_dir = ContextDirection::Encrypt;
+                            }
+                            ContextDirection::Decrypt => {
+                                assert_eq!(res.unwrap_err(), Error::ContextDirectionMismatch);
+                            }
+                        }
+                    }
+                    2 => {
+                        let plain = rtp_bytes(ssrc, rx_seq, b"in");
+                        let enc = oracle_tx.encrypt_rtp(&plain).unwrap();
+                        let res = ctx.decrypt_rtp(&enc);
+                        match expected_dir {
+                            ContextDirection::Unassigned | ContextDirection::Decrypt => {
+                                assert_eq!(&res.unwrap()[..], &plain[..]);
+                                expected_dir = ContextDirection::Decrypt;
+                                rx_seq = rx_seq.wrapping_add(1);
+                            }
+                            ContextDirection::Encrypt => {
+                                assert_eq!(res.unwrap_err(), Error::ContextDirectionMismatch);
+                            }
+                        }
+                    }
+                    _ => {
+                        let plain = rtcp_bytes(ssrc);
+                        let enc = oracle_tx.encrypt_rtcp(&plain).unwrap();
+                        let res = ctx.decrypt_rtcp(&enc);
+                        match expected_dir {
+                            ContextDirection::Unassigned | ContextDirection::Decrypt => {
+                                assert_eq!(&res.unwrap()[..], &plain[..]);
+                                expected_dir = ContextDirection::Decrypt;
+                            }
+                            ContextDirection::Encrypt => {
+                                assert_eq!(res.unwrap_err(), Error::ContextDirectionMismatch);
+                            }
+                        }
+                    }
+                }
+                assert_eq!(ctx.direction, expected_dir);
+                for s in ctx.srtp_ssrc_states.values() {
+                    match expected_dir {
+                        ContextDirection::Encrypt => {
+                            assert!(matches!(s.role, SrtpSsrcRole::Send(_)));
+                        }
+                        ContextDirection::Decrypt => {
+                            assert!(matches!(s.role, SrtpSsrcRole::Recv(_)));
+                        }
+                        ContextDirection::Unassigned => {}
+                    }
+                }
+                for s in ctx.srtcp_ssrc_states.values() {
+                    match expected_dir {
+                        ContextDirection::Encrypt => {
+                            assert!(matches!(s.role, SrtcpSsrcRole::Send(_)));
+                        }
+                        ContextDirection::Decrypt => {
+                            assert!(matches!(s.role, SrtcpSsrcRole::Recv(_)));
+                        }
+                        ContextDirection::Unassigned => {}
+                    }
+                }
+            }
+        }
+    }
 }

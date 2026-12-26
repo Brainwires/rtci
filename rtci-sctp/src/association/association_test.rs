@@ -2201,7 +2201,7 @@ fn test_pending_reset_requests_are_bounded_and_not_replayed() -> Result<()> {
         a.reconfig.as_ref().map_or(0, |r| r.reconfig_requests.len())
     );
     assert!(
-        a.reconfig.as_ref().is_none_or(|r| r.reconfigs.is_empty()),
+        a.reconfig.as_ref().is_none_or(|r| r.in_flight.is_none()),
         "nothing was performed yet"
     );
 
@@ -2244,7 +2244,12 @@ fn test_retransmitted_reset_request_is_performed_once() -> Result<()> {
             .count()
     };
     assert_eq!(lost(&a), 1, "a repeated id is reported once");
-    assert_eq!(a.reconfig.as_ref().map_or(0, |r| r.reconfigs.len()), 1);
+    assert_eq!(
+        a.reconfig
+            .as_ref()
+            .map_or(0, |r| usize::from(r.in_flight.is_some())),
+        1
+    );
 
     for _ in 0..100 {
         let reply = a.handle_reconfig(&req)?;
@@ -2255,7 +2260,12 @@ fn test_retransmitted_reset_request_is_performed_once() -> Result<()> {
         );
     }
     assert_eq!(lost(&a), 1);
-    assert_eq!(a.reconfig.as_ref().map_or(0, |r| r.reconfigs.len()), 1);
+    assert_eq!(
+        a.reconfig
+            .as_ref()
+            .map_or(0, |r| usize::from(r.in_flight.is_some())),
+        1
+    );
     assert!(
         a.reconfig
             .as_ref()
@@ -2274,9 +2284,14 @@ fn test_reset_echoes_awaiting_the_peer_are_bounded() -> Result<()> {
         a.handle_reconfig(&reset_request_chunk(rsn, a.peer_last_tsn, vec![4]))?;
     }
     assert!(
-        a.reconfig.as_ref().map_or(0, |r| r.reconfigs.len()) <= MAX_OUTSTANDING_RECONFIGS,
+        a.reconfig
+            .as_ref()
+            .map_or(0, |r| usize::from(r.in_flight.is_some()))
+            <= MAX_OUTSTANDING_RECONFIGS,
         "{} unanswered resets of this side's own",
-        a.reconfig.as_ref().map_or(0, |r| r.reconfigs.len())
+        a.reconfig
+            .as_ref()
+            .map_or(0, |r| usize::from(r.in_flight.is_some()))
     );
     assert!(
         a.reconfig

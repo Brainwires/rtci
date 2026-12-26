@@ -935,6 +935,65 @@ fn with_rtcp_session(registry: Registry, setting_engine: &SettingEngine) -> Regi
 /// [`handle_event`]: sansio::Protocol::handle_event
 /// Cold/infrequent peer-connection fields boxed lazily so steady-state DataChannel peers
 /// pay 8 bytes instead of ~152 bytes inline.
+/// SDP-less [`direct::DirectApi`] configuration on [`PeerConnectionCold`].
+///
+/// Structurally prevents `direct_cryptex` or `direct_ecn` from being active while
+/// `DirectApi` is inactive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DirectApiState {
+    #[default]
+    Inactive,
+    Active {
+        /// RFC 9335 Cryptex explicitly enabled via [`direct::DirectApi::set_cryptex`].
+        cryptex: bool,
+        /// ECN explicitly enabled via [`direct::DirectApi::set_ecn`].
+        ecn: bool,
+    },
+}
+
+impl DirectApiState {
+    #[inline]
+    pub(crate) fn is_active(self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+
+    #[inline]
+    pub(crate) fn activate(&mut self) {
+        if matches!(self, Self::Inactive) {
+            *self = Self::Active {
+                cryptex: false,
+                ecn: false,
+            };
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_cryptex(&mut self, enabled: bool) {
+        self.activate();
+        if let Self::Active { cryptex, .. } = self {
+            *cryptex = enabled;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_ecn(&mut self, enabled: bool) {
+        self.activate();
+        if let Self::Active { ecn, .. } = self {
+            *ecn = enabled;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn cryptex(self) -> bool {
+        matches!(self, Self::Active { cryptex: true, .. })
+    }
+
+    #[inline]
+    pub(crate) fn ecn(self) -> bool {
+        matches!(self, Self::Active { ecn: true, .. })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct PeerConnectionCold {
     /// The transceivers removed since `take_removed_transceivers` was last called, each by the
@@ -956,13 +1015,8 @@ pub(crate) struct PeerConnectionCold {
     /// The value of the `a=identity` attribute offers and answers carry (RFC 8827 section 5);
     /// see `dtls_sdp`.
     pub(crate) identity_assertion: Option<String>,
-    /// Whether this connection has been configured through [`direct::DirectApi`]. Mutually
-    /// exclusive with JSEP SDP offer/answer.
-    pub(crate) direct_api_active: bool,
-    /// RFC 9335 Cryptex explicitly enabled via [`direct::DirectApi::set_cryptex`].
-    pub(crate) direct_cryptex: bool,
-    /// ECN explicitly enabled via [`direct::DirectApi::set_ecn`].
-    pub(crate) direct_ecn: bool,
+    /// SDP-less [`direct::DirectApi`] state; mutually exclusive with JSEP SDP offer/answer.
+    pub(crate) direct_api: DirectApiState,
 }
 
 /// [`close`]: sansio::Protocol::close
@@ -1075,7 +1129,9 @@ impl RTCPeerConnection {
     }
 
     pub(crate) fn is_direct_api_active(&self) -> bool {
-        self.cold.as_deref().is_some_and(|c| c.direct_api_active)
+        self.cold
+            .as_deref()
+            .is_some_and(|c| c.direct_api.is_active())
     }
 
     pub(crate) fn has_sdp_description(&self) -> bool {
@@ -1095,7 +1151,8 @@ impl RTCPeerConnection {
         }
         self.cold
             .get_or_insert_with(Default::default)
-            .direct_api_active = true;
+            .direct_api
+            .activate();
         Ok(())
     }
 
@@ -1193,7 +1250,7 @@ impl RTCPeerConnection {
             && !self.dtls_transport().can_key_srtp();
         // So is one the application asked for (`renew_dtls_association`).
         let new_srtp_association = new_srtp_association
-            || (self.dtls_transport().renewal_requested && self.dtls_transport().is_started());
+            || (self.dtls_transport().renewal.is_requested() && self.dtls_transport().is_started());
         if is_ice_restart_requested {
             // Every transport restarts (W3C restartIce, RFC 9429 section 5.2.2 per transport).
             self.stage_ice_restart_on_every_transport()?;
@@ -2639,7 +2696,7 @@ impl RTCPeerConnection {
                             .transports
                             .active_mut()
                             .dtls_handler_context
-                            .connect_requested = Some(now);
+                            .request_connect(now);
                     }
                     self.update_connection_state(false);
                 } else if ice_restart && !self.dtls_transport().previous_association().is_open() {
@@ -5949,8 +6006,11 @@ impl RTCPeerConnection {
         for id in self.pipeline_context.transports.ids() {
             self.with_transport(id, |pc| {
                 let dtls = pc.dtls_transport_mut();
-                dtls.renewal_requested = true;
-                dtls.renewal_for_srtp_rekeying = srtp_rekeying;
+                dtls.renewal = if srtp_rekeying {
+                    crate::peer_connection::transport::dtls::DtlsRenewalRequest::SrtpRekeying
+                } else {
+                    crate::peer_connection::transport::dtls::DtlsRenewalRequest::Application
+                };
             });
         }
         let ufrags = self.local_ice_ufrags();

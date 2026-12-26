@@ -207,7 +207,7 @@ fn test_remove_candidate_pair_stops_its_checks_and_announces_the_removal() {
     let index = a
         .candidate_pairs
         .iter()
-        .position(|p| p.removed)
+        .position(|p| p.is_removed())
         .expect("the removed pair keeps its slot");
     a.trigger_check(index);
     assert!(!a.candidate_pairs[index].triggered);

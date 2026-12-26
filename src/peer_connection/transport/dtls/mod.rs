@@ -264,12 +264,12 @@ pub(crate) struct DtlsTransport {
     /// `staged_local_tls_id` was staged by an offer of this side (`offer_tls_id`), not by the
     /// answer to a remote offer (`stage_answer_tls_id`).
     pub(crate) staged_tls_id_offered: bool,
-    /// The application asked for a new association (`RTCPeerConnection::renew_dtls_association`):
-    /// the next offer carries a new `tls-id` (RFC 8842 section 5.5).
-    pub(crate) renewal_requested: bool,
-    /// The renewal was asked for by the connection itself, for SRTP re-keying (an SRTP master
-    /// key neared its lifetime): what `OnLocalCandidatesNeeded` reports as its reason.
-    pub(crate) renewal_for_srtp_rekeying: bool,
+    /// Whether a new DTLS association has been requested (`None`, by the application, or
+    /// automatically for SRTP re-keying), carried by the next offer's `tls-id` (RFC 8842 §5.5).
+    ///
+    /// Replaces separate `renewal_requested` and `renewal_for_srtp_rekeying` booleans so
+    /// `renewal_for_srtp_rekeying && !renewal_requested` is unrepresentable.
+    pub(crate) renewal: DtlsRenewalRequest,
     /// Where the automatic SRTP re-keying of the current association stands
     /// (`RTCPeerConnection::renew_before_the_key_lifetime_ends`).
     pub(crate) srtp_rekeying: SrtpRekeying,
@@ -388,6 +388,30 @@ pub(crate) struct DtlsRemoteUpdate {
 
 /// A new `tls-id` value (RFC 8842 section 4): 128 bits from the provider's random source as
 /// 32 hex digits, within the attribute's `20*255(ALPHA / DIGIT / "+" / "/" / "-" / "_")`.
+/// Pending DTLS association renewal request (RFC 8842 §5.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DtlsRenewalRequest {
+    /// No renewal pending.
+    #[default]
+    None,
+    /// Requested explicitly by the application (`RTCPeerConnection::renew_dtls_association`).
+    Application,
+    /// Requested automatically because an SRTP master key neared its lifetime (RFC 5764 §4.4).
+    SrtpRekeying,
+}
+
+impl DtlsRenewalRequest {
+    #[inline]
+    pub(crate) fn is_requested(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline]
+    pub(crate) fn is_for_srtp_rekeying(self) -> bool {
+        matches!(self, Self::SrtpRekeying)
+    }
+}
+
 /// The automatic SRTP re-keying of an association (RFC 5764 section 4.4): a new association is
 /// asked for once one of its keys nears its lifetime.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -636,8 +660,7 @@ impl DtlsTransport {
             remote_tls_id: None,
             local_tls_id: generate_tls_id(&crypto_provider)?,
             staged_tls_id_offered: false,
-            renewal_requested: false,
-            renewal_for_srtp_rekeying: false,
+            renewal: DtlsRenewalRequest::None,
             srtp_rekeying: SrtpRekeying::Idle,
             srtp_required: false,
             srtp_negotiated: None,
@@ -1161,8 +1184,7 @@ impl DtlsTransport {
         self.remote_certificates.clear();
         self.srtp_negotiated = None;
         self.srtp_configured = self.offers_use_srtp();
-        self.renewal_requested = false;
-        self.renewal_for_srtp_rekeying = false;
+        self.renewal = DtlsRenewalRequest::None;
         // The new association brings new keys.
         self.srtp_rekeying = SrtpRekeying::Idle;
         self.set_srtp_rekeying_deferred_until(None);
@@ -1321,7 +1343,7 @@ impl DtlsTransport {
     /// offer sets one up again), a new value, the same for every such offer until an answer
     /// starts that association.
     pub(crate) fn offer_tls_id(&mut self, new_association: bool) -> Result<String> {
-        let new_association = new_association || self.renewal_requested;
+        let new_association = new_association || self.renewal.is_requested();
         if !new_association || self.state == RTCDtlsTransportState::New {
             return Ok(self.local_tls_id.clone());
         }
@@ -2416,7 +2438,7 @@ mod tests {
     fn a_rolled_back_offer_takes_its_tls_id_back() {
         let mut t = connected_as(RTCDtlsRole::Server);
         let current = t.local_tls_id.clone();
-        t.renewal_requested = true;
+        t.renewal = DtlsRenewalRequest::Application;
         let rolled_back = t.offer_tls_id(false).unwrap();
         assert_ne!(rolled_back, current);
 

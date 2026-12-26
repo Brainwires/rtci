@@ -63,6 +63,7 @@ impl Context {
     }
 
     fn unprotect_rtp_in_place(&mut self, buf: &mut BytesMut, header: RtpHeaderMeta) -> Result<()> {
+        self.ensure_direction(ContextDirection::Decrypt)?;
         let auth_tag_len = self.profile.rtp_auth_tag_len();
         let mki_len = self.mki_field_len();
         if buf.len() < header.header_len + auth_tag_len + mki_len {
@@ -82,12 +83,13 @@ impl Context {
             &mki_vec
         };
 
+        let new_srtp_replay_detector = &self.new_srtp_replay_detector;
         if let Some(state) = self.srtp_ssrc_states.get_mut(&header.ssrc) {
             let (roc, diff, overflow) = state.next_rollover_count(header.sequence_number);
             if overflow {
                 return Err(Error::ErrExceededMaxPackets);
             }
-            if let Some(replay_detector) = &mut state.replay_detector
+            if let Some(replay_detector) = state.replay_detector_mut(new_srtp_replay_detector)?
                 && !replay_detector.check(header.sequence_number as u64)
             {
                 return Err(Error::SrtpSsrcDuplicated(
@@ -121,7 +123,7 @@ impl Context {
                 }
                 _ => cipher.decrypt_rtp_in_place(buf, header, roc, options)?,
             }
-            if let Some(replay_detector) = &mut state.replay_detector {
+            if let Some(replay_detector) = state.replay_detector_mut(new_srtp_replay_detector)? {
                 replay_detector.accept();
             }
             state.update_rollover_count(header.sequence_number, diff);
@@ -158,19 +160,21 @@ impl Context {
                 }
                 _ => cipher.decrypt_rtp_in_place(buf, header, roc, options)?,
             }
-            let state = self.get_srtp_ssrc_state(header.ssrc)?;
-            if let Some(replay_detector) = &mut state.replay_detector
+            let state = self.get_srtp_ssrc_state_recv(header.ssrc)?;
+            if let SrtpSsrcRole::Recv(Some(replay_detector)) = &mut state.role
                 && replay_detector.check(header.sequence_number as u64)
             {
                 replay_detector.accept();
             }
             state.update_rollover_count(header.sequence_number, diff);
         }
+        self.bind_direction(ContextDirection::Decrypt);
         self.count_packet(key, PacketKind::Rtp);
         Ok(())
     }
 
     fn unprotect_rtp(&mut self, encrypted: &[u8], header: RtpHeaderMeta) -> Result<BytesMut> {
+        self.ensure_direction(ContextDirection::Decrypt)?;
         let auth_tag_len = self.profile.rtp_auth_tag_len();
         let mki_len = self.mki_field_len();
         if encrypted.len() < header.header_len + auth_tag_len + mki_len {
@@ -184,6 +188,7 @@ impl Context {
 
         // Per-SSRC state is created only once a packet for that SSRC authenticates, so packets
         // under made-up SSRCs cannot grow the state map.
+        let new_srtp_replay_detector = &self.new_srtp_replay_detector;
         let (roc, diff) = match self.srtp_ssrc_states.get_mut(&header.ssrc) {
             Some(state) => {
                 let (roc, diff, overflow) = state.next_rollover_count(header.sequence_number);
@@ -194,7 +199,8 @@ impl Context {
                     // a keystream (or GCM nonce) used at the start of the stream.
                     return Err(Error::ErrExceededMaxPackets);
                 }
-                if let Some(replay_detector) = &mut state.replay_detector
+                if let Some(replay_detector) =
+                    state.replay_detector_mut(new_srtp_replay_detector)?
                     && !replay_detector.check(header.sequence_number as u64)
                 {
                     return Err(Error::SrtpSsrcDuplicated(
@@ -248,8 +254,8 @@ impl Context {
         };
         {
             let is_new = !self.srtp_ssrc_states.contains_key(&header.ssrc);
-            let state = self.get_srtp_ssrc_state(header.ssrc)?;
-            if let Some(replay_detector) = &mut state.replay_detector {
+            let state = self.get_srtp_ssrc_state_recv(header.ssrc)?;
+            if let SrtpSsrcRole::Recv(Some(replay_detector)) = &mut state.role {
                 // A new SSRC's detector has not seen this sequence number yet: check, then accept.
                 if !is_new || replay_detector.check(header.sequence_number as u64) {
                     replay_detector.accept();
@@ -257,6 +263,7 @@ impl Context {
             }
             state.update_rollover_count(header.sequence_number, diff);
         }
+        self.bind_direction(ContextDirection::Decrypt);
         self.count_packet(key, PacketKind::Rtp);
 
         Ok(dst)
@@ -290,6 +297,7 @@ impl Context {
         buf: &mut BytesMut,
         header: RtpHeaderMeta,
     ) -> Result<()> {
+        self.ensure_direction(ContextDirection::Encrypt)?;
         if buf.len() < header.header_len {
             return Err(Error::ErrTooShortRtp);
         }
@@ -311,7 +319,6 @@ impl Context {
             0
         };
         let ssrc_count = self.srtp_ssrc_states.len();
-        let new_srtp_replay_detector = &self.new_srtp_replay_detector;
         let state = match self.srtp_ssrc_states.entry(header.ssrc) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
@@ -320,7 +327,7 @@ impl Context {
                 }
                 e.insert(SrtpSsrcState {
                     ssrc: header.ssrc,
-                    replay_detector: Some(new_srtp_replay_detector()),
+                    role: SrtpSsrcRole::Send(SentIndexes::new()),
                     ..Default::default()
                 })
             }
@@ -330,7 +337,7 @@ impl Context {
             return Err(Error::ErrExceededMaxPackets);
         }
         let index = ((roc as u64) << 16) | header.sequence_number as u64;
-        let sent = state.sent_indexes.get_or_insert_with(SentIndexes::new);
+        let sent = state.sent_indexes_mut()?;
         let used = match sent.check(index) {
             SendIndexUse::New => None,
             SendIndexUse::Used(slot) => Some(slot),
@@ -390,10 +397,11 @@ impl Context {
                     }
                 }
             };
-            if let Some(sent) = state.sent_indexes.as_mut() {
+            if let SrtpSsrcRole::Send(sent) = &mut state.role {
                 sent.record(index, fingerprint, epoch);
             }
             state.update_rollover_count(header.sequence_number, diff);
+            self.bind_direction(ContextDirection::Encrypt);
             self.count_packet(key, PacketKind::Rtp);
             return Ok(());
         }
@@ -453,6 +461,7 @@ impl Context {
             }
         }
 
+        self.bind_direction(ContextDirection::Encrypt);
         self.count_packet(key, PacketKind::Rtp);
         Ok(())
     }

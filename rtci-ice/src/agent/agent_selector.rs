@@ -296,7 +296,7 @@ impl Agent {
     /// `index`. A pair the application removed was announced removed already.
     pub(crate) fn announce_pair(&mut self, index: usize, added: bool) {
         let p = self.candidate_pairs[index];
-        if p.removed {
+        if p.is_removed() {
             return;
         }
         let (Some(local), Some(remote)) = (
@@ -476,7 +476,7 @@ impl Agent {
     /// Puts the pair on the triggered-check queue (FIFO, once).
     pub(crate) fn enqueue_triggered(&mut self, pair_index: usize) {
         let p = &mut self.candidate_pairs[pair_index];
-        if p.removed {
+        if p.is_removed() {
             return;
         }
         if !p.triggered {
@@ -503,7 +503,7 @@ impl Agent {
     /// queue.
     pub(crate) fn trigger_check(&mut self, pair_index: usize) {
         let p = self.candidate_pairs[pair_index];
-        if p.removed {
+        if p.is_removed() {
             return;
         }
         if p.state == CandidatePairState::InProgress {
@@ -1237,7 +1237,7 @@ impl Agent {
             return true;
         };
         // The application removed the pair: its checks stopped (webrtc-extensions 7).
-        if self.candidate_pairs[checked].removed {
+        if self.candidate_pairs[checked].is_removed() {
             return true;
         }
 
@@ -2094,7 +2094,7 @@ impl Agent {
             let candidate_pair = self.candidate_pairs[pair_index];
             let selected_degraded = self.connection_state == ConnectionState::Disconnected
                 || self.consent_lost_evidence(selected, now)
-                || selected_pair.removed
+                || selected_pair.is_removed()
                 || selected_pair.state == CandidatePairState::Failed;
             let strictly_better = candidate_pair.priority() > selected_pair.priority();
             if !strictly_better && !selected_degraded {
@@ -2109,7 +2109,7 @@ impl Agent {
                     .map_or(candidate_pair.local_index, |(_, c)| c.local_index);
                 let priority = candidate_pair.priority();
                 let better_pending = self.candidate_pairs.iter().any(|c| {
-                    !c.removed
+                    !c.is_removed()
                         && c.priority() > priority
                         && matches!(
                             c.state,
@@ -2161,7 +2161,7 @@ impl Agent {
         // priority whose check may still succeed is part of that criterion.
         let priority = p.priority();
         let better_pending = self.candidate_pairs.iter().any(|c| {
-            !c.removed
+            !c.is_removed()
                 && c.priority() > priority
                 && matches!(
                     c.state,

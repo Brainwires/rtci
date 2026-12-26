@@ -1444,7 +1444,7 @@ impl Client {
             return Ok(());
         }
         if let Some(b) = relay.binding_mgr.get_by_number(ch_data.number.0) {
-            b.used = true;
+            b.mark_used();
         }
 
         trace!(

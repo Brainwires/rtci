@@ -496,7 +496,7 @@ fn a_close_notify_is_sent_at_level_warning() -> Result<()> {
     for datagram in &down {
         let _ = client.read(datagram);
     }
-    let alerts = &client.v13.as_deref().expect("DTLS 1.3").alerts_read;
+    let alerts = &client.v13().expect("DTLS 1.3").alerts_read;
     assert_eq!(alerts, &vec![(1, alert::CLOSE_NOTIFY)]);
     Ok(())
 }
@@ -658,7 +658,7 @@ fn a_client_hello_whose_supported_versions_lacks_dtls_1_3_gets_dtls_1_2() -> Res
         .server
         .connection_mut(&client_addr())
         .expect("an association");
-    assert!(conn.v13.is_none(), "a DTLS 1.2 association");
+    assert!(conn.v13().is_none(), "a DTLS 1.2 association");
     Ok(())
 }
 
@@ -1357,7 +1357,7 @@ fn a_failed_handshake_forgets_its_secrets() -> Result<()> {
     let refusal = outcome.expect_err("refused");
     pair.client_conn().refuse(refusal);
     let conn = pair.client_conn();
-    assert!(conn.failed);
+    assert!(conn.is_failed());
     assert!(
         conn.schedule
             .as_ref()
@@ -2344,7 +2344,7 @@ fn the_epoch_never_passes_its_last_value() -> Result<()> {
             closed = true;
             break;
         }
-        if pair.client_conn().closed {
+        if pair.client_conn().is_closed() {
             closed = true;
             break;
         }

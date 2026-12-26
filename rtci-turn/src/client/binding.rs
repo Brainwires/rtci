@@ -20,7 +20,7 @@ pub(crate) const BINDING_REFRESH_AGE: Duration = Duration::from_secs(300);
 const MIN_CHANNEL_NUMBER: u16 = 0x4000;
 const MAX_CHANNEL_NUMBER: u16 = 0x4fff;
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BindingState {
     Idle,
     Request,
@@ -30,55 +30,158 @@ pub(crate) enum BindingState {
     Failed,
 }
 
+/// Explicit lifecycle phase for a client channel [`Binding`].
+///
+/// Replaces the parallel `st`, `bound`, `used`, `refreshed_at`, and `retry_at` fields so
+/// contradictory states (such as `Ready` with `bound == false`, `Failed` with `retry_at == None`,
+/// or `Idle` carrying a stale `retry_at`) are structurally unrepresentable.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BindingPhase {
+    /// No active binding and no ChannelBind in flight.
+    Idle,
+    /// Initial (or post-expiry) ChannelBind in flight.
+    Request,
+    /// Confirmed bound at `refreshed_at`; `used` tracks whether data flowed since last bind.
+    Ready { refreshed_at: Instant, used: bool },
+    /// Live binding (`refreshed_at`) currently refreshing in flight.
+    Refresh { refreshed_at: Instant, used: bool },
+    /// Server refused the ChannelBind; do not retry before `retry_at`.
+    Failed { retry_at: Instant },
+}
+
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct Binding {
     pub(crate) number: u16,
-    pub(crate) st: BindingState,
+    pub(crate) phase: BindingPhase,
     pub(crate) addr: SocketAddr,
-    /// When the server last confirmed the binding; meaningful once `bound`.
-    pub(crate) refreshed_at: Instant,
-    /// Whether a ChannelBind for this pair ever succeeded.
-    pub(crate) bound: bool,
-    /// Whether data went over the channel, either way, since it was last bound.
-    pub(crate) used: bool,
     /// When a ChannelBind for this pair was last sent. The server may hold the binding for
     /// [`BINDING_LIFETIME`] from then, whatever became of the response.
     pub(crate) last_request_at: Option<Instant>,
-    /// With [`BindingState::Failed`]: when the ChannelBind may be tried again.
-    pub(crate) retry_at: Option<Instant>,
 }
 
 impl Binding {
     /// Whether the server still holds this binding at `now`, by the last ChannelBind it
     /// confirmed.
     pub(crate) fn is_live(&self, now: Instant) -> bool {
-        self.bound && now.saturating_duration_since(self.refreshed_at) < BINDING_LIFETIME
+        match self.phase {
+            BindingPhase::Ready { refreshed_at, .. }
+            | BindingPhase::Refresh { refreshed_at, .. } => {
+                now.saturating_duration_since(refreshed_at) < BINDING_LIFETIME
+            }
+            BindingPhase::Idle | BindingPhase::Request | BindingPhase::Failed { .. } => false,
+        }
     }
 
     /// Whether the number and the address are free for another binding at `now`: no ChannelBind
     /// is in flight, and the last one was sent long enough ago that the binding it may have made
     /// expired and the wait after that is over.
     fn is_reusable(&self, now: Instant) -> bool {
-        !matches!(self.st, BindingState::Request | BindingState::Refresh)
-            && self.last_request_at.is_some_and(|at| {
-                now.saturating_duration_since(at) >= BINDING_LIFETIME + BINDING_REUSE_DELAY
-            })
-    }
-
-    pub(crate) fn set_state(&mut self, state: BindingState) {
-        self.st = state;
+        !matches!(
+            self.phase,
+            BindingPhase::Request | BindingPhase::Refresh { .. }
+        ) && self.last_request_at.is_some_and(|at| {
+            now.saturating_duration_since(at) >= BINDING_LIFETIME + BINDING_REUSE_DELAY
+        })
     }
 
     pub(crate) fn state(&self) -> BindingState {
-        self.st
+        match self.phase {
+            BindingPhase::Idle => BindingState::Idle,
+            BindingPhase::Request => BindingState::Request,
+            BindingPhase::Ready { .. } => BindingState::Ready,
+            BindingPhase::Refresh { .. } => BindingState::Refresh,
+            BindingPhase::Failed { .. } => BindingState::Failed,
+        }
     }
 
-    pub(crate) fn set_refreshed_at(&mut self, at: Instant) {
-        self.refreshed_at = at;
+    /// Marks the binding as having carried ChannelData in either direction.
+    pub(crate) fn mark_used(&mut self) {
+        if let BindingPhase::Ready { used, .. } | BindingPhase::Refresh { used, .. } =
+            &mut self.phase
+        {
+            *used = true;
+        }
     }
 
-    pub(crate) fn refreshed_at(&self) -> Instant {
-        self.refreshed_at
+    /// Clears a `Failed` backoff back to `Idle` once its `retry_at` has passed.
+    pub(crate) fn expire_failure(&mut self, now: Instant) {
+        if let BindingPhase::Failed { retry_at } = self.phase
+            && retry_at <= now
+        {
+            self.phase = BindingPhase::Idle;
+        }
+    }
+
+    /// Begins an initial or post-expiry ChannelBind request if currently `Idle` or expired `Ready`.
+    /// Returns `true` if a new ChannelBind request should be sent.
+    pub(crate) fn begin_request(&mut self, now: Instant) -> bool {
+        self.expire_failure(now);
+        let stale = matches!(self.phase, BindingPhase::Ready { .. }) && !self.is_live(now);
+        if matches!(self.phase, BindingPhase::Idle) || stale {
+            self.phase = BindingPhase::Request;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Begins a periodic refresh if `Ready`, `used`, and approaching [`BINDING_REFRESH_AGE`].
+    pub(crate) fn begin_periodic_refresh(
+        &mut self,
+        now: Instant,
+        sweep_interval: Duration,
+    ) -> bool {
+        if let BindingPhase::Ready {
+            refreshed_at,
+            used: true,
+        } = self.phase
+            && now.saturating_duration_since(refreshed_at) + sweep_interval >= BINDING_REFRESH_AGE
+        {
+            self.phase = BindingPhase::Refresh {
+                refreshed_at,
+                used: true,
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Begins a refresh triggered by sending data on an aging `Ready` binding.
+    pub(crate) fn begin_send_refresh(&mut self, now: Instant) -> bool {
+        if let BindingPhase::Ready { refreshed_at, used } = self.phase
+            && now.saturating_duration_since(refreshed_at) > BINDING_REFRESH_AGE
+        {
+            self.phase = BindingPhase::Refresh { refreshed_at, used };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reverts an unsent `Refresh` back to `Ready` while preserving its confirmed timestamp.
+    pub(crate) fn cancel_refresh(&mut self) {
+        if let BindingPhase::Refresh { refreshed_at, used } = self.phase {
+            self.phase = BindingPhase::Ready { refreshed_at, used };
+        }
+    }
+
+    /// Records a successful ChannelBind confirmation at `now`.
+    pub(crate) fn mark_bound(&mut self, now: Instant) {
+        self.phase = BindingPhase::Ready {
+            refreshed_at: now,
+            used: false,
+        };
+    }
+
+    /// Records a refused ChannelBind; retries are suppressed until `retry_at`.
+    pub(crate) fn mark_failed(&mut self, retry_at: Instant) {
+        self.phase = BindingPhase::Failed { retry_at };
+    }
+
+    /// Resets a timed-out ChannelBind back to `Idle`.
+    pub(crate) fn mark_timed_out(&mut self) {
+        self.phase = BindingPhase::Idle;
     }
 }
 /// Thread-safe Binding map.
@@ -132,13 +235,9 @@ impl BindingManager {
         let number = available?;
         let b = Binding {
             number,
-            st: BindingState::Idle,
+            phase: BindingPhase::Idle,
             addr,
-            refreshed_at: now,
-            bound: false,
-            used: false,
             last_request_at: None,
-            retry_at: None,
         };
 
         self.chan_map.insert(b.number, b.addr.to_string());
@@ -192,5 +291,84 @@ impl BindingManager {
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Binding> {
         self.addr_map.values()
+    }
+}
+
+#[cfg(test)]
+mod binding_phase_state_machine_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    #[test]
+    fn randomized_binding_phase_transitions_preserve_liveness_and_reusability() {
+        let mut seed: u64 = 0x7024_b1ad_c0de_4321;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let base = Instant::now();
+        let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9000));
+        for _ in 0..64 {
+            let mut now = base;
+            let mut b = Binding {
+                number: 0x4000,
+                phase: BindingPhase::Idle,
+                addr: peer,
+                last_request_at: None,
+            };
+
+            for _ in 0..60 {
+                let dt = Duration::from_secs(next() % 400);
+                now += dt;
+                match next() % 8 {
+                    0 => {
+                        if b.begin_request(now) {
+                            b.last_request_at = Some(now);
+                            assert_eq!(b.state(), BindingState::Request);
+                            assert!(!b.is_live(now));
+                        }
+                    }
+                    1 => b.mark_bound(now),
+                    2 => b.mark_used(),
+                    3 => {
+                        if b.begin_periodic_refresh(now, Duration::from_secs(30)) {
+                            b.last_request_at = Some(now);
+                            assert_eq!(b.state(), BindingState::Refresh);
+                        }
+                    }
+                    4 => {
+                        if b.begin_send_refresh(now) {
+                            b.last_request_at = Some(now);
+                            assert_eq!(b.state(), BindingState::Refresh);
+                        }
+                    }
+                    5 => b.cancel_refresh(),
+                    6 => b.mark_failed(now + Duration::from_secs(30)),
+                    _ => b.mark_timed_out(),
+                }
+
+                // Invariants checked after every single operation:
+                match b.phase {
+                    BindingPhase::Idle | BindingPhase::Request | BindingPhase::Failed { .. } => {
+                        assert!(!b.is_live(now));
+                    }
+                    BindingPhase::Ready { refreshed_at, .. }
+                    | BindingPhase::Refresh { refreshed_at, .. } => {
+                        let expected_live =
+                            now.saturating_duration_since(refreshed_at) < BINDING_LIFETIME;
+                        assert_eq!(b.is_live(now), expected_live);
+                    }
+                }
+                if matches!(
+                    b.phase,
+                    BindingPhase::Request | BindingPhase::Refresh { .. }
+                ) {
+                    assert!(!b.is_reusable(now));
+                }
+            }
+        }
     }
 }

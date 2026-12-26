@@ -170,6 +170,133 @@ impl Dtls12ConnState {
     }
 }
 
+/// Protocol-version-specific engine state on [`DTLSConnInner`].
+///
+/// Structurally enforces that an association holds either DTLS 1.2 state (including initial
+/// version negotiation) OR DTLS 1.3 state — never both and never neither.
+pub(crate) enum VersionEngine {
+    V12(Box<Dtls12ConnState>),
+    V13(Box<crate::dtls13::conn::Conn13>),
+}
+
+impl VersionEngine {
+    #[inline]
+    pub(crate) fn v12(&self) -> Option<&Dtls12ConnState> {
+        match self {
+            Self::V12(v12) => Some(v12),
+            Self::V13(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn v12_mut(&mut self) -> Option<&mut Dtls12ConnState> {
+        match self {
+            Self::V12(v12) => Some(v12),
+            Self::V13(_) => None,
+        }
+    }
+}
+
+/// Explicit association lifecycle state shared by [`DTLSConnInner`] and [`crate::dtls13::conn::Conn13`].
+///
+/// Replaces parallel `handshake_completed`, `connection_closed_by_user`, `closed`,
+/// `closed_by_peer`, and `failed` booleans so contradictory states such as `failed && !closed`,
+/// `closed_by_peer && !closed`, or transitioning back from a terminal state are unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnLifecycle {
+    /// Handshake is in progress; open.
+    Handshaking,
+    /// Handshake completed; open for application data.
+    Established,
+    /// Local side initiated orderly close (`close_notify` sent).
+    ClosedByUser { handshake_completed: bool },
+    /// Peer sent `close_notify` (reply queued; association finished).
+    ClosedByPeer { handshake_completed: bool },
+    /// Terminal failure (fatal alert sent/received, handshake error, or retransmit timeout).
+    Failed { handshake_completed: bool },
+}
+
+impl ConnLifecycle {
+    #[inline]
+    pub(crate) fn is_handshake_completed(self) -> bool {
+        matches!(
+            self,
+            Self::Established
+                | Self::ClosedByUser {
+                    handshake_completed: true
+                }
+                | Self::ClosedByPeer {
+                    handshake_completed: true
+                }
+                | Self::Failed {
+                    handshake_completed: true
+                }
+        )
+    }
+
+    #[inline]
+    pub(crate) fn is_closed(self) -> bool {
+        matches!(
+            self,
+            Self::ClosedByUser { .. } | Self::ClosedByPeer { .. } | Self::Failed { .. }
+        )
+    }
+
+    #[inline]
+    pub(crate) fn is_closed_by_peer(self) -> bool {
+        matches!(self, Self::ClosedByPeer { .. })
+    }
+
+    #[inline]
+    pub(crate) fn is_failed(self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+
+    /// Transitions `Handshaking -> Established`; never revives a closed or failed association.
+    #[inline]
+    pub(crate) fn mark_established(&mut self) {
+        if *self == Self::Handshaking {
+            *self = Self::Established;
+        }
+    }
+
+    /// Transitions an open association to `ClosedByUser`.
+    #[inline]
+    pub(crate) fn mark_closed_by_user(&mut self) {
+        match *self {
+            Self::Handshaking => {
+                *self = Self::ClosedByUser {
+                    handshake_completed: false,
+                };
+            }
+            Self::Established => {
+                *self = Self::ClosedByUser {
+                    handshake_completed: true,
+                };
+            }
+            Self::ClosedByUser { .. } | Self::ClosedByPeer { .. } | Self::Failed { .. } => {}
+        }
+    }
+
+    /// Transitions a non-failed association to `ClosedByPeer`.
+    #[inline]
+    pub(crate) fn mark_closed_by_peer(&mut self) {
+        if !self.is_failed() {
+            *self = Self::ClosedByPeer {
+                handshake_completed: self.is_handshake_completed(),
+            };
+        }
+    }
+
+    /// Transitions any association to terminal `Failed`.
+    #[inline]
+    pub(crate) fn mark_failed(&mut self) {
+        *self = Self::Failed {
+            handshake_completed: self.is_handshake_completed(),
+        };
+    }
+}
+
 /// Internal boxed state of [`DTLSConn`]. Not part of the public API.
 #[doc(hidden)]
 pub struct DTLSConnInner {
@@ -177,14 +304,14 @@ pub struct DTLSConnInner {
     maximum_transmission_unit: usize,
     pub(crate) maximum_retransmit_number: usize,
     replay_protection_window: usize,
-    pub(crate) v12: Option<Box<Dtls12ConnState>>,
+    pub(crate) engine: VersionEngine,
 
     /// Boxed: most of an association's size (about 1.3 of 2.1 KB). An endpoint keeps its
     /// associations in a B-tree map, whose node holds room for eleven of them: with the state
     /// inline, the one association of a peer connection took a 23 KB node.
     pub(crate) state: Box<State>, // Internal state
 
-    handshake_completed: bool,
+    pub(crate) lifecycle: ConnLifecycle,
     /// When the handshake completed, the start of [`FINAL_FLIGHT_ANSWER_PERIOD`]: nanoseconds
     /// after `handshake_started`, `u64::MAX` until then (`handshake_completed_at`). An integer
     /// and not an `Option<Instant>`: a `None` of that type leaves eight bytes of the value
@@ -192,15 +319,6 @@ pub struct DTLSConnInner {
     /// heap blocks it passes through, where `Zeroize` cannot reach them (the secret-erasure
     /// test found an exported SRTP key that way, on Windows).
     pub(crate) handshake_completed_after_ns: u64,
-    connection_closed_by_user: bool,
-    // closeLock              sync.Mutex
-    closed: bool, //  *closer.Closer
-    /// The peer sent close_notify. Its reply has been queued; the connection is finished.
-    pub(crate) closed_by_peer: bool,
-    /// The association ended in failure: a fatal alert was sent or received, or the handshake
-    /// gave up (an error, or its retransmissions ran out). Terminal: nothing more is read,
-    /// written or retransmitted (RFC 5246 7.2.2, W3C webrtc 5.5.1 RTCDtlsTransport "failed").
-    pub(crate) failed: bool,
     //handshakeLoopsFinished sync.WaitGroup
 
     //readDeadline  :deadline.Deadline,
@@ -267,9 +385,6 @@ pub struct DTLSConnInner {
     /// The current flight has been sent again because protected application data arrived
     /// ahead of the peer's Finished (RFC 6347 4.2.4); it is not done twice for one flight.
     pub(crate) early_data_retransmit_done: bool,
-    /// The association negotiated DTLS 1.3 and is run from there: every entry point below
-    /// hands over to it.
-    pub(crate) v13: Option<Box<crate::dtls13::conn::Conn13>>,
     /// Server: the HelloRetryRequest cookie the endpoint verified for the ClientHello this
     /// association was made for (RFC 9147 5.1), with what it holds.
     pub(crate) verified_retry: Option<Box<(Vec<u8>, crate::dtls13::hello::RetryCookie)>>,
@@ -501,12 +616,12 @@ impl DTLSConn {
 
     /// Releases idle scratch capacity held by this association (e.g. outbound record slab).
     pub(crate) fn shrink_idle(&mut self) {
-        if let Some(v13) = self.v13.as_deref_mut() {
+        let completed = self.inner.lifecycle.is_handshake_completed();
+        if let Some(v13) = self.inner.v13_mut() {
             v13.shrink_idle();
-            if v13.established && self.inner.handshake_completed {
-                self.inner.v12 = None;
+            if v13.is_established() && completed {
                 self.inner.state.dtls12_offer = None;
-                self.inner.state.tls13_offer = None;
+                self.inner.state.clear_tls13_offer();
                 self.inner.state.v12_hs = None;
             }
         }
@@ -518,8 +633,8 @@ impl DTLSConn {
     /// store or post-handshake authentication (~1.2 KiB/peer freed).
     pub(crate) fn shrink_idle_drop_config(&mut self, clear_peer_certificates: bool) {
         self.shrink_idle();
-        if let Some(v13) = self.v13.as_deref_mut()
-            && v13.established
+        if let Some(v13) = self.inner.v13_mut()
+            && v13.is_established()
             && !v13.post_handshake_auth
             && !v13.peer_offered_post_handshake_auth
             && !v13.has_ticket_issuer
@@ -606,18 +721,47 @@ impl DTLSConn {
 impl DTLSConnInner {
     #[inline]
     pub(crate) fn v12(&self) -> Option<&Dtls12ConnState> {
-        self.v12.as_deref()
+        match &self.engine {
+            VersionEngine::V12(v12) => Some(v12),
+            VersionEngine::V13(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn v12_opt_mut(&mut self) -> Option<&mut Dtls12ConnState> {
+        match &mut self.engine {
+            VersionEngine::V12(v12) => Some(v12),
+            VersionEngine::V13(_) => None,
+        }
     }
 
     #[inline]
     pub(crate) fn v12_mut(&mut self) -> &mut Dtls12ConnState {
-        self.v12
-            .get_or_insert_with(|| Box::new(Dtls12ConnState::new()))
+        match &mut self.engine {
+            VersionEngine::V12(v12) => v12,
+            VersionEngine::V13(_) => unreachable!("DTLS 1.2 state accessed on DTLS 1.3 engine"),
+        }
     }
 
-    /// Releases DTLS 1.2 handshake buffers once DTLS 1.3 takes over the association.
-    fn release_dtls12_handshake_buffers(&mut self) {
-        self.v12 = None;
+    #[inline]
+    pub(crate) fn v13(&self) -> Option<&crate::dtls13::conn::Conn13> {
+        match &self.engine {
+            VersionEngine::V13(v13) => Some(v13),
+            VersionEngine::V12(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn v13_mut(&mut self) -> Option<&mut crate::dtls13::conn::Conn13> {
+        match &mut self.engine {
+            VersionEngine::V13(v13) => Some(v13),
+            VersionEngine::V12(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_closed_by_peer(&self) -> bool {
+        self.lifecycle.is_closed_by_peer()
     }
     /// Creates a connection in the given role, ready to handshake.
     ///
@@ -658,14 +802,10 @@ impl DTLSConnInner {
             maximum_transmission_unit: handshake_config.maximum_transmission_unit,
             maximum_retransmit_number: handshake_config.maximum_retransmit_number,
             replay_protection_window: handshake_config.replay_protection_window,
-            v12: Some(Box::new(Dtls12ConnState::new())),
+            engine: VersionEngine::V12(Box::new(Dtls12ConnState::new())),
             state: Box::new(state),
-            handshake_completed: false,
+            lifecycle: ConnLifecycle::Handshaking,
             handshake_completed_after_ns: u64::MAX,
-            connection_closed_by_user: false,
-            closed: false,
-            closed_by_peer: false,
-            failed: false,
 
             current_handshake_state: initial_fsm_state,
             current_retransmit_timer: None,
@@ -689,7 +829,6 @@ impl DTLSConnInner {
             peer_repeated_flight: false,
             address_verified: is_client || resumed,
             early_data_retransmit_done: false,
-            v13: None,
             verified_retry: None,
             retry_keys: None,
             unverified_until: None,
@@ -702,7 +841,7 @@ impl DTLSConnInner {
 
     /// Whether the association negotiated DTLS 1.3.
     pub fn is_dtls13(&self) -> bool {
-        self.v13.is_some()
+        matches!(self.engine, VersionEngine::V13(_))
     }
 
     #[inline]
@@ -717,20 +856,19 @@ impl DTLSConnInner {
     /// handshake that made it ([`crate::endpoint::Endpoint::forget_exporter_secret`]).
     pub(crate) fn forget_exporter_secret(&mut self) {
         self.state.forget_exporter_secret();
-        if let Some(v13) = &mut self.v13 {
+        if let Some(v13) = self.v13_mut() {
             v13.exporter_secret = None;
         }
     }
 
     pub(crate) fn sync_dtls13(&mut self) {
-        let Some(v13) = &mut self.v13 else {
+        let VersionEngine::V13(v13) = &mut self.engine else {
             return;
         };
         if let Some(limit) = self.datagram_limit {
             v13.limit_datagrams(limit);
         }
         self.authenticated_records = v13.authenticated_records;
-        self.closed_by_peer = v13.closed_by_peer;
         self.state.resumed = v13.resumed;
         if v13.early_data_accepted.is_some() {
             self.state.early_data_accepted = v13.early_data_accepted;
@@ -745,29 +883,33 @@ impl DTLSConnInner {
             }
         }
         self.address_verified |= v13.address_verified;
-        if v13.established && !self.handshake_completed {
-            self.handshake_completed = true;
+        if v13.is_established() && !self.lifecycle.is_handshake_completed() {
+            self.lifecycle.mark_established();
             self.state.peer_certificates = v13.peer_certificates().to_vec();
             self.state.srtp_protection_profile = v13.srtp_profile;
-            self.state.key_exchange_group = v13.key_exchange_group;
+            self.state.key_exchange_group = v13.key_exchange_group();
             self.state.application_protocol = v13.application_protocol.clone();
             if !self.is_client && !v13.server_name().is_empty() {
                 self.state.v12_hs_mut().server_name = v13.server_name().to_owned();
             }
             if let (Some(suite), Some(exporter_secret)) = (v13.suite, &v13.exporter_secret) {
                 self.state.cipher_suite = Some(Box::new(suite));
-                self.state.tls13 = Some((suite, exporter_secret.clone()));
+                self.state
+                    .set_tls13_negotiated(suite, exporter_secret.clone());
             }
             self.state.local_epoch = crate::dtls13::conn::EPOCH_APPLICATION as u16;
             self.state.remote_epoch = crate::dtls13::conn::EPOCH_APPLICATION as u16;
-            // Release DTLS 1.2 handshake structures unused once DTLS 1.3 is established.
-            self.v12 = None;
         }
-        if v13.failed && !self.failed {
-            self.failed = true;
-            self.closed = true;
-            self.current_retransmit_timer = None;
-            self.state.forget_secrets();
+        if v13.is_failed() {
+            if !self.lifecycle.is_failed() {
+                self.lifecycle.mark_failed();
+                self.current_retransmit_timer = None;
+                self.state.forget_secrets();
+            }
+        } else if v13.is_closed_by_peer() {
+            self.lifecycle.mark_closed_by_peer();
+        } else if v13.is_closed() {
+            self.lifecycle.mark_closed_by_user();
         }
     }
 
@@ -782,11 +924,11 @@ impl DTLSConnInner {
     fn start_over_after_refused_cookie(&mut self) -> bool {
         use crate::dtls13::conn::HandshakeState as State13;
         use crate::dtls13::messages::alert;
-        let Some(v13) = &self.v13 else {
+        let Some(v13) = self.v13() else {
             return false;
         };
         let refused_cookie = self.is_client
-            && v13.failed
+            && v13.is_failed()
             && v13.hello_retry_seen
             && v13.state == State13::ClientWaitServerHello
             && v13.fatal_alerts() == (None, Some(alert::ILLEGAL_PARAMETER));
@@ -804,12 +946,9 @@ impl DTLSConnInner {
         *self.state = State::new(self.handshake_config().crypto_provider.clone(), true);
         self.state.local_sequence_number = vec![next_sequence];
         self.state.clock = clock;
-        self.v13 = None;
         self.fresh_client_hellos += 1;
-        self.v12 = Some(Box::new(Dtls12ConnState::new()));
-        self.closed = false;
-        self.closed_by_peer = false;
-        self.failed = false;
+        self.engine = VersionEngine::V12(Box::new(Dtls12ConnState::new()));
+        self.lifecycle = ConnLifecycle::Handshaking;
         self.current_flight = Box::new(Flight1 {});
         self.current_handshake_state = HandshakeState::Preparing;
         self.current_retransmit_timer = None;
@@ -829,11 +968,12 @@ impl DTLSConnInner {
 
     /// Hands a datagram, or what is left of one, to the DTLS 1.3 association.
     fn read_dtls13(&mut self, datagram: &[u8]) -> Result<()> {
-        let Some(v13) = &mut self.v13 else {
+        let clock = self.state.clock;
+        let Some(v13) = self.v13_mut() else {
             return Ok(());
         };
-        if self.state.clock.is_some() {
-            v13.clock = self.state.clock;
+        if clock.is_some() {
+            v13.clock = clock;
         }
         let result = v13.read(datagram);
         self.sync_dtls13();
@@ -841,11 +981,12 @@ impl DTLSConnInner {
     }
 
     fn read_dtls13_owned(&mut self, datagram: BytesMut) -> Result<()> {
-        let Some(v13) = &mut self.v13 else {
+        let clock = self.state.clock;
+        let Some(v13) = self.v13_mut() else {
             return Ok(());
         };
-        if self.state.clock.is_some() {
-            v13.clock = self.state.clock;
+        if clock.is_some() {
+            v13.clock = clock;
         }
         let result = v13.read_owned(datagram);
         self.sync_dtls13();
@@ -854,7 +995,7 @@ impl DTLSConnInner {
 
     /// Whether a DTLS 1.3 association has handshake, timer or ACK work for [`Self::handshake`].
     pub(crate) fn needs_dtls13_handshake(&self) -> bool {
-        self.v13.as_ref().is_some_and(|v13| v13.needs_drive())
+        self.v13().is_some_and(|v13| v13.needs_drive())
     }
 
     /// Starts a key update (RFC 9147 section 8, DTLS 1.3 only): this side moves to new
@@ -866,7 +1007,7 @@ impl DTLSConnInner {
     /// Fails for a DTLS 1.2 association (which has no key update), before the handshake is
     /// complete, and while an earlier KeyUpdate is still unacknowledged.
     pub fn update_keys(&mut self, request_peer: bool) -> Result<()> {
-        match &mut self.v13 {
+        match self.v13_mut() {
             Some(v13) => v13.send_key_update(request_peer),
             None => Err(Error::ErrUnsupportedProtocolVersion),
         }
@@ -881,7 +1022,7 @@ impl DTLSConnInner {
     /// Fails when no non-empty connection id was negotiated for this direction, while an
     /// earlier NewConnectionId is unacknowledged, and before the handshake is complete.
     pub fn new_connection_ids(&mut self, count: usize, immediate: bool) -> Result<()> {
-        let Some(v13) = &mut self.v13 else {
+        let Some(v13) = self.v13_mut() else {
             return Err(Error::ErrUnsupportedProtocolVersion);
         };
         let length = v13.local_connection_id().len();
@@ -910,7 +1051,7 @@ impl DTLSConnInner {
     /// ([`ConfigBuilder::with_post_handshake_auth`](crate::config::ConfigBuilder::with_post_handshake_auth)),
     /// and with four requests unanswered.
     pub fn request_client_certificate(&mut self) -> Result<()> {
-        match &mut self.v13 {
+        match self.v13_mut() {
             Some(v13) => v13.request_client_certificate(),
             None => Err(Error::ErrUnsupportedProtocolVersion),
         }
@@ -928,7 +1069,7 @@ impl DTLSConnInner {
     /// Fails when this side sends no connection id, and while an earlier request is
     /// unfulfilled.
     pub fn request_connection_ids(&mut self, count: u8) -> Result<()> {
-        match &mut self.v13 {
+        match self.v13_mut() {
             Some(v13) => v13.send_request_connection_id(count),
             None => Err(Error::ErrUnsupportedProtocolVersion),
         }
@@ -937,8 +1078,7 @@ impl DTLSConnInner {
     /// Switches to the next spare connection id the peer has provided, as RFC 9147 section 9
     /// asks of an endpoint that starts sending on a new path. `false` when it has none.
     pub fn use_next_connection_id(&mut self) -> bool {
-        self.v13
-            .as_mut()
+        self.v13_mut()
             .is_some_and(|v13| v13.use_next_connection_id())
     }
 
@@ -949,7 +1089,7 @@ impl DTLSConnInner {
     /// AES-GCM record 37. `None` before the cipher suite is known. CBC padding is counted at
     /// its largest.
     pub fn record_overhead(&self) -> Option<usize> {
-        if let Some(v13) = &self.v13 {
+        if let Some(v13) = self.v13() {
             return v13.protected_record_overhead();
         }
         let cipher_suite = self.state.cipher_suite.as_ref()?;
@@ -964,7 +1104,7 @@ impl DTLSConnInner {
     /// one it puts in records it sends. Empty where none is used. `None` for a DTLS 1.2
     /// association that did not negotiate the extension (RFC 9146 section 3).
     pub fn connection_ids(&self) -> Option<(&[u8], &[u8])> {
-        if let Some(v13) = &self.v13 {
+        if let Some(v13) = self.v13() {
             return Some((v13.local_connection_id(), v13.remote_connection_id()));
         }
         match (
@@ -1022,11 +1162,10 @@ impl DTLSConnInner {
                         now: self.state.clock,
                     };
                     let mut v13 = Conn13::server(cfg, body, start);
-                    if let Some(v12) = &self.v12 {
+                    if let Some(v12) = self.v12() {
                         v13.share_reassembly_total(v12.fragment_buffer.total());
                     }
-                    self.v13 = Some(Box::new(v13));
-                    self.release_dtls12_handshake_buffers();
+                    self.engine = VersionEngine::V13(Box::new(v13));
                     self.state.negotiated_version = Some(DtlsVersion::Dtls1_3);
                     self.current_retransmit_timer = None;
                     self.sync_dtls13();
@@ -1060,7 +1199,7 @@ impl DTLSConnInner {
                 let Ok(hello) = messages::ServerHello::parse(body) else {
                     return VersionOutcome::Dtls12;
                 };
-                if self.state.tls13_offer.is_none() {
+                if self.state.tls13_offer().is_none() {
                     self.state.negotiated_version = Some(DtlsVersion::Dtls1_2);
                     return VersionOutcome::Dtls12;
                 }
@@ -1076,7 +1215,7 @@ impl DTLSConnInner {
                                 is_client: true,
                                 optional: false,
                             }]);
-                    let offer = self.state.tls13_offer.take();
+                    let offer = self.state.take_tls13_offer();
                     let cookie_empty = self.state.v12_hs().is_none_or(|hs| hs.cookie.is_empty());
                     let (Some(offer), true, Some(client_hello_body)) = (
                         offer,
@@ -1097,7 +1236,7 @@ impl DTLSConnInner {
                         client_hello_seq,
                         next_sequence.unwrap_or(0),
                     );
-                    if let Some(v12) = &self.v12 {
+                    if let Some(v12) = self.v12() {
                         v13.share_reassembly_total(v12.fragment_buffer.total());
                     }
                     v13.set_next_receive_seq(message_seq);
@@ -1116,13 +1255,12 @@ impl DTLSConnInner {
                     );
                     let _ = v13.read(&server_hello);
                     // What arrived of the server's flight ahead of its ServerHello.
-                    if let Some(v12) = &mut self.v12 {
+                    if let Some(v12) = self.v12_opt_mut() {
                         for datagram in std::mem::take(&mut v12.early_dtls13_datagrams) {
                             let _ = v13.read(&datagram);
                         }
                     }
-                    self.v13 = Some(Box::new(v13));
-                    self.release_dtls12_handshake_buffers();
+                    self.engine = VersionEngine::V13(Box::new(v13));
                     self.state.negotiated_version = Some(DtlsVersion::Dtls1_3);
                     self.current_retransmit_timer = None;
                     self.sync_dtls13();
@@ -1159,8 +1297,7 @@ impl DTLSConnInner {
                 // The alert is protocol_version: the version is what is refused.
                 if self
                     .state
-                    .tls13_offer
-                    .as_ref()
+                    .tls13_offer()
                     .is_some_and(|offer| offer.early_data.is_some())
                 {
                     return VersionOutcome::Refuse(
@@ -1168,7 +1305,7 @@ impl DTLSConnInner {
                         Error::ErrUnsupportedProtocolVersion,
                     );
                 }
-                self.state.tls13_offer = None;
+                self.state.clear_tls13_offer();
                 self.state.negotiated_version = Some(DtlsVersion::Dtls1_2);
                 VersionOutcome::Dtls12
             }
@@ -1231,22 +1368,21 @@ impl DTLSConnInner {
     /// DTLS 1.3 server: the next piece of 0-RTT data the client sent with its ClientHello
     /// (see [`EndpointEvent::EarlyData`](crate::endpoint::EndpointEvent::EarlyData)).
     pub fn incoming_early_data(&mut self) -> Option<BytesMut> {
-        self.v13.as_mut()?.pop_early_data()
+        self.v13_mut()?.pop_early_data()
     }
 
     // Read reads data from the connection.
     /// Takes the next decrypted application payload, if one is ready.
     pub fn incoming_application_data(&mut self) -> Option<BytesMut> {
-        if let Some(v13) = &mut self.v13 {
-            return v13.poll_application_data();
-        }
-        if !self.is_handshake_completed() {
-            None
-        } else {
-            self.v12
-                .as_deref_mut()?
-                .incoming_decrypted_packets
-                .pop_front()
+        match &mut self.engine {
+            VersionEngine::V13(v13) => v13.poll_application_data(),
+            VersionEngine::V12(v12) => {
+                if !self.lifecycle.is_handshake_completed() {
+                    None
+                } else {
+                    v12.incoming_decrypted_packets.pop_front()
+                }
+            }
         }
     }
 
@@ -1262,27 +1398,24 @@ impl DTLSConnInner {
     }
 
     fn next_outgoing_datagram(&mut self) -> Option<BytesMut> {
-        // What the DTLS 1.2 code queued before DTLS 1.3 was selected (nothing, as a rule)
-        // goes first.
-        if let Some(v12) = &mut self.v12
-            && let Some(datagram) = v12.outgoing_compacted_raw_packets.pop_front()
-        {
-            return Some(datagram);
+        match &mut self.engine {
+            VersionEngine::V13(v13) => v13.poll_datagram(),
+            VersionEngine::V12(v12) => {
+                if let Some(datagram) = v12.outgoing_compacted_raw_packets.pop_front() {
+                    return Some(datagram);
+                }
+                if let Err(err) = self.handle_outgoing_packets() {
+                    warn!(
+                        "handle_outgoing_packets [{}] with error {}",
+                        srv_cli_str(self.is_client),
+                        err
+                    );
+                }
+                self.v12_opt_mut()?
+                    .outgoing_compacted_raw_packets
+                    .pop_front()
+            }
         }
-        if let Some(v13) = &mut self.v13 {
-            return v13.poll_datagram();
-        }
-        if let Err(err) = self.handle_outgoing_packets() {
-            warn!(
-                "handle_outgoing_packets [{}] with error {}",
-                srv_cli_str(self.is_client),
-                err
-            );
-        }
-        self.v12
-            .as_deref_mut()?
-            .outgoing_compacted_raw_packets
-            .pop_front()
     }
 
     /// Whether `quoted`, the beginning of a datagram as a transport report quotes it, is the
@@ -1324,7 +1457,7 @@ impl DTLSConnInner {
         let cut_larger = self.handshake_mtu > max_datagram;
         self.handshake_mtu = self.handshake_mtu.min(max_datagram);
         self.state.clock = Some(now);
-        if let Some(v13) = &mut self.v13 {
+        if let VersionEngine::V13(v13) = &mut self.engine {
             v13.clock = self.state.clock;
             v13.limit_datagrams(max_datagram);
             v13.resend_flight_for_too_big()?;
@@ -1336,7 +1469,7 @@ impl DTLSConnInner {
             && self.retransmit
             && self.current_handshake_state == HandshakeState::Waiting
             && !self.is_handshake_completed()
-            && !self.failed
+            && !self.is_failed()
         {
             debug!(
                 "[handshake:{}] {}: a datagram was too big; sending the flight again in records for {} bytes",
@@ -1372,7 +1505,7 @@ impl DTLSConnInner {
     /// Fails if the connection is closed, or if `p` is longer than [`MAX_RECORD_PAYLOAD`] (one
     /// byte less in a `tls12_cid` record, RFC 9146 section 5).
     pub fn write(&mut self, p: &[u8]) -> Result<()> {
-        if let Some(v13) = &mut self.v13 {
+        if let VersionEngine::V13(v13) = &mut self.engine {
             return v13.write(p);
         }
         if self.is_connection_closed() {
@@ -1416,12 +1549,12 @@ impl DTLSConnInner {
     // Close closes the connection.
     /// Begins an orderly shutdown by queueing a `close_notify` alert.
     pub fn close(&mut self) {
-        if let Some(v13) = &mut self.v13 {
-            self.closed = true;
+        if let VersionEngine::V13(v13) = &mut self.engine {
+            self.lifecycle.mark_closed_by_user();
             return v13.close();
         }
-        if !self.closed {
-            self.closed = true;
+        if !self.lifecycle.is_closed() {
+            self.lifecycle.mark_closed_by_user();
 
             // Discard error from notify() to return non-error on the first user call of Close()
             // even if the underlying connection is already closed.
@@ -1445,14 +1578,14 @@ impl DTLSConnInner {
     /// finished: it reads, writes and retransmits nothing more. An ordinary retransmission, or a
     /// record that is silently discarded, never fails it.
     pub fn is_failed(&self) -> bool {
-        self.failed
+        self.lifecycle.is_failed()
     }
 
     /// The fatal alerts that ended the association, as their `AlertDescription` codes (RFC
     /// 5246 section 7.2, RFC 8446 section 6): (sent, received). `None` for a side that sent or
     /// received none, as when the handshake gave up after its retransmissions.
     pub fn fatal_alerts(&self) -> (Option<u8>, Option<u8>) {
-        if let Some(v13) = &self.v13 {
+        if let Some(v13) = self.v13() {
             return v13.fatal_alerts();
         }
         (
@@ -1476,36 +1609,26 @@ impl DTLSConnInner {
         &mut self,
         total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
-        if let Some(v13) = &mut self.v13 {
-            v13.share_reassembly_total(total.clone());
-        }
-        if let Some(v12) = &mut self.v12 {
-            v12.fragment_buffer.share_total(total);
+        match &mut self.engine {
+            VersionEngine::V13(v13) => v13.share_reassembly_total(total),
+            VersionEngine::V12(v12) => v12.fragment_buffer.share_total(total),
         }
     }
 
     /// The handshake bytes this association holds for reassembly, of either version.
     pub(crate) fn reassembly_bytes(&self) -> usize {
-        self.v12
-            .as_deref()
-            .map_or(0, |v12| v12.fragment_buffer.held())
-            + self.v13.as_ref().map_or(0, |v13| v13.reassembly_bytes())
+        match &self.engine {
+            VersionEngine::V12(v12) => v12.fragment_buffer.held(),
+            VersionEngine::V13(v13) => v13.reassembly_bytes(),
+        }
     }
 
     /// Drops the handshake message under reassembly that is least wanted, and returns the bytes
-    /// that freed (0 when nothing is held). DTLS 1.2 fragments go first: once DTLS 1.3 is in use
-    /// nothing reads them any more.
+    /// that freed (0 when nothing is held).
     pub(crate) fn shed_reassembly(&mut self) -> usize {
-        let freed = self
-            .v12
-            .as_deref_mut()
-            .map_or(0, |v12| v12.fragment_buffer.shed_least_wanted());
-        if freed != 0 {
-            freed
-        } else {
-            self.v13
-                .as_mut()
-                .map_or(0, |v13| v13.shed_least_wanted_reassembly())
+        match &mut self.engine {
+            VersionEngine::V12(v12) => v12.fragment_buffer.shed_least_wanted(),
+            VersionEngine::V13(v13) => v13.shed_least_wanted_reassembly(),
         }
     }
 
@@ -1517,9 +1640,9 @@ impl DTLSConnInner {
         if self.is_handshake_completed() {
             return 0;
         }
-        match &self.v13 {
-            Some(v13) => v13.handshake_retransmissions(),
-            None => self.current_retransmit_count,
+        match &self.engine {
+            VersionEngine::V13(v13) => v13.handshake_retransmissions(),
+            VersionEngine::V12(_) => self.current_retransmit_count,
         }
     }
 
@@ -1533,21 +1656,21 @@ impl DTLSConnInner {
     /// After a fatal alert the connection must be closed at once and nothing more sent on it
     /// (RFC 5246 7.2.2), so the retransmit timer is cancelled too.
     pub(crate) fn fail(&mut self) {
-        if !self.failed {
+        let was_failed = self.lifecycle.is_failed();
+        if !was_failed {
             debug!("{}: association failed", srv_cli_str(self.is_client));
         }
-        if let Some(v13) = &mut self.v13 {
+        if let VersionEngine::V13(v13) = &mut self.engine {
             v13.fail();
         }
         // RFC 5246 7.2, 7.2.2: the session of a failed connection is not resumed.
-        if self.v13.is_none()
-            && !self.failed
+        if !self.is_dtls13()
+            && !was_failed
             && let Some(cfg) = self.handshake_config.as_ref()
         {
             crate::resumption::on_failed(&mut self.state, cfg);
         }
-        self.failed = true;
-        self.closed = true;
+        self.lifecycle.mark_failed();
         self.current_retransmit_timer = None;
         // RFC 5246 7.2.2: the keys and secrets of a failed connection are forgotten. The
         // cipher suite stays for the one alert that may still have to be protected; its keys
@@ -1651,7 +1774,7 @@ impl DTLSConnInner {
 
     fn handle_outgoing_packets(&mut self) -> Result<()> {
         if self.is_handshake_completed() {
-            let queued = self.v12.as_deref_mut().map_or_else(VecDeque::new, |v12| {
+            let queued = self.v12_opt_mut().map_or_else(VecDeque::new, |v12| {
                 std::mem::take(&mut v12.outgoing_queued_packets)
             });
             for mut pkt in queued {
@@ -1662,8 +1785,7 @@ impl DTLSConnInner {
 
         let mut raw_packets = vec![];
         while let Some(p) = self
-            .v12
-            .as_deref_mut()
+            .v12_opt_mut()
             .and_then(|v12| v12.outgoing_packets.pop_front())
         {
             if let Content::Handshake(h) = &p.record.content {
@@ -1899,9 +2021,9 @@ impl DTLSConnInner {
     }
 
     pub(crate) fn set_handshake_completed(&mut self) {
-        self.handshake_completed = true;
+        self.lifecycle.mark_established();
         // DTLS 1.2: the session this handshake made or resumed, kept for the next one.
-        if self.v13.is_none()
+        if !self.is_dtls13()
             && let Some(cfg) = self.handshake_config.as_ref()
         {
             crate::resumption::on_completed(&mut self.state, cfg);
@@ -1909,7 +2031,7 @@ impl DTLSConnInner {
     }
 
     pub(crate) fn is_handshake_completed(&self) -> bool {
-        self.handshake_completed
+        self.lifecycle.is_handshake_completed()
     }
 
     /// Feeds one received datagram into the connection.
@@ -1923,7 +2045,7 @@ impl DTLSConnInner {
     /// Fails if the record is malformed or fails authentication.
     /// Processes an owned UDP datagram, avoiding buffer copies on the DTLS 1.3 fast path.
     pub(crate) fn read_owned(&mut self, buf: BytesMut) -> Result<()> {
-        if self.v13.is_some() {
+        if self.is_dtls13() {
             let result = self.read_dtls13_owned(buf);
             if self.start_over_after_refused_cookie() {
                 return Ok(());
@@ -1935,7 +2057,7 @@ impl DTLSConnInner {
 
     /// Reads an incoming UDP datagram from a borrowed slice.
     pub fn read(&mut self, buf: &[u8]) -> Result<()> {
-        if self.v13.is_some() {
+        if self.is_dtls13() {
             let result = self.read_dtls13(buf);
             if self.start_over_after_refused_cookie() {
                 return Ok(());
@@ -1946,7 +2068,7 @@ impl DTLSConnInner {
         // still said: if this side ended it with a fatal alert and the peer goes on sending
         // handshake records, it has not seen the alert (alerts are not retransmitted on a
         // timer), so a new one is generated, a bounded number of times (RFC 6347 4.2.7).
-        if self.failed {
+        if self.is_failed() {
             self.repeat_fatal_alert_for(buf);
             return Err(Error::ErrConnClosed);
         }
@@ -1965,7 +2087,7 @@ impl DTLSConnInner {
             // ahead of the ServerHello that selects it: held, a few datagrams of it, until
             // the ServerHello says what it is.
             if records.is_empty()
-                && self.state.tls13_offer.is_some()
+                && self.state.tls13_offer().is_some()
                 && buf
                     .first()
                     .is_some_and(|first| crate::dtls13::record::is_unified_header(*first))
@@ -1986,7 +2108,7 @@ impl DTLSConnInner {
         for pkt in records {
             consumed += pkt.len();
             let (hs, alert, err) = self.handle_incoming_packet(pkt, enqueue);
-            if self.v13.is_some() {
+            if self.is_dtls13() {
                 // The record selected DTLS 1.3: the rest of the datagram is in its format.
                 return self.read_dtls13(&buf[consumed.min(buf.len())..]);
             }
@@ -2008,7 +2130,7 @@ impl DTLSConnInner {
 
                 if alert.alert_description == AlertDescription::CloseNotify {
                     // A close_notify is only queued here as the reply to the peer's own.
-                    self.closed_by_peer = true;
+                    self.lifecycle.mark_closed_by_peer();
                 }
                 if alert.alert_level == AlertLevel::Fatal {
                     // A fatal alert ends the association (RFC 5246 7.2.2).
@@ -2066,7 +2188,7 @@ impl DTLSConnInner {
     }
 
     pub(crate) fn handle_incoming_queued_packets(&mut self) -> Result<bool> {
-        if self.v13.is_some() {
+        if self.is_dtls13() {
             return Ok(false);
         }
         // Drain queued future-epoch packets once the cipher suite is initialized,
@@ -2079,7 +2201,7 @@ impl DTLSConnInner {
             .is_some_and(|cs| cs.is_initialized());
         let mut is_handshake = false;
         if cipher_ready {
-            let queued = self.v12.as_deref_mut().map_or_else(VecDeque::new, |v12| {
+            let queued = self.v12_opt_mut().map_or_else(VecDeque::new, |v12| {
                 std::mem::take(&mut v12.incoming_encrypted_packets)
             });
             for p in queued {
@@ -2116,7 +2238,7 @@ impl DTLSConnInner {
 
                     if alert.alert_description == AlertDescription::CloseNotify {
                         // A close_notify is only queued here as the reply to the peer's own.
-                        self.closed_by_peer = true;
+                        self.lifecycle.mark_closed_by_peer();
                     }
                     if alert.alert_level == AlertLevel::Fatal {
                         // A fatal alert ends the association (RFC 5246 7.2.2).
@@ -2415,7 +2537,7 @@ impl DTLSConnInner {
                         // alert: bad_record_mac, the one alert RFC 6347 4.1.2.1 allows for a
                         // record that fails authentication. Afterwards, anyone can forge such
                         // a record, so silently discard it [RFC6347 Section-4.1.2.7].
-                        if cipher_suite.is_psk() && !self.handshake_completed {
+                        if cipher_suite.is_psk() && !self.is_handshake_completed() {
                             return (
                                 false,
                                 Some(Alert {
@@ -2923,7 +3045,7 @@ impl DTLSConnInner {
     }
 
     fn is_connection_closed(&self) -> bool {
-        self.closed
+        self.lifecycle.is_closed()
     }
 
     pub(crate) fn set_local_epoch(&mut self, epoch: u16) {
@@ -2992,4 +3114,66 @@ fn handshake_fragment_sequences(mut payload: &[u8]) -> Result<Vec<u16>> {
 pub(crate) fn inner_content_type(inner_plaintext: &[u8]) -> Option<(ContentType, usize)> {
     let at = inner_plaintext.iter().rposition(|byte| *byte != 0)?;
     Some((ContentType::from(inner_plaintext[at]), at))
+}
+
+#[cfg(test)]
+mod lifecycle_state_machine_tests {
+    use super::*;
+
+    #[test]
+    fn randomized_conn_lifecycle_transitions_preserve_monotonicity_and_invariants() {
+        let mut seed: u64 = 0xd715_c0de_f00d_1337;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for _ in 0..256 {
+            let mut lc = ConnLifecycle::Handshaking;
+            let mut ever_closed = false;
+            let mut ever_failed = false;
+            let mut ever_completed = false;
+
+            for _ in 0..40 {
+                match next() % 4 {
+                    0 => lc.mark_established(),
+                    1 => lc.mark_closed_by_user(),
+                    2 => lc.mark_closed_by_peer(),
+                    _ => lc.mark_failed(),
+                }
+
+                // Failed always implies closed and is terminal.
+                if lc.is_failed() {
+                    assert!(lc.is_closed());
+                    assert!(!lc.is_closed_by_peer());
+                    ever_failed = true;
+                }
+                // ClosedByPeer always implies closed.
+                if lc.is_closed_by_peer() {
+                    assert!(lc.is_closed());
+                    assert!(!lc.is_failed());
+                }
+                // Closure and failure are monotonic (never revive back to open).
+                if ever_closed {
+                    assert!(lc.is_closed());
+                }
+                if ever_failed {
+                    assert!(lc.is_failed());
+                }
+                // Handshake completion cannot happen after closure, and once completed stays true.
+                if ever_completed {
+                    assert!(lc.is_handshake_completed());
+                }
+                if lc.is_handshake_completed() && !ever_completed {
+                    assert!(!ever_closed, "cannot complete handshake after closure");
+                    ever_completed = true;
+                }
+                if lc.is_closed() {
+                    ever_closed = true;
+                }
+            }
+        }
+    }
 }

@@ -3432,7 +3432,7 @@ impl RTCPeerConnection {
             return self
                 .cold
                 .as_deref()
-                .is_some_and(|c| c.direct_ecn)
+                .is_some_and(|c| c.direct_api.ecn())
                 .then_some(ecn::NegotiatedEcn {
                     initiation: self.setting_engine.congestion.ecn_initiation,
                     preference: Some(interceptor::EctPreference::Ect1),
@@ -4624,7 +4624,7 @@ impl RTCPeerConnection {
         // not set up again: a new one, not started, replaces it, with an ICE agent of its own
         // that holds no candidate of the closed one.
         dtls.is_started()
-            && (dtls.renewal_requested
+            && (dtls.renewal.is_requested()
                 || (self.rtp_transceivers.iter().any(|t| !t.stopped()) && !dtls.can_key_srtp()))
     }
 
@@ -4735,13 +4735,11 @@ impl RTCPeerConnection {
     ) -> Option<RTCLocalCandidatesNeededReason> {
         if new_association {
             let dtls = self.dtls_transport();
-            Some(
-                if dtls.renewal_requested && dtls.renewal_for_srtp_rekeying {
-                    RTCLocalCandidatesNeededReason::SrtpRekeying
-                } else {
-                    RTCLocalCandidatesNeededReason::NewDtlsAssociation
-                },
-            )
+            Some(if dtls.renewal.is_for_srtp_rekeying() {
+                RTCLocalCandidatesNeededReason::SrtpRekeying
+            } else {
+                RTCLocalCandidatesNeededReason::NewDtlsAssociation
+            })
         } else if !keep_local_candidates {
             Some(RTCLocalCandidatesNeededReason::DiscardedBySetting)
         } else {

@@ -63,7 +63,24 @@ pub(crate) struct Dtls12HandshakeState {
     pub(crate) stored_session_id: Option<Vec<u8>>,
 }
 
-// State holds the dtls connection state and implements both encoding.BinaryMarshaler and encoding.BinaryUnmarshaler
+/// DTLS 1.3 handshake offer or negotiated exporter state on [`State`].
+///
+/// Structurally prevents holding a stale `ClientOffer` alongside negotiated DTLS 1.3
+/// suite/exporter keys.
+#[derive(Default)]
+pub(crate) enum Tls13State {
+    #[default]
+    None,
+    /// Client: the DTLS 1.3 part of the ClientHello (its key shares), until the server has
+    /// chosen a version.
+    Offer(Box<crate::dtls13::hello::ClientOffer>),
+    /// The association negotiated DTLS 1.3: its suite and exporter secret (RFC 8446
+    /// section 7.5), once the handshake is complete.
+    Negotiated {
+        suite: crate::dtls13::suite::Suite13,
+        exporter_secret: SecretVec,
+    },
+}
 /// The negotiated connection state: keys, sequence numbers, peer identity and the active
 /// cipher suite.
 pub struct State {
@@ -119,12 +136,8 @@ pub struct State {
     /// by the endpoint, statelessly (RFC 6347 4.2.1), so the association itself keeps no
     /// cookie and takes that ClientHello as the one to negotiate from.
     pub(crate) cookie_verified_by_endpoint: bool,
-    /// Client: the DTLS 1.3 part of the ClientHello (its key shares), until the server has
-    /// chosen a version.
-    pub(crate) tls13_offer: Option<Box<crate::dtls13::hello::ClientOffer>>,
-    /// The association negotiated DTLS 1.3: its suite and exporter secret (RFC 8446
-    /// section 7.5), once the handshake is complete.
-    pub(crate) tls13: Option<(crate::dtls13::suite::Suite13, SecretVec)>,
+    /// DTLS 1.3 offer or negotiated suite + exporter secret (mutually exclusive).
+    pub(crate) tls13: Tls13State,
     /// The version negotiated, once a ServerHello has settled it.
     pub(crate) negotiated_version: Option<crate::config::DtlsVersion>,
     /// The group of the handshake's (EC)DHE key exchange, once it has been computed: the
@@ -254,6 +267,50 @@ impl<E> rkyv::ser::Writer<E> for SerializedLength {
 
 impl State {
     #[inline]
+    pub(crate) fn tls13_offer(&self) -> Option<&crate::dtls13::hello::ClientOffer> {
+        match &self.tls13 {
+            Tls13State::Offer(offer) => Some(offer),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_tls13_offer(&mut self) -> Option<Box<crate::dtls13::hello::ClientOffer>> {
+        if matches!(self.tls13, Tls13State::Offer(_)) {
+            match std::mem::take(&mut self.tls13) {
+                Tls13State::Offer(offer) => Some(offer),
+                _ => unreachable!(),
+            }
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_tls13_offer(&mut self) {
+        if matches!(self.tls13, Tls13State::Offer(_)) {
+            self.tls13 = Tls13State::None;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_tls13_offer(&mut self, offer: Box<crate::dtls13::hello::ClientOffer>) {
+        self.tls13 = Tls13State::Offer(offer);
+    }
+
+    #[inline]
+    pub(crate) fn set_tls13_negotiated(
+        &mut self,
+        suite: crate::dtls13::suite::Suite13,
+        exporter_secret: SecretVec,
+    ) {
+        self.tls13 = Tls13State::Negotiated {
+            suite,
+            exporter_secret,
+        };
+    }
+
+    #[inline]
     pub(crate) fn v12_hs(&self) -> Option<&Dtls12HandshakeState> {
         self.v12_hs.as_deref()
     }
@@ -319,8 +376,7 @@ impl State {
             local_signature_scheme: None,
             secrets_forgotten: false,
             cookie_verified_by_endpoint: false,
-            tls13_offer: None,
-            tls13: None,
+            tls13: Tls13State::None,
             negotiated_version: None,
             key_exchange_group: None,
             resumed: false,
@@ -339,7 +395,7 @@ impl State {
     fn serialize(&self) -> Result<SerializedState> {
         // The serialized form is the DTLS 1.2 session (master secret and randoms). A DTLS
         // 1.3 association has neither, and its epochs and traffic secrets are not exported.
-        if self.tls13.is_some() {
+        if matches!(self.tls13, Tls13State::Negotiated { .. }) {
             return Err(Error::ErrUnsupportedProtocolVersion);
         }
         let mut local_rand = vec![];
@@ -527,7 +583,10 @@ impl State {
     /// possible"). Exports fail afterwards with [`Error::ExporterSecretForgotten`]. Nothing
     /// for DTLS 1.2, whose exports come from the master secret.
     pub(crate) fn forget_exporter_secret(&mut self) {
-        if let Some((_, exporter_secret)) = &mut self.tls13 {
+        if let Tls13State::Negotiated {
+            exporter_secret, ..
+        } = &mut self.tls13
+        {
             // Replacing a `SecretVec` zeroizes the one replaced.
             *exporter_secret = SecretVec::new(vec![]);
         }
@@ -538,12 +597,17 @@ impl State {
     /// secret once the master secret exists). Nothing can be exported or resumed afterwards.
     pub(crate) fn forget_secrets(&mut self) {
         self.secrets_forgotten = true;
-        self.tls13_offer = None;
         // DTLS 1.2 sessions hold a master secret too (zeroed as they drop).
         self.dtls12_offer = None;
         self.resuming = None;
-        if let Some((_, exporter_secret)) = &mut self.tls13 {
-            *exporter_secret = SecretVec::new(vec![]);
+        match &mut self.tls13 {
+            Tls13State::Offer(_) => self.tls13 = Tls13State::None,
+            Tls13State::Negotiated {
+                exporter_secret, ..
+            } => {
+                *exporter_secret = SecretVec::new(vec![]);
+            }
+            Tls13State::None => {}
         }
         self.forget_pre_master_secret();
         // Replacing a `SecretVec` zeroizes the one replaced.
@@ -653,7 +717,11 @@ impl State {
         context: &[u8],
         length: usize,
     ) -> Result<SecretVec> {
-        if let Some((suite, exporter_secret)) = &self.tls13 {
+        if let Tls13State::Negotiated {
+            suite,
+            exporter_secret,
+        } = &self.tls13
+        {
             if self.secrets_forgotten {
                 return Err(Error::ErrConnClosed);
             }

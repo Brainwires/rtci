@@ -442,7 +442,7 @@ fn an_incoming_request_for_every_stream_looks_at_no_stream() -> Result<()> {
     let _ = a.gather_outbound(now);
     let work = reset_work() - before;
     let answers = a.reconfig.as_ref().map_or(0, |r| {
-        r.reconfig_queue.len() + usize::from(r.reconfig_in_flight.is_some())
+        r.reconfig_queue.len() + usize::from(r.in_flight.is_some())
     });
     assert_eq!(
         REQUESTS as usize, answers,
@@ -636,9 +636,13 @@ fn an_incoming_request_is_checked_against_the_request_in_flight_by_set() -> Resu
     const SENT: u16 = 600;
     const WANTED: usize = 8000;
     let mut a = receiver();
-    a.reconfig_mut().reconfig_in_flight = Some(OwnRequest::OutgoingReset {
-        streams: (0..SENT).map(|id| (id, None)).collect(),
-        response_to: None,
+    a.reconfig_mut().in_flight = Some(reconfig::InFlightReconfig {
+        rsn: 0,
+        chunk: ChunkReconfig::default(),
+        request: OwnRequest::OutgoingReset {
+            streams: (0..SENT).map(|id| (id, None)).collect(),
+            response_to: None,
+        },
     });
     let rsn = a.peer_last_tsn.wrapping_add(1);
     let before = reset_work();
@@ -812,7 +816,9 @@ fn an_answer_to_the_reset_of_every_stream_visits_only_the_streams_it_changes() -
         let _ = a.gather_outbound(now);
         assert!(
             matches!(
-                a.reconfig.as_ref().and_then(|r| r.reconfig_in_flight.as_ref()),
+                a.reconfig
+                    .as_ref()
+                    .and_then(|r| r.in_flight.as_ref().map(|f| &f.request)),
                 Some(OwnRequest::OutgoingReset { streams, .. }) if streams.is_empty()
             ),
             "precondition: round {k}: the reset of every stream is in flight"
@@ -820,13 +826,13 @@ fn an_answer_to_the_reset_of_every_stream_visits_only_the_streams_it_changes() -
         let own = *a
             .reconfig
             .as_ref()
-            .and_then(|r| r.reconfigs.keys().next())
+            .and_then(|r| r.in_flight.as_ref().map(|f| &f.rsn))
             .expect("a request in flight");
         let before = reset_work();
         a.handle_reconfig(&response(own, ReconfigResult::SuccessPerformed))?;
         work += reset_work() - before;
         assert!(
-            a.reconfig.as_ref().is_none_or(|r| r.reconfigs.is_empty()),
+            a.reconfig.as_ref().is_none_or(|r| r.in_flight.is_none()),
             "round {k}: answered"
         );
         assert_eq!(

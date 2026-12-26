@@ -31,6 +31,20 @@ mod previous_association_test;
 #[cfg(test)]
 mod tls_version_test;
 
+/// Deferred control action executed on [`DtlsHandler::poll_write`].
+///
+/// Replaces separate `connect_requested` and `close_requested` options so both cannot be
+/// armed simultaneously (`Close` always supersedes `Connect`), saving 16 bytes inline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PendingDtlsAction {
+    #[default]
+    None,
+    /// Start a client DTLS handshake on an already-selected ICE pair (RFC 8842 §3.1).
+    Connect(Instant),
+    /// Queue a `close_notify` alert (RFC 5246 §7.2.1).
+    Close(Instant),
+}
+
 pub(crate) struct DtlsHandlerContext {
     pub(crate) dtls_transport: DtlsTransport,
 
@@ -38,15 +52,8 @@ pub(crate) struct DtlsHandlerContext {
     pub(crate) write_outs: VecDeque<TaggedRTCMessageInternal>,
     pub(crate) event_outs: VecDeque<TaggedRTCEventInternal>,
 
-    /// Set by [`DtlsHandler::request_close`]: queue a `close_notify`, stamped with this instant,
-    /// at the next `poll_write`.
-    pub(crate) close_requested: Option<Instant>,
-
-    /// Set when a new DTLS association replaces the old one on an ICE transport that already
-    /// has a selected pair (RFC 8842 section 3.1: a changed fingerprint, `tls-id` or role with
-    /// no ICE restart): no `ICESelectedCandidatePairChange` will come to start the client's
-    /// handshake, so the next `poll_write` starts it, stamped with this instant.
-    pub(crate) connect_requested: Option<Instant>,
+    /// Pending deferred connect or close action for the next `poll_write`.
+    pub(crate) pending_action: PendingDtlsAction,
 
     /// Set when the client's handshake was due while another transport of the connection was
     /// establishing the connection's DTLS session (RFC 5764 section 3): it starts, offering
@@ -85,8 +92,13 @@ impl DtlsHandlerContext {
     pub(crate) fn write_due(&self) -> bool {
         !self.write_outs.is_empty()
             || self.waiting_for_session.is_some()
-            || self.connect_requested.is_some()
-            || self.close_requested.is_some()
+            || !matches!(self.pending_action, PendingDtlsAction::None)
+    }
+
+    pub(crate) fn request_connect(&mut self, now: Instant) {
+        if !matches!(self.pending_action, PendingDtlsAction::Close(_)) {
+            self.pending_action = PendingDtlsAction::Connect(now);
+        }
     }
 
     /// Direct `poll_timeout` without constructing a [`DtlsHandler`] wrapper.
@@ -139,8 +151,7 @@ impl DtlsHandlerContext {
             read_outs: VecDeque::new(),
             write_outs: VecDeque::new(),
             event_outs: VecDeque::new(),
-            close_requested: None,
-            connect_requested: None,
+            pending_action: PendingDtlsAction::None,
             waiting_for_session: None,
             first_flight_due: None,
             reported_path_mtu: None,
@@ -167,7 +178,7 @@ impl<'a> DtlsHandler<'a> {
     /// encrypted while the connection exists and go out before the alert, and before the ICE
     /// handler routes them all.
     pub(crate) fn request_close(&mut self, now: Instant) {
-        self.ctx.close_requested = Some(now);
+        self.ctx.pending_action = PendingDtlsAction::Close(now);
     }
 
     /// The next record already queued for the wire, without what `poll_write` also does
@@ -1071,15 +1082,18 @@ impl<'a>
                 warn!("failed to start the dtls handshake: {}", err);
             }
         }
-        if let Some(now) = self.ctx.connect_requested.take()
-            && let Err(err) = self.connect_client(now, true)
-        {
-            warn!("failed to start the dtls handshake: {}", err);
-        }
-        if let Some(now) = self.ctx.close_requested.take()
-            && let Err(err) = self.queue_close_notify(now)
-        {
-            warn!("failed to queue dtls close_notify: {}", err);
+        match std::mem::take(&mut self.ctx.pending_action) {
+            PendingDtlsAction::None => {}
+            PendingDtlsAction::Connect(now) => {
+                if let Err(err) = self.connect_client(now, true) {
+                    warn!("failed to start the dtls handshake: {}", err);
+                }
+            }
+            PendingDtlsAction::Close(now) => {
+                if let Err(err) = self.queue_close_notify(now) {
+                    warn!("failed to queue dtls close_notify: {}", err);
+                }
+            }
         }
         self.ctx.write_outs.pop_front()
     }

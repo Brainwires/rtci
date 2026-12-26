@@ -80,10 +80,10 @@ impl crate::conn::DTLSConnInner {
     /// association is then failed and stays failed (W3C webrtc 5.5.1 RTCDtlsTransport "failed").
     pub(crate) fn handshake(&mut self, now: Instant) -> Result<()> {
         self.state.clock = Some(now);
-        if self.v13.is_some() {
+        if self.is_dtls13() {
             return self.drive_dtls13(now, false);
         }
-        if self.failed {
+        if self.is_failed() {
             return Err(Error::ErrConnClosed);
         }
         // The handshake deadline counts from the first time the handshake is driven.
@@ -107,7 +107,7 @@ impl crate::conn::DTLSConnInner {
     /// Advances the DTLS 1.3 association to `now`: sets the timers that what has happened
     /// since armed, and with `timeout` acts on those that are due.
     pub(crate) fn drive_dtls13(&mut self, now: Instant, timeout: bool) -> Result<()> {
-        let Some(v13) = &mut self.v13 else {
+        let Some(v13) = self.v13_mut() else {
             return Ok(());
         };
         let result = if timeout {
@@ -199,7 +199,7 @@ impl crate::conn::DTLSConnInner {
 
         let result = self.current_flight.generate(
             &mut self.state,
-            &self.v12.as_deref().expect("DTLS 1.2 state").cache,
+            &self.engine.v12().expect("DTLS 1.2 state").cache,
             self.handshake_config
                 .as_ref()
                 .expect("DTLS 1.2 handshake config"),
@@ -219,7 +219,7 @@ impl crate::conn::DTLSConnInner {
 
         let epoch = self.handshake_config().initial_epoch;
         let mut next_epoch = epoch;
-        if let Some(v12) = &mut self.v12
+        if let Some(v12) = self.engine.v12_mut()
             && let Some(pkts) = &mut v12.flights
         {
             for p in pkts {
@@ -267,7 +267,7 @@ impl crate::conn::DTLSConnInner {
 
     /// When the handshake is given up, if a limit is configured and it has started.
     pub(crate) fn handshake_deadline(&self) -> Option<Instant> {
-        if self.is_handshake_completed() || self.failed {
+        if self.is_handshake_completed() || self.is_failed() {
             return None;
         }
         Some(self.handshake_started? + self.handshake_config.as_ref()?.handshake_timeout?)
@@ -277,7 +277,7 @@ impl crate::conn::DTLSConnInner {
     /// if sooner, the handshake deadline.
     #[inline]
     pub(crate) fn next_timeout(&self) -> Option<Instant> {
-        if let Some(v13) = &self.v13 {
+        if let Some(v13) = self.v13() {
             return v13.next_timeout();
         }
         if self.is_handshake_completed() && self.current_retransmit_timer.is_none() {
@@ -297,7 +297,7 @@ impl crate::conn::DTLSConnInner {
     /// `ErrHandshakeTimeout` when the handshake did not complete in the configured time. The
     /// association has then failed.
     pub(crate) fn handle_timeout(&mut self, now: Instant) -> Result<()> {
-        if self.v13.is_some() {
+        if self.is_dtls13() {
             return self.drive_dtls13(now, true);
         }
         if self
@@ -333,7 +333,7 @@ impl crate::conn::DTLSConnInner {
             );
             let result = self.current_flight.parse(
                 /*&mut self.handle_queue_tx,*/ &mut self.state,
-                &self.v12.as_deref().expect("DTLS 1.2 state").cache,
+                &self.engine.v12().expect("DTLS 1.2 state").cache,
                 self.handshake_config
                     .as_ref()
                     .expect("DTLS 1.2 handshake config"),
@@ -425,7 +425,7 @@ impl crate::conn::DTLSConnInner {
             self.current_retransmit_timer = None;
             let result = self.current_flight.parse(
                 /*&mut self.handle_queue_tx,*/ &mut self.state,
-                &self.v12.as_deref().expect("DTLS 1.2 state").cache,
+                &self.engine.v12().expect("DTLS 1.2 state").cache,
                 self.handshake_config
                     .as_ref()
                     .expect("DTLS 1.2 handshake config"),

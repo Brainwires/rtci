@@ -644,13 +644,13 @@ fn a_repeated_client_finished_is_verified_again() {
 
     assert!(
         Flight6 {}
-            .parse(&mut inner.state, &inner.v12.as_deref().unwrap().cache, &cfg)
+            .parse(&mut inner.state, &inner.engine.v12().unwrap().cache, &cfg)
             .is_ok()
     );
 
     // Under another master secret the cached Finished is not this handshake's.
     inner.state.master_secret.as_mut()[0] ^= 1;
-    match (Flight6 {}).parse(&mut inner.state, &inner.v12.as_deref().unwrap().cache, &cfg) {
+    match (Flight6 {}).parse(&mut inner.state, &inner.engine.v12().unwrap().cache, &cfg) {
         Err((Some(alert), Some(Error::ErrVerifyDataMismatch))) => {
             assert_eq!(alert.alert_level, AlertLevel::Fatal);
             assert_eq!(alert.alert_description, AlertDescription::DecryptError);

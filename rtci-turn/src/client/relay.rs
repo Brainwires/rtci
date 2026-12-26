@@ -11,7 +11,7 @@ use super::permission::*;
 use super::transaction::*;
 use crate::proto;
 
-use crate::client::binding::{BINDING_REFRESH_AGE, BindingManager, BindingState};
+use crate::client::binding::{BindingManager, BindingState};
 use crate::client::credential::Credential;
 use crate::client::data_connection::{DataConnection, DataConnectionConfig};
 use crate::client::error::RequestError;
@@ -285,12 +285,7 @@ impl Relay<'_> {
                     continue;
                 }
                 any_live = true;
-                if b.state() == BindingState::Ready
-                    && b.used
-                    && now.saturating_duration_since(b.refreshed_at()) + BINDING_SWEEP_INTERVAL
-                        >= BINDING_REFRESH_AGE
-                {
-                    b.set_state(BindingState::Refresh);
+                if b.begin_periodic_refresh(now, BINDING_SWEEP_INTERVAL) {
                     rebind.push(b.addr);
                 }
             }
@@ -310,7 +305,7 @@ impl Relay<'_> {
                 && let Some(relay) = self.client.relays.get_mut(&self.relayed_addr)
                 && let Some(b) = relay.binding_mgr.get_by_addr(&bind_addr)
             {
-                b.set_state(BindingState::Ready);
+                b.cancel_refresh();
             }
         }
     }
@@ -396,15 +391,10 @@ impl Relay<'_> {
             let _ = relay.binding_mgr.create(now, peer_addr);
         }
         let mut bind = None;
-        if let Some(b) = relay.binding_mgr.get_by_addr(&peer_addr) {
-            if b.state() == BindingState::Failed && b.retry_at.is_none_or(|at| at <= now) {
-                b.set_state(BindingState::Idle);
-            }
-            let stale = matches!(b.state(), BindingState::Ready) && !b.is_live(now);
-            if b.state() == BindingState::Idle || stale {
-                b.set_state(BindingState::Request);
-                bind = Some(b.number);
-            }
+        if let Some(b) = relay.binding_mgr.get_by_addr(&peer_addr)
+            && b.begin_request(now)
+        {
+            bind = Some(b.number);
         }
         if let Some(number) = bind {
             let credential = relay.credential.clone();
@@ -925,28 +915,23 @@ impl Relay<'_> {
             let _ = relay.binding_mgr.create(now, peer_addr);
         }
         if let Some(b) = relay.binding_mgr.get_by_addr(&peer_addr) {
-            if b.state() == BindingState::Failed && b.retry_at.is_none_or(|at| at <= now) {
-                b.set_state(BindingState::Idle);
-            }
+            b.expire_failure(now);
             match b.state() {
                 BindingState::Idle => {
-                    b.set_state(BindingState::Request);
-                    bind = Some(b.number);
+                    if b.begin_request(now) {
+                        bind = Some(b.number);
+                    }
                 }
                 BindingState::Request | BindingState::Failed => {}
                 BindingState::Ready | BindingState::Refresh => {
                     if !b.is_live(now) {
                         // The binding ran out on the server, which now drops ChannelData on
                         // that number: bind it again, the same number to the same peer.
-                        if b.state() == BindingState::Ready {
-                            b.set_state(BindingState::Request);
+                        if b.begin_request(now) {
                             bind = Some(b.number);
                         }
                     } else {
-                        if b.state() == BindingState::Ready
-                            && now.saturating_duration_since(b.refreshed_at()) > BINDING_REFRESH_AGE
-                        {
-                            b.set_state(BindingState::Refresh);
+                        if b.begin_send_refresh(now) {
                             bind = Some(b.number);
                         }
                         channel = Some(b.number);
@@ -962,7 +947,7 @@ impl Relay<'_> {
             if bind.is_some()
                 && let Some(b) = relay.binding_mgr.get_by_addr(&peer_addr)
             {
-                b.set_state(BindingState::Ready);
+                b.cancel_refresh();
             }
             debug!(
                 "{} bytes do not fit ChannelData on {channel_number}",
@@ -988,7 +973,7 @@ impl Relay<'_> {
                 if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr)
                     && let Some(b) = relay.binding_mgr.get_by_addr(&peer_addr)
                 {
-                    b.used = true;
+                    b.mark_used();
                 }
                 self.send_channel_data(now, p, channel_number)
             }
@@ -1556,11 +1541,7 @@ impl Relay<'_> {
                 return Ok(());
             };
             if let Some(b) = relay.binding_mgr.get_by_addr(&bind_addr) {
-                b.set_refreshed_at(now);
-                b.set_state(BindingState::Ready);
-                b.bound = true;
-                b.used = false;
-                b.retry_at = None;
+                b.mark_bound(now);
                 debug!("channel binding successful: {}", bind_addr);
                 if relay.bindings_timer.is_none() {
                     relay.bindings_timer = Some(now.add(BINDING_SWEEP_INTERVAL));
@@ -1605,8 +1586,7 @@ impl Relay<'_> {
         if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr)
             && let Some(b) = relay.binding_mgr.get_by_addr(&bind_addr)
         {
-            b.set_state(BindingState::Failed);
-            b.retry_at = Some(now.add(CHANNEL_BIND_RETRY_INTERVAL));
+            b.mark_failed(now.add(CHANNEL_BIND_RETRY_INTERVAL));
         }
 
         // 437: the allocation no longer exists (RFC 8656 §5). 400: the client's channels and
@@ -1644,7 +1624,7 @@ impl Relay<'_> {
         if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr)
             && let Some(b) = relay.binding_mgr.get_by_addr(&bind_addr)
         {
-            b.set_state(BindingState::Idle);
+            b.mark_timed_out();
         }
     }
 
