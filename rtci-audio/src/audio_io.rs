@@ -220,6 +220,46 @@ impl Microphone {
     }
 }
 
+fn push_input_frames<T>(data: &[T], channels: usize, tx: &mut rtrb::Producer<f32>, shared: &Shared)
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let channels = channels.max(1);
+    let mut lost = 0u32;
+    for frame in data.chunks_exact(channels) {
+        let mut sum = 0f32;
+        for &s in frame {
+            sum += f32::from_sample_(s);
+        }
+        if tx.push(sum / channels as f32).is_err() {
+            lost += 1;
+        }
+    }
+    if lost > 0 {
+        shared.xruns.fetch_add(lost, Ordering::Relaxed);
+    }
+}
+
+fn read_ring(
+    rx: &mut rtrb::Consumer<f32>,
+    shared: &Shared,
+    name: &str,
+    out: &mut Vec<f32>,
+) -> Result<(), MediaError> {
+    if shared.failed.load(Ordering::Relaxed) {
+        return Err(MediaError::Device(format!("{name} went away")));
+    }
+    let n = rx.slots();
+    if let Ok(chunk) = rx.read_chunk(n) {
+        let (a, b) = chunk.as_slices();
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        chunk.commit_all();
+    }
+    Ok(())
+}
+
 fn input_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -242,19 +282,7 @@ where
                 shared
                     .latency_us
                     .store(latency.as_micros().min(1_000_000) as u32, Ordering::Relaxed);
-                let mut lost = 0u32;
-                for frame in data.chunks_exact(channels) {
-                    let mut sum = 0f32;
-                    for &s in frame {
-                        sum += f32::from_sample_(s);
-                    }
-                    if tx.push(sum / channels as f32).is_err() {
-                        lost += 1;
-                    }
-                }
-                if lost > 0 {
-                    shared.xruns.fetch_add(lost, Ordering::Relaxed);
-                }
+                push_input_frames(data, channels, &mut tx, &shared);
             },
             move |e| {
                 if is_fatal(&e) {
@@ -272,17 +300,7 @@ impl AudioSource for Microphone {
     }
 
     fn read(&mut self, out: &mut Vec<f32>) -> Result<(), MediaError> {
-        if self.shared.failed.load(Ordering::Relaxed) {
-            return Err(MediaError::Device(format!("{} went away", self.name)));
-        }
-        let n = self.rx.slots();
-        if let Ok(chunk) = self.rx.read_chunk(n) {
-            let (a, b) = chunk.as_slices();
-            out.extend_from_slice(a);
-            out.extend_from_slice(b);
-            chunk.commit_all();
-        }
-        Ok(())
+        read_ring(&mut self.rx, &self.shared, &self.name, out)
     }
 
     fn latency(&self) -> Duration {
@@ -347,6 +365,58 @@ impl Speaker {
     }
 }
 
+fn pop_output_frames<T>(
+    data: &mut [T],
+    channels: usize,
+    rx: &mut rtrb::Consumer<f32>,
+    shared: &Shared,
+) where
+    T: SizedSample + FromSample<f32>,
+{
+    let channels = channels.max(1);
+    let frames = data.len() / channels;
+    shared.max_callback.fetch_max(frames, Ordering::Relaxed);
+    let mut missing = 0u32;
+    for frame in data.chunks_exact_mut(channels) {
+        let v = match rx.pop() {
+            Ok(v) => v,
+            Err(_) => {
+                missing += 1;
+                0.0
+            }
+        };
+        let s = T::from_sample_(v);
+        for out in frame {
+            *out = s;
+        }
+    }
+    if missing > 0 {
+        shared.xruns.fetch_add(missing, Ordering::Relaxed);
+    }
+}
+
+fn write_ring(
+    tx: &mut rtrb::Producer<f32>,
+    shared: &Shared,
+    name: &str,
+    samples: &[f32],
+) -> Result<(), MediaError> {
+    if shared.failed.load(Ordering::Relaxed) {
+        return Err(MediaError::Device(format!("{name} went away")));
+    }
+    let n = samples.len().min(tx.slots());
+    if let Ok(chunk) = tx.write_chunk_uninit(n) {
+        let written = chunk.fill_from_iter(samples[..n].iter().copied());
+        debug_assert_eq!(written, n);
+    }
+    Ok(())
+}
+
+fn target_queue_samples(rate: u32, max_callback: usize) -> usize {
+    let rate = rate as usize;
+    (2 * max_callback + rate / 100).clamp(rate * 30 / 1000, rate / 5)
+}
+
 fn output_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -368,25 +438,7 @@ where
                 shared
                     .latency_us
                     .store(latency.as_micros().min(1_000_000) as u32, Ordering::Relaxed);
-                let frames = data.len() / channels;
-                shared.max_callback.fetch_max(frames, Ordering::Relaxed);
-                let mut missing = 0u32;
-                for frame in data.chunks_exact_mut(channels) {
-                    let v = match rx.pop() {
-                        Ok(v) => v,
-                        Err(_) => {
-                            missing += 1;
-                            0.0
-                        }
-                    };
-                    let s = T::from_sample_(v);
-                    for out in frame {
-                        *out = s;
-                    }
-                }
-                if missing > 0 {
-                    shared.xruns.fetch_add(missing, Ordering::Relaxed);
-                }
+                pop_output_frames(data, channels, &mut rx, &shared);
             },
             move |e| {
                 if is_fatal(&e) {
@@ -410,24 +462,165 @@ impl AudioSink for Speaker {
     /// Enough for two of the device's callbacks plus 10 ms of slack for the audio thread's
     /// own cadence, at least 30 ms and at most 200 ms.
     fn target_queue(&self) -> usize {
-        let rate = self.rate as usize;
-        let callback = self.shared.max_callback.load(Ordering::Relaxed);
-        (2 * callback + rate / 100).clamp(rate * 30 / 1000, rate / 5)
+        target_queue_samples(self.rate, self.shared.max_callback.load(Ordering::Relaxed))
     }
 
     fn write(&mut self, samples: &[f32]) -> Result<(), MediaError> {
-        if self.shared.failed.load(Ordering::Relaxed) {
-            return Err(MediaError::Device(format!("{} went away", self.name)));
-        }
-        let n = samples.len().min(self.tx.slots());
-        if let Ok(chunk) = self.tx.write_chunk_uninit(n) {
-            let written = chunk.fill_from_iter(samples[..n].iter().copied());
-            debug_assert_eq!(written, n);
-        }
-        Ok(())
+        write_ring(&mut self.tx, &self.shared, &self.name, samples)
     }
 
     fn latency(&self) -> Duration {
         Duration::from_micros(u64::from(self.shared.latency_us.load(Ordering::Relaxed)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_downmix_and_overrun_counter_tracking() {
+        let (mut tx, mut rx) = rtrb::RingBuffer::<f32>::new(4);
+        let shared = Shared::default();
+
+        // Stereo input: 3 frames -> average of each (L, R) pair.
+        let stereo = [0.2f32, 0.6, -0.4, 0.4, 1.0, 0.0];
+        push_input_frames(&stereo, 2, &mut tx, &shared);
+        assert_eq!(shared.xruns.load(Ordering::Relaxed), 0);
+
+        // Push 3 more mono frames into ring with only 1 slot remaining -> 2 overruns!
+        let extra = [0.5f32, 0.25, 0.75];
+        push_input_frames(&extra, 1, &mut tx, &shared);
+        assert_eq!(shared.xruns.load(Ordering::Relaxed), 2);
+
+        let mut out = Vec::new();
+        read_ring(&mut rx, &shared, "test-mic", &mut out).expect("read succeeds");
+        assert_eq!(out.len(), 4);
+        assert!((out[0] - 0.4).abs() < 1e-6);
+        assert!((out[1] - 0.0).abs() < 1e-6);
+        assert!((out[2] - 0.5).abs() < 1e-6);
+        assert!((out[3] - 0.5).abs() < 1e-6);
+
+        // Device failure propagates as MediaError::Device on read.
+        shared.failed.store(true, Ordering::Relaxed);
+        let err = read_ring(&mut rx, &shared, "test-mic", &mut out).unwrap_err();
+        assert!(matches!(err, MediaError::Device(msg) if msg.contains("test-mic")));
+    }
+
+    #[test]
+    fn output_upmix_max_callback_and_underrun_counter_tracking() {
+        let capacity = 8;
+        let (mut tx, mut rx) = rtrb::RingBuffer::<f32>::new(capacity);
+        let shared = Shared::default();
+
+        // Queue 3 mono samples.
+        write_ring(&mut tx, &shared, "test-spk", &[0.25, -0.5, 0.75]).expect("write succeeds");
+        assert_eq!(capacity - tx.slots(), 3);
+
+        // Device callback asks for 5 stereo frames (10 interleaved samples) -> 2 underruns!
+        let mut stereo_out = vec![99.0f32; 10];
+        pop_output_frames(&mut stereo_out, 2, &mut rx, &shared);
+        assert_eq!(shared.max_callback.load(Ordering::Relaxed), 5);
+        assert_eq!(shared.xruns.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            stereo_out,
+            vec![0.25, 0.25, -0.5, -0.5, 0.75, 0.75, 0.0, 0.0, 0.0, 0.0]
+        );
+
+        // Smaller callback does not shrink max_callback.
+        let mut small_out = vec![1.0f32; 4];
+        pop_output_frames(&mut small_out, 2, &mut rx, &shared);
+        assert_eq!(shared.max_callback.load(Ordering::Relaxed), 5);
+        assert_eq!(shared.xruns.load(Ordering::Relaxed), 4);
+        assert_eq!(small_out, vec![0.0, 0.0, 0.0, 0.0]);
+
+        // Device failure propagates as MediaError::Device on write.
+        shared.failed.store(true, Ordering::Relaxed);
+        let err = write_ring(&mut tx, &shared, "test-spk", &[0.1]).unwrap_err();
+        assert!(matches!(err, MediaError::Device(msg) if msg.contains("test-spk")));
+    }
+
+    #[test]
+    fn ring_buffer_wraparound_preserves_exact_samples_and_zero_xruns() {
+        let (mut tx, mut rx) = rtrb::RingBuffer::<f32>::new(16);
+        let shared = Shared::default();
+        let mut drained = Vec::new();
+        let mut expected = Vec::new();
+
+        // Write 10 samples and drain 10 samples across 50 rounds -> wraps ring >30 times.
+        for round in 0..50usize {
+            let batch: Vec<f32> = (0..10).map(|i| ((round * 10 + i) as f32) * 0.001).collect();
+            expected.extend_from_slice(&batch);
+            push_input_frames(&batch, 1, &mut tx, &shared);
+            read_ring(&mut rx, &shared, "wrap-mic", &mut drained).expect("read ok");
+        }
+        assert_eq!(shared.xruns.load(Ordering::Relaxed), 0);
+        assert_eq!(drained, expected);
+    }
+
+    #[test]
+    fn target_queue_clamps_bounds_and_i16_conversion_round_trips() {
+        // 48 kHz: min = 30 ms (1440), max = 200 ms (9600).
+        assert_eq!(target_queue_samples(48_000, 0), 1_440);
+        assert_eq!(target_queue_samples(48_000, 1_000), 2_480);
+        assert_eq!(target_queue_samples(48_000, 20_000), 9_600);
+
+        // Verify i16 input/output sample conversion through ring buffer.
+        let (mut tx, mut rx) = rtrb::RingBuffer::<f32>::new(8);
+        let shared = Shared::default();
+        let in_i16: [i16; 4] = [16_384, 16_384, -16_384, -16_384];
+        push_input_frames(&in_i16, 2, &mut tx, &shared);
+        let mut out_i16 = [0i16; 4];
+        pop_output_frames(&mut out_i16, 2, &mut rx, &shared);
+        assert_eq!(shared.xruns.load(Ordering::Relaxed), 0);
+        for (a, b) in in_i16.iter().zip(out_i16.iter()) {
+            assert!((i32::from(*a) - i32::from(*b)).abs() <= 2);
+        }
+    }
+
+    #[test]
+    fn lock_free_spsc_concurrent_stress_preserves_sample_count_plus_xruns() {
+        const TOTAL_SAMPLES: usize = 20_000;
+        let (mut tx, mut rx) = rtrb::RingBuffer::<f32>::new(256);
+        let shared = Arc::new(Shared::default());
+        let prod_shared = shared.clone();
+
+        let producer = std::thread::spawn(move || {
+            let mut batch = [0.0f32; 64];
+            let mut produced = 0usize;
+            while produced < TOTAL_SAMPLES {
+                let n = (TOTAL_SAMPLES - produced).min(batch.len());
+                for (i, slot) in batch[..n].iter_mut().enumerate() {
+                    *slot = (produced + i) as f32;
+                }
+                push_input_frames(&batch[..n], 1, &mut tx, &prod_shared);
+                produced += n;
+                std::thread::yield_now();
+            }
+            prod_shared.stop.store(true, Ordering::Release);
+        });
+
+        let mut received = Vec::new();
+        loop {
+            read_ring(&mut rx, &shared, "spsc", &mut received).expect("read ok");
+            if shared.stop.load(Ordering::Acquire) && rx.slots() == 0 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        producer.join().expect("producer finished");
+        // Final drain after join.
+        read_ring(&mut rx, &shared, "spsc", &mut received).expect("final read ok");
+
+        let overruns = shared.xruns.load(Ordering::Relaxed) as usize;
+        assert_eq!(
+            received.len() + overruns,
+            TOTAL_SAMPLES,
+            "every pushed sample is either received or counted as an overrun"
+        );
+        // Received samples must be strictly increasing (no reordering or corruption).
+        for w in received.windows(2) {
+            assert!(w[1] > w[0], "samples out of order: {} -> {}", w[0], w[1]);
+        }
     }
 }

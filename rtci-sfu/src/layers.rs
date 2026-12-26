@@ -120,27 +120,46 @@ pub enum Decision {
     Drop,
 }
 
+/// Whether a layer selector is pinned manually or following BWE with upgrade hold-down.
+#[derive(Debug, Clone)]
+enum LayerControl<T> {
+    /// Pinned to a specific layer by hand (no pending auto-upgrade timer can exist).
+    Manual(T),
+    /// Following the congestion estimate, optionally holding a candidate upgrade.
+    Auto { pending_up: Option<(T, Instant)> },
+}
+
+impl<T> Default for LayerControl<T> {
+    fn default() -> Self {
+        Self::Auto { pending_up: None }
+    }
+}
+
 /// One subscriber's layer state (module documentation).
 #[derive(Debug, Clone, Default)]
 pub struct SubscriberLayers {
-    manual: Option<String>,
+    control: LayerControl<String>,
     current: Option<String>,
     target: Option<String>,
-    /// A higher layer the estimate allows, and since when.
-    up_since: Option<(String, Instant)>,
     last_keyframe_request: Option<Instant>,
 }
 
 impl SubscriberLayers {
     /// The layer set by hand, `None` to follow the estimate.
     pub fn set_manual(&mut self, rid: Option<String>) {
-        self.manual = rid;
+        self.control = match rid {
+            Some(rid) => LayerControl::Manual(rid),
+            None => LayerControl::Auto { pending_up: None },
+        };
     }
 
     /// The layer set by hand.
     #[must_use]
     pub fn manual(&self) -> Option<&str> {
-        self.manual.as_deref()
+        match &self.control {
+            LayerControl::Manual(rid) => Some(rid.as_str()),
+            LayerControl::Auto { .. } => None,
+        }
     }
 
     /// The layer being forwarded.
@@ -158,6 +177,9 @@ impl SubscriberLayers {
     /// Starts over: nothing forwarded (a new publisher). The target stays.
     pub fn reset(&mut self) {
         self.current = None;
+        if let LayerControl::Auto { pending_up } = &mut self.control {
+            *pending_up = None;
+        }
         self.last_keyframe_request = None;
     }
 
@@ -171,33 +193,34 @@ impl SubscriberLayers {
         policy: &LayerPolicy,
     ) -> bool {
         let position = |rid: &str| layers.iter().position(|l| l.rid == rid);
-        let wanted = match self.manual.as_deref().filter(|m| position(m).is_some()) {
-            Some(manual) => {
-                self.up_since = None;
-                Some(manual.to_owned())
+        let wanted = match &mut self.control {
+            LayerControl::Manual(manual) => {
+                if position(manual).is_some() {
+                    Some(manual.clone())
+                } else {
+                    choose(layers, estimate_bps, policy.headroom).map(str::to_owned)
+                }
             }
-            None => {
+            LayerControl::Auto { pending_up } => {
                 let chosen = choose(layers, estimate_bps, policy.headroom).map(str::to_owned);
                 let target_at = self.target.as_deref().and_then(position);
                 match (chosen, target_at) {
-                    (Some(c), Some(t)) if position(&c).is_some_and(|p| p > t) => {
-                        match &self.up_since {
-                            Some((rid, since)) if *rid == c => {
-                                if now.saturating_duration_since(*since) >= policy.up_hold {
-                                    self.up_since = None;
-                                    Some(c)
-                                } else {
-                                    self.target.clone()
-                                }
-                            }
-                            _ => {
-                                self.up_since = Some((c, now));
+                    (Some(c), Some(t)) if position(&c).is_some_and(|p| p > t) => match pending_up {
+                        Some((rid, since)) if *rid == c => {
+                            if now.saturating_duration_since(*since) >= policy.up_hold {
+                                *pending_up = None;
+                                Some(c)
+                            } else {
                                 self.target.clone()
                             }
                         }
-                    }
+                        _ => {
+                            *pending_up = Some((c, now));
+                            self.target.clone()
+                        }
+                    },
                     (chosen, _) => {
-                        self.up_since = None;
+                        *pending_up = None;
                         chosen
                     }
                 }
@@ -205,6 +228,9 @@ impl SubscriberLayers {
         };
         let changed = wanted != self.target;
         self.target = wanted;
+        if self.current == self.target {
+            self.last_keyframe_request = None;
+        }
         changed
     }
 
@@ -214,7 +240,11 @@ impl SubscriberLayers {
         let is_target = self.target.as_deref() == Some(rid);
         if is_target && self.current != self.target && keyframe_start {
             self.current = self.target.clone();
+            self.last_keyframe_request = None;
             return Decision::Switch;
+        }
+        if self.current == self.target {
+            self.last_keyframe_request = None;
         }
         if self.current.as_deref() == Some(rid) {
             Decision::Forward
@@ -226,8 +256,12 @@ impl SubscriberLayers {
     /// The layer to ask a key frame of now, if any: the target, while it is not what is
     /// forwarded, at most once per `keyframe_interval`.
     pub fn keyframe_wanted(&mut self, now: Instant, policy: &LayerPolicy) -> Option<String> {
-        let target = self.target.clone()?;
+        let Some(target) = self.target.clone() else {
+            self.last_keyframe_request = None;
+            return None;
+        };
         if self.current.as_ref() == Some(&target) {
+            self.last_keyframe_request = None;
             return None;
         }
         if self
@@ -268,8 +302,7 @@ pub struct SvcLayer {
 pub struct SvcLayerRouter {
     current: SvcTarget,
     target: SvcTarget,
-    manual: Option<SvcTarget>,
-    up_since: Option<(SvcTarget, Instant)>,
+    control: LayerControl<SvcTarget>,
     last_keyframe_request: Option<Instant>,
 }
 
@@ -282,23 +315,31 @@ impl SvcLayerRouter {
 
     /// Pins a manual [`SvcTarget`], or clears pinning with `None`.
     pub fn set_manual(&mut self, target: Option<SvcTarget>) {
-        self.manual = target;
+        self.control = match target {
+            Some(t) => LayerControl::Manual(t),
+            None => LayerControl::Auto { pending_up: None },
+        };
     }
 
     /// Returns the manually pinned [`SvcTarget`], if any.
     #[must_use]
     pub fn manual(&self) -> Option<SvcTarget> {
-        self.manual
+        match self.control {
+            LayerControl::Manual(t) => Some(t),
+            LayerControl::Auto { .. } => None,
+        }
     }
 
     /// Pins a manual [`SvcTarget`] and immediately updates `target` (and `current` for
     /// downward or temporal-only changes) without requiring a timestamp.
     pub fn pin_target(&mut self, target: SvcTarget) {
-        self.manual = Some(target);
-        self.up_since = None;
+        self.control = LayerControl::Manual(target);
         self.target = target;
         if self.target.spatial <= self.current.spatial {
             self.current = self.target;
+        }
+        if self.current == self.target {
+            self.last_keyframe_request = None;
         }
     }
 
@@ -306,7 +347,9 @@ impl SvcLayerRouter {
     /// preserving any manual pin and desired target.
     pub fn reset(&mut self) {
         self.current = SvcTarget::default();
-        self.up_since = None;
+        if let LayerControl::Auto { pending_up } = &mut self.control {
+            *pending_up = None;
+        }
         self.last_keyframe_request = None;
     }
 
@@ -330,39 +373,39 @@ impl SvcLayerRouter {
         estimate_bps: Option<f64>,
         policy: &LayerPolicy,
     ) -> bool {
-        let wanted = if let Some(manual) = self.manual {
-            self.up_since = None;
-            manual
-        } else {
-            let Some(lowest) = layers.first().map(|l| l.target) else {
-                return false;
-            };
-            let chosen = match estimate_bps {
-                None => lowest,
-                Some(est) => layers
-                    .iter()
-                    .rev()
-                    .find(|l| l.bitrate_bps <= est * policy.headroom)
-                    .map_or(lowest, |l| l.target),
-            };
-            if chosen > self.target {
-                match self.up_since {
-                    Some((cand, since)) if cand == chosen => {
-                        if now.saturating_duration_since(since) >= policy.up_hold {
-                            self.up_since = None;
-                            chosen
-                        } else {
+        let wanted = match &mut self.control {
+            LayerControl::Manual(manual) => *manual,
+            LayerControl::Auto { pending_up } => {
+                let Some(lowest) = layers.first().map(|l| l.target) else {
+                    return false;
+                };
+                let chosen = match estimate_bps {
+                    None => lowest,
+                    Some(est) => layers
+                        .iter()
+                        .rev()
+                        .find(|l| l.bitrate_bps <= est * policy.headroom)
+                        .map_or(lowest, |l| l.target),
+                };
+                if chosen > self.target {
+                    match *pending_up {
+                        Some((cand, since)) if cand == chosen => {
+                            if now.saturating_duration_since(since) >= policy.up_hold {
+                                *pending_up = None;
+                                chosen
+                            } else {
+                                self.target
+                            }
+                        }
+                        _ => {
+                            *pending_up = Some((chosen, now));
                             self.target
                         }
                     }
-                    _ => {
-                        self.up_since = Some((chosen, now));
-                        self.target
-                    }
+                } else {
+                    *pending_up = None;
+                    chosen
                 }
-            } else {
-                self.up_since = None;
-                chosen
             }
         };
         let changed = wanted != self.target;
@@ -370,6 +413,9 @@ impl SvcLayerRouter {
         // Downward spatial/temporal drops and temporal-only upgrades take effect immediately.
         if self.target.spatial <= self.current.spatial {
             self.current = self.target;
+        }
+        if self.current == self.target {
+            self.last_keyframe_request = None;
         }
         changed
     }
@@ -384,9 +430,13 @@ impl SvcLayerRouter {
     ) -> Decision {
         if self.target.spatial > self.current.spatial && (keyframe_start || switching_up_point) {
             self.current = self.target;
+            self.last_keyframe_request = None;
             if spatial <= self.current.spatial && temporal <= self.current.temporal {
                 return Decision::Switch;
             }
+        }
+        if self.current == self.target {
+            self.last_keyframe_request = None;
         }
         if spatial <= self.current.spatial && temporal <= self.current.temporal {
             Decision::Forward
@@ -399,6 +449,9 @@ impl SvcLayerRouter {
     /// take effect.
     pub fn keyframe_wanted(&mut self, now: Instant, policy: &LayerPolicy) -> bool {
         if self.target.spatial <= self.current.spatial {
+            if self.current == self.target {
+                self.last_keyframe_request = None;
+            }
             return false;
         }
         if self
@@ -527,5 +580,96 @@ mod tests {
         assert_eq!(r.on_packet(1, 0, false, false), Decision::Drop);
         assert_eq!(r.on_packet(1, 0, true, false), Decision::Switch);
         assert_eq!(r.on_packet(1, 1, false, false), Decision::Forward);
+    }
+
+    #[test]
+    fn manual_clears_pending_upgrade_and_steady_state_clears_keyframe_timer() {
+        let t0 = Instant::now();
+        let policy = LayerPolicy::default();
+        let l = layers();
+
+        // SubscriberLayers: start pending upgrade "h" -> "f", then pin manual -> clears pending_up.
+        let mut s = SubscriberLayers::default();
+        assert!(s.update(t0, &l, Some(600_000.0), &policy));
+        assert_eq!(s.target(), Some("h"));
+        // Begins hold-down toward "f".
+        assert!(!s.update(t0, &l, Some(5_000_000.0), &policy));
+        // Pinning manual clears pending_up; returning to Auto starts fresh hold-down.
+        s.set_manual(Some("h".to_owned()));
+        s.set_manual(None);
+        // Only 1s after t0+1s (so t0+2s would have expired the old timer if not cleared).
+        assert!(!s.update(t0 + Duration::from_secs(1), &l, Some(5_000_000.0), &policy));
+        assert!(!s.update(t0 + Duration::from_secs(2), &l, Some(5_000_000.0), &policy));
+        assert_eq!(s.target(), Some("h"));
+        assert!(s.update(t0 + Duration::from_secs(3), &l, Some(5_000_000.0), &policy));
+        assert_eq!(s.target(), Some("f"));
+
+        // Request a keyframe for "f", switch to "f" (steady state clears last_keyframe_request),
+        // then immediately request a new target "q" within keyframe_interval -> must allow PLI!
+        assert_eq!(
+            s.keyframe_wanted(t0 + Duration::from_secs(3), &policy),
+            Some("f".to_owned())
+        );
+        assert_eq!(s.on_packet("f", true), Decision::Switch);
+        assert_eq!(s.last_keyframe_request, None);
+        assert!(s.update(
+            t0 + Duration::from_millis(3_100),
+            &l,
+            Some(100_000.0),
+            &policy
+        ));
+        assert_eq!(
+            s.keyframe_wanted(t0 + Duration::from_millis(3_100), &policy),
+            Some("q".to_owned())
+        );
+
+        // SvcLayerRouter: same steady-state clearing & manual-clears-pending_up invariant.
+        let svc_layers = vec![
+            SvcLayer {
+                target: SvcTarget {
+                    spatial: 0,
+                    temporal: 0,
+                },
+                bitrate_bps: 150_000.0,
+            },
+            SvcLayer {
+                target: SvcTarget {
+                    spatial: 1,
+                    temporal: 1,
+                },
+                bitrate_bps: 1_000_000.0,
+            },
+        ];
+        let mut r = SvcLayerRouter::new();
+        r.update(t0, &svc_layers, Some(200_000.0), &policy);
+        // Start pending upgrade at t0.
+        assert!(!r.update(t0, &svc_layers, Some(2_000_000.0), &policy));
+        // Pin manual then release -> must clear old pending_up timestamp.
+        r.set_manual(Some(SvcTarget {
+            spatial: 0,
+            temporal: 0,
+        }));
+        r.set_manual(None);
+        assert!(!r.update(
+            t0 + Duration::from_secs(1),
+            &svc_layers,
+            Some(2_000_000.0),
+            &policy
+        ));
+        assert!(!r.update(
+            t0 + Duration::from_secs(2),
+            &svc_layers,
+            Some(2_000_000.0),
+            &policy
+        ));
+        assert!(r.update(
+            t0 + Duration::from_secs(3),
+            &svc_layers,
+            Some(2_000_000.0),
+            &policy
+        ));
+        assert!(r.keyframe_wanted(t0 + Duration::from_secs(3), &policy));
+        assert_eq!(r.on_packet(1, 1, true, false), Decision::Switch);
+        assert_eq!(r.last_keyframe_request, None);
     }
 }

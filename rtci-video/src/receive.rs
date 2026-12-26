@@ -126,16 +126,22 @@ pub enum DecodeOutcome {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingRpsi {
+    /// VP8 or VP9 Picture ID already carried in the RTP payload descriptor.
+    PictureId(DecodedPicture),
+    /// H.265 picture awaiting `PicOrderCntVal` attribution from the decoder.
+    Hevc { payload_type: u8 },
+}
+
 #[derive(Debug, Clone)]
 struct Pending {
     first_arrival: Instant,
     last_arrival: Instant,
     multi_packet: bool,
     keyframe: bool,
-    /// The VP8 or VP9 Picture ID the picture carried, with its payload type.
-    picture: Option<DecodedPicture>,
-    /// The payload type of an H.265 picture (named by the decoder's PicOrderCntVal).
-    hevc: Option<u8>,
+    /// Optional RPSI reference identity carried by or awaiting this picture.
+    rpsi: Option<PendingRpsi>,
 }
 
 /// A picture the decoder decoded, as a Reference Picture Selection Indication names it (RFC
@@ -204,9 +210,9 @@ pub struct ReceivePipeline {
     /// The last picture with a Picture ID (or a PicOrderCntVal the decoder gave) that the
     /// decoder decoded without asking for a key frame.
     last_decoded_picture: Option<DecodedPicture>,
-    /// The payload type of the last H.265 picture decoded without a request for a key frame,
-    /// until the decoder gives its PicOrderCntVal.
-    hevc_awaiting_order: Option<u8>,
+    /// Decoded H.265 pictures awaiting `PicOrderCntVal` attribution from the decoder, keyed by
+    /// decode `token` and bounded to `max_pending_decodes.max(1)` entries.
+    hevc_awaiting_order: BTreeMap<u64, u8>,
     /// Recent per-frame `abs-capture-time` timestamps keyed by RTP timestamp (oldest first).
     capture_times: VecDeque<(u32, CaptureTimestamp)>,
 }
@@ -233,7 +239,7 @@ impl ReceivePipeline {
             frames_dropped_by_finder: 0,
             rtt: None,
             last_decoded_picture: None,
-            hevc_awaiting_order: None,
+            hevc_awaiting_order: BTreeMap::new(),
             capture_times: VecDeque::new(),
             codec,
             config,
@@ -271,12 +277,39 @@ impl ReceivePipeline {
         if nuh_layer_id > 0x3f {
             return;
         }
-        if let Some(payload_type) = self.hevc_awaiting_order.take() {
+        if let Some((_, payload_type)) = self.hevc_awaiting_order.pop_last() {
             self.last_decoded_picture = Some(DecodedPicture::Hevc {
                 payload_type,
                 nuh_layer_id,
                 pic_order_cnt_val,
             });
+        }
+    }
+
+    /// Attributes `nuh_layer_id` and `pic_order_cnt_val` to the specific H.265 decode `token`
+    /// previously completed via [`on_decoded`](Self::on_decoded).
+    ///
+    /// Returns `true` if `token` was awaiting H.265 picture-order attribution (and
+    /// `nuh_layer_id <= 63`), `false` otherwise. Unlike [`Self::set_hevc_picture_order`], this
+    /// preserves concurrent pipelined H.265 decodes keyed by `token`.
+    pub fn set_hevc_picture_order_for_token(
+        &mut self,
+        token: u64,
+        nuh_layer_id: u8,
+        pic_order_cnt_val: u32,
+    ) -> bool {
+        if nuh_layer_id > 0x3f {
+            return false;
+        }
+        if let Some(payload_type) = self.hevc_awaiting_order.remove(&token) {
+            self.last_decoded_picture = Some(DecodedPicture::Hevc {
+                payload_type,
+                nuh_layer_id,
+                pic_order_cnt_val,
+            });
+            true
+        } else {
+            false
         }
     }
 
@@ -557,7 +590,7 @@ impl ReceivePipeline {
         self.finder.clear_to(last_seq);
         let keyframe = frames.first().is_some_and(|f| f.is_keyframe());
         let frame = combine(frames);
-        let picture = match frame.frame.header {
+        let rpsi = match frame.frame.header {
             CodecHeader::Vp8 {
                 picture_id: Some((picture_id, extended)),
                 ..
@@ -565,14 +598,16 @@ impl ReceivePipeline {
             | CodecHeader::Vp9 {
                 picture_id: Some((picture_id, extended)),
                 ..
-            } => Some(DecodedPicture::PictureId {
+            } => Some(PendingRpsi::PictureId(DecodedPicture::PictureId {
                 payload_type: frame.frame.payload_type,
                 picture_id,
                 extended,
+            })),
+            _ if frame.frame.codec == Codec::H265 => Some(PendingRpsi::Hevc {
+                payload_type: frame.frame.payload_type,
             }),
             _ => None,
         };
-        let hevc = (frame.frame.codec == Codec::H265).then_some(frame.frame.payload_type);
         let token = self.next_token;
         self.next_token += 1;
         self.pending.insert(
@@ -582,8 +617,7 @@ impl ReceivePipeline {
                 last_arrival,
                 multi_packet: packets > 1,
                 keyframe,
-                picture,
-                hevc,
+                rpsi,
             },
         );
         DecodeRequest {
@@ -626,11 +660,21 @@ impl ReceivePipeline {
                 }
                 s.frame_size = Some((width, height));
                 if request_key_frame {
-                    self.hevc_awaiting_order = None;
-                } else if p.picture.is_some() {
-                    self.last_decoded_picture = p.picture;
+                    self.hevc_awaiting_order.clear();
                 } else {
-                    self.hevc_awaiting_order = p.hevc;
+                    match p.rpsi {
+                        Some(PendingRpsi::PictureId(pic)) => {
+                            self.last_decoded_picture = Some(pic);
+                        }
+                        Some(PendingRpsi::Hevc { payload_type }) => {
+                            let limit = self.config.max_pending_decodes.max(1);
+                            while self.hevc_awaiting_order.len() >= limit {
+                                self.hevc_awaiting_order.pop_first();
+                            }
+                            self.hevc_awaiting_order.insert(token, payload_type);
+                        }
+                        None => {}
+                    }
                 }
                 self.decoded_at.push_back(now);
                 self.timing.on_decode_time(now, decode_time);
@@ -638,7 +682,7 @@ impl ReceivePipeline {
                     .on_decoded(now, true, p.keyframe, request_key_frame);
             }
             DecodeOutcome::Failed => {
-                self.hevc_awaiting_order = None;
+                self.hevc_awaiting_order.clear();
                 self.stats.decode_errors += 1;
                 self.keyframes.on_decoded(now, false, p.keyframe, false);
             }
@@ -925,6 +969,77 @@ mod tests {
         decode_next(&mut p, at, DecodeOutcome::Failed);
         p.set_hevc_picture_order(0, 2);
         assert_eq!(p.last_decoded_picture(), hevc(1), "the picture failed");
+    }
+
+    #[test]
+    fn pipelined_h265_decodes_preserve_per_token_poc_attribution() {
+        let t0 = Instant::now();
+        let packet = |n: u16, key: bool, payload_type: u8| VideoPacket {
+            arrival: t0 + FRAME * u32::from(n),
+            sequence_number: n,
+            timestamp: u32::from(n) * 3000,
+            marker: true,
+            payload_type,
+            ssrc: 1,
+            payload: bytes::Bytes::from(vec![if key { 19 << 1 } else { 1 << 1 }, 1, 0xaf, 0x55]),
+            dependency_descriptor: None,
+            playout_delay_ms: None,
+            retransmitted: false,
+        };
+        let decoded = DecodeOutcome::Decoded {
+            width: 320,
+            height: 240,
+            qp: None,
+            decode_time: Duration::from_millis(1),
+            request_key_frame: false,
+        };
+        let cfg = ReceiveConfig {
+            max_pending_decodes: 3,
+            ..ReceiveConfig::default()
+        };
+        let mut p = ReceivePipeline::new(Codec::H265, t0, cfg);
+        p.insert_packet(packet(0, true, 102));
+        p.insert_packet(packet(1, false, 103));
+
+        // Release and decode BOTH pictures before attributing either POC.
+        let r0 = p.poll_frame(t0).expect("frame 0");
+        p.on_decoded(t0, r0.token, decoded);
+        let mut r1 = None;
+        for ms in 0..2000 {
+            let now = t0 + Duration::from_millis(ms);
+            p.handle_timeout(now);
+            if let Some(req) = p.poll_frame(now) {
+                p.on_decoded(now, req.token, decoded);
+                r1 = Some(req);
+                break;
+            }
+        }
+        let r1 = r1.expect("frame 1");
+        assert_ne!(r0.token, r1.token);
+
+        // Token 0 was NOT overwritten by token 1!
+        assert!(p.set_hevc_picture_order_for_token(r0.token, 1, 10));
+        assert_eq!(
+            p.last_decoded_picture(),
+            Some(DecodedPicture::Hevc {
+                payload_type: 102,
+                nuh_layer_id: 1,
+                pic_order_cnt_val: 10,
+            })
+        );
+        // Second attribution on already-consumed token 0 is rejected.
+        assert!(!p.set_hevc_picture_order_for_token(r0.token, 1, 99));
+
+        // Token 1 is still preserved with its distinct payload_type 103.
+        assert!(p.set_hevc_picture_order_for_token(r1.token, 2, 11));
+        assert_eq!(
+            p.last_decoded_picture(),
+            Some(DecodedPicture::Hevc {
+                payload_type: 103,
+                nuh_layer_id: 2,
+                pic_order_cnt_val: 11,
+            })
+        );
     }
 
     #[test]

@@ -326,10 +326,40 @@ impl TimedAgentAudioEvent {
     }
 }
 
-/// Internal endpointing state of [`VoiceAgentPipeline`].
+/// Coupled 64-bit NTP `abs-capture-time` anchor and optional sender clock offset.
+///
+/// Storing the optional clock offset inside the anchor makes it structurally impossible to
+/// hold a clock offset without a corresponding NTP capture timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CaptureAnchor {
+    ntp_time: u64,
+    clock_offset: Option<i64>,
+}
+
+impl CaptureAnchor {
+    fn advance_ms(self, ms: u64) -> Self {
+        Self {
+            ntp_time: self.ntp_time.wrapping_add(ms_to_ntp64(ms)),
+            clock_offset: self.clock_offset,
+        }
+    }
+
+    fn rewind_ms(self, ms: u64) -> Self {
+        Self {
+            ntp_time: self.ntp_time.wrapping_sub(ms_to_ntp64(ms)),
+            clock_offset: self.clock_offset,
+        }
+    }
+}
+
+/// Internal endpointing state of [`VoiceAgentPipeline`].
+///
+/// The speech onset debounce buffer lives strictly inside [`EndpointState::Idle`] so
+/// [`EndpointState::Active`] can never retain stale pre-roll chunks.
 enum EndpointState {
-    Idle,
+    Idle {
+        onset_buffer: Vec<PendingChunk>,
+    },
     Active {
         start_timestamp_ms: u64,
         silence_frames: u32,
@@ -339,8 +369,7 @@ enum EndpointState {
 /// Buffered pre-roll chunk collected while debouncing speech onset (`min_speech_frames > 1`).
 struct PendingChunk {
     timestamp_ms: u64,
-    capture_ntp_time: Option<u64>,
-    estimated_capture_clock_offset: Option<i64>,
+    capture_anchor: Option<CaptureAnchor>,
     pcm: Vec<i16>,
 }
 
@@ -354,12 +383,9 @@ pub struct VoiceAgentPipeline {
     vad: AudioLevelMeter,
     last_audio_level: Option<AudioLevelExtension>,
     abs_capture_time_ext_id: Option<u8>,
-    last_capture_ntp_time: Option<u64>,
-    last_capture_clock_offset: Option<i64>,
-    inbound_next_capture_ntp: Option<u64>,
-    inbound_next_capture_offset: Option<i64>,
+    last_capture_anchor: Option<CaptureAnchor>,
+    inbound_next_capture: Option<CaptureAnchor>,
     endpoint_state: EndpointState,
-    onset_buffer: Vec<PendingChunk>,
     inbound_resampler: Resampler,
     inbound_48k_buf: VecDeque<i16>,
     inbound_next_ts_ms: Option<u64>,
@@ -402,12 +428,11 @@ impl VoiceAgentPipeline {
             vad,
             last_audio_level: None,
             abs_capture_time_ext_id: None,
-            last_capture_ntp_time: None,
-            last_capture_clock_offset: None,
-            inbound_next_capture_ntp: None,
-            inbound_next_capture_offset: None,
-            endpoint_state: EndpointState::Idle,
-            onset_buffer: Vec::new(),
+            last_capture_anchor: None,
+            inbound_next_capture: None,
+            endpoint_state: EndpointState::Idle {
+                onset_buffer: Vec::new(),
+            },
             inbound_resampler,
             inbound_48k_buf: VecDeque::with_capacity(FRAME_20MS * 2),
             inbound_next_ts_ms: None,
@@ -461,14 +486,14 @@ impl VoiceAgentPipeline {
     /// Returns the most recent correlated 64-bit NTP `abs-capture-time` observed on inbound audio.
     #[must_use]
     pub fn last_capture_ntp_time(&self) -> Option<u64> {
-        self.last_capture_ntp_time
+        self.last_capture_anchor.map(|a| a.ntp_time)
     }
 
     /// Returns the most recent signed 32.32 fixed-point estimated capture clock offset observed
     /// on inbound audio, if the sender included it in `abs-capture-time`.
     #[must_use]
     pub fn last_capture_clock_offset(&self) -> Option<i64> {
-        self.last_capture_clock_offset
+        self.last_capture_anchor.and_then(|a| a.clock_offset)
     }
 
     /// Returns the number of 48 kHz mono outbound TTS samples currently queued.
@@ -493,12 +518,11 @@ impl VoiceAgentPipeline {
     pub fn reset(&mut self) {
         self.vad = AudioLevelMeter::new(self.config.vad_threshold_dbov, 0);
         self.last_audio_level = None;
-        self.last_capture_ntp_time = None;
-        self.last_capture_clock_offset = None;
-        self.inbound_next_capture_ntp = None;
-        self.inbound_next_capture_offset = None;
-        self.endpoint_state = EndpointState::Idle;
-        self.onset_buffer.clear();
+        self.last_capture_anchor = None;
+        self.inbound_next_capture = None;
+        self.endpoint_state = EndpointState::Idle {
+            onset_buffer: Vec::new(),
+        };
         self.inbound_resampler.reset();
         self.inbound_48k_buf.clear();
         self.inbound_next_ts_ms = None;
@@ -546,14 +570,17 @@ impl VoiceAgentPipeline {
             // Anchor the next complete 20 ms frame's capture time, accounting for any partial
             // buffered samples already waiting in `inbound_48k_buf`.
             let buffered_ms = samples_to_ms(self.inbound_48k_buf.len(), self.config.clock_rate);
-            self.inbound_next_capture_ntp = Some(ntp.wrapping_sub(ms_to_ntp64(buffered_ms)));
-            self.inbound_next_capture_offset = estimated_capture_clock_offset;
-        } else if self.inbound_next_capture_ntp.is_none()
-            && let Some(last_ntp) = self.last_capture_ntp_time
+            self.inbound_next_capture = Some(
+                CaptureAnchor {
+                    ntp_time: ntp,
+                    clock_offset: estimated_capture_clock_offset,
+                }
+                .rewind_ms(buffered_ms),
+            );
+        } else if self.inbound_next_capture.is_none()
+            && let Some(last_anchor) = self.last_capture_anchor
         {
-            self.inbound_next_capture_ntp =
-                Some(last_ntp.wrapping_add(ms_to_ntp64(FRAME_DURATION_MS)));
-            self.inbound_next_capture_offset = self.last_capture_clock_offset;
+            self.inbound_next_capture = Some(last_anchor.advance_ms(FRAME_DURATION_MS));
         }
         self.inbound_48k_buf.extend(pcm_48khz.iter().copied());
 
@@ -567,25 +594,16 @@ impl VoiceAgentPipeline {
             }
             let frame_ts = self.inbound_next_ts_ms.unwrap_or(timestamp_ms);
             self.inbound_next_ts_ms = Some(frame_ts.saturating_add(FRAME_DURATION_MS));
-            let frame_capture_ntp = self.inbound_next_capture_ntp;
-            let frame_capture_offset = self.inbound_next_capture_offset;
-            if let Some(ntp) = frame_capture_ntp {
-                self.last_capture_ntp_time = Some(ntp);
-                self.last_capture_clock_offset = frame_capture_offset;
-                self.inbound_next_capture_ntp =
-                    Some(ntp.wrapping_add(ms_to_ntp64(FRAME_DURATION_MS)));
+            let frame_capture = self.inbound_next_capture;
+            if let Some(anchor) = frame_capture {
+                self.last_capture_anchor = Some(anchor);
+                self.inbound_next_capture = Some(anchor.advance_ms(FRAME_DURATION_MS));
             }
-            self.process_inbound_20ms_frame(
-                &frame,
-                frame_ts,
-                frame_capture_ntp,
-                frame_capture_offset,
-                &mut events,
-            );
+            self.process_inbound_20ms_frame(&frame, frame_ts, frame_capture, &mut events);
         }
         if self.inbound_48k_buf.is_empty() {
             self.inbound_next_ts_ms = None;
-            self.inbound_next_capture_ntp = None;
+            self.inbound_next_capture = None;
         }
         events
     }
@@ -716,8 +734,7 @@ impl VoiceAgentPipeline {
         &mut self,
         frame_48k: &[i16; FRAME_20MS],
         timestamp_ms: u64,
-        capture_ntp_time: Option<u64>,
-        estimated_capture_clock_offset: Option<i64>,
+        capture_anchor: Option<CaptureAnchor>,
         events: &mut Vec<TimedAgentAudioEvent>,
     ) {
         self.inbound_f32_scratch.clear();
@@ -727,25 +744,32 @@ impl VoiceAgentPipeline {
         let level_ext = self.vad.measure(&self.inbound_f32_scratch);
         self.last_audio_level = Some(level_ext);
         let is_speech = level_ext.voice;
+        let capture_ntp_time = capture_anchor.map(|a| a.ntp_time);
+        let estimated_capture_clock_offset = capture_anchor.and_then(|a| a.clock_offset);
 
-        match self.endpoint_state {
-            EndpointState::Idle => {
+        match &self.endpoint_state {
+            EndpointState::Idle { .. } => {
                 if is_speech {
                     let resampled = self.resample_inbound_scratch();
-                    self.onset_buffer.push(PendingChunk {
+                    let EndpointState::Idle { onset_buffer } = &mut self.endpoint_state else {
+                        unreachable!("checked Idle above");
+                    };
+                    onset_buffer.push(PendingChunk {
                         timestamp_ms,
-                        capture_ntp_time,
-                        estimated_capture_clock_offset,
+                        capture_anchor,
                         pcm: resampled,
                     });
-                    if self.onset_buffer.len() as u32 >= self.config.min_speech_frames {
-                        let start_timestamp_ms = self.onset_buffer[0].timestamp_ms;
-                        let start_capture_ntp = self.onset_buffer[0].capture_ntp_time;
-                        let start_capture_offset =
-                            self.onset_buffer[0].estimated_capture_clock_offset;
-                        self.endpoint_state = EndpointState::Active {
-                            start_timestamp_ms,
-                            silence_frames: 0,
+                    if onset_buffer.len() as u32 >= self.config.min_speech_frames {
+                        let start_timestamp_ms = onset_buffer[0].timestamp_ms;
+                        let start_anchor = onset_buffer[0].capture_anchor;
+                        let EndpointState::Idle { onset_buffer } = std::mem::replace(
+                            &mut self.endpoint_state,
+                            EndpointState::Active {
+                                start_timestamp_ms,
+                                silence_frames: 0,
+                            },
+                        ) else {
+                            unreachable!("checked Idle above");
                         };
                         if self.config.barge_in_enabled && !self.tts_outbound_samples.is_empty() {
                             let flushed_tts_ms = self.interrupt_tts();
@@ -762,30 +786,37 @@ impl VoiceAgentPipeline {
                             event: AgentAudioEvent::SpeechStart {
                                 timestamp_ms: start_timestamp_ms,
                             },
-                            capture_ntp_time: start_capture_ntp,
-                            estimated_capture_clock_offset: start_capture_offset,
+                            capture_ntp_time: start_anchor.map(|a| a.ntp_time),
+                            estimated_capture_clock_offset: start_anchor
+                                .and_then(|a| a.clock_offset),
                         });
                         let ai_rate = self.config.ai_sample_rate;
-                        for chunk in self.onset_buffer.drain(..) {
+                        for chunk in onset_buffer {
                             events.push(TimedAgentAudioEvent {
                                 event: AgentAudioEvent::AudioChunk {
                                     sample_rate: ai_rate,
                                     pcm: chunk.pcm,
                                     timestamp_ms: chunk.timestamp_ms,
                                 },
-                                capture_ntp_time: chunk.capture_ntp_time,
+                                capture_ntp_time: chunk.capture_anchor.map(|a| a.ntp_time),
                                 estimated_capture_clock_offset: chunk
-                                    .estimated_capture_clock_offset,
+                                    .capture_anchor
+                                    .and_then(|a| a.clock_offset),
                             });
                         }
                     }
-                } else if !self.onset_buffer.is_empty() {
-                    // False onset (transient click shorter than min_speech_frames).
-                    self.onset_buffer.clear();
-                    self.inbound_resampler.reset();
+                } else {
+                    let EndpointState::Idle { onset_buffer } = &mut self.endpoint_state else {
+                        unreachable!("checked Idle above");
+                    };
+                    if !onset_buffer.is_empty() {
+                        // False onset (transient click shorter than min_speech_frames).
+                        onset_buffer.clear();
+                        self.inbound_resampler.reset();
+                    }
                 }
             }
-            EndpointState::Active {
+            &EndpointState::Active {
                 start_timestamp_ms,
                 mut silence_frames,
             } => {
@@ -814,11 +845,13 @@ impl VoiceAgentPipeline {
                                 timestamp_ms: end_ts,
                                 duration_ms,
                             },
-                            capture_ntp_time: capture_ntp_time
-                                .map(|ntp| ntp.wrapping_add(ms_to_ntp64(FRAME_DURATION_MS))),
+                            capture_ntp_time: capture_anchor
+                                .map(|a| a.advance_ms(FRAME_DURATION_MS).ntp_time),
                             estimated_capture_clock_offset,
                         });
-                        self.endpoint_state = EndpointState::Idle;
+                        self.endpoint_state = EndpointState::Idle {
+                            onset_buffer: Vec::new(),
+                        };
                         self.inbound_resampler.reset();
                     } else {
                         self.endpoint_state = EndpointState::Active {
@@ -2557,5 +2590,44 @@ mod tests {
         );
         assert_eq!(tl.len(), 1);
         assert_eq!(tl.entries()[0].kind, TimelineEventKind::BargeIn);
+    }
+
+    #[test]
+    fn clock_offset_cannot_exist_without_ntp_anchor_and_active_holds_no_onset_buffer() {
+        let config = VoiceAgentConfig {
+            ai_sample_rate: 16_000,
+            min_speech_frames: 2,
+            silence_hangover_frames: 2,
+            ..VoiceAgentConfig::default()
+        };
+        let mut gateway = VoiceAgentPipeline::new(config).unwrap();
+        let tone = sine_pcm16(48_000, 440.0, 0.5, FRAME_20MS);
+
+        // Passing an offset WITHOUT an NTP timestamp must never populate clock_offset.
+        let ev0 = gateway.push_inbound_pcm_with_capture_time(&tone, 0, None, Some(12345));
+        assert!(ev0.is_empty());
+        assert_eq!(gateway.last_capture_ntp_time(), None);
+        assert_eq!(gateway.last_capture_clock_offset(), None);
+
+        // Confirm onset -> transitions Idle { onset_buffer } -> Active (no onset buffer exists).
+        let ev1 = gateway.push_inbound_pcm_with_capture_time(&tone, 20, None, Some(99999));
+        assert_eq!(ev1.len(), 3);
+        assert!(gateway.is_user_speaking());
+        assert_eq!(gateway.last_capture_ntp_time(), None);
+        assert_eq!(gateway.last_capture_clock_offset(), None);
+        for ev in &ev1 {
+            assert_eq!(ev.capture_ntp_time, None);
+            assert_eq!(ev.estimated_capture_clock_offset, None);
+        }
+
+        // Reset clears anchor cleanly.
+        let ntp0: u64 = 3_900_000_000u64 << 32;
+        let _ = gateway.push_inbound_pcm_with_capture_time(&tone, 40, Some(ntp0), Some(42));
+        assert_eq!(gateway.last_capture_ntp_time(), Some(ntp0));
+        assert_eq!(gateway.last_capture_clock_offset(), Some(42));
+        gateway.reset();
+        assert_eq!(gateway.last_capture_ntp_time(), None);
+        assert_eq!(gateway.last_capture_clock_offset(), None);
+        assert!(!gateway.is_user_speaking());
     }
 }

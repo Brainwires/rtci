@@ -182,6 +182,27 @@ impl LinkMetricsSample {
     }
 }
 
+/// Internal recovery tracker coupled strictly to [`RegionHealthState::Degraded`].
+///
+/// [`Healthy`](Self::Healthy) and [`Down`](Self::Down) structurally cannot hold a stale
+/// consecutive healthy sample count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HealthTracker {
+    Healthy,
+    Degraded { consecutive_healthy_samples: u32 },
+    Down,
+}
+
+impl HealthTracker {
+    fn state(self) -> RegionHealthState {
+        match self {
+            Self::Healthy => RegionHealthState::Healthy,
+            Self::Degraded { .. } => RegionHealthState::Degraded,
+            Self::Down => RegionHealthState::Down,
+        }
+    }
+}
+
 /// Live health and telemetry state of a directed inter-region link.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LinkHealth {
@@ -197,7 +218,7 @@ pub struct LinkHealth {
     pub last_heartbeat: Instant,
     /// Current health classification.
     pub state: RegionHealthState,
-    consecutive_healthy_samples: u32,
+    tracker: HealthTracker,
 }
 
 impl LinkHealth {
@@ -212,7 +233,7 @@ impl LinkHealth {
             capacity_weight: 1.0,
             last_heartbeat: now,
             state: RegionHealthState::Healthy,
-            consecutive_healthy_samples: 0,
+            tracker: HealthTracker::Healthy,
         }
     }
 
@@ -225,21 +246,27 @@ impl LinkHealth {
         now: Instant,
         config: &HealthConfig,
     ) -> Self {
-        let mut h = Self {
-            rtt_ms: sanitize_non_negative(rtt_ms),
-            loss_ratio: sanitize_loss(loss_ratio),
-            load: sanitize_non_negative(load),
+        let rtt_ms = sanitize_non_negative(rtt_ms);
+        let loss_ratio = sanitize_loss(loss_ratio);
+        let load = sanitize_non_negative(load);
+        let tracker = if loss_ratio >= config.down_loss {
+            HealthTracker::Down
+        } else if rtt_ms > config.degraded_rtt_ms || loss_ratio > config.degraded_loss {
+            HealthTracker::Degraded {
+                consecutive_healthy_samples: 0,
+            }
+        } else {
+            HealthTracker::Healthy
+        };
+        Self {
+            rtt_ms,
+            loss_ratio,
+            load,
             capacity_weight: 1.0,
             last_heartbeat: now,
-            state: RegionHealthState::Healthy,
-            consecutive_healthy_samples: 0,
-        };
-        if h.loss_ratio >= config.down_loss {
-            h.state = RegionHealthState::Down;
-        } else if h.rtt_ms > config.degraded_rtt_ms || h.loss_ratio > config.degraded_loss {
-            h.state = RegionHealthState::Degraded;
+            state: tracker.state(),
+            tracker,
         }
-        h
     }
 
     /// Sets the relative capacity weight (clamped to at least `0.01`).
@@ -247,6 +274,24 @@ impl LinkHealth {
     pub fn with_capacity_weight(mut self, capacity_weight: f64) -> Self {
         self.capacity_weight = sanitize_capacity(capacity_weight);
         self
+    }
+
+    fn sync_tracker_from_state(&mut self) {
+        if self.tracker.state() != self.state {
+            self.tracker = match self.state {
+                RegionHealthState::Healthy => HealthTracker::Healthy,
+                RegionHealthState::Degraded => HealthTracker::Degraded {
+                    consecutive_healthy_samples: 0,
+                },
+                RegionHealthState::Down => HealthTracker::Down,
+            };
+        }
+    }
+
+    fn set_tracker(&mut self, tracker: HealthTracker) -> RegionHealthState {
+        self.tracker = tracker;
+        self.state = tracker.state();
+        self.state
     }
 
     /// Updates EWMA RTT, packet loss, load, and heartbeat freshness from `sample` at `now`,
@@ -257,12 +302,13 @@ impl LinkHealth {
         now: Instant,
         config: &HealthConfig,
     ) -> RegionHealthState {
+        self.sync_tracker_from_state();
         let rtt = sanitize_non_negative(sample.rtt_ms);
         let loss = sanitize_loss(sample.loss_ratio);
         let load = sanitize_non_negative(sample.load);
         let alpha = config.ewma_alpha.clamp(0.01, 1.0);
 
-        if self.state == RegionHealthState::Down {
+        if matches!(self.tracker, HealthTracker::Down) {
             // Re-seed EWMA on first fresh measurement after an outage so stale pre-outage
             // numbers do not trap recovery.
             self.rtt_ms = rtt;
@@ -276,9 +322,7 @@ impl LinkHealth {
 
         // Instant catastrophic loss or EWMA loss crossing down_loss immediately marks Down.
         if loss >= config.down_loss || self.loss_ratio >= config.down_loss {
-            self.state = RegionHealthState::Down;
-            self.consecutive_healthy_samples = 0;
-            return self.state;
+            return self.set_tracker(HealthTracker::Down);
         }
 
         let within_healthy_band =
@@ -286,44 +330,54 @@ impl LinkHealth {
         let exceeds_degraded_band =
             self.rtt_ms > config.degraded_rtt_ms || self.loss_ratio > config.degraded_loss;
 
-        match self.state {
-            RegionHealthState::Healthy => {
+        let next = match self.tracker {
+            HealthTracker::Healthy => {
                 if exceeds_degraded_band {
-                    self.state = RegionHealthState::Degraded;
-                    self.consecutive_healthy_samples = 0;
-                }
-            }
-            RegionHealthState::Degraded => {
-                if within_healthy_band {
-                    self.consecutive_healthy_samples =
-                        self.consecutive_healthy_samples.saturating_add(1);
-                    if self.consecutive_healthy_samples >= config.recovery_probes.max(1) {
-                        self.state = RegionHealthState::Healthy;
-                        self.consecutive_healthy_samples = 0;
+                    HealthTracker::Degraded {
+                        consecutive_healthy_samples: 0,
                     }
                 } else {
-                    self.consecutive_healthy_samples = 0;
+                    HealthTracker::Healthy
                 }
             }
-            RegionHealthState::Down => {
+            HealthTracker::Degraded {
+                consecutive_healthy_samples,
+            } => {
+                if within_healthy_band {
+                    let count = consecutive_healthy_samples.saturating_add(1);
+                    if count >= config.recovery_probes.max(1) {
+                        HealthTracker::Healthy
+                    } else {
+                        HealthTracker::Degraded {
+                            consecutive_healthy_samples: count,
+                        }
+                    }
+                } else {
+                    HealthTracker::Degraded {
+                        consecutive_healthy_samples: 0,
+                    }
+                }
+            }
+            HealthTracker::Down => {
                 // First live non-catastrophic measurement brings the link back to Degraded (or
                 // directly to Healthy if recovery_probes <= 1 and metrics are in the healthy band).
                 if within_healthy_band {
-                    self.consecutive_healthy_samples = 1;
-                    if self.consecutive_healthy_samples >= config.recovery_probes.max(1) {
-                        self.state = RegionHealthState::Healthy;
-                        self.consecutive_healthy_samples = 0;
+                    if 1 >= config.recovery_probes.max(1) {
+                        HealthTracker::Healthy
                     } else {
-                        self.state = RegionHealthState::Degraded;
+                        HealthTracker::Degraded {
+                            consecutive_healthy_samples: 1,
+                        }
                     }
                 } else {
-                    self.state = RegionHealthState::Degraded;
-                    self.consecutive_healthy_samples = 0;
+                    HealthTracker::Degraded {
+                        consecutive_healthy_samples: 0,
+                    }
                 }
             }
-        }
+        };
 
-        self.state
+        self.set_tracker(next)
     }
 
     /// Refreshes heartbeat liveness at `now` without changing RTT/loss estimates.
@@ -331,60 +385,67 @@ impl LinkHealth {
     /// If the link was previously `Down` and existing metrics are within healthy thresholds,
     /// consecutive heartbeats advance recovery hysteresis toward `Healthy`.
     pub fn record_heartbeat(&mut self, now: Instant, config: &HealthConfig) -> RegionHealthState {
+        self.sync_tracker_from_state();
         self.last_heartbeat = now;
         if self.loss_ratio >= config.down_loss {
-            self.state = RegionHealthState::Down;
-            self.consecutive_healthy_samples = 0;
-            return self.state;
+            return self.set_tracker(HealthTracker::Down);
         }
         let within_healthy_band =
             self.rtt_ms <= config.healthy_rtt_ms && self.loss_ratio <= config.healthy_loss;
-        match self.state {
-            RegionHealthState::Healthy => {}
-            RegionHealthState::Degraded => {
+        let next = match self.tracker {
+            HealthTracker::Healthy => HealthTracker::Healthy,
+            HealthTracker::Degraded {
+                consecutive_healthy_samples,
+            } => {
                 if within_healthy_band {
-                    self.consecutive_healthy_samples =
-                        self.consecutive_healthy_samples.saturating_add(1);
-                    if self.consecutive_healthy_samples >= config.recovery_probes.max(1) {
-                        self.state = RegionHealthState::Healthy;
-                        self.consecutive_healthy_samples = 0;
-                    }
-                }
-            }
-            RegionHealthState::Down => {
-                if within_healthy_band {
-                    self.consecutive_healthy_samples = 1;
-                    if self.consecutive_healthy_samples >= config.recovery_probes.max(1) {
-                        self.state = RegionHealthState::Healthy;
-                        self.consecutive_healthy_samples = 0;
+                    let count = consecutive_healthy_samples.saturating_add(1);
+                    if count >= config.recovery_probes.max(1) {
+                        HealthTracker::Healthy
                     } else {
-                        self.state = RegionHealthState::Degraded;
+                        HealthTracker::Degraded {
+                            consecutive_healthy_samples: count,
+                        }
                     }
                 } else {
-                    self.state = RegionHealthState::Degraded;
-                    self.consecutive_healthy_samples = 0;
+                    HealthTracker::Degraded {
+                        consecutive_healthy_samples,
+                    }
                 }
             }
-        }
-        self.state
+            HealthTracker::Down => {
+                if within_healthy_band {
+                    if 1 >= config.recovery_probes.max(1) {
+                        HealthTracker::Healthy
+                    } else {
+                        HealthTracker::Degraded {
+                            consecutive_healthy_samples: 1,
+                        }
+                    }
+                } else {
+                    HealthTracker::Degraded {
+                        consecutive_healthy_samples: 0,
+                    }
+                }
+            }
+        };
+        self.set_tracker(next)
     }
 
     /// Checks heartbeat freshness at `now`, transitioning the link to [`RegionHealthState::Down`]
     /// if `now - last_heartbeat >= config.down_timeout`.
     pub fn check_timeout(&mut self, now: Instant, config: &HealthConfig) -> RegionHealthState {
-        if self.state != RegionHealthState::Down
+        self.sync_tracker_from_state();
+        if !matches!(self.tracker, HealthTracker::Down)
             && now.saturating_duration_since(self.last_heartbeat) >= config.down_timeout
         {
-            self.state = RegionHealthState::Down;
-            self.consecutive_healthy_samples = 0;
+            return self.set_tracker(HealthTracker::Down);
         }
         self.state
     }
 
     /// Explicitly marks the link as [`RegionHealthState::Down`].
     pub fn mark_down(&mut self) {
-        self.state = RegionHealthState::Down;
-        self.consecutive_healthy_samples = 0;
+        let _ = self.set_tracker(HealthTracker::Down);
     }
 
     /// Computes the composite Dijkstra edge cost for this link, or `None` if the link is `Down`.
@@ -992,13 +1053,45 @@ pub struct FederationStats {
     pub keyframes_requested: u64,
 }
 
+/// Upstream cascade leg lifecycle state of a federated track.
+///
+/// Collapses active next-hop and video-cap pause into mutually exclusive variants so a track
+/// cannot simultaneously hold an open upstream leg and be paused by the video cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpstreamLeg {
+    /// No upstream leg open and not paused by the video-leg cap.
+    Idle,
+    /// Open upstream cascade leg pulling media from `RegionId`.
+    Active(RegionId),
+    /// Demanded remote video track currently paused due to
+    /// [`FederationConfig::max_active_video_legs_per_room`]. Audio tracks can never enter this
+    /// state.
+    PausedByVideoCap,
+}
+
+impl UpstreamLeg {
+    fn active_hop(&self) -> Option<&RegionId> {
+        match self {
+            Self::Active(hop) => Some(hop),
+            Self::Idle | Self::PausedByVideoCap => None,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+
+    fn is_paused_by_video_cap(&self) -> bool {
+        matches!(self, Self::PausedByVideoCap)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct TrackEntry {
     kind: RtpCodecKind,
     local_subscribers: usize,
     downstream_regions: BTreeSet<RegionId>,
-    active_upstream: Option<RegionId>,
-    paused_by_video_cap: bool,
+    upstream: UpstreamLeg,
 }
 
 impl TrackEntry {
@@ -1007,8 +1100,27 @@ impl TrackEntry {
             kind,
             local_subscribers: 0,
             downstream_regions: BTreeSet::new(),
-            active_upstream: None,
-            paused_by_video_cap: false,
+            upstream: UpstreamLeg::Idle,
+        }
+    }
+
+    fn set_kind(&mut self, kind: RtpCodecKind) {
+        self.kind = kind;
+        if kind == RtpCodecKind::Audio && self.upstream.is_paused_by_video_cap() {
+            self.upstream = UpstreamLeg::Idle;
+        }
+    }
+
+    /// Transitions `self.upstream` to `leg`, structurally forbidding `PausedByVideoCap` on
+    /// [`RtpCodecKind::Audio`] tracks, and returns any previously active next-hop region.
+    fn set_upstream(&mut self, leg: UpstreamLeg) -> Option<RegionId> {
+        let sanitized = match leg {
+            UpstreamLeg::PausedByVideoCap if self.kind == RtpCodecKind::Audio => UpstreamLeg::Idle,
+            other => other,
+        };
+        match std::mem::replace(&mut self.upstream, sanitized) {
+            UpstreamLeg::Active(hop) => Some(hop),
+            UpstreamLeg::Idle | UpstreamLeg::PausedByVideoCap => None,
         }
     }
 
@@ -1027,6 +1139,7 @@ pub struct FederationRouter {
     tracks: BTreeMap<FederatedTrackId, TrackEntry>,
     room_track_index: BTreeMap<(RoomId, TrackId), FederatedTrackId>,
     active_speakers: BTreeMap<RoomId, Vec<TrackId>>,
+    pending_actions: Vec<FederationAction>,
     packets_forwarded: u64,
     packets_delivered_local: u64,
     packets_dropped_loop: u64,
@@ -1048,12 +1161,20 @@ impl FederationRouter {
             tracks: BTreeMap::new(),
             room_track_index: BTreeMap::new(),
             active_speakers: BTreeMap::new(),
+            pending_actions: Vec::new(),
             packets_forwarded: 0,
             packets_delivered_local: 0,
             packets_dropped_loop: 0,
             failovers: 0,
             keyframes_requested: 0,
         }
+    }
+
+    /// Drains any pending control-plane actions queued by non-action-returning registration
+    /// calls (such as `CloseCascadeLeg` emitted when a duplicate `(room_id, track_id)` from a
+    /// new origin supersedes an existing remote track).
+    pub fn drain_pending_actions(&mut self) -> Vec<FederationAction> {
+        std::mem::take(&mut self.pending_actions)
     }
 
     /// Returns this router's own [`RegionId`].
@@ -1080,12 +1201,12 @@ impl FederationRouter {
         let active_upstream_legs = self
             .tracks
             .values()
-            .filter(|t| t.active_upstream.is_some())
+            .filter(|t| t.upstream.is_active())
             .count();
         let paused_video_legs = self
             .tracks
             .values()
-            .filter(|t| t.paused_by_video_cap)
+            .filter(|t| t.upstream.is_paused_by_video_cap())
             .count();
         FederationStats {
             tracked_announcements: self.tracks.len(),
@@ -1102,7 +1223,7 @@ impl FederationRouter {
     /// Returns the currently open upstream next-hop region for `track`, if any.
     #[must_use]
     pub fn active_upstream_leg(&self, track: &FederatedTrackId) -> Option<&RegionId> {
-        self.tracks.get(track)?.active_upstream.as_ref()
+        self.tracks.get(track)?.upstream.active_hop()
     }
 
     /// Returns `true` if `track_id` is currently pinned as an active speaker in `room_id`.
@@ -1147,7 +1268,7 @@ impl FederationRouter {
     pub fn is_video_leg_paused(&self, track: &FederatedTrackId) -> bool {
         self.tracks
             .get(track)
-            .is_some_and(|t| t.paused_by_video_cap)
+            .is_some_and(|t| t.upstream.is_paused_by_video_cap())
     }
 
     // -------------------------------------------------------------------------
@@ -1245,7 +1366,7 @@ impl FederationRouter {
     pub fn poll_timers(&mut self, now: Instant) -> Vec<FederationAction> {
         let transitions = self.topology.poll_timers(now);
         if transitions.is_empty() {
-            Vec::new()
+            self.drain_pending_actions()
         } else {
             self.reconcile_all()
         }
@@ -1288,9 +1409,37 @@ impl FederationRouter {
     // Track Announcements & Split-Horizon Propagation
     // -------------------------------------------------------------------------
 
+    /// Evicts any existing track registered under `(new_track.room_id, new_track.track_id)` from
+    /// a different origin so `room_track_index` and `tracks` stay 1:1 with zero orphaned open legs.
+    fn evict_superseded_track(&mut self, new_track: &FederatedTrackId) {
+        let key = (new_track.room_id.clone(), new_track.track_id.clone());
+        if let Some(existing) = self.room_track_index.get(&key).cloned()
+            && &existing != new_track
+        {
+            if let Some(old_entry) = self.tracks.remove(&existing)
+                && let Some(old_hop) = old_entry.upstream.active_hop().cloned()
+            {
+                self.pending_actions
+                    .push(FederationAction::CloseCascadeLeg {
+                        next_hop: old_hop.clone(),
+                        track: existing.clone(),
+                    });
+                self.pending_actions.push(FederationAction::RouteChanged {
+                    track: existing,
+                    old_next_hop: Some(old_hop),
+                    new_next_hop: None,
+                });
+            }
+            self.room_track_index.remove(&key);
+        }
+    }
+
     /// Announces a track published locally in this region.
     ///
     /// Returns the canonical [`FederatedTrackId`] and does not open any upstream cascade leg.
+    /// If a remote track with the same `(room_id, track_id)` was previously registered, it is
+    /// cleanly evicted and any open upstream leg teardown is queued in
+    /// [`Self::drain_pending_actions`].
     pub fn announce_local_track(
         &mut self,
         room_id: impl Into<RoomId>,
@@ -1298,9 +1447,10 @@ impl FederationRouter {
         kind: RtpCodecKind,
     ) -> FederatedTrackId {
         let id = FederatedTrackId::new(self.local_region.clone(), room_id, track_id);
+        self.evict_superseded_track(&id);
         self.tracks
             .entry(id.clone())
-            .and_modify(|e| e.kind = kind)
+            .and_modify(|e| e.set_kind(kind))
             .or_insert_with(|| TrackEntry::new(kind));
         self.room_track_index
             .insert((id.room_id.clone(), id.track_id.clone()), id.clone());
@@ -1328,11 +1478,16 @@ impl FederationRouter {
     }
 
     /// Registers a remote track directly (when control-plane deduplication is handled externally).
+    ///
+    /// If a track with the same `(room_id, track_id)` from a different origin was previously
+    /// registered, it is evicted and any open upstream leg teardown is queued in
+    /// [`Self::drain_pending_actions`] (and flushed automatically on the next reconciling call).
     pub fn register_remote_track(&mut self, track: FederatedTrackId, kind: RtpCodecKind) {
         self.topology.add_region(track.origin_region.clone());
+        self.evict_superseded_track(&track);
         self.tracks
             .entry(track.clone())
-            .and_modify(|e| e.kind = kind)
+            .and_modify(|e| e.set_kind(kind))
             .or_insert_with(|| TrackEntry::new(kind));
         self.room_track_index
             .insert((track.room_id.clone(), track.track_id.clone()), track);
@@ -1357,7 +1512,7 @@ impl FederationRouter {
     /// Withdraws a previously announced track, closing any active upstream cascade leg and
     /// releasing demand state.
     pub fn withdraw_track(&mut self, track: &FederatedTrackId) -> Vec<FederationAction> {
-        let mut actions = Vec::new();
+        let mut actions = self.drain_pending_actions();
         let Some(entry) = self.tracks.remove(track) else {
             return actions;
         };
@@ -1369,7 +1524,7 @@ impl FederationRouter {
             self.room_track_index
                 .remove(&(track.room_id.clone(), track.track_id.clone()));
         }
-        if let Some(old_hop) = entry.active_upstream {
+        if let Some(old_hop) = entry.upstream.active_hop().cloned() {
             actions.push(FederationAction::CloseCascadeLeg {
                 next_hop: old_hop.clone(),
                 track: track.clone(),
@@ -1639,7 +1794,7 @@ impl FederationRouter {
         &mut self,
         track: &FederatedTrackId,
     ) -> Option<FederationAction> {
-        let next_hop = self.tracks.get(track)?.active_upstream.clone()?;
+        let next_hop = self.tracks.get(track)?.upstream.active_hop().cloned()?;
         self.keyframes_requested = self.keyframes_requested.saturating_add(1);
         Some(FederationAction::RequestKeyframe {
             next_hop,
@@ -1660,7 +1815,7 @@ impl FederationRouter {
 
     fn reconcile_all(&mut self) -> Vec<FederationAction> {
         let rooms: BTreeSet<RoomId> = self.tracks.keys().map(|id| id.room_id.clone()).collect();
-        let mut actions = Vec::new();
+        let mut actions = self.drain_pending_actions();
         for room_id in rooms {
             actions.extend(self.reconcile_room(&room_id));
         }
@@ -1695,7 +1850,7 @@ impl FederationRouter {
             if entry.kind != RtpCodecKind::Audio && route.is_some() {
                 video_candidates.push((
                     rank,
-                    entry.active_upstream.is_some(),
+                    entry.upstream.is_active(),
                     Reverse(entry.total_demand()),
                     track.clone(),
                 ));
@@ -1721,8 +1876,8 @@ impl FederationRouter {
             }
         }
 
-        let mut actions = Vec::new();
-        let mut target_hops: BTreeMap<FederatedTrackId, (Option<RegionId>, bool)> = BTreeMap::new();
+        let mut actions = self.drain_pending_actions();
+        let mut target_legs: BTreeMap<FederatedTrackId, UpstreamLeg> = BTreeMap::new();
 
         for track in &room_tracks {
             let entry = &self.tracks[track];
@@ -1733,22 +1888,25 @@ impl FederationRouter {
                 && route.is_some()
                 && !allowed_video.contains(track);
 
-            if capped_out {
-                target_hops.insert(track.clone(), (None, true));
+            let desired = if capped_out {
+                UpstreamLeg::PausedByVideoCap
+            } else if let Some(r) = route {
+                UpstreamLeg::Active(r.next_hop.clone())
             } else {
-                target_hops.insert(track.clone(), (route.map(|r| r.next_hop.clone()), false));
-            }
+                UpstreamLeg::Idle
+            };
+            target_legs.insert(track.clone(), desired);
         }
 
         // Pass 1: Close legs that are no longer needed, unreachable, or evicted by the video cap
         // so active video leg count never transiently exceeds the configured cap.
         for track in &room_tracks {
-            let (ref new_hop, paused) = target_hops[track];
+            let target = &target_legs[track];
+            if target.is_active() {
+                continue;
+            }
             let entry = self.tracks.get_mut(track).expect("track exists");
-            entry.paused_by_video_cap = paused;
-            if new_hop.is_none()
-                && let Some(old_hop) = entry.active_upstream.take()
-            {
+            if let Some(old_hop) = entry.set_upstream(target.clone()) {
                 actions.push(FederationAction::CloseCascadeLeg {
                     next_hop: old_hop.clone(),
                     track: track.clone(),
@@ -1763,14 +1921,14 @@ impl FederationRouter {
 
         // Pass 2: Open new legs or reroute existing legs whose optimal next hop changed.
         for track in &room_tracks {
-            let (Some(new_hop), _) = &target_hops[track] else {
+            let UpstreamLeg::Active(new_hop) = &target_legs[track] else {
                 continue;
             };
             let entry = self.tracks.get_mut(track).expect("track exists");
             let needs_keyframe = entry.kind != RtpCodecKind::Audio;
-            match entry.active_upstream.clone() {
+            match entry.upstream.active_hop().cloned() {
                 None => {
-                    entry.active_upstream = Some(new_hop.clone());
+                    entry.set_upstream(UpstreamLeg::Active(new_hop.clone()));
                     actions.push(FederationAction::OpenCascadeLeg {
                         next_hop: new_hop.clone(),
                         track: track.clone(),
@@ -1789,7 +1947,7 @@ impl FederationRouter {
                     });
                 }
                 Some(old_hop) if &old_hop != new_hop => {
-                    entry.active_upstream = Some(new_hop.clone());
+                    entry.set_upstream(UpstreamLeg::Active(new_hop.clone()));
                     self.failovers = self.failovers.saturating_add(1);
                     actions.push(FederationAction::CloseCascadeLeg {
                         next_hop: old_hop.clone(),
@@ -1828,7 +1986,7 @@ impl FederationRouter {
             // Keep an already-open direct leg to a draining origin alive while its publisher
             // finishes migrating so active rooms are never dropped mid-drain; still refuse to
             // open *new* legs to a draining origin or transit through any draining node.
-            if draining == &track.origin_region && entry.active_upstream.is_some() {
+            if draining == &track.origin_region && entry.upstream.is_active() {
                 continue;
             }
             excluded.insert(draining.clone());
@@ -1841,7 +1999,7 @@ impl FederationRouter {
 
         // Apply route-switch margin hysteresis when an existing upstream leg is still viable
         // in the same health tier.
-        if let Some(ref current_hop) = entry.active_upstream
+        if let Some(current_hop) = entry.upstream.active_hop()
             && current_hop != &best.next_hop
             && let Some(current_route) = self.topology.path_via_first_hop(
                 &self.local_region,
@@ -2737,5 +2895,294 @@ mod tests {
             ap.handle_downstream_leg_open(r("us-west"), &track1)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn duplicate_room_track_from_different_origin_evicts_superseded_leg_without_orphan() {
+        let t0 = Instant::now();
+        let mut ap = make_triangle_router("ap-south", t0, FederationConfig::default());
+
+        let old_track = FederatedTrackId::new("us-east", "room-1", "cam-shared");
+        let new_track = FederatedTrackId::new("eu-west", "room-1", "cam-shared");
+
+        ap.register_remote_track(old_track.clone(), RtpCodecKind::Video);
+        let open = ap.subscribe_local("room-1", "cam-shared");
+        assert!(open.iter().any(|a| matches!(
+            a,
+            FederationAction::OpenCascadeLeg { next_hop, track }
+                if next_hop == &r("us-east") && track == &old_track
+        )));
+        assert_eq!(ap.stats().tracked_announcements, 1);
+        assert_eq!(ap.stats().active_upstream_legs, 1);
+
+        // Registering the same (room-1, cam-shared) from a different origin MUST evict old_track
+        // and queue CloseCascadeLeg instead of leaving an orphaned open leg in `tracks`!
+        ap.register_remote_track(new_track.clone(), RtpCodecKind::Video);
+        assert_eq!(ap.tracks.len(), ap.room_track_index.len());
+        assert_eq!(ap.stats().tracked_announcements, 1);
+        assert_eq!(ap.stats().active_upstream_legs, 0);
+        assert_eq!(ap.active_upstream_leg(&old_track), None);
+
+        let teardown = ap.drain_pending_actions();
+        assert_eq!(
+            teardown,
+            vec![
+                FederationAction::CloseCascadeLeg {
+                    next_hop: r("us-east"),
+                    track: old_track.clone(),
+                },
+                FederationAction::RouteChanged {
+                    track: old_track,
+                    old_next_hop: Some(r("us-east")),
+                    new_next_hop: None,
+                },
+            ]
+        );
+
+        // Subscribing now opens the new origin's leg cleanly.
+        let open_new = ap.subscribe_local("room-1", "cam-shared");
+        assert!(open_new.iter().any(|a| matches!(
+            a,
+            FederationAction::OpenCascadeLeg { next_hop, track }
+                if next_hop == &r("eu-west") && track == &new_track
+        )));
+
+        // Local track announcement also evicts an active remote track with same (room, track_id).
+        let local_id = ap.announce_local_track("room-1", "cam-shared", RtpCodecKind::Video);
+        assert_eq!(local_id.origin_region, r("ap-south"));
+        assert_eq!(ap.tracks.len(), 1);
+        assert_eq!(ap.room_track_index.len(), 1);
+        assert_eq!(ap.stats().active_upstream_legs, 0);
+        let close_new = ap.drain_pending_actions();
+        assert!(close_new.iter().any(|a| matches!(
+            a,
+            FederationAction::CloseCascadeLeg { track, .. } if track == &new_track
+        )));
+    }
+
+    #[test]
+    fn audio_track_structurally_cannot_enter_paused_by_video_cap_and_health_tracker_coupled() {
+        let t0 = Instant::now();
+        let mut health = LinkHealth::new(50.0, t0);
+        let cfg = HealthConfig::default();
+        assert_eq!(health.tracker, HealthTracker::Healthy);
+
+        // Degrade (EWMA alpha=0.3: 500ms -> 0.3*500 + 0.7*50 = 185ms > 150ms),
+        // advance recovery probes, then recover to Healthy -> tracker drops counter.
+        health.record_metrics(LinkMetricsSample::new(500.0, 0.1, 0.0), t0, &cfg);
+        assert!(matches!(health.tracker, HealthTracker::Degraded { .. }));
+        health.record_metrics(
+            LinkMetricsSample::new(10.0, 0.0, 0.0),
+            t0 + Duration::from_millis(100),
+            &cfg,
+        );
+        // Drive back to healthy.
+        for i in 2..15u64 {
+            health.record_metrics(
+                LinkMetricsSample::new(10.0, 0.0, 0.0),
+                t0 + Duration::from_millis(i * 100),
+                &cfg,
+            );
+        }
+        assert_eq!(health.state, RegionHealthState::Healthy);
+        assert_eq!(health.tracker, HealthTracker::Healthy);
+
+        // Audio TrackEntry refuses PausedByVideoCap structurally.
+        let mut entry = TrackEntry::new(RtpCodecKind::Audio);
+        entry.set_upstream(UpstreamLeg::PausedByVideoCap);
+        assert_eq!(entry.upstream, UpstreamLeg::Idle);
+        assert!(!entry.upstream.is_paused_by_video_cap());
+    }
+
+    #[test]
+    fn randomized_5000_op_federation_router_invariant_fuzz() {
+        let t0 = Instant::now();
+        let cfg = FederationConfig {
+            max_active_video_legs_per_room: Some(2),
+            ..FederationConfig::default()
+        };
+        let mut router = make_triangle_router("ap-south", t0, cfg);
+        let regions = [r("us-east"), r("eu-west"), r("ap-south")];
+        let rooms = ["room-a", "room-b"];
+        let track_names = ["aud-1", "vid-1", "vid-2", "vid-3", "vid-4"];
+
+        // Deterministic xorshift64 PRNG.
+        let mut seed: u64 = 0x5EED_F3D3_A210_9876;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        // Track open upstream legs via emitted actions to verify zero orphaned legs!
+        let mut open_legs: BTreeMap<FederatedTrackId, RegionId> = BTreeMap::new();
+        let apply_actions =
+            |actions: Vec<FederationAction>,
+             open_legs: &mut BTreeMap<FederatedTrackId, RegionId>| {
+                for action in actions {
+                    match action {
+                        FederationAction::OpenCascadeLeg { next_hop, track } => {
+                            let prev = open_legs.insert(track.clone(), next_hop);
+                            assert!(prev.is_none(), "double-opened leg without close: {track:?}");
+                        }
+                        FederationAction::CloseCascadeLeg { next_hop, track } => {
+                            let prev = open_legs.remove(&track);
+                            assert_eq!(
+                                prev.as_ref(),
+                                Some(&next_hop),
+                                "closed leg did not match open leg for {track:?}"
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            };
+
+        let mut now = t0;
+        for step in 0..5_000u64 {
+            now += Duration::from_millis(50);
+            let op = next_u64() % 10;
+            let room_id = rooms[(next_u64() as usize) % rooms.len()];
+            let track_name = track_names[(next_u64() as usize) % track_names.len()];
+            let kind = if track_name.starts_with("aud") {
+                RtpCodecKind::Audio
+            } else {
+                RtpCodecKind::Video
+            };
+            let origin = regions[(next_u64() as usize) % regions.len()].clone();
+
+            match op {
+                0 => {
+                    if origin == r("ap-south") {
+                        let _ = router.announce_local_track(room_id, track_name, kind);
+                    } else {
+                        router.register_remote_track(
+                            FederatedTrackId::new(origin, room_id, track_name),
+                            kind,
+                        );
+                    }
+                    let pending = router.drain_pending_actions();
+                    apply_actions(pending, &mut open_legs);
+                }
+                1 => {
+                    let actions = router.subscribe_local(room_id, track_name);
+                    apply_actions(actions, &mut open_legs);
+                }
+                2 => {
+                    let actions = router.unsubscribe_local(room_id, track_name);
+                    apply_actions(actions, &mut open_legs);
+                }
+                3 => {
+                    if let Some(tid) = router
+                        .room_track_index
+                        .get(&(room_id.to_owned(), track_name.to_owned()))
+                        .cloned()
+                    {
+                        let actions = router.withdraw_track(&tid);
+                        apply_actions(actions, &mut open_legs);
+                    }
+                }
+                4 => {
+                    let peer = regions[(next_u64() as usize) % 2].clone();
+                    let rtt = (next_u64() % 300) as f64;
+                    let loss = ((next_u64() % 35) as f64) / 100.0;
+                    let actions = router.report_link_metrics(
+                        &r("ap-south"),
+                        &peer,
+                        LinkMetricsSample::new(rtt, loss, 0.1),
+                        now,
+                    );
+                    apply_actions(actions, &mut open_legs);
+                }
+                5 => {
+                    let actions = router.poll_timers(now);
+                    apply_actions(actions, &mut open_legs);
+                }
+                6 => {
+                    let spk = [track_names[(next_u64() as usize) % track_names.len()]];
+                    let actions = router.update_active_speakers(room_id, spk);
+                    apply_actions(actions, &mut open_legs);
+                }
+                7 => {
+                    let drain_node = regions[(next_u64() as usize) % 2].clone();
+                    let actions = if step % 2 == 0 {
+                        router.begin_node_drain(&drain_node)
+                    } else {
+                        router.cancel_node_drain(&drain_node)
+                    };
+                    apply_actions(actions, &mut open_legs);
+                }
+                8 => {
+                    let ds = regions[(next_u64() as usize) % 2].clone();
+                    if let Some(tid) = router
+                        .room_track_index
+                        .get(&(room_id.to_owned(), track_name.to_owned()))
+                        .cloned()
+                    {
+                        let actions = if step % 2 == 0 {
+                            router.handle_downstream_leg_open(ds, &tid)
+                        } else {
+                            router.handle_downstream_leg_close(&ds, &tid)
+                        };
+                        apply_actions(actions, &mut open_legs);
+                    }
+                }
+                _ => {
+                    for peer in [&r("us-east"), &r("eu-west")] {
+                        let actions = router.record_heartbeat(&r("ap-south"), peer, now);
+                        apply_actions(actions, &mut open_legs);
+                    }
+                    let actions = router.record_heartbeat(&r("us-east"), &r("eu-west"), now);
+                    apply_actions(actions, &mut open_legs);
+                }
+            }
+
+            // Assert ALL invariants after EVERY operation!
+            assert_eq!(
+                router.tracks.len(),
+                router.room_track_index.len(),
+                "step {step}: room_track_index split-brain detected"
+            );
+            for (tid, entry) in &router.tracks {
+                assert_eq!(
+                    router
+                        .room_track_index
+                        .get(&(tid.room_id.clone(), tid.track_id.clone())),
+                    Some(tid),
+                    "step {step}: index mismatch for {tid:?}"
+                );
+                if entry.kind == RtpCodecKind::Audio {
+                    assert!(
+                        !entry.upstream.is_paused_by_video_cap(),
+                        "step {step}: audio track paused by video cap"
+                    );
+                }
+                assert_eq!(
+                    entry.upstream.active_hop(),
+                    open_legs.get(tid),
+                    "step {step}: emitted leg actions diverged from internal upstream leg for {tid:?}"
+                );
+            }
+            assert_eq!(
+                open_legs.len(),
+                router.stats().active_upstream_legs,
+                "step {step}: orphaned open leg detected"
+            );
+            // Per-room active video legs must never exceed max_active_video_legs_per_room (2).
+            for rm in rooms {
+                let active_video = router
+                    .tracks
+                    .iter()
+                    .filter(|(tid, e)| {
+                        tid.room_id == rm && e.kind != RtpCodecKind::Audio && e.upstream.is_active()
+                    })
+                    .count();
+                assert!(
+                    active_video <= 2,
+                    "step {step}: room {rm} exceeded video leg cap ({active_video} > 2)"
+                );
+            }
+        }
     }
 }

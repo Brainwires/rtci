@@ -351,6 +351,38 @@ struct Encoder {
     next_index: u64,
 }
 
+/// Target bitrate lifecycle state of [`SendPipeline`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TargetBitrate {
+    /// No target bitrate has been provided yet (uses `SendConfig::initial_bitrate_bps`).
+    Unset,
+    /// Paused (`target <= 0.0`), remembering the prior positive target if any.
+    Paused { prior: Option<f64> },
+    /// Actively encoding toward a strictly positive target bitrate in bit/s.
+    Active(f64),
+}
+
+impl TargetBitrate {
+    fn is_paused(self) -> bool {
+        matches!(self, Self::Paused { .. })
+    }
+
+    fn last_nonzero(self) -> Option<f64> {
+        match self {
+            Self::Unset => None,
+            Self::Paused { prior } => prior,
+            Self::Active(bps) => Some(bps),
+        }
+    }
+
+    fn active(self) -> Option<f64> {
+        match self {
+            Self::Active(bps) => Some(bps),
+            Self::Unset | Self::Paused { .. } => None,
+        }
+    }
+}
+
 /// The send pipeline of one RTP stream (one encoding).
 pub struct SendPipeline {
     config: SendConfig,
@@ -360,8 +392,7 @@ pub struct SendPipeline {
     encoder: Option<Encoder>,
     sequence_number: u16,
     first_capture: Option<Instant>,
-    target: Option<f64>,
-    paused: bool,
+    target_bitrate: TargetBitrate,
     rtt: Option<Duration>,
     key_pending: bool,
     last_key_frame: Option<Instant>,
@@ -399,8 +430,7 @@ impl SendPipeline {
             rtp,
             encoder: None,
             first_capture: None,
-            target: None,
-            paused: false,
+            target_bitrate: TargetBitrate::Unset,
             rtt: None,
             key_pending: false,
             last_key_frame: None,
@@ -453,7 +483,7 @@ impl SendPipeline {
 
     /// Whether the pipeline is paused (the last target was 0).
     pub fn is_paused(&self) -> bool {
-        self.paused
+        self.target_bitrate.is_paused()
     }
 
     /// Whether the next picture encoded will be a key frame.
@@ -477,8 +507,9 @@ impl SendPipeline {
     /// given the source's size.
     pub fn current_format(&self) -> Option<(u32, u32, f64)> {
         let step = self.path.get(self.level)?;
-        let (w, h) = self.resolutions[step.resolution];
-        Some((w, h, self.framerates[step.framerate]))
+        let &(w, h) = self.resolutions.get(step.resolution)?;
+        let &fps = self.framerates.get(step.framerate)?;
+        Some((w, h, fps))
     }
 
     /// The target bitrate for this stream from now on, in bits per second: what the congestion
@@ -486,22 +517,22 @@ impl SendPipeline {
     /// `RTCRtpSender::target_bitrates`). 0 pauses the stream until the next nonzero target.
     pub fn set_target_bitrate(&mut self, now: Instant, bps: f64) {
         self.account(now);
-        if bps <= 0.0 {
-            if !self.paused {
-                self.paused = true;
+        if !bps.is_finite() || bps <= 0.0 {
+            if !self.target_bitrate.is_paused() {
+                let prior = self.target_bitrate.last_nonzero();
+                self.target_bitrate = TargetBitrate::Paused { prior };
                 self.stats.pauses += 1;
             }
             return;
         }
-        if self.paused {
-            self.paused = false;
+        if self.target_bitrate.is_paused() {
             self.budget = 1.0;
             if self.config.key_frame_on_resume && !self.key_pending {
                 self.key_pending = true;
                 self.stats.resume_key_frames += 1;
             }
         }
-        self.target = Some(bps);
+        self.target_bitrate = TargetBitrate::Active(bps);
         self.stats.target_bitrate = Some(bps);
         self.choose_level(now);
         self.apply_rates();
@@ -561,7 +592,7 @@ impl SendPipeline {
         if self.source != Some(top) {
             self.set_source(now, top.0, top.1);
         }
-        if self.paused {
+        if self.target_bitrate.is_paused() {
             self.stats.frames_dropped_paused += 1;
             self.last_capture = Some(capture);
             return Ok(FrameOutcome::Dropped(DropReason::Paused));
@@ -723,7 +754,7 @@ impl SendPipeline {
             if self.source != Some(top) {
                 self.set_source(now, top.0, top.1);
             }
-            if self.paused {
+            if self.target_bitrate.is_paused() {
                 self.stats.frames_dropped_paused += 1;
                 self.last_capture = Some(capture);
                 return Ok(FrameOutcome::Dropped(DropReason::Paused));
@@ -802,7 +833,7 @@ impl SendPipeline {
             if self.source != Some(top) {
                 self.set_source(now, top.0, top.1);
             }
-            if self.paused {
+            if self.target_bitrate.is_paused() {
                 self.stats.frames_dropped_paused += 1;
                 self.last_capture = Some(capture);
                 return Ok(FrameOutcome::Dropped(DropReason::Paused));
@@ -957,7 +988,8 @@ impl SendPipeline {
     /// The bitrate the encoder is given: the target, never below the encoder's minimum.
     fn encoder_rate(&self) -> u32 {
         let target = self
-            .target
+            .target_bitrate
+            .last_nonzero()
             .unwrap_or(f64::from(self.config.initial_bitrate_bps));
         let min = self
             .encoder
@@ -976,7 +1008,7 @@ impl SendPipeline {
             .encoder
             .as_ref()
             .map_or(0, |e| e.inner.min_bitrate_bps());
-        match self.target {
+        match self.target_bitrate.active() {
             Some(target) if min > 0 && target < f64::from(min) => {
                 step * (target / f64::from(min)).max(0.0)
             }
@@ -1002,21 +1034,30 @@ impl SendPipeline {
         self.resolutions = vec![(width, height)];
         let source_pixels = u64::from(width) * u64::from(height);
         let mut k = 1;
-        loop {
-            // 3/5 of the pixels per step: each side by the square root of 0.6.
-            let f = 0.6f64.powi(k).sqrt();
-            let w = ((f64::from(width) * f / 2.0).round() as u32 * 2).max(2);
-            let h = ((f64::from(height) * f / 2.0).round() as u32 * 2).max(2);
-            if u64::from(w) * u64::from(h) < MIN_PIXELS.min(source_pixels) {
-                break;
+        if source_pixels > 0 {
+            loop {
+                // 3/5 of the pixels per step: each side by the square root of 0.6.
+                let f = 0.6f64.powi(k).sqrt();
+                let w = ((f64::from(width) * f / 2.0).round() as u32 * 2).max(2);
+                let h = ((f64::from(height) * f / 2.0).round() as u32 * 2).max(2);
+                if u64::from(w) * u64::from(h) < MIN_PIXELS.min(source_pixels)
+                    || self.resolutions.last() == Some(&(w, h))
+                {
+                    break;
+                }
+                self.resolutions.push((w, h));
+                k += 1;
             }
-            self.resolutions.push((w, h));
-            k += 1;
         }
-        self.framerates = vec![self.config.max_framerate];
+        let max_fps = if self.config.max_framerate.is_finite() && self.config.max_framerate > 0.0 {
+            self.config.max_framerate
+        } else {
+            MIN_FRAMERATE
+        };
+        self.framerates = vec![max_fps];
         while let Some(&last) = self.framerates.last() {
             let next = last * 2.0 / 3.0;
-            if next < MIN_FRAMERATE {
+            if !next.is_finite() || next < MIN_FRAMERATE || next >= last {
                 break;
             }
             self.framerates.push(next);
@@ -1061,32 +1102,45 @@ impl SendPipeline {
                 path
             }
         };
+        debug_assert!(
+            self.path
+                .iter()
+                .all(|s| s.resolution < self.resolutions.len()
+                    && s.framerate < self.framerates.len())
+        );
         self.level = 0;
         self.level_changed = None;
         self.choose_level(now);
         self.apply_rates();
     }
 
-    fn need(&self, step: Step) -> f64 {
-        let (w, h) = self.resolutions[step.resolution];
-        f64::from(min_bitrate_for(
-            u64::from(w) * u64::from(h),
-            self.framerates[step.framerate],
-        ))
+    fn need(&self, step: Step) -> Option<f64> {
+        let &(w, h) = self.resolutions.get(step.resolution)?;
+        let &fps = self.framerates.get(step.framerate)?;
+        Some(f64::from(min_bitrate_for(u64::from(w) * u64::from(h), fps)))
     }
 
     /// The step for the current target: down at once to the first step the target meets, up
     /// only to a step the target meets with the upgrade margin, and only once the upgrade hold
     /// has passed since the last change.
     fn choose_level(&mut self, now: Instant) {
-        let Some(target) = self.target else { return };
+        let Some(target) = self.target_bitrate.last_nonzero() else {
+            return;
+        };
         if self.path.is_empty() {
             return;
         }
         let last = self.path.len() - 1;
+        self.level = self.level.min(last);
         let meets = |pipeline: &Self, margin: f64| {
             (0..=last)
-                .find(|&i| pipeline.need(pipeline.path[i]) * margin <= target)
+                .find(|&i| {
+                    pipeline
+                        .path
+                        .get(i)
+                        .and_then(|&step| pipeline.need(step))
+                        .is_some_and(|need| need * margin <= target)
+                })
                 .unwrap_or(last)
         };
         let down = meets(self, 1.0);
@@ -1124,3 +1178,118 @@ impl SendPipeline {
 #[cfg(test)]
 #[path = "send_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod state_machine_tests {
+    use super::*;
+
+    struct DummyEncoder;
+
+    impl VideoEncoder for DummyEncoder {
+        fn encode(
+            &mut self,
+            _picture: &I420<'_>,
+            keyframe: bool,
+        ) -> Result<Option<crate::encoder::EncodedPicture>, EncodeError> {
+            Ok(Some(crate::encoder::EncodedPicture {
+                data: vec![0xAA; 32],
+                keyframe,
+                temporal_id: 0,
+                qp: Some(24),
+                source_index: 0,
+            }))
+        }
+
+        fn set_bitrate(&mut self, _bitrate_bps: u32) {}
+
+        fn min_bitrate_bps(&self) -> u32 {
+            30_000
+        }
+
+        fn implementation_name(&self) -> &str {
+            "dummy"
+        }
+    }
+
+    fn make_pipeline(config: SendConfig) -> SendPipeline {
+        let factory = |_w: u32,
+                       _h: u32,
+                       _fps: f64,
+                       _bps: u32|
+         -> Result<Box<dyn VideoEncoder>, EncodeError> {
+            Ok(Box::new(DummyEncoder))
+        };
+        let payloader = rtp::codec::vp8::Vp8Payloader::default();
+        SendPipeline::new(
+            Box::new(factory),
+            Box::new(payloader),
+            RtpStreamConfig {
+                ssrc: 1,
+                payload_type: 96,
+                first_sequence_number: 1,
+                first_timestamp: 0,
+                mtu: 1200,
+            },
+            config,
+        )
+    }
+
+    #[test]
+    fn target_bitrate_enum_preserves_prior_across_pause_and_handles_non_finite() {
+        let t0 = Instant::now();
+        let mut p = make_pipeline(SendConfig::default());
+        assert_eq!(p.target_bitrate, TargetBitrate::Unset);
+        assert!(!p.is_paused());
+
+        // Pausing from Unset yields Paused { prior: None }.
+        p.set_target_bitrate(t0, 0.0);
+        assert_eq!(p.target_bitrate, TargetBitrate::Paused { prior: None });
+        assert!(p.is_paused());
+
+        // Resuming to 500 kbps transitions to Active(500_000.0).
+        p.set_target_bitrate(t0 + Duration::from_millis(100), 500_000.0);
+        assert_eq!(p.target_bitrate, TargetBitrate::Active(500_000.0));
+        assert!(!p.is_paused());
+
+        // Setting 0.0 or negative or NaN transitions cleanly to Paused { prior: Some(500_000.0) }.
+        p.set_target_bitrate(t0 + Duration::from_millis(200), 0.0);
+        assert_eq!(
+            p.target_bitrate,
+            TargetBitrate::Paused {
+                prior: Some(500_000.0)
+            }
+        );
+        p.set_target_bitrate(t0 + Duration::from_millis(300), f64::NAN);
+        assert_eq!(
+            p.target_bitrate,
+            TargetBitrate::Paused {
+                prior: Some(500_000.0)
+            }
+        );
+        assert_eq!(p.stats(t0 + Duration::from_millis(300)).pauses, 2);
+    }
+
+    #[test]
+    fn ladder_index_validation_handles_degenerate_config_safely() {
+        let t0 = Instant::now();
+        let cfg = SendConfig {
+            max_framerate: f64::NAN,
+            ..SendConfig::default()
+        };
+        let mut p = make_pipeline(cfg);
+        assert_eq!(p.current_format(), None);
+        p.set_source(t0, 640, 360);
+        let fmt = p
+            .current_format()
+            .expect("valid format even with NaN max_fps");
+        assert_eq!((fmt.0, fmt.1), (640, 360));
+        assert!(fmt.2 >= MIN_FRAMERATE);
+
+        // Even if level were out of range, current_format returns None safely instead of panicking.
+        p.level = usize::MAX;
+        assert_eq!(p.current_format(), None);
+        // choose_level clamps level safely back within bounds.
+        p.set_target_bitrate(t0 + Duration::from_secs(1), 500_000.0);
+        assert!(p.current_format().is_some());
+    }
+}
