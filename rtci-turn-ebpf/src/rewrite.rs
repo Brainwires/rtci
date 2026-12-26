@@ -187,6 +187,9 @@ pub fn rewrite_client_to_peer(
     if usize::from(udp_len) != UDP_LEN + CD_LEN + usize::from(cd_len) {
         return None;
     }
+    if usize::from(ip_tot_len) != IP_LEN + usize::from(udp_len) {
+        return None;
+    }
     if frame.len() < ETH_LEN + usize::from(ip_tot_len) {
         return None;
     }
@@ -272,7 +275,11 @@ pub fn rewrite_peer_to_client(
     }
     let ip_tot_len = u16::from_be_bytes([frame[ETH_LEN + 2], frame[ETH_LEN + 3]]);
     let udp_len = u16::from_be_bytes([frame[ETH_LEN + IP_LEN + 4], frame[ETH_LEN + IP_LEN + 5]]);
-    if usize::from(udp_len) < UDP_LEN || ip_tot_len > u16::MAX - 4 || udp_len > u16::MAX - 4 {
+    if usize::from(udp_len) < UDP_LEN
+        || usize::from(ip_tot_len) != IP_LEN + usize::from(udp_len)
+        || ip_tot_len > u16::MAX - 4
+        || udp_len > u16::MAX - 4
+    {
         return None;
     }
     let payload_len = usize::from(udp_len) - UDP_LEN;
@@ -1155,5 +1162,74 @@ mod tests {
             RateLimiter::check_and_consume(&mut zero_start, 0, 1_000, 8_000_000, 1_000),
             PolicerVerdict::Drop
         );
+    }
+
+    #[test]
+    fn malformed_ipv4_and_ipv6_header_lengths_never_panic() {
+        let smac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let dmac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+        let c2p_v4 = ClientToPeerVal::new(
+            Ipv4Addr::new(10, 20, 0, 1),
+            Ipv4Addr::new(10, 20, 0, 2),
+            50000,
+            60000,
+            0,
+        );
+        let p2c_v4 = PeerToClientVal::new(
+            Ipv4Addr::new(10, 10, 0, 1),
+            Ipv4Addr::new(10, 10, 0, 2),
+            3478,
+            51234,
+            0x4000,
+            0,
+        );
+
+        // Exact fuzz crash input (ip_tot_len = 0, udp_len = 12, cd_len = 0) previously
+        // underflowed `(ip_tot_len - 4)` in `rewrite_client_to_peer`.
+        let fuzz_crash: &[u8] = &[
+            194, 0, 255, 255, 255, 255, 171, 75, 0, 0, 2, 4, 8, 0, 69, 123, 0, 0, 96, 7, 59, 123,
+            123, 17, 0, 8, 0, 69, 120, 0, 0, 96, 0, 80, 123, 123, 17, 0, 0, 12, 0, 0, 93, 17, 0, 0,
+            255, 255, 0, 0, 0, 0, 16, 253, 255, 247, 10, 255, 17, 0, 0, 0, 10,
+        ];
+        assert!(rewrite_client_to_peer(fuzz_crash, &c2p_v4, smac, dmac).is_none());
+        assert!(rewrite_peer_to_client(fuzz_crash, &p2c_v4, smac, dmac).is_none());
+
+        // IPv4 C2P: ip_tot_len smaller than IP_LEN + udp_len (would slice OOB on cd_len).
+        let mut bad_c2p = build_udp_frame(
+            Ipv4Addr::new(10, 10, 0, 2),
+            Ipv4Addr::new(10, 10, 0, 1),
+            51234,
+            3478,
+            &[0x40, 0x00, 0x01, 0x00],
+            true,
+        );
+        bad_c2p[ETH_LEN + 2..ETH_LEN + 4].copy_from_slice(&20u16.to_be_bytes());
+        bad_c2p[ETH_LEN + IP_LEN + 4..ETH_LEN + IP_LEN + 6]
+            .copy_from_slice(&(UDP_LEN as u16 + CD_LEN as u16 + 256).to_be_bytes());
+        assert!(rewrite_client_to_peer(&bad_c2p, &c2p_v4, smac, dmac).is_none());
+
+        // IPv4 P2C: ip_tot_len mismatch and u16::MAX overflow boundary.
+        let mut bad_p2c = build_udp_frame(
+            Ipv4Addr::new(10, 20, 0, 2),
+            Ipv4Addr::new(10, 20, 0, 1),
+            60000,
+            50000,
+            b"hi",
+            true,
+        );
+        bad_p2c[ETH_LEN + 2..ETH_LEN + 4].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert!(rewrite_peer_to_client(&bad_p2c, &p2c_v4, smac, dmac).is_none());
+        bad_p2c[ETH_LEN + 2..ETH_LEN + 4].copy_from_slice(&0u16.to_be_bytes());
+        assert!(rewrite_peer_to_client(&bad_p2c, &p2c_v4, smac, dmac).is_none());
+
+        // IPv6 C2P & P2C: payload length mismatch and u16::MAX overflow boundary.
+        let v6_a = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
+        let v6_b = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 2);
+        let c2p_v6 = ChannelActionV6::new(v6_a, v6_b, 50000, 60000, 0);
+        let p2c_v6 = PeerActionV6::new(v6_a, v6_b, 3478, 51234, 0x4000, 0);
+        let mut bad_v6 = build_udp_frame_v6(v6_a, v6_b, 51234, 3478, &[0x40, 0x00, 0, 0], true);
+        bad_v6[ETH_LEN + 4..ETH_LEN + 6].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert!(rewrite_client_to_peer_v6(&bad_v6, &c2p_v6, smac, dmac).is_none());
+        assert!(rewrite_peer_to_client_v6(&bad_v6, &p2c_v6, smac, dmac).is_none());
     }
 }
