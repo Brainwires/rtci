@@ -519,7 +519,6 @@ struct SrtConnectedState {
     peer_socket_id: u32,
     syn_cookie: u32,
     stream_id: Option<String>,
-    crypto: CryptoMode,
     next_expected_seq: u32,
     highest_received_seq: Option<u32>,
     ack_seq_num: u32,
@@ -537,7 +536,10 @@ enum SrtIngestPhase {
         peer_socket_id: u32,
         syn_cookie: u32,
     },
-    Connected(Box<SrtConnectedState>),
+    Connected {
+        crypto: CryptoMode,
+        conn: Box<SrtConnectedState>,
+    },
     Closed {
         peer_socket_id: Option<u32>,
         syn_cookie: u32,
@@ -552,7 +554,7 @@ impl SrtIngestPhase {
         match self {
             Self::Listening { .. } => SrtState::Listening,
             Self::InductionSent { .. } => SrtState::InductionSent,
-            Self::Connected(_) => SrtState::Connected,
+            Self::Connected { .. } => SrtState::Connected,
             Self::Closed { .. } => SrtState::Closed,
         }
     }
@@ -561,7 +563,7 @@ impl SrtIngestPhase {
         match self {
             Self::Listening { .. } => "Listening",
             Self::InductionSent { .. } => "InductionSent",
-            Self::Connected(_) => "Connected",
+            Self::Connected { .. } => "Connected",
             Self::Closed { .. } => "Closed",
         }
     }
@@ -654,7 +656,7 @@ impl SrtIngest {
     #[must_use]
     pub fn loss_list(&self) -> Vec<u32> {
         match &self.phase {
-            SrtIngestPhase::Connected(c) => c.loss_list.iter().copied().collect(),
+            SrtIngestPhase::Connected { conn, .. } => conn.loss_list.iter().copied().collect(),
             _ => Vec::new(),
         }
     }
@@ -667,9 +669,11 @@ impl SrtIngest {
 
     /// Returns `true` if AES-CTR payload encryption was negotiated during handshake.
     #[must_use]
-    pub fn is_encrypted(&self) -> bool {
+    pub const fn is_encrypted(&self) -> bool {
         match &self.phase {
-            SrtIngestPhase::Connected(c) => matches!(c.crypto, CryptoMode::Encrypted(_)),
+            SrtIngestPhase::Connected { crypto, .. } => {
+                matches!(crypto, CryptoMode::Encrypted(_))
+            }
             SrtIngestPhase::Closed { was_encrypted, .. } => *was_encrypted,
             SrtIngestPhase::Listening { .. } | SrtIngestPhase::InductionSent { .. } => false,
         }
@@ -683,7 +687,7 @@ impl SrtIngest {
     /// Returns the Stream ID extracted from `SRT_CMD_SID` during Conclusion, if any.
     pub fn stream_id(&self) -> Option<&str> {
         match &self.phase {
-            SrtIngestPhase::Connected(c) => c.stream_id.as_deref(),
+            SrtIngestPhase::Connected { conn, .. } => conn.stream_id.as_deref(),
             SrtIngestPhase::Closed { stream_id, .. } => stream_id.as_deref(),
             SrtIngestPhase::Listening { .. } | SrtIngestPhase::InductionSent { .. } => None,
         }
@@ -699,7 +703,7 @@ impl SrtIngest {
         match &self.phase {
             SrtIngestPhase::Listening { .. } => None,
             SrtIngestPhase::InductionSent { peer_socket_id, .. } => Some(*peer_socket_id),
-            SrtIngestPhase::Connected(c) => Some(c.peer_socket_id),
+            SrtIngestPhase::Connected { conn, .. } => Some(conn.peer_socket_id),
             SrtIngestPhase::Closed { peer_socket_id, .. } => *peer_socket_id,
         }
     }
@@ -710,14 +714,14 @@ impl SrtIngest {
             SrtIngestPhase::Listening { syn_cookie }
             | SrtIngestPhase::InductionSent { syn_cookie, .. }
             | SrtIngestPhase::Closed { syn_cookie, .. } => *syn_cookie,
-            SrtIngestPhase::Connected(c) => c.syn_cookie,
+            SrtIngestPhase::Connected { conn, .. } => conn.syn_cookie,
         }
     }
 
     /// Returns the next in-order SRT data packet sequence number expected.
     pub fn next_expected_seq(&self) -> u32 {
         match &self.phase {
-            SrtIngestPhase::Connected(c) => c.next_expected_seq,
+            SrtIngestPhase::Connected { conn, .. } => conn.next_expected_seq,
             SrtIngestPhase::Closed {
                 next_expected_seq, ..
             } => *next_expected_seq,
@@ -750,7 +754,7 @@ impl SrtIngest {
     /// 2. When TSBPD is enabled, delivers buffered packets whose playout deadline has arrived
     ///    and skips missing gaps whose TSBPD deadline has expired (receiver-side TLPKTDROP).
     pub fn handle_timeout(&mut self, now_us: u64) -> Result<()> {
-        let SrtIngestPhase::Connected(ref conn) = self.phase else {
+        let SrtIngestPhase::Connected { ref conn, .. } = self.phase else {
             return Ok(());
         };
         if !conn.loss_list.is_empty() {
@@ -846,12 +850,12 @@ impl SrtIngest {
                         was_encrypted: false,
                         next_expected_seq: 0,
                     },
-                    SrtIngestPhase::Connected(c) => SrtIngestPhase::Closed {
-                        peer_socket_id: Some(c.peer_socket_id),
-                        syn_cookie: c.syn_cookie,
-                        stream_id: c.stream_id,
-                        was_encrypted: matches!(c.crypto, CryptoMode::Encrypted(_)),
-                        next_expected_seq: c.next_expected_seq,
+                    SrtIngestPhase::Connected { crypto, conn } => SrtIngestPhase::Closed {
+                        peer_socket_id: Some(conn.peer_socket_id),
+                        syn_cookie: conn.syn_cookie,
+                        stream_id: conn.stream_id,
+                        was_encrypted: matches!(crypto, CryptoMode::Encrypted(_)),
+                        next_expected_seq: conn.next_expected_seq,
                     },
                     closed @ SrtIngestPhase::Closed { .. } => closed,
                 };
@@ -870,7 +874,7 @@ impl SrtIngest {
                 reason: "SRT DROPREQ CIF shorter than 8 bytes",
             });
         }
-        let SrtIngestPhase::Connected(ref mut conn) = self.phase else {
+        let SrtIngestPhase::Connected { ref mut conn, .. } = self.phase else {
             return Ok(());
         };
         let first_seq =
@@ -1107,18 +1111,20 @@ impl SrtIngest {
                 };
 
                 self.transmit_queue.push_back(pkt.serialize());
-                self.phase = SrtIngestPhase::Connected(Box::new(SrtConnectedState {
-                    peer_socket_id: hs.srt_socket_id,
-                    syn_cookie,
-                    stream_id,
+                self.phase = SrtIngestPhase::Connected {
                     crypto,
-                    next_expected_seq: hs.initial_packet_seq_num & SEQ_MASK,
-                    highest_received_seq: None,
-                    ack_seq_num: 1,
-                    reorder_buf: BTreeMap::new(),
-                    loss_list: BTreeSet::new(),
-                    tsbpd,
-                }));
+                    conn: Box::new(SrtConnectedState {
+                        peer_socket_id: hs.srt_socket_id,
+                        syn_cookie,
+                        stream_id,
+                        next_expected_seq: hs.initial_packet_seq_num & SEQ_MASK,
+                        highest_received_seq: None,
+                        ack_seq_num: 1,
+                        reorder_buf: BTreeMap::new(),
+                        loss_list: BTreeSet::new(),
+                        tsbpd,
+                    }),
+                };
                 if let Some(ev) = publish_event {
                     self.events.push_back(ev);
                 }
@@ -1132,7 +1138,11 @@ impl SrtIngest {
 
     fn handle_data(&mut self, data: SrtDataPacket, now_us: u64) -> Result<()> {
         let nak_on_gap = self.nak_on_gap;
-        let SrtIngestPhase::Connected(ref mut conn) = self.phase else {
+        let SrtIngestPhase::Connected {
+            ref crypto,
+            ref mut conn,
+        } = self.phase
+        else {
             return Err(IngestError::InvalidState {
                 expected: "Connected",
                 actual: self.phase.state_name(),
@@ -1140,7 +1150,7 @@ impl SrtIngest {
         };
 
         let seq = data.sequence_number & SEQ_MASK;
-        let payload = match (&conn.crypto, data.encryption != 0) {
+        let payload = match (crypto, data.encryption != 0) {
             (CryptoMode::Encrypted(cipher), true) => {
                 let mut plain = data.payload.to_vec();
                 cipher.apply_ctr(seq, &mut plain);
@@ -1217,7 +1227,9 @@ impl SrtIngest {
             }
             self.drain_tsbpd_ready(now_us)?;
             if dist == 0
-                && let SrtIngestPhase::Connected(ref mut c) = self.phase
+                && let SrtIngestPhase::Connected {
+                    conn: ref mut c, ..
+                } = self.phase
             {
                 let ack_num = c.ack_seq_num;
                 c.ack_seq_num = c.ack_seq_num.wrapping_add(1).max(1);
@@ -1273,7 +1285,7 @@ impl SrtIngest {
     fn drain_tsbpd_ready(&mut self, now_us: u64) -> Result<()> {
         let mut ready_payloads = Vec::new();
         {
-            let SrtIngestPhase::Connected(ref mut conn) = self.phase else {
+            let SrtIngestPhase::Connected { ref mut conn, .. } = self.phase else {
                 return Ok(());
             };
             let TsbpdState::Enabled {
