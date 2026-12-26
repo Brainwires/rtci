@@ -21,7 +21,7 @@ moq = ["dep:rtci-moq", "dep:bytes"]
 
 [dependencies]
 bytes = { workspace = true, optional = true }
-rtci-moq = { version = "1.5.0", path = "../rtci-moq", optional = true }
+rtci-moq = { version = "1.5.1", path = "../rtci-moq", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
